@@ -8,6 +8,8 @@ import Extracted.SandproofCenterCore.Types
 import Extracted.SandproofCenterCore.Funs
 import Extracted.SandproofControllerService.Types
 import Extracted.SandproofControllerService.Funs
+import Extracted.SandboxRuntime.Types
+import Extracted.SandboxRuntime.Funs
 
 /-!
 # Cross-Crate External Bridge Equivalences (`ExternalBridgeEquiv`)
@@ -436,5 +438,53 @@ theorem unload_outcome_continued_bridge_spec : UnloadOutcomeContinuedBridgeSpec 
     | Unloaded f => simp [_root_.sandproof_protocol.lifecycle.unload.UnloadOutcome.continued]
     | OriginalContinued f =>
       simp [_root_.sandproof_protocol.lifecycle.unload.UnloadOutcome.continued]
+
+/-! ## 6. `SandboxRuntime` ↔ `SandboxControllerCore` Cross-Crate Bridges (M4 #1351) -/
+
+private abbrev SrIpv4Cidr :=
+  Extracted.SandboxRuntime.sandbox_controller_core.model.Ipv4Cidr
+
+def srToCoreIpv4Cidr (c : SrIpv4Cidr) : CoreIpv4Cidr :=
+  { network := c.network, prefix_length := c.prefix_length }
+
+def coreToSrIpv4Cidr (c : CoreIpv4Cidr) : SrIpv4Cidr :=
+  { network := c.network, prefix_length := c.prefix_length }
+
+@[qedup.property id := "sr_ipv4_cidr_contains_bridge_equiv", stack := "pure_lean"]
+def SrIpv4CidrContainsBridgeEquiv : Prop :=
+  ∀ (c : SrIpv4Cidr) (addr : Std.U32),
+    _root_.sandbox_controller_core.model.Ipv4Cidr.contains c addr =
+      Extracted.SandboxControllerCore.model.Ipv4Cidr.contains (srToCoreIpv4Cidr c) addr
+
+@[qedup.proof of := SrIpv4CidrContainsBridgeEquiv]
+theorem sr_ipv4_cidr_contains_bridge_equiv : SrIpv4CidrContainsBridgeEquiv := by
+  intro c addr
+  rfl
+
+@[qedup.property id := "sr_platform_deny_ipv4_bridge_equiv", stack := "pure_lean"]
+def SrPlatformDenyIpv4BridgeEquiv : Prop :=
+  ∃ s : Slice SrIpv4Cidr,
+    _root_.sandbox_controller_core.network.PLATFORM_DENY_IPV4 = ok s ∧
+    s.val = Extracted.SandboxControllerCore.network.PLATFORM_DENY_IPV4.val.map coreToSrIpv4Cidr ∧
+    s.val.map srToCoreIpv4Cidr = Extracted.SandboxControllerCore.network.PLATFORM_DENY_IPV4.val
+
+@[qedup.proof of := SrPlatformDenyIpv4BridgeEquiv]
+theorem sr_platform_deny_ipv4_bridge_equiv : SrPlatformDenyIpv4BridgeEquiv := by
+  refine ⟨Slice.from
+      (Extracted.SandboxControllerCore.network.PLATFORM_DENY_IPV4.val.map coreToSrIpv4Cidr)
+      (by simp [Extracted.SandboxControllerCore.network.PLATFORM_DENY_IPV4.property]),
+    rfl, by simp, ?_⟩
+  simp [List.map_map, Function.comp_def, srToCoreIpv4Cidr, coreToSrIpv4Cidr]
+
+@[qedup.property id := "sr_platform_protected_ipv4_bridge_equiv", stack := "pure_lean"]
+def SrPlatformProtectedIpv4BridgeEquiv : Prop :=
+  ∀ (addr : Std.U32),
+    _root_.sandbox_controller_core.network.platform_protected_ipv4 addr =
+      Extracted.SandboxControllerCore.network.platform_protected_ipv4 addr
+
+@[qedup.proof of := SrPlatformProtectedIpv4BridgeEquiv]
+theorem sr_platform_protected_ipv4_bridge_equiv : SrPlatformProtectedIpv4BridgeEquiv := by
+  intro addr
+  rfl
 
 end Proofs.Properties.ExternalBridgeEquiv

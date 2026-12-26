@@ -25,7 +25,7 @@ FORBIDDEN_KEYWORDS = (
     "implemented_by",
 )
 FORBIDDEN_RE = re.compile(r"\b(?:" + "|".join(FORBIDDEN_KEYWORDS) + r")\b")
-ATTR_RE = re.compile(r'@\[\s*(rust_type|rust_fun)\s+"([^"]+)"\s*\]', re.DOTALL)
+ATTR_RE = re.compile(r'@\[\s*(rust_type|rust_fun|rust_const)\s+"([^"]+)"\s*\]', re.DOTALL)
 
 # Explicit audited allowlist of every @[rust_type "..."] in proofs/External/**/*.lean.
 RUST_TYPE_ALLOWLIST: dict[str, dict[str, str]] = {
@@ -172,6 +172,22 @@ RUST_FUN_ALLOWLIST: dict[str, dict[str, str]] = {
     "sandproof_protocol::lifecycle::identity::{sandproof_protocol::lifecycle::identity::IncarnationId}::checked_next": {
         "category": "cross_crate_bridged",
         "theorem": "incarnation_id_checked_next_bridge_equiv",
+    },
+    "sandbox_controller_core::model::{sandbox_controller_core::model::Ipv4Cidr}::contains": {
+        "category": "cross_crate_bridged",
+        "theorem": "sr_ipv4_cidr_contains_bridge_equiv",
+    },
+    "sandbox_controller_core::network::platform_protected_ipv4": {
+        "category": "cross_crate_bridged",
+        "theorem": "sr_platform_protected_ipv4_bridge_equiv",
+    },
+}
+
+# Explicit audited allowlist of every @[rust_const "..."] in proofs/External/**/*.lean.
+RUST_CONST_ALLOWLIST: dict[str, dict[str, str]] = {
+    "sandbox_controller_core::network::PLATFORM_DENY_IPV4": {
+        "category": "cross_crate_bridged",
+        "theorem": "sr_platform_deny_ipv4_bridge_equiv",
     },
 }
 
@@ -333,6 +349,7 @@ def audit_external_tcb(repo_root: Path = ROOT) -> tuple[bool, list[str], dict[st
 
     rust_types = 0
     rust_funs = 0
+    rust_consts = 0
     bridged_count = 0
     forbidden_count = len(bridge_forbidden)
     seen_content_digest = False
@@ -386,6 +403,19 @@ def audit_external_tcb(repo_root: Path = ROOT) -> tuple[bool, list[str], dict[st
                         errors.append(
                             f"{rel}: @[rust_fun \"{symbol}\"] missing theorem `{thm}` in {bridge_path.relative_to(repo_root)}"
                         )
+            elif kind == "rust_const":
+                rust_consts += 1
+                spec = RUST_CONST_ALLOWLIST.get(symbol)
+                if spec is None:
+                    errors.append(f"{rel}: unlisted @[rust_const \"{symbol}\"]")
+                    continue
+                if spec["category"] == "cross_crate_bridged":
+                    bridged_count += 1
+                    thm = spec["theorem"]
+                    if not re.search(rf"\btheorem\s+{re.escape(thm)}\b", bridge_cleaned):
+                        errors.append(
+                            f"{rel}: @[rust_const \"{symbol}\"] missing theorem `{thm}` in {bridge_path.relative_to(repo_root)}"
+                        )
 
     if not seen_content_digest:
         errors.append("missing @[rust_type \"sandproof_protocol::lifecycle::digest::ContentDigest\"]")
@@ -393,6 +423,7 @@ def audit_external_tcb(repo_root: Path = ROOT) -> tuple[bool, list[str], dict[st
     stats = {
         "rust_types": rust_types,
         "rust_funs": rust_funs,
+        "rust_consts": rust_consts,
         "bridged": bridged_count,
         "forbidden": forbidden_count,
     }
@@ -506,6 +537,18 @@ class CheckExternalTcbTests(unittest.TestCase):
             self.assertFalse(ok)
             self.assertTrue(any("derived_partial_eq" in e for e in errors))
 
+    def test_unlisted_rust_const_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = self._make_valid_repo(Path(td))
+            p = repo / "proofs" / "External" / "SandproofControllerService" / "FunsExternal.lean"
+            p.write_text(
+                p.read_text(encoding="utf-8") + '\n@[rust_const "evil::CONST"]\ndef c : Result Bool := ok true\n',
+                encoding="utf-8",
+            )
+            ok, errors, _ = audit_external_tcb(repo)
+            self.assertFalse(ok)
+            self.assertTrue(any("unlisted @[rust_const \"evil::CONST\"]" in e for e in errors))
+
     def test_missing_bridge_theorem_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = self._make_valid_repo(Path(td))
@@ -538,8 +581,8 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         f"external_tcb_check: OK (rust_types={stats['rust_types']}, "
-        f"rust_funs={stats['rust_funs']}, bridged={stats['bridged']}, "
-        f"forbidden={stats['forbidden']})"
+        f"rust_funs={stats['rust_funs']}, rust_consts={stats['rust_consts']}, "
+        f"bridged={stats['bridged']}, forbidden={stats['forbidden']})"
     )
     return 0
 

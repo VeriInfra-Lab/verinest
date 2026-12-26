@@ -105,16 +105,47 @@ impl Ipv4Cidr {
                 SdkIpv4Error::InvalidAddress
             }
         })?;
-        let mask = if prefix_length == 0 {
-            0
-        } else {
-            u32::MAX << (32 - prefix_length)
-        };
-        Ok(Self {
-            network: u32::from(address) & mask,
-            prefix_length,
-        })
+        canonicalize_ipv4_cidr(u32::from(address), prefix_length)
+            .ok_or(SdkIpv4Error::InvalidAddress)
     }
+}
+
+/// Canonicalize a parsed `(address, prefix_length)` pair; rejects `prefix_length > 32`.
+#[must_use]
+pub fn canonicalize_ipv4_cidr(address: u32, prefix_length: u8) -> Option<Ipv4Cidr> {
+    if prefix_length > 32 {
+        return None;
+    }
+    let mask = if prefix_length == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix_length)
+    };
+    Some(Ipv4Cidr {
+        network: address & mask,
+        prefix_length,
+    })
+}
+
+/// Canonical IPv4 destination evaluation shared by controller-core and host-runtime egress.
+/// Precedence: `PLATFORM_DENY_IPV4` (unbypassable) > `allow_out` > `deny_out` > `internet_access`.
+#[must_use]
+pub fn decide_ipv4_egress(
+    internet_access: bool,
+    allow_out: &[Ipv4Cidr],
+    deny_out: &[Ipv4Cidr],
+    address: u32,
+) -> bool {
+    if platform_protected_ipv4(address) {
+        return false;
+    }
+    if ipv4_list_contains(allow_out, address) {
+        return true;
+    }
+    if ipv4_list_contains(deny_out, address) {
+        return false;
+    }
+    internet_access
 }
 
 /// Sort, deduplicate and canonicalize one SDK address list.
@@ -151,10 +182,15 @@ fn ipv4_list_contains(ranges: &[Ipv4Cidr], address: u32) -> bool {
 }
 
 impl NetworkPolicy {
-    /// Decide only the immutable destination policy. Current sandbox authority
-    /// and host-local exclusions remain checks of the caller and host adapter.
+    /// Decide only the immutable destination policy given a pre-parsed IPv4 address.
+    /// Current sandbox authority and host-local exclusions remain checks of the caller
+    /// and host adapter.
     #[must_use]
-    pub fn destination_allowed(&self, destination: &Endpoint) -> bool {
+    pub fn destination_allowed_with_parsed_ipv4(
+        &self,
+        destination: &Endpoint,
+        parsed_ipv4: Option<u32>,
+    ) -> bool {
         match self {
             Self::DenyAll => false,
             Self::StaticAllowlist(endpoints) => {
@@ -173,25 +209,23 @@ impl NetworkPolicy {
                 allow_out,
                 deny_out,
             } => {
-                let Ok(address) = destination.address.parse::<Ipv4Addr>() else {
+                let Some(address) = parsed_ipv4 else {
                     return false;
                 };
                 if destination.prefix_length != 32 {
                     return false;
                 }
-                let address = u32::from(address);
-                if platform_protected_ipv4(address) {
-                    return false;
-                }
-                if ipv4_list_contains(allow_out, address) {
-                    return true;
-                }
-                if ipv4_list_contains(deny_out, address) {
-                    return false;
-                }
-                *internet_access
+                decide_ipv4_egress(*internet_access, allow_out, deny_out, address)
             }
         }
+    }
+
+    /// Decide only the immutable destination policy. Current sandbox authority
+    /// and host-local exclusions remain checks of the caller and host adapter.
+    #[must_use]
+    pub fn destination_allowed(&self, destination: &Endpoint) -> bool {
+        let parsed_ipv4 = destination.address.parse::<Ipv4Addr>().ok().map(u32::from);
+        self.destination_allowed_with_parsed_ipv4(destination, parsed_ipv4)
     }
 
     /// Convert the fixed SDK's address lists to one canonical durable policy.

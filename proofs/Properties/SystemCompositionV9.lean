@@ -11,7 +11,9 @@ import Proofs.Units.CenterCore.LifecycleState.Proof.LifecycleState
 import Proofs.Units.CenterCore.Proof.NextLifecycleVersion
 import Proofs.Units.CenterCore.ValidityProof.Proof.ValidityProof
 import Proofs.Units.CenterService.LifecycleDispatch.Proof.LifecycleDispatch
+import Proofs.Units.ControllerCore.AccessGate.Proof.AccessGate
 import Proofs.Units.ControllerCore.CoreSteps.Proof.CoreSteps
+import Proofs.Units.ControllerCore.NetworkPolicy.Proof.NetworkPolicy
 import Proofs.Units.ControllerCore.Promote.Proof.Promote
 import Proofs.Units.ControllerCore.StateMachine.Proof.StateMachine
 import Proofs.Units.ControllerCore.TerminalCleanup.Proof.TerminalCleanup
@@ -25,6 +27,8 @@ import Proofs.Units.HostNode.Inventory.Proof.Inventory
 import Proofs.Units.HostNode.PrewarmPool.Proof.PrewarmPool
 import Proofs.Units.HostService.Scheduler.Proof.Scheduler
 import Proofs.Units.Protocol.Lifecycle.Proof.Lifecycle
+import Proofs.Units.SandboxRuntime.EgressFirewall.Proof.EgressFirewall
+import Proofs.Units.SandboxRuntime.JailerPolicy.Proof.JailerPolicy
 import Proofs.Units.SandboxRuntime.RetirementPlan.Proof.RetirementPlan
 import Proofs.Units.SandboxRuntime.TemplateRestore.Proof.TemplateRestore
 
@@ -69,7 +73,9 @@ open Proofs.Units.CenterCore
 open Proofs.Units.CenterCore.LifecycleState
 open Proofs.Units.CenterCore.ValidityProof
 open Proofs.Units.CenterService.LifecycleDispatch
+open Proofs.Units.ControllerCore.AccessGate
 open Proofs.Units.ControllerCore.CoreSteps
+open Proofs.Units.ControllerCore.NetworkPolicy
 open Proofs.Units.ControllerCore.Promote
 open Proofs.Units.ControllerCore.StateMachine
 open Proofs.Units.ControllerCore.TerminalCleanup
@@ -83,6 +89,8 @@ open Proofs.Units.HostNode.Inventory
 open Proofs.Units.HostNode.PrewarmPool
 open Proofs.Units.HostService.Scheduler
 open Proofs.Units.Protocol.Lifecycle
+open Proofs.Units.SandboxRuntime.EgressFirewall
+open Proofs.Units.SandboxRuntime.JailerPolicy
 open Proofs.Units.SandboxRuntime.RetirementPlan
 open Proofs.Units.SandboxRuntime.TemplateRestore
 
@@ -353,7 +361,7 @@ scheduler abort-dispatch guards (`L3:KernelProved`, 0 external axioms). -/
   ],
   stack := "pure_lean"]
 def V9ControllerStateMachineSafety : Prop :=
-  AuthorizedIff ∧
+  Proofs.Units.ControllerCore.StateMachine.AuthorizedIff ∧
   InferredEffectOriginSpec ∧
   SupersedeReadyCheckIff ∧
   BeginPauseTransitionsToPausing ∧
@@ -371,7 +379,7 @@ def V9ControllerStateMachineSafety : Prop :=
 
 @[qedup.proof of := V9ControllerStateMachineSafety]
 theorem v9_controller_state_machine_safety_ok : V9ControllerStateMachineSafety :=
-  ⟨authorized_iff_ok,
+  ⟨Proofs.Units.ControllerCore.StateMachine.authorized_iff_ok,
    inferred_effect_origin_spec_ok,
    supersede_ready_check_iff_ok,
    begin_pause_transitions_to_pausing_ok,
@@ -1004,6 +1012,203 @@ theorem v9_controller_core_steps_safety_ok : V9ControllerCoreStepsSafety :=
    publish_original_continued_contract_proof,
    handle_runtime_contract_proof⟩
 
+/-- M4 (#1351 S1+S2): Multi-tenant access & phase/capability non-interference (`AccessGate`,
+15 theorems) plus unbypassable `PLATFORM_DENY_IPV4` anti-SSRF floor (`NetworkPolicy`, 10). -/
+@[qedup.property id := "v9_access_gate_and_network_policy_safety",
+  uses := [
+    "unit:controller_core::access_gate#handle_file_write_rejects_non_running",
+    "unit:controller_core::access_gate#handle_file_write_rejects_wrong_generation",
+    "unit:controller_core::access_gate#handle_file_read_rejects_non_running_or_terminal",
+    "unit:controller_core::access_gate#handle_file_write_rejects_non_running_or_terminal",
+    "unit:controller_core::access_gate#handle_exec_rejects_non_running_or_terminal",
+    "unit:controller_core::access_gate#handle_ingress_rejects_non_running_or_terminal",
+    "unit:controller_core::access_gate#handle_egress_rejects_non_running_or_terminal",
+    "unit:controller_core::access_gate#authorized_iff",
+    "unit:controller_core::access_gate#handle_exec_rejects_foreign_tenant",
+    "unit:controller_core::access_gate#handle_file_read_guards",
+    "unit:controller_core::access_gate#handle_file_write_rejects_foreign_tenant",
+    "unit:controller_core::access_gate#handle_ingress_rejects_foreign_tenant",
+    "unit:controller_core::access_gate#handle_exec_capability_iff",
+    "unit:controller_core::access_gate#handle_ingress_capability_iff",
+    "unit:controller_core::access_gate#handle_egress_admits_iff_gate_and_policy",
+    "unit:controller_core::network_policy#ipv4_cidr_contains_invalid_prefix_false",
+    "unit:controller_core::network_policy#ipv4_cidr_contains_uncanonical_network_false",
+    "unit:controller_core::network_policy#ipv4_cidr_zero_prefix_matches_all",
+    "unit:controller_core::network_policy#canonicalize_ipv4_cidr_sound",
+    "unit:controller_core::network_policy#platform_protected_blocks_cloud_imds",
+    "unit:controller_core::network_policy#platform_protected_blocks_private_and_sibling_ranges",
+    "unit:controller_core::network_policy#decide_ipv4_egress_platform_unbypassable",
+    "unit:controller_core::network_policy#decide_ipv4_egress_exact_precedence",
+    "unit:controller_core::network_policy#decide_ipv4_egress_deny_all_empty",
+    "unit:controller_core::network_policy#network_policy_deny_all_always_false"
+  ],
+  stack := "pure_lean"]
+def V9AccessGateAndNetworkPolicySafety : Prop :=
+  -- S1: Multi-tenant access, phase, generation, and capability guards
+  (HandleFileWriteRejectsNonRunning ∧
+   HandleFileWriteRejectsWrongGeneration ∧
+   HandleFileReadRejectsNonRunningOrTerminal ∧
+   HandleFileWriteRejectsNonRunningOrTerminal ∧
+   HandleExecRejectsNonRunningOrTerminal ∧
+   HandleIngressRejectsNonRunningOrTerminal ∧
+   HandleEgressRejectsNonRunningOrTerminal ∧
+   Proofs.Units.ControllerCore.AccessGate.AuthorizedIff ∧
+   HandleExecRejectsForeignTenant ∧
+   HandleFileReadGuards ∧
+   HandleFileWriteRejectsForeignTenant ∧
+   HandleIngressRejectsForeignTenant ∧
+   HandleExecCapabilityIff ∧
+   HandleIngressCapabilityIff ∧
+   HandleEgressAdmitsIffGateAndPolicy) ∧
+  -- S2: Anti-SSRF & unbypassable PLATFORM_DENY_IPV4 floor
+  (Ipv4CidrContainsInvalidPrefixFalse ∧
+   Ipv4CidrContainsUncanonicalNetworkFalse ∧
+   Ipv4CidrZeroPrefixMatchesAll ∧
+   CanonicalizeIpv4CidrSound ∧
+   PlatformProtectedBlocksCloudImds ∧
+   PlatformProtectedBlocksPrivateAndSiblingRanges ∧
+   DecideIpv4EgressPlatformUnbypassable ∧
+   DecideIpv4EgressExactPrecedence ∧
+   DecideIpv4EgressDenyAllEmpty ∧
+   NetworkPolicyDenyAllAlwaysFalse)
+
+@[qedup.proof of := V9AccessGateAndNetworkPolicySafety]
+theorem v9_access_gate_and_network_policy_safety_ok : V9AccessGateAndNetworkPolicySafety :=
+  ⟨⟨handle_file_write_rejects_non_running_ok,
+    handle_file_write_rejects_wrong_generation_ok,
+    handle_file_read_rejects_non_running_or_terminal_ok,
+    handle_file_write_rejects_non_running_or_terminal_ok,
+    handle_exec_rejects_non_running_or_terminal_ok,
+    handle_ingress_rejects_non_running_or_terminal_ok,
+    handle_egress_rejects_non_running_or_terminal_ok,
+    Proofs.Units.ControllerCore.AccessGate.authorized_iff_ok,
+    handle_exec_rejects_foreign_tenant_ok,
+    handle_file_read_guards_ok,
+    handle_file_write_rejects_foreign_tenant_ok,
+    handle_ingress_rejects_foreign_tenant_ok,
+    handle_exec_capability_iff_ok,
+    handle_ingress_capability_iff_ok,
+    handle_egress_admits_iff_gate_and_policy_ok⟩,
+   ⟨ipv4_cidr_contains_invalid_prefix_false_ok,
+    ipv4_cidr_contains_uncanonical_network_false_ok,
+    ipv4_cidr_zero_prefix_matches_all_ok,
+    canonicalize_ipv4_cidr_sound_ok,
+    platform_protected_blocks_cloud_imds_ok,
+    platform_protected_blocks_private_and_sibling_ranges_ok,
+    decide_ipv4_egress_platform_unbypassable_ok,
+    decide_ipv4_egress_exact_precedence_ok,
+    decide_ipv4_egress_deny_all_empty_ok,
+    network_policy_deny_all_always_false_ok⟩⟩
+
+/-- M4 (#1351 S3+S4): Dual-layer firewall IR compiler soundness / anti-IPv6-bypass / root forward
+anti-spoof / disjoint CGNAT `/30` subnets (`EgressFirewall`, 8 theorems), non-root `jailer` launch &
+MMDS SHA-512 auth & jail witness guards (`JailerPolicy`, 6 theorems), M1 anti-SyncJack
+`PromoteDiff` guards, V6 `BundleIntegrity` + `StopIdentity`, and Mode 2 `sandproof-branchd`. -/
+@[qedup.property id := "v9_egress_and_jailer_safety",
+  uses := [
+    "unit:sandbox_runtime::egress_firewall#compile_guest_rejects_empty_host_boundary",
+    "unit:sandbox_runtime::egress_firewall#compiled_guest_rules_always_drop_ipv6_and_other",
+    "unit:sandbox_runtime::egress_firewall#compiled_guest_rules_always_drop_platform_protected",
+    "unit:sandbox_runtime::egress_firewall#compiled_guest_rules_always_drop_host_local",
+    "unit:sandbox_runtime::egress_firewall#compiled_guest_rules_refines_network_policy",
+    "unit:sandbox_runtime::egress_firewall#compiled_guest_rules_deny_all_drops_all",
+    "unit:sandbox_runtime::egress_firewall#eval_root_forward_guard_blocks_ipv6_spoof_local_and_platform",
+    "unit:sandbox_runtime::egress_firewall#uplink_subnet_disjoint_and_in_cgnat_pool",
+    "unit:sandbox_runtime::jailer_policy#decide_jailer_launch_forbids_root_uid_or_gid",
+    "unit:sandbox_runtime::jailer_policy#decide_jailer_launch_limits_exhaustive",
+    "unit:sandbox_runtime::jailer_policy#decide_mmds_auth_config_networked_requires_sha512",
+    "unit:sandbox_runtime::jailer_policy#decide_mmds_auth_config_unnetworked_forbids_orphan_hash",
+    "unit:sandbox_runtime::jailer_policy#accepts_jail_witness_forbids_root_or_group_world_bits",
+    "unit:sandbox_runtime::jailer_policy#accepts_jail_witness_record_iff",
+    "unit:protocol::lifecycle#promote_diff_entry_exhaustive",
+    "unit:protocol::lifecycle#promote_diff_forbids_symlink_escape",
+    "unit:protocol::lifecycle#promote_diff_quota_monotone",
+    "prop:host_runtime_safety#v9_host_runtime_safety",
+    "prop:mode2_branchd_isolation_safety#mode2_branchd_isolation_safety"
+  ],
+  stack := "pure_lean"]
+def V9EgressAndJailerSafety : Prop :=
+  -- S3: Dual-layer firewall IR compiler soundness, anti-IPv6-bypass & disjoint /30 pool
+  (CompileGuestRejectsEmptyHostBoundary ∧
+   CompiledGuestRulesAlwaysDropIpv6AndOther ∧
+   CompiledGuestRulesAlwaysDropPlatformProtected ∧
+   CompiledGuestRulesAlwaysDropHostLocal ∧
+   CompiledGuestRulesRefinesNetworkPolicy ∧
+   CompiledGuestRulesDenyAllDropsAll ∧
+   EvalRootForwardGuardBlocksIpv6SpoofLocalAndPlatform ∧
+   UplinkSubnetDisjointAndInCgnatPool) ∧
+  -- S4: Non-root jailer launch limits, MMDS SHA-512 auth & jail witness
+  (DecideJailerLaunchForbidsRootUidOrGid ∧
+   DecideJailerLaunchLimitsExhaustive ∧
+   DecideMmdsAuthConfigNetworkedRequiresSha512 ∧
+   DecideMmdsAuthConfigUnnetworkedForbidsOrphanHash ∧
+   AcceptsJailWitnessForbidsRootOrGroupWorldBits ∧
+   AcceptsJailWitnessRecordIff) ∧
+  -- Existing security foundations (M1 anti-SyncJack, V6 bundle/stop identity, Mode 2 isolation)
+  (PromoteDiffEntryExhaustive ∧
+   PromoteDiffForbidsSymlinkEscape ∧
+   PromoteDiffQuotaMonotone ∧
+   V9HostRuntimeSafety ∧
+   Mode2BranchdIsolationSafety)
+
+@[qedup.proof of := V9EgressAndJailerSafety]
+theorem v9_egress_and_jailer_safety_ok : V9EgressAndJailerSafety :=
+  ⟨⟨compile_guest_rejects_empty_host_boundary_ok,
+    compiled_guest_rules_always_drop_ipv6_and_other_ok,
+    compiled_guest_rules_always_drop_platform_protected_ok,
+    compiled_guest_rules_always_drop_host_local_ok,
+    compiled_guest_rules_refines_network_policy_ok,
+    compiled_guest_rules_deny_all_drops_all_ok,
+    eval_root_forward_guard_blocks_ipv6_spoof_local_and_platform_ok,
+    uplink_subnet_disjoint_and_in_cgnat_pool_ok⟩,
+   ⟨decide_jailer_launch_forbids_root_uid_or_gid_ok,
+    decide_jailer_launch_limits_exhaustive_ok,
+    decide_mmds_auth_config_networked_requires_sha512_ok,
+    decide_mmds_auth_config_unnetworked_forbids_orphan_hash_ok,
+    accepts_jail_witness_forbids_root_or_group_world_bits_ok,
+    accepts_jail_witness_record_iff_ok⟩,
+   ⟨promote_diff_entry_exhaustive_ok,
+    promote_diff_forbids_symlink_escape_ok,
+    promote_diff_quota_monotone_ok,
+    v9_host_runtime_safety_ok,
+    mode2_branchd_isolation_safety_ok⟩⟩
+
+/-- M4 (#1351) top-level Security & Egress Safety composition (`L3:KernelProved`). -/
+@[qedup.property id := "v9_security_and_egress_safety",
+  uses := [
+    "prop:system_composition_v9#v9_access_gate_and_network_policy_safety",
+    "prop:system_composition_v9#v9_egress_and_jailer_safety"
+  ],
+  stack := "pure_lean"]
+def V9SecurityAndEgressSafety : Prop :=
+  V9AccessGateAndNetworkPolicySafety ∧
+  V9EgressAndJailerSafety
+
+@[qedup.proof of := V9SecurityAndEgressSafety]
+theorem v9_security_and_egress_safety_ok : V9SecurityAndEgressSafety :=
+  ⟨v9_access_gate_and_network_policy_safety_ok,
+   v9_egress_and_jailer_safety_ok⟩
+
+/-- Combined host scheduler, prewarm pool, and M4 security/egress composition (keeps
+`V9SystemCompositionMaster`'s `uses` list within Lean 4.31's 32-element literal limit). -/
+@[qedup.property id := "v9_host_and_security_safety",
+  uses := [
+    "prop:system_composition_v9#v9_host_scheduler_safety",
+    "prop:system_composition_v9#v9_host_prewarm_pool_safety",
+    "prop:system_composition_v9#v9_security_and_egress_safety"
+  ],
+  stack := "pure_lean"]
+def V9HostAndSecuritySafety : Prop :=
+  V9HostSchedulerSafety ∧
+  V9HostPrewarmPoolSafety ∧
+  V9SecurityAndEgressSafety
+
+@[qedup.proof of := V9HostAndSecuritySafety]
+theorem v9_host_and_security_safety_ok : V9HostAndSecuritySafety :=
+  ⟨v9_host_scheduler_safety_ok,
+   v9_host_prewarm_pool_safety_ok,
+   v9_security_and_egress_safety_ok⟩
+
 /-- Top-level pure `L3:KernelProved` master theorem covering Mode 1 crash-resilient
 pause/unload/restore (`LC-G1..G4`, bounded transition-state liveness & convergence, M1–M3,
 V1/V2/V3/V4/V5/V6/V8, center dispatch routing, protocol invariants, main controller state machine,
@@ -1043,8 +1248,7 @@ isolation across 11 verified crates. -/
     "prop:system_composition_v9#v9_startup_inventory_completeness_safety",
     "prop:system_composition_v9#v9_crash_dispatch_routing_safety",
     "prop:cross_service_liveness::cross_service_liveness#cross_service_liveness_master",
-    "prop:system_composition_v9#v9_host_scheduler_safety",
-    "prop:system_composition_v9#v9_host_prewarm_pool_safety"
+    "prop:system_composition_v9#v9_host_and_security_safety"
   ],
   stack := "pure_lean"]
 def V9SystemCompositionMaster : Prop :=
@@ -1080,8 +1284,7 @@ def V9SystemCompositionMaster : Prop :=
   V9StartupInventoryCompletenessSafety ∧
   V9CrashDispatchRoutingSafety ∧
   CrossServiceLivenessMaster ∧
-  V9HostSchedulerSafety ∧
-  V9HostPrewarmPoolSafety
+  V9HostAndSecuritySafety
 
 @[qedup.proof of := V9SystemCompositionMaster]
 theorem v9_system_composition_master_ok : V9SystemCompositionMaster :=
@@ -1117,7 +1320,6 @@ theorem v9_system_composition_master_ok : V9SystemCompositionMaster :=
    v9_startup_inventory_completeness_safety_ok,
    v9_crash_dispatch_routing_safety_ok,
    cross_service_liveness_master_ok,
-   v9_host_scheduler_safety_ok,
-   v9_host_prewarm_pool_safety_ok⟩
+   v9_host_and_security_safety_ok⟩
 
 end Proofs.Properties.SystemCompositionV9

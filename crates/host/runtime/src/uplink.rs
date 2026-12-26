@@ -22,8 +22,39 @@ use crate::{
     linux::{Runtime, read_trusted_record},
 };
 
-const POOL_START: u32 = 0x6440_0000;
-const MAX_VM_NUMBER: u64 = 1_048_575;
+pub const UPLINK_POOL_START: u32 = 0x6440_0000;
+pub const MAX_UPLINK_VM_NUMBER: u64 = 1_048_575;
+
+/// Compute the base IPv4 address for a VM's dedicated `/30` inside `100.64.0.0/10`.
+#[must_use]
+pub fn uplink_subnet_base(number: u64) -> Option<u32> {
+    if number > MAX_UPLINK_VM_NUMBER {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let offset = (number as u32) * 4;
+    Some(UPLINK_POOL_START + offset)
+}
+
+/// Pure decision for the root-namespace FORWARD hook guarding one VM's uplink.
+#[must_use]
+pub fn eval_root_forward_guard(
+    is_ipv6: bool,
+    saddr: u32,
+    expected_ns_addr: u32,
+    is_fib_local: bool,
+    daddr: u32,
+) -> crate::egress::FirewallVerdict {
+    if is_ipv6
+        || saddr != expected_ns_addr
+        || is_fib_local
+        || sandbox_controller_core::platform_protected_ipv4(daddr)
+    {
+        crate::egress::FirewallVerdict::Drop
+    } else {
+        crate::egress::FirewallVerdict::Accept
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct UplinkPlan {
@@ -64,18 +95,15 @@ impl UplinkPlan {
                     "physical slot permanent VM identity",
                 ));
             }
-            if slot.position > MAX_VM_NUMBER {
+            if slot.position > MAX_UPLINK_VM_NUMBER {
                 return Err(RuntimeError::InvalidId);
             }
             slot.uplink_index
         } else {
             parsed
         };
-        if number > MAX_VM_NUMBER {
-            return Err(RuntimeError::InvalidId);
-        }
+        let network = uplink_subnet_base(number).ok_or(RuntimeError::InvalidId)?;
         let tag = format!("{}{:06x}", &namespace[..6], number);
-        let network = POOL_START + u32::try_from(number * 4).unwrap();
         Ok(Self {
             root_interface: format!("sp{tag}"),
             filter_table: format!("spf{namespace}{number:06x}"),
@@ -587,7 +615,7 @@ fn require_empty_address_pool(
     uplink_base: u64,
     max_positions: u64,
 ) -> Result<(), RuntimeError> {
-    let start = u64::from(POOL_START) + uplink_base * 4;
+    let start = u64::from(UPLINK_POOL_START) + uplink_base * 4;
     let end = start + max_positions * 4;
     for interface in addresses
         .as_array()
@@ -634,7 +662,7 @@ fn require_empty_conntrack_pool(
 ) -> Result<(), RuntimeError> {
     let text = std::str::from_utf8(flows)
         .map_err(|_| RuntimeError::Protocol("conntrack inventory encoding"))?;
-    let start = u64::from(POOL_START) + uplink_base * 4;
+    let start = u64::from(UPLINK_POOL_START) + uplink_base * 4;
     let end = start + max_positions * 4;
     for line in text.lines().filter(|line| !line.trim().is_empty()) {
         let mut addresses = 0;
@@ -681,7 +709,7 @@ impl Runtime {
             || max_positions == 0
             || uplink_base
                 .checked_add(max_positions)
-                .is_none_or(|end| end > MAX_VM_NUMBER + 1)
+                .is_none_or(|end| end > MAX_UPLINK_VM_NUMBER + 1)
         {
             return Err(RuntimeError::InvalidConfiguration(
                 "bounded uplink namespace or position count",
@@ -1363,13 +1391,13 @@ mod tests {
             plan,
             UplinkPlan::for_slot("vm-0123456789abcdef-4", Some(&next)).unwrap()
         );
-        assert_eq!(plan.root_address, Ipv4Addr::from(POOL_START + 401));
+        assert_eq!(plan.root_address, Ipv4Addr::from(UPLINK_POOL_START + 401));
         assert!(UplinkPlan::for_slot("vm-0123456789abcdef-4", Some(&slot)).is_err());
         assert!(
             UplinkPlan::for_slot(
                 &id,
                 Some(&RuntimeHostSlot {
-                    uplink_index: MAX_VM_NUMBER + 1,
+                    uplink_index: MAX_UPLINK_VM_NUMBER + 1,
                     ..slot.clone()
                 })
             )
@@ -1379,12 +1407,65 @@ mod tests {
             UplinkPlan::for_slot(
                 &id,
                 Some(&RuntimeHostSlot {
-                    position: MAX_VM_NUMBER + 1,
+                    position: MAX_UPLINK_VM_NUMBER + 1,
                     ..slot
                 })
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn uplink_subnet_base_is_bounded_disjoint_and_inside_cgnat() {
+        let pool_end = u64::from(UPLINK_POOL_START) + (1_u64 << 22);
+        let b0 = uplink_subnet_base(0).unwrap();
+        let b1 = uplink_subnet_base(1).unwrap();
+        let bmax = uplink_subnet_base(MAX_UPLINK_VM_NUMBER).unwrap();
+        assert_eq!(b0, UPLINK_POOL_START);
+        assert_eq!(b1, UPLINK_POOL_START + 4);
+        assert_eq!(b0 + 4, b1);
+        assert_eq!(u64::from(bmax) + 4, pool_end);
+        assert!(uplink_subnet_base(MAX_UPLINK_VM_NUMBER + 1).is_none());
+        assert!(u64::from(b0) >= u64::from(UPLINK_POOL_START) && u64::from(b0) + 4 <= pool_end);
+        assert!(u64::from(b1) >= u64::from(UPLINK_POOL_START) && u64::from(b1) + 4 <= pool_end);
+    }
+
+    #[test]
+    fn root_forward_guard_drops_spoofed_ipv6_local_sibling_and_platform_ranges() {
+        use crate::egress::FirewallVerdict;
+
+        let ns = u32::from(Ipv4Addr::new(100, 64, 0, 2));
+        let spoofed = u32::from(Ipv4Addr::new(100, 64, 0, 6));
+        let public_dst = u32::from(Ipv4Addr::new(1, 1, 1, 1));
+        assert_eq!(
+            eval_root_forward_guard(false, ns, ns, false, public_dst),
+            FirewallVerdict::Accept
+        );
+        assert_eq!(
+            eval_root_forward_guard(true, ns, ns, false, public_dst),
+            FirewallVerdict::Drop
+        );
+        assert_eq!(
+            eval_root_forward_guard(false, spoofed, ns, false, public_dst),
+            FirewallVerdict::Drop
+        );
+        assert_eq!(
+            eval_root_forward_guard(false, ns, ns, true, public_dst),
+            FirewallVerdict::Drop
+        );
+        // Sibling /30 destination falls inside 100.64.0.0/10.
+        assert_eq!(
+            eval_root_forward_guard(false, ns, ns, false, spoofed),
+            FirewallVerdict::Drop
+        );
+        // Every PLATFORM_DENY_IPV4 range is dropped.
+        for range in PLATFORM_DENY_IPV4 {
+            assert_eq!(
+                eval_root_forward_guard(false, ns, ns, false, range.network),
+                FirewallVerdict::Drop,
+                "{range}"
+            );
+        }
     }
 
     #[test]

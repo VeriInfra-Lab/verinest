@@ -9,8 +9,8 @@ use sandbox_controller_core::{
     Actor, AuxiliaryReject, Command, ControllerInput, CreateRequest, EffectId, EffectInput,
     EffectOutcome, Endpoint, FilePolicyRef, FsId, Ipv4Cidr, NetSlotId, NetworkPolicy, OperationId,
     OperationKey, PLATFORM_DENY_IPV4, PolicyDigest, Protocol, PublicationInput, ResultDigest,
-    SandboxId, SchedulerInput, TenantId, VmId, World, handle_controller, handle_create,
-    handle_egress, platform_protected_ipv4,
+    SandboxId, SchedulerInput, TenantId, VmId, World, canonicalize_ipv4_cidr, decide_ipv4_egress,
+    handle_controller, handle_create, handle_egress, platform_protected_ipv4,
 };
 
 const SID: SandboxId = SandboxId(2);
@@ -485,4 +485,232 @@ fn policy_does_not_bypass_egress_authority_or_change_first_rejection() {
         handle_egress(&w, SID, live_vm, live_slot, malformed),
         Err(AuxiliaryReject::DestinationDenied)
     );
+}
+
+#[test]
+fn decide_ipv4_egress_matches_destination_allowed_across_platform_ranges_and_overrides() {
+    assert_eq!(PLATFORM_DENY_IPV4.len(), 15);
+    let allow_all = [range(0, 0)];
+    let deny_all = [range(0, 0)];
+    let policy_configs = [
+        (false, Vec::new(), Vec::new()),
+        (true, Vec::new(), Vec::new()),
+        (false, allow_all.to_vec(), Vec::new()),
+        (false, allow_all.to_vec(), deny_all.to_vec()),
+        (true, Vec::new(), deny_all.to_vec()),
+        (false, vec![range(0x0101_0101, 32)], deny_all.to_vec()),
+    ];
+    let mut addresses = vec![
+        u32::from(Ipv4Addr::new(169, 254, 169, 254)),
+        u32::from(Ipv4Addr::new(1, 1, 1, 1)),
+        u32::from(Ipv4Addr::new(8, 8, 8, 8)),
+    ];
+    for entry in PLATFORM_DENY_IPV4 {
+        let last = entry.network | (u32::MAX >> entry.prefix_length);
+        let mid = entry.network + (last - entry.network) / 2;
+        addresses.extend([entry.network, mid, last]);
+    }
+    for (internet_access, allow_out, deny_out) in policy_configs {
+        let pol = policy(internet_access, allow_out.clone(), deny_out.clone());
+        for &address in &addresses {
+            let expected = pol.destination_allowed(&endpoint(&Ipv4Addr::from(address).to_string()));
+            assert_eq!(
+                decide_ipv4_egress(internet_access, &allow_out, &deny_out, address),
+                expected,
+                "internet_access={internet_access} allow={allow_out:?} deny={deny_out:?} ip={}",
+                Ipv4Addr::from(address)
+            );
+        }
+    }
+    assert!(!decide_ipv4_egress(
+        true,
+        &allow_all,
+        &[],
+        u32::from(Ipv4Addr::new(169, 254, 169, 254))
+    ));
+    assert!(decide_ipv4_egress(
+        false,
+        &allow_all,
+        &[],
+        u32::from(Ipv4Addr::new(1, 1, 1, 1))
+    ));
+    assert!(decide_ipv4_egress(
+        false,
+        &allow_all,
+        &[],
+        u32::from(Ipv4Addr::new(8, 8, 8, 8))
+    ));
+}
+
+#[test]
+fn canonicalize_ipv4_cidr_handles_valid_and_invalid_prefixes() {
+    let raw = u32::from(Ipv4Addr::new(203, 0, 113, 173));
+    for (prefix_length, expected_network) in [
+        (0, 0x0000_0000),
+        (8, 0xcb00_0000),
+        (24, 0xcb00_7100),
+        (32, raw),
+    ] {
+        let cidr = canonicalize_ipv4_cidr(raw, prefix_length).expect("valid prefix");
+        assert_eq!(cidr.network, expected_network);
+        assert_eq!(cidr.prefix_length, prefix_length);
+        assert!(cidr.contains(raw));
+        assert!(cidr.contains(expected_network));
+    }
+    for invalid_prefix in [33, 255] {
+        assert_eq!(canonicalize_ipv4_cidr(raw, invalid_prefix), None);
+    }
+}
+
+fn drive_to_running(world: World) -> (World, VmId, NetSlotId) {
+    let finish_cmd = |w: World, cmd: Command| {
+        let id = EffectId::initial(cmd);
+        let w = handle_controller(
+            &w,
+            ControllerInput::Effect(EffectInput::Dispatch(id.clone())),
+        )
+        .unwrap()
+        .next;
+        let w = handle_controller(&w, ControllerInput::Worker(id.clone()))
+            .unwrap()
+            .next;
+        handle_controller(
+            &w,
+            ControllerInput::Effect(EffectInput::Receipt(
+                id,
+                EffectOutcome::Succeeded(ResultDigest(1)),
+            )),
+        )
+        .unwrap()
+        .next
+    };
+    let key = OperationKey {
+        sandbox: SID,
+        operation: OperationId(5),
+    };
+    let mut w = finish_cmd(
+        world,
+        Command::InstallFence {
+            sandbox: SID,
+            epoch: 1,
+            terminal: false,
+        },
+    );
+    w = handle_controller(
+        &w,
+        ControllerInput::Scheduler(SchedulerInput::ReserveStartup(key)),
+    )
+    .unwrap()
+    .next;
+    let plan = w.operation_plan(key).unwrap();
+    let (live_vm, live_slot) = (plan.vm.unwrap(), plan.slot.unwrap());
+    w = handle_controller(
+        &w,
+        ControllerInput::Scheduler(SchedulerInput::DispatchPrepare(SID, live_vm, live_slot)),
+    )
+    .unwrap()
+    .next;
+    w = finish_cmd(
+        w,
+        Command::PrepareVm {
+            sandbox: SID,
+            epoch: 1,
+            generation: 1,
+            vm: live_vm,
+            slot: live_slot,
+            source: None,
+        },
+    );
+    let net_policy = w.sandbox_record(SID).unwrap().policy.clone();
+    let ws = w.sandbox_record(SID).unwrap().workspace;
+    let fp = w.sandbox_record(SID).unwrap().file_policy;
+    w = finish_cmd(
+        w,
+        Command::ConfigureNetwork {
+            sandbox: SID,
+            epoch: 1,
+            generation: 1,
+            vm: live_vm,
+            slot: live_slot,
+            policy: net_policy,
+        },
+    );
+    w = finish_cmd(
+        w,
+        Command::ApplyFilePolicy {
+            sandbox: SID,
+            epoch: 1,
+            generation: 1,
+            workspace: ws,
+            policy: fp,
+        },
+    );
+    w = finish_cmd(
+        w,
+        Command::ActivateVm {
+            sandbox: SID,
+            epoch: 1,
+            generation: 1,
+            vm: live_vm,
+        },
+    );
+    w = handle_controller(
+        &w,
+        ControllerInput::Publication(PublicationInput::Running(SID)),
+    )
+    .unwrap()
+    .next;
+    (w, live_vm, live_slot)
+}
+
+#[test]
+fn handle_egress_rejects_authority_errors_before_policy_and_protects_platform_under_allow_all() {
+    let allow_all = policy(false, vec![range(0, 0)], vec![]);
+    let world = created_world(allow_all);
+    let metadata = endpoint("169.254.169.254");
+    let public = endpoint("1.1.1.1");
+
+    // Foreign sandbox and wrong phase precede destination policy checks.
+    assert_eq!(
+        handle_egress(&world, SandboxId(99), VM, SLOT, metadata.clone()),
+        Err(AuxiliaryReject::SandboxNotFound)
+    );
+    assert_eq!(
+        handle_egress(&world, SID, VM, SLOT, metadata.clone()),
+        Err(AuxiliaryReject::WrongPhase)
+    );
+
+    let (w, live_vm, live_slot) = drive_to_running(world);
+
+    // Missing capability precedes destination policy checks.
+    assert_eq!(
+        handle_egress(&w, SID, VmId(99), live_slot, metadata.clone()),
+        Err(AuxiliaryReject::CapabilityDenied)
+    );
+    assert_eq!(
+        handle_egress(&w, SID, live_vm, NetSlotId(99), metadata.clone()),
+        Err(AuxiliaryReject::CapabilityDenied)
+    );
+    // Platform-protected ranges remain denied even under allow_out: [0.0.0.0/0].
+    for entry in PLATFORM_DENY_IPV4 {
+        let last = entry.network | (u32::MAX >> entry.prefix_length);
+        let mid = entry.network + (last - entry.network) / 2;
+        for addr in [entry.network, mid, last] {
+            assert_eq!(
+                handle_egress(
+                    &w,
+                    SID,
+                    live_vm,
+                    live_slot,
+                    endpoint(&Ipv4Addr::from(addr).to_string())
+                ),
+                Err(AuxiliaryReject::DestinationDenied)
+            );
+        }
+    }
+    assert_eq!(
+        handle_egress(&w, SID, live_vm, live_slot, metadata),
+        Err(AuxiliaryReject::DestinationDenied)
+    );
+    assert!(handle_egress(&w, SID, live_vm, live_slot, public).is_ok());
 }

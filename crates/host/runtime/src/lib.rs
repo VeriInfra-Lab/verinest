@@ -14,7 +14,10 @@ pub use child_process::{HelperLimits, OwnedChild};
 mod uplink;
 
 #[cfg(target_os = "linux")]
-pub use uplink::UplinkState;
+pub use uplink::{
+    MAX_UPLINK_VM_NUMBER, UPLINK_POOL_START, UplinkState, eval_root_forward_guard,
+    uplink_subnet_base,
+};
 
 #[cfg(any(target_os = "linux", all(unix, test)))]
 mod hot_fanout_wire;
@@ -28,8 +31,9 @@ mod linux;
 pub use linux::{
     CLAIM_RECORD_NAMES, CapturedFullSnapshot, ConsolePolicy, FullCaptureApiContext,
     FullCaptureLimits, FullCaptureRequestEnd, FullCaptureRequestOutcome, FullMaterialRetirement,
-    HostResources, JailObservation, LoadedSnapshotObservation, LoadedSnapshotState,
-    MAX_CLAIM_RECORD_BYTES, MAX_HELPER_MARKER_BYTES, Observation, OriginalConfigurationObservation,
+    HostResources, JailObservation, JailerLaunchDecision, LoadedSnapshotObservation,
+    LoadedSnapshotState, MAX_CLAIM_RECORD_BYTES, MAX_HELPER_MARKER_BYTES, MAX_HOST_SLOT_INDEX,
+    MIN_VM_MEMORY_MIB, MmdsAuthConfigDecision, Observation, OriginalConfigurationObservation,
     OriginalPauseObservation, PausedOriginalVm, PreparedTrackedChild, PrewarmedNetworkHandoff,
     PublishedFullCapture, RetirementManifest, Runtime, RuntimeConfig, RuntimeError,
     RuntimeHelperGate, RuntimeHelperGuard, RuntimeHostSlot, RuntimeObservationConfig,
@@ -37,8 +41,9 @@ pub use linux::{
     SnapshotLayout, SnapshotRestoreOptions, SourceConfigurationLimits, TEMPLATE_MANIFEST_FILE,
     TEMPLATE_SEAL_INSTANCE_ID, TEMPLATE_SEAL_ZERO_HASH, TemplateBundleInspection,
     TemplateSnapshotManifest, VerifiedTemplateBundle, VmState, WORKCHECKPOINT_LEGACY_KERNEL_BYTES,
-    WORKCHECKPOINT_LEGACY_KERNEL_SHA256, WorkcheckpointKernel, check_trusted_path,
-    check_trusted_path_for_owner, inspect_template_snapshot_bundle,
+    WORKCHECKPOINT_LEGACY_KERNEL_SHA256, WorkcheckpointKernel, accepts_jail_witness_record,
+    check_trusted_path, check_trusted_path_for_owner, decide_jailer_launch_limits,
+    decide_mmds_auth_config, inspect_template_snapshot_bundle,
     open_and_inspect_template_snapshot_bundle, timing_log_enabled,
 };
 #[cfg(target_os = "linux")]
