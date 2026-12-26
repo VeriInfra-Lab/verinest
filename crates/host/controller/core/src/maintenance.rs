@@ -135,12 +135,18 @@ impl MaintenanceState {
 }
 
 pub(crate) fn fresh_identity(world: &World, sandbox: SandboxId, workspace: FsId) -> bool {
-    world.maintenance.as_ref().is_none_or(|state| {
-        state.sandbox_frontier.is_none_or(|last| sandbox.0 > last)
-            && state
-                .workspace_frontier
-                .is_none_or(|last| workspace.0 > last)
-    })
+    let Some(state) = &world.maintenance else {
+        return true;
+    };
+    let sandbox_fresh = match state.sandbox_frontier {
+        Some(last) => sandbox.0 > last,
+        None => true,
+    };
+    let workspace_fresh = match state.workspace_frontier {
+        Some(last) => workspace.0 > last,
+        None => true,
+    };
+    sandbox_fresh && workspace_fresh
 }
 
 pub(crate) fn record_identity(world: &mut World, sandbox: SandboxId, workspace: FsId) {

@@ -209,10 +209,10 @@ fn compensating(world: &World, id: OriginalContinueIdentity) -> Result<FailureKi
     let OperationStatus::Compensating(failure) = operation.status else {
         return Err(CaptureReject::WrongPhase);
     };
-    if world
-        .operation_record(id.key)
-        .is_none_or(|ledger| ledger.result.is_some())
-    {
+    let Some(ledger) = world.operation_record(id.key) else {
+        return Err(CaptureReject::LedgerMismatch);
+    };
+    if ledger.result.is_some() {
         return Err(CaptureReject::LedgerMismatch);
     }
     Ok(failure)
@@ -350,15 +350,15 @@ pub fn retired_capture_end_valid(
     let Some(plan) = world.operation_plan(key) else {
         return false;
     };
-    let Some(capture) = plan.capture else {
+    let Some(handoff) = plan.capture else {
         return false;
     };
-    let Some(saved) = capture.original_continuation() else {
+    let Some(saved) = handoff.original_continuation() else {
         return false;
     };
-    capture.eligibility() == RestoreEligibility::Revoked
-        && capture.commit() == CaptureCommit::NotRegistered
-        && !capture.has_unload_source()
+    handoff.eligibility() == RestoreEligibility::Revoked
+        && handoff.commit() == CaptureCommit::NotRegistered
+        && !handoff.has_unload_source()
         && saved.end_receipt == receipt
         && seal_end_matches(
             world,
@@ -756,16 +756,15 @@ pub fn publish_original_continued(
     let failure = compensating(world, id)?;
     source_resources(world, id)?;
     let saved = match plan.capture {
-        Some(capture) => capture.original_continuation(),
+        Some(handoff) => handoff.original_continuation(),
         None => None,
     }
     .ok_or(CaptureReject::ContinuationNotPrepared)?;
     ended_attempts(world, id, saved.end_receipt)?;
+    let vm_executing = vm_is_executing(world, id.vm);
     if row.desired != Authority::Closed
         || row.effective != Authority::Closed
-        || world
-            .vm_record(id.vm)
-            .is_none_or(|machine| machine.status != VmStatus::Executing)
+        || !vm_executing
         || !crate::effect::effect_succeeded_check(world, &id.activation_command())
     {
         return Err(CaptureReject::ActivationNotObserved);
@@ -959,62 +958,105 @@ pub(crate) fn activation_bound_in_current_abort(world: &World, effect: &EffectId
     let EffectOrigin::Operation(key) = logical.origin else {
         return false;
     };
-    row.terminal
-        && row.phase == Phase::Revoking
-        && operation.kind == OperationKind::Kill
-        && operation.id != key.operation
-        && row.epoch > epoch
-        && row.generation == generation
-        && row.current_vm == Some(vm)
-        && world
-            .operation_plan(key)
-            .is_some_and(|plan| activation_belongs_to_continuation(plan, command))
-        && logical.current_attempt == effect.attempt
-        && logical.result.is_none()
-        && matches!(
-            world.effect_status(effect),
-            Some(EffectStatus::Dispatched | EffectStatus::OutcomeUnknown)
-        )
-        && world.vm_record(vm).is_some_and(|machine| {
-            machine.owner == row.owner
-                && machine.sandbox == sandbox
-                && machine.generation == generation
-                && matches!(
-                    machine.status,
-                    VmStatus::Frozen | VmStatus::Executing | VmStatus::Stopped
-                )
-        })
-        && row
-            .net_slot
-            .and_then(|slot| world.slot_record(slot))
-            .is_some_and(|network| {
-                network.owner == row.owner
-                    && network.sandbox == sandbox
-                    && network.generation == generation
-                    && network.vm == vm
-                    && network.policy == row.policy
-                    && network.configured
-                    && !network.reclaimed
-            })
-        && world
-            .operation_plan(OperationKey {
-                sandbox,
-                operation: operation.id,
-            })
-            .is_some_and(|plan| {
-                plan.stop_vms.contains(&vm)
-                    && row
-                        .net_slot
-                        .is_some_and(|slot| plan.close_slots.contains(&slot))
-            })
+    if !row.terminal
+        || row.phase != Phase::Revoking
+        || operation.kind != OperationKind::Kill
+        || operation.id == key.operation
+        || row.epoch <= epoch
+        || row.generation != generation
+        || row.current_vm != Some(vm)
+    {
+        return false;
+    }
+    let Some(orig_plan) = world.operation_plan(key) else {
+        return false;
+    };
+    if !activation_belongs_to_continuation(orig_plan, command)
+        || logical.current_attempt != effect.attempt
+        || logical.result.is_some()
+    {
+        return false;
+    }
+    let status = world.effect_status(effect);
+    if status != Some(EffectStatus::Dispatched) && status != Some(EffectStatus::OutcomeUnknown) {
+        return false;
+    }
+    activation_bound_vm_and_slot_ok(world, row, sandbox, generation, vm, operation.id)
+}
+
+fn vm_is_executing(world: &World, vm: VmId) -> bool {
+    match world.vm_record(vm) {
+        Some(machine) => machine.status == VmStatus::Executing,
+        None => false,
+    }
+}
+
+fn activation_bound_vm_and_slot_ok(
+    world: &World,
+    row: &crate::SandboxRecord,
+    sandbox: crate::SandboxId,
+    generation: crate::Generation,
+    vm: VmId,
+    op_id: crate::OperationId,
+) -> bool {
+    let Some(machine) = world.vm_record(vm) else {
+        return false;
+    };
+    let machine_status_ok = abortable_vm_status(machine.status);
+    if machine.owner != row.owner
+        || machine.sandbox != sandbox
+        || machine.generation != generation
+        || !machine_status_ok
+    {
+        return false;
+    }
+    let Some(slot) = row.net_slot else {
+        return false;
+    };
+    let Some(network) = world.slot_record(slot) else {
+        return false;
+    };
+    if network.owner != row.owner
+        || network.sandbox != sandbox
+        || network.generation != generation
+        || network.vm != vm
+        || network.policy != row.policy
+        || !network.configured
+        || network.reclaimed
+    {
+        return false;
+    }
+    let Some(plan) = world.operation_plan(OperationKey {
+        sandbox,
+        operation: op_id,
+    }) else {
+        return false;
+    };
+    plan_covers_resources(plan, vm, slot)
+}
+
+fn plan_covers_resources(plan: &OperationPlan, vm: VmId, slot: crate::NetSlotId) -> bool {
+    let has_vm = plan.stop_vms.contains(&vm);
+    let has_slot = plan.close_slots.contains(&slot);
+    has_vm && has_slot
+}
+
+const fn abortable_vm_status(status: VmStatus) -> bool {
+    match status {
+        VmStatus::Frozen | VmStatus::Executing | VmStatus::Stopped => true,
+        VmStatus::Prepared | VmStatus::Reclaimed => false,
+    }
 }
 
 pub(crate) fn activation_in_current_abort(world: &World, effect: &EffectId) -> bool {
-    activation_bound_in_current_abort(world, effect)
-        && match *effect.command() {
-            Command::ActivateVm { vm, .. } => world.vm_record(vm).is_some_and(|machine| {
-                matches!(machine.status, VmStatus::Frozen | VmStatus::Executing)
-            }),
-            _ => false,
-        }
+    if !activation_bound_in_current_abort(world, effect) {
+        return false;
+    }
+    let Command::ActivateVm { vm, .. } = *effect.command() else {
+        return false;
+    };
+    let Some(machine) = world.vm_record(vm) else {
+        return false;
+    };
+    machine.status == VmStatus::Frozen || machine.status == VmStatus::Executing
 }

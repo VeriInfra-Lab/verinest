@@ -11,6 +11,7 @@ import Proofs.Units.CenterCore.LifecycleState.Proof.LifecycleState
 import Proofs.Units.CenterCore.Proof.NextLifecycleVersion
 import Proofs.Units.CenterCore.ValidityProof.Proof.ValidityProof
 import Proofs.Units.CenterService.LifecycleDispatch.Proof.LifecycleDispatch
+import Proofs.Units.ControllerCore.CoreSteps.Proof.CoreSteps
 import Proofs.Units.ControllerCore.Promote.Proof.Promote
 import Proofs.Units.ControllerCore.StateMachine.Proof.StateMachine
 import Proofs.Units.ControllerCore.TerminalCleanup.Proof.TerminalCleanup
@@ -68,6 +69,7 @@ open Proofs.Units.CenterCore
 open Proofs.Units.CenterCore.LifecycleState
 open Proofs.Units.CenterCore.ValidityProof
 open Proofs.Units.CenterService.LifecycleDispatch
+open Proofs.Units.ControllerCore.CoreSteps
 open Proofs.Units.ControllerCore.Promote
 open Proofs.Units.ControllerCore.StateMachine
 open Proofs.Units.ControllerCore.TerminalCleanup
@@ -928,14 +930,91 @@ theorem v9_host_prewarm_pool_safety_ok : V9HostPrewarmPoolSafety :=
    prewarm_and_durable_inventory_disjoint_ok,
    template_fast_create_eligibility_iff_ok⟩
 
+/-- Top-level `sandbox_controller_core` dispatcher contracts (all 20 verified specs covering
+`request::handle`, `scheduler::handle_scheduler`, `effect::handle_effect`,
+`worker::handle_worker`, `publication::handle_publication`,
+`capture::continuation::{prepare_original_continue, publish_original_continued}`, and
+`recovery_monitor::handle_runtime`) (`L3:KernelProved`, 0 external axioms). -/
+@[qedup.property id := "v9_controller_core_steps_safety",
+  uses := [
+    "unit:controller_core::core_steps#handle_request_pause_contract",
+    "unit:controller_core::core_steps#handle_request_resume_contract",
+    "unit:controller_core::core_steps#handle_request_kill_contract",
+    "unit:controller_core::core_steps#handle_request_compensate_contract",
+    "unit:controller_core::core_steps#handle_scheduler_preserves_sandbox_and_vms",
+    "unit:controller_core::core_steps#handle_effect_preserves_sandbox_and_vms",
+    "unit:controller_core::core_steps#handle_worker_install_fence_contract",
+    "unit:controller_core::core_steps#handle_worker_prepare_vm_contract",
+    "unit:controller_core::core_steps#handle_worker_configure_network_contract",
+    "unit:controller_core::core_steps#handle_worker_apply_file_policy_contract",
+    "unit:controller_core::core_steps#handle_worker_activate_vm_contract",
+    "unit:controller_core::core_steps#handle_worker_freeze_vm_contract",
+    "unit:controller_core::core_steps#handle_worker_seal_snapshot_contract",
+    "unit:controller_core::core_steps#handle_worker_commit_snapshot_contract",
+    "unit:controller_core::core_steps#handle_worker_stop_vm_contract",
+    "unit:controller_core::core_steps#handle_worker_cleanup_contract",
+    "unit:controller_core::core_steps#handle_publication_contract",
+    "unit:controller_core::core_steps#prepare_original_continue_contract",
+    "unit:controller_core::core_steps#publish_original_continued_contract",
+    "unit:controller_core::core_steps#handle_runtime_contract"
+  ],
+  stack := "pure_lean"]
+def V9ControllerCoreStepsSafety : Prop :=
+  HandleRequestPauseContract ∧
+  HandleRequestResumeContract ∧
+  HandleRequestKillContract ∧
+  HandleRequestCompensateContract ∧
+  HandleSchedulerPreservesSandboxAndVms ∧
+  HandleEffectPreservesSandboxAndVms ∧
+  HandleWorkerInstallFenceContract ∧
+  HandleWorkerPrepareVmContract ∧
+  HandleWorkerConfigureNetworkContract ∧
+  HandleWorkerApplyFilePolicyContract ∧
+  HandleWorkerActivateVmContract ∧
+  HandleWorkerFreezeVmContract ∧
+  HandleWorkerSealSnapshotContract ∧
+  HandleWorkerCommitSnapshotContract ∧
+  HandleWorkerStopVmContract ∧
+  HandleWorkerCleanupContract ∧
+  HandlePublicationContract ∧
+  PrepareOriginalContinueContract ∧
+  PublishOriginalContinuedContract ∧
+  HandleRuntimeContract
+
+@[qedup.proof of := V9ControllerCoreStepsSafety]
+theorem v9_controller_core_steps_safety_ok : V9ControllerCoreStepsSafety :=
+  ⟨handle_request_pause_contract_proof,
+   handle_request_resume_contract_proof,
+   handle_request_kill_contract_proof,
+   handle_request_compensate_contract_proof,
+   handle_scheduler_preserves_sandbox_and_vms_proof,
+   handle_effect_preserves_sandbox_and_vms_proof,
+   handle_worker_install_fence_contract_proof,
+   handle_worker_prepare_vm_contract_proof,
+   handle_worker_configure_network_contract_proof,
+   handle_worker_apply_file_policy_contract_proof,
+   handle_worker_activate_vm_contract_proof,
+   handle_worker_freeze_vm_contract_proof,
+   handle_worker_seal_snapshot_contract_proof,
+   handle_worker_commit_snapshot_contract_proof,
+   handle_worker_stop_vm_contract_proof,
+   handle_worker_cleanup_contract_proof,
+   handle_publication_contract_proof,
+   prepare_original_continue_contract_proof,
+   publish_original_continued_contract_proof,
+   handle_runtime_contract_proof⟩
+
 /-- Top-level pure `L3:KernelProved` master theorem covering Mode 1 crash-resilient
-pause/unload/restore (`LC-G1..G4`, bounded transition-state liveness, M1–M3, V1/V2/V3/V4/V5/V6/V8,
-center dispatch routing, protocol invariants, main controller state machine, cross-layer `Promote`,
-DeltaBox kernel-mode guards, V4/V6 terminal cleanup & physical retirement, and genuine
-stuttering refinement trace safety) and Mode 2 `sandproof-branchd` multi-branch token/path/process
+pause/unload/restore (`LC-G1..G4`, bounded transition-state liveness & convergence, M1–M3,
+V1/V2/V3/V4/V5/V6/V8, center dispatch routing, protocol invariants, main controller state machine,
+all 7 top-level `sandbox_controller_core` dispatchers, cross-layer `Promote`, DeltaBox
+kernel-mode guards, V4/V6 terminal cleanup & physical retirement, and genuine stuttering
+refinement trace safety) and Mode 2 `sandproof-branchd` multi-branch token/path/process
 isolation across 11 verified crates. -/
 @[qedup.property id := "v9_system_composition_master",
   uses := [
+    "model:lifecycle_kernel#lc_bounded_convergence_step",
+    "model:lifecycle_kernel#lc_bounded_convergence",
     "prop:pause_continue_safety#v9_pause_continue_safety",
     "prop:pause_continue_safety#v9_counterexample_m1_rejected",
     "prop:resume_lineage_safety#v9_resume_lineage_safety",
@@ -953,6 +1032,7 @@ isolation across 11 verified crates. -/
     "prop:system_composition_v9#v9_protocol_lifecycle_safety",
     "prop:system_composition_v9#v9_center_service_dispatch_safety",
     "prop:system_composition_v9#v9_controller_state_machine_safety",
+    "prop:system_composition_v9#v9_controller_core_steps_safety",
     "prop:system_composition_v9#v9_runtime_retirement_safety",
     "prop:system_composition_v9#v9_promote_safety",
     "prop:system_composition_v9#v9_controller_workflow_effects_safety",
@@ -970,7 +1050,8 @@ isolation across 11 verified crates. -/
 def V9SystemCompositionMaster : Prop :=
   (LC_G1_StateContinuity ∧ LC_G2_UniqueExecution ∧ LC_G3_SafeMaterialRetention ∧
    LC_G4_DestroyAbsorbingAndMonotone ∧
-   LC_Liveness_PausingExitsInOneStep ∧ LC_Liveness_PausedCanResume) ∧
+   LC_Liveness_PausingExitsInOneStep ∧ LC_Liveness_PausedCanResume ∧
+   LC_BoundedConvergenceStep ∧ LC_BoundedConvergence) ∧
   V9PauseContinueSafety ∧
   V9CounterexampleM1Rejected ∧
   V9ResumeLineageSafety ∧
@@ -988,6 +1069,7 @@ def V9SystemCompositionMaster : Prop :=
   V9ProtocolLifecycleSafety ∧
   V9CenterServiceDispatchSafety ∧
   V9ControllerStateMachineSafety ∧
+  V9ControllerCoreStepsSafety ∧
   V9RuntimeRetirementSafety ∧
   V9PromoteSafety ∧
   V9ControllerWorkflowEffectsSafety ∧
@@ -1005,7 +1087,8 @@ def V9SystemCompositionMaster : Prop :=
 theorem v9_system_composition_master_ok : V9SystemCompositionMaster :=
   ⟨⟨lc_g1_state_continuity_ok, lc_g2_unique_execution_ok, lc_g3_safe_material_retention_ok,
     lc_g4_destroy_absorbing_and_monotone_ok,
-    lc_liveness_pausing_exits_in_one_step_ok, lc_liveness_paused_can_resume_ok⟩,
+    lc_liveness_pausing_exits_in_one_step_ok, lc_liveness_paused_can_resume_ok,
+    lc_bounded_convergence_step_ok, lc_bounded_convergence_ok⟩,
    v9_pause_continue_safety_ok,
    v9_counterexample_m1_rejected_ok,
    v9_resume_lineage_safety_ok,
@@ -1023,6 +1106,7 @@ theorem v9_system_composition_master_ok : V9SystemCompositionMaster :=
    v9_protocol_lifecycle_safety_ok,
    v9_center_service_dispatch_safety_ok,
    v9_controller_state_machine_safety_ok,
+   v9_controller_core_steps_safety_ok,
    v9_runtime_retirement_safety_ok,
    v9_promote_safety_ok,
    v9_controller_workflow_effects_safety_ok,

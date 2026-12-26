@@ -400,10 +400,18 @@ fn late_prepare(
     slot: crate::NetSlotId,
 ) -> Result<World, crate::WorkerReject> {
     use crate::WorkerReject;
+    let current_vm_mismatch = match record.current_vm {
+        Some(current) => current != vm,
+        None => false,
+    };
+    let net_slot_mismatch = match record.net_slot {
+        Some(current) => current != slot,
+        None => false,
+    };
     if world.vm_record(vm).is_some()
         || world.slot_record(slot).is_some()
-        || record.current_vm.is_some_and(|current| current != vm)
-        || record.net_slot.is_some_and(|current| current != slot)
+        || current_vm_mismatch
+        || net_slot_mismatch
     {
         return Err(WorkerReject::IdentityMismatch);
     }
@@ -419,14 +427,22 @@ fn late_prepare(
         .operation_plan(key)
         .ok_or(WorkerReject::PlanNotFound)?
         .clone();
-    if !plan.stop_vms.contains(&vm) {
-        plan.stop_vms.push(vm);
-    }
-    if !plan.close_slots.contains(&slot) {
-        plan.close_slots.push(slot);
-    }
+    plan.stop_vms = push_if_absent(plan.stop_vms, vm);
+    plan.close_slots = push_if_absent(plan.close_slots, slot);
     next.operation_plans.put(key, plan);
     Ok(next)
+}
+
+fn push_if_absent<T: PartialEq>(mut values: Vec<T>, value: T) -> Vec<T> {
+    let mut index = 0;
+    while index < values.len() {
+        if values[index] == value {
+            return values;
+        }
+        index += 1;
+    }
+    values.push(value);
+    values
 }
 
 /// Bind an activation to the current terminal create and its sealed resources.
@@ -781,6 +797,20 @@ pub fn activation_coverage_origin(
         && command.sandbox() == sandbox
 }
 
+fn vm_is_stopped(world: &World, vm: crate::VmId) -> bool {
+    match world.vms.get(&vm) {
+        Some(machine) => machine.status == VmStatus::Stopped,
+        None => false,
+    }
+}
+
+fn slot_is_inactive(world: &World, slot: crate::NetSlotId) -> bool {
+    match world.net_slots.get(&slot) {
+        Some(network) => !network.active,
+        None => false,
+    }
+}
+
 /// Retire an unknown activation without inventing its outcome. The reference
 /// to the acknowledged stop is persisted alongside the original identity.
 ///
@@ -795,7 +825,10 @@ pub fn handle_retire_activation(
     if !world.controller_up {
         return Err(EffectReject::ControllerDown);
     }
-    if activation_stop_current(world, &activation).as_ref() != Some(stop.command()) {
+    let Some(expected_stop) = activation_stop_current(world, &activation) else {
+        return Err(EffectReject::InvalidRetirementEvidence);
+    };
+    if &expected_stop != stop.command() {
         return Err(EffectReject::InvalidRetirementEvidence);
     }
     let Some(EffectStatus::Acknowledged(EffectOutcome::Succeeded(result))) =
@@ -853,6 +886,8 @@ pub fn handle_retire_activation(
     let slot = record
         .net_slot
         .ok_or(EffectReject::InvalidRetirementEvidence)?;
+    let vm_stopped = vm_is_stopped(world, vm);
+    let slot_inactive = slot_is_inactive(world, slot);
     if !activation_coverage_origin(world, &activation, coverage)
         || world.worker_fences.get(&sandbox)
             != Some(&WorkerFence {
@@ -860,14 +895,8 @@ pub fn handle_retire_activation(
                 terminal: true,
             })
         || !effect_succeeded_check(world, &fence)
-        || world
-            .vms
-            .get(&vm)
-            .is_none_or(|machine| machine.status != VmStatus::Stopped)
-        || world
-            .net_slots
-            .get(&slot)
-            .is_none_or(|network| network.active)
+        || !vm_stopped
+        || !slot_inactive
     {
         return Err(EffectReject::InvalidRetirementEvidence);
     }
