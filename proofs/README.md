@@ -1,13 +1,13 @@
 # VeriNest 形式化验证工作区（`qedup` v1.0 四空间）
 
-本目录承载 VeriNest 跨 11 个生产 Rust crate 的机器检查形式化证明（当前 `integration` + Route B Phase 1 为 **408/408 `own_L3`**，**406/408 `eff_L3`**，仅 `EndToEndTcbEnvelope` 的 2 条端到端包络/可达性见证定理显式继承 12 条纯外部边界；0 `sorry` / 0 `admit` / 0 `native_decide` / 0 未登记 `axiom` / 0 死绑定 `have _h`），涵盖 Mode 1 崩溃安全暂停/卸载/恢复、冷启动盘点完备性、12 指令崩溃续跑路由、跨服务容量/观察一致性、调度器静止无空转、`TemplateSnapshotCreate` 与全新空壳预热池隔离（M2+B2）、跨层 `Promote` 与防 SyncJack 安全 Diff（M1）、`External` 透明桥接等价（`ExternalBridgeEquiv`，5 条定理 + `tools/check_external_tcb.py` 门禁，其中 `CaptureHandoff::commit` 与 `UnloadOutcome::continued` 按 Rust 源码逐字段/逐构造器证明等价），以及 Mode 2 `branchd` 多分支隔离。使用根 [qedup.toml](../qedup.toml)（`schema_version = 2`，`rust_lean` + `pure_lean` 双栈）与独立 [lakefile.toml](lakefile.toml)，不破坏既有的 [SandboxModel/](../SandboxModel) 与历史 `verification/` 归档。
+本目录承载 VeriNest 跨 11 个生产 Rust crate 的机器检查形式化证明（当前 `integration` + Route B Phase 2 为 **432/432 `own_L3`**，**430/432 `eff_L3`**，仅 `EndToEndTcbEnvelope` 的 2 条端到端包络/可达性见证定理显式继承 12 条经删除反证确认承重的纯外部边界；0 `sorry` / 0 `admit` / 0 `native_decide` / 0 未登记 `axiom` / 0 死绑定 `have _h`），涵盖 Mode 1 崩溃安全暂停/卸载/恢复、全部 7 个顶层 `sandbox_controller_core` 调度器 `CoreSteps`（20 条规约）、`LifecycleKernel` 有界收敛秩函数（`LC_BoundedConvergence`）、零瞬移 35 构造器 `SystemRefinement`、冷启动盘点完备性、12 指令崩溃续跑路由、跨服务容量/观察一致性、调度器静止无空转、`TemplateSnapshotCreate` 与全新空壳预热池隔离（M2+B2）、跨层 `Promote` 与防 SyncJack 安全 Diff（M1）、`External` 透明桥接等价（`ExternalBridgeEquiv`，5 条定理 + `tools/check_external_tcb.py` 门禁，其中 `CaptureHandoff::commit` 与 `UnloadOutcome::continued` 按 Rust 源码逐字段/逐构造器证明等价），以及含操作性 `Mode2Star` 多步隔离的 Mode 2 `branchd` 多分支隔离。使用根 [qedup.toml](../qedup.toml)（`schema_version = 2`，`rust_lean` + `pure_lean` 双栈）与独立 [lakefile.toml](lakefile.toml)，不破坏既有的 [SandboxModel/](../SandboxModel) 与历史 `verification/` 归档。
 
 > [!NOTE]
 > Route B 审计整改进度、各里程碑最新钉住清单 SHA-256 与实机 KVM 证据以 [docs/proof-coverage.md](../docs/proof-coverage.md) 为单一权威台账。
 
 ## 四空间结构
 
-- `Models/`（`pure_lean`）：`LifecycleKernel`（6 条）、`RestoreLineage`（3 条）。
+- `Models/`（`pure_lean`）：`LifecycleKernel`（8 条，含 `LC_BoundedConvergenceStep` / `LC_BoundedConvergence`）、`RestoreLineage`（3 条）。
 - `Contracts/`（**12 条纯外部 OS/VMM/DB/加密原语 `@[qedup.boundary]` 类型化契约**，**0 条 Rust 代码占位边界**，零全局公理）：
   - `HostExecution/ScContracts.lean`：Mode 1 外部执行原语边界 `S-C1..S-C6`（6 条）；
   - `HostExecution/Mode2Contracts.lean`：Mode 2 Linux namespace 与 Btrfs COW 子卷隔离原语边界（2 条）；
@@ -16,12 +16,12 @@
   - V1 `CenterCore`、`CenterService/LifecycleDispatch`；
   - V2 `CenterStore`；
   - V3 `Protocol/Lifecycle`（含 M1 `Promote` 与 `PromoteDiff`）；
-  - V4 `ControllerCore`（含 `StateMachine`/`Promote`/`WorkflowEffects`/`AccessGate` 等）；
+  - V4 `ControllerCore`（含 `CoreSteps` 20 条 / 7 个顶层调度器、`StateMachine`/`Promote`/`WorkflowEffects`/`AccessGate` 等）；
   - V5/V8 `ControllerService`（含 `StartupInventory`/`CrashDispatch`/`DataDrain`/`LifecycleInbox`/`CoordinatorFlow` 等）；
   - V6 `SandboxRuntime`（含 `BundleIntegrity`/`RestoreLineage`/`StopIdentity`/`RetirementPlan` 含 `base_template_never_retired`/`TemplateRestore`）；
   - V9/宿主：`HostNode/Inventory`、`HostNode/PrewarmPool`（7 条，M2+B2 新增）、`HostService/Scheduler`（10 条）；
   - Mode 2 `GuestService/BranchdAuth` 与 `GuestRuntime/BranchPath`。
-- `Properties/`：跨模块系统总装与精化（`PauseContinueSafety`、`ResumeLineageSafety`、`MaterialRetentionSafety`、`HostRuntimeSafety`、`Mode2BranchdIsolationSafety`、`CrossServiceLiveness`、`SystemRefinement`、`SystemCompositionV9` 与 `EndToEndTcbEnvelope`）。
+- `Properties/`：跨模块系统总装与精化（`PauseContinueSafety`、`ResumeLineageSafety`、`MaterialRetentionSafety`、`HostRuntimeSafety`、`Mode2BranchdIsolationSafety`、`CrossServiceLiveness`、`SystemRefinement`（零瞬移 35 构造器）、`SystemCompositionV9` 与无幽灵字段 12/12 反证 `EndToEndTcbEnvelope`）。
 
 ## 在证明机（`ning`）上运行验证
 

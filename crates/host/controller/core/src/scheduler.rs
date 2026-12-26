@@ -332,6 +332,14 @@ pub fn dispatch_allowed_during_abort(world: &World, command: &Command) -> bool {
     prepare_abort_dispatch_allowed(world, command)
 }
 
+#[allow(clippy::large_types_passed_by_value)]
+fn capture_accepts_registration(handoff_opt: Option<crate::capture::CaptureHandoff>) -> bool {
+    match handoff_opt {
+        Some(handoff) => handoff.accepts_registration(),
+        None => false,
+    }
+}
+
 /// Rust implementation of Lean's `Controller.handleReserveStartup`.
 ///
 /// # Errors
@@ -455,10 +463,7 @@ pub fn handle_reserve_pause_snapshot(
     if plan.target_snapshot.is_some() {
         return Err(SchedulerReject::PlanNotOpen);
     }
-    if !plan
-        .capture
-        .is_some_and(crate::capture::CaptureHandoff::accepts_registration)
-    {
+    if !capture_accepts_registration(plan.capture) {
         return Err(SchedulerReject::PlanNotOpen);
     }
     let Some(vm) = record.current_vm else {
@@ -654,10 +659,7 @@ pub fn handle_schedule_seal_snapshot(
     if plan.target_snapshot != Some(RestoreSource { snapshot, manifest }) {
         return Err(SchedulerReject::PlanMismatch);
     }
-    if !plan
-        .capture
-        .is_some_and(crate::capture::CaptureHandoff::accepts_registration)
-    {
+    if !capture_accepts_registration(plan.capture) {
         return Err(SchedulerReject::PlanNotOpen);
     }
     let Some(vm_id) = record.current_vm else {
@@ -744,9 +746,7 @@ pub fn handle_schedule_commit_snapshot(
     if record.phase != Phase::Pausing {
         return Err(SchedulerReject::WrongPhase);
     }
-    if !crate::transition::current_capture(world, sandbox, record)
-        .is_some_and(crate::capture::CaptureHandoff::accepts_registration)
-    {
+    if !capture_accepts_registration(crate::transition::current_capture(world, sandbox, record)) {
         return Err(SchedulerReject::PlanNotOpen);
     }
     let Some(vm) = record.current_vm else {

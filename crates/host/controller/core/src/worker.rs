@@ -345,6 +345,14 @@ pub(crate) fn prepare_resources(
     next
 }
 
+#[allow(clippy::large_types_passed_by_value)]
+fn capture_has_work(handoff_opt: Option<crate::capture::CaptureHandoff>) -> bool {
+    match handoff_opt {
+        Some(handoff) => handoff.has_capture_work(),
+        None => false,
+    }
+}
+
 fn current_plan<'a>(
     world: &'a World,
     sandbox: SandboxId,
@@ -628,7 +636,8 @@ pub fn handle_worker(world: &World, id: &EffectId) -> Result<WorkerDecision, Wor
             }
             if (!continuing && stored_vm.status != VmStatus::Prepared)
                 || (continuing
-                    && !matches!(stored_vm.status, VmStatus::Frozen | VmStatus::Executing))
+                    && stored_vm.status != VmStatus::Frozen
+                    && stored_vm.status != VmStatus::Executing)
             {
                 return Err(WorkerReject::WrongPhase);
             }
@@ -673,9 +682,7 @@ pub fn handle_worker(world: &World, id: &EffectId) -> Result<WorkerDecision, Wor
             if record.phase != Phase::Pausing {
                 return Err(WorkerReject::WrongPhase);
             }
-            if !crate::transition::current_capture(world, sandbox, record)
-                .is_some_and(crate::capture::CaptureHandoff::has_capture_work)
-            {
+            if !capture_has_work(crate::transition::current_capture(world, sandbox, record)) {
                 return Err(WorkerReject::ResourceBusy);
             }
             if epoch != record.epoch
@@ -744,10 +751,7 @@ pub fn handle_worker(world: &World, id: &EffectId) -> Result<WorkerDecision, Wor
             {
                 return Err(WorkerReject::PlanMismatch);
             }
-            if !plan
-                .capture
-                .is_some_and(crate::capture::CaptureHandoff::has_capture_work)
-            {
+            if !capture_has_work(plan.capture) {
                 return Err(WorkerReject::ResourceBusy);
             }
             let Some(stored_vm) = world.vms.get(&vm) else {
@@ -817,10 +821,8 @@ pub fn handle_worker(world: &World, id: &EffectId) -> Result<WorkerDecision, Wor
                 .ok_or(WorkerReject::OperationNotFound)?;
             if record.phase != Phase::Revoking
                 || !record.terminal
-                || !matches!(
-                    operation.kind,
-                    OperationKind::Create | OperationKind::Resume
-                )
+                || (operation.kind != OperationKind::Create
+                    && operation.kind != OperationKind::Resume)
                 || !operation_is_compensating(operation.status)
             {
                 return Err(WorkerReject::WrongPhase);
