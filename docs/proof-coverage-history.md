@@ -318,7 +318,7 @@ SHA-256 为 `45c3b0088696028a0d4664ee76f59a2c332b116e99cd12f38a941640fd68cb29`�
 source incarnation 交给两条现有检查。`unload_guards::branch_then_material`
 保留原分支检查的首错，分支通过后原样返回材料检查结果。已经受理的同键全文重放仍先于两条检查。
 
-[首次 Unload 检查顺序](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/unload-material-guard/README.md)
+[首次 Unload 检查顺序](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/unload-material-guard/README.md)
 的实际源码及两个生成视图绑定 `860d4897057f809ce8ffa26b56a4a313e23b244c`
 与树 `802fe1b3bf831ba1550f8365084e5d2a8ea9fc77`。ning 正常和恢复版真实 SQLite
 用例均通过。只交换两条原调用的错误版成功编译，在同一断言观察到
@@ -455,7 +455,7 @@ ning 上原版和候选各过同一两项定向回归，候选通过格式与严
 被同一非法环境键断言拒绝。msra 的公共投影 119 个输入模块逐字节匹配已检查原件，
 复用三个原根结果。实际编码及读回连接的九条定理均已通过内核、严格依赖审计和 Lean
 服务诊断。后续仍须把实际选项结果与同一观察父调用及持久登记组合。
-[复现入口](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/unload-stored-options/README.md)。
+[复现入口](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/unload-stored-options/README.md)。
 
 ## V3 继续卸载的原回执读取
 
@@ -475,7 +475,7 @@ msra 使用公开复现源码投影核对 21 个模块，执行 20 个并复用�
 结论仍以原 SQLite、Serde、HostEvidence 条件和实际历史身份、记录定位与动作／回执
 读取条件为前提。它补齐这一入口的循环对应，后续仍需把来源判断接到完整观察请求，
 再与 #637 的登记事务组合。原 #770 Rust 驱动维持自己的旧覆盖。
-[可复现证明与调用边界](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/unload-continued-observation/README.md)。
+[可复现证明与调用边界](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/unload-continued-observation/README.md)。
 
 ## V3 首次卸载使用同一条原执行记录
 
@@ -492,7 +492,7 @@ Refs #635。基线为 #771 合入的 `4d5c1db07c8f1b91504c2c7eb9efe5183b0f2421`�
 
 实际 Rust 只做有序借用查找、显式 Option 分支和私有 helper 拆分。原启动选槽、原账本查找和
 父 `source_work::snapshot::current` 保持；先前证据沿用其原适用版本。源码、依赖、审计和
-[复现说明](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/unload-base-provenance/README.md)
+[复现说明](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/unload-base-provenance/README.md)
 记录本切片的对应范围。历史全局冻结继续单列。
 
 ## V3 首次卸载的原启动回执
@@ -513,7 +513,7 @@ local 和 `E` 的来源核对过 Rust、LLBC 和生成调用。已装配的生�
 ning 的最终 Rust 候选通过独立取原行的定向断言和严格 Clippy，另外复用四项受影响回归的通过记录。
 旧 #768/#770 的原执行记录保持。其独立入口的当前文件准入通过逐函数和原夹具比对更新，
 没有把旧执行记作新版本的完整执行。原 V3 成功的附加条件、独立验证入口和精确源码绑定见
-[复现说明](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/unload-startup-source/README.md)。全局历史冻结仍按原版本处理。
+[复现说明](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/unload-startup-source/README.md)。全局历史冻结仍按原版本处理。
 
 ## V3 真实录入事务与来源行
 
@@ -532,8 +532,8 @@ Refs #635、#637。当前组合从 integration `3c1f9b8f9f998430135d78c4e810e052
 `validate_candidate`、`lifecycle_inbox::codec::validate`、`capacity::validate` 和
 `validate_transaction` 保持内部未履行合同。当前有限入口不完成整个 V3。
 
-[真实事务录入](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/create-transaction-link/current/README.md)与
-[来源行](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/original-source-rows/README.md)
+[真实事务录入](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/create-transaction-link/current/README.md)与
+[来源行](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/original-source-rows/README.md)
 共用 `stage1-v3-transaction-source`。ning 侧固定为完整普通检查、事务原断言与单元格错接的
 拒绝/恢复、来源行 9 项。MSRA 侧检查当前实际抽取、各自 Lean 视图与原文件服务。旧全局
 固定原件及先前 SourceLive 的执行身份继续单独保存。
@@ -562,7 +562,7 @@ tree 为 `0300e2a475c0895f190e45fb2a9dc9be08cf3f02`。本段记录原执行，
 - 原正确捕获复用、受共享根影响的三个旧错误视图必要重新生成，以及本片错误的唯一实际
   突变分别保留来源。开发阶段的成功、失败、源码与执行身份均保留，不代替本次正式结果。
 
-[有限组件与入口](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/pause-receipt/README.md)固定包含完整 Linux
+[有限组件与入口](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/pause-receipt/README.md)固定包含完整 Linux
 functional 和 capture-caller、pause-publication、pause-stop、pause-dispatch、pause-receipt。
 2026-11-06 读取的原普通测试环境的原始结果确认六项全部通过，6 RUN / 0 REUSE，
 完整入口退出码为0，总耗时1081.019秒；其中 functional 为909.550秒。
@@ -625,7 +625,7 @@ mTLS 传输回归验证头部与请求体，生产来宾流、跨进程身份和
 首次 Unload 的原始六组原生对照在较早候选 `e3f9eeb5` 执行，包含两个调序反例。完整形式验收、
 当前候选的关联重跑，以及与分支预留互斥、窗口关闭和额度回收的实现对应证明仍待完成。
 
-候选 `1388de447126e025c9080557261d41baca48bbb4` 在 msra 通过[热分支窗口关闭的局部证明](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/hot-branch-close/README.md)。
+候选 `1388de447126e025c9080557261d41baca48bbb4` 在 msra 通过[热分支窗口关闭的局部证明](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/hot-branch-close/README.md)。
 同一候选的三份实际 Linux 抽取连接分支关闭与占额状态、窗口退休和保存路径，17 份实物 Lean 文件的内核检查及原服务读回通过 22 项审计。
 真实 SQLite 正常、提前提交错误版与恢复版独立编译，错误版在重开后的原额度断言被拒绝。六项宿主路由回归另行通过。
 同一次物理 SQL 调用、活动事务、SELECT 五列观察与 DELETE 的准确行状态、受保护重开仍是待连接的实现条件。
@@ -693,7 +693,7 @@ mTLS 传输回归验证头部与请求体，生产来宾流、跨进程身份和
 原 Destroy 的确切 Cleaned 可在同一 CAS 结清尚未发布的激活许可。已退出的执行不能发布，
 备料 reader 继续等待原宿主独立关闭。Redis、注册 mTLS、宿主来宾事实生产及公开 SDK 消费的
 实现对应尚未由局部模型覆盖。
-[CenterPublication](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/BranchCheckpoint/CenterPublication.lean) 是依赖已确认回执的局部模型。
+[CenterPublication](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/BranchCheckpoint/CenterPublication.lean) 是依赖已确认回执的局部模型。
 其阶段投影来自 [中心记录](../crates/center/service/src/checkpoint.rs) 的
 `Record::is_duplicate`、`Record::observe` 和 `Record::view`。
 检查完整候选与指纹的是 [evidence.rs](../crates/center/service/src/checkpoint/evidence.rs)；
@@ -710,7 +710,7 @@ mTLS 传输回归验证头部与请求体，生产来宾流、跨进程身份和
 保留持久的宿主清理阶段。只有同一意图、清单和宿主事实对应的来宾 staging 收尾及 C 继续
 回执才提交失败终局并释放中心额度。线上的宿主/来宾证据生产、稳定摘要、Redis 转换和
 旧 Save wire 兼容由定向工程验收覆盖，局部 Lean 尚无这些接线的实现对应。
-[#1182 原 Save 退出后终局](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/BranchCheckpoint/SaveExitSettlement.lean)是待验收的条件模型。
+[#1182 原 Save 退出后终局](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/BranchCheckpoint/SaveExitSettlement.lean)是待验收的条件模型。
 中心首次认领原 Save 派发时保留父身份。原 Create 或 Resume 运行代的 Destroy Cleaned，
 或原批次、原成员、原始逻辑代的认证 Release 响应，在各自的 Redis 事务中保存退出事实。
 原父行回收后，这两项记录只允许 Observe 原键。若先前回包丢失，先提交原宿主失败清退，再提交终局。
@@ -733,7 +733,7 @@ mTLS 传输回归验证头部与请求体，生产来宾流、跨进程身份和
 旧序列化字节与新回执的相等性由回归检查，不属于局部模型的定理。
 实际的 Redis、SQLite 与材料目录组合回归及分段回执证据按候选在 PR 记录。
 局部模型没有抽取这些 Rust 函数，也没有证明认证宿主端实际关闭读者、同步文件或持久 SQLite 退役。
-[#1185 退役寿命](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/checkpoint-retirement-lifetime/README.md)增加待验收的局部轨迹及退额见证，
+[#1185 退役寿命](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/checkpoint-retirement-lifetime/README.md)增加待验收的局部轨迹及退额见证，
 绑定 `752de856` 上原宿主读者/父边 SQL 和中心许可、认证回执及 CAS 调用的定向检查。
 目前未登记本页的内核、注册服务和原生错误版通过收据。SQLite/Redis/物理文件的完整实现对应及共享依赖实体回收仍开放。
 门 B 物理退役适配在原中心后台选择到期或已删除的保存键，经注册 mTLS 调用同一宿主退役许可。
@@ -756,7 +756,7 @@ Restore 还要在原 carrier gate 内核对 C 围栏和排空。上述实际文�
 只有同一捕获的清理回执持久后才允许 Redis 结算。来宾回收、宿主提交未知读回以及
 Redis 结算之间的实现对应不在原局部证明范围内。
 
-#1184 的 [HistoricalFork](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/BranchCheckpoint/HistoricalFork.lean)
+#1184 的 [HistoricalFork](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/BranchCheckpoint/HistoricalFork.lean)
 保持以原候选回执为前提的局部义务。注册宿主叠加候选以实际 Redis、SQLite 和原
 VMM gate 接口组合派发，准备、逐路丢弃及读者结算经过受控提供方回归。
 当前对应缺口包括新 mTLS 调用、实际文件流和来宾候选回执到形式假设的连接，
@@ -865,8 +865,8 @@ owner 已关闭 [#676](https://github.com/VeriInfra-Lab/sandproof/issues/676)，
 证明/接线提交保留各自身份。下表只记录相应叶子的结果，不能相加作为公共验收通过。
 完整范围须核对 [#635](https://github.com/VeriInfra-Lab/sandproof/issues/635)
 及其交付 PR 中同一候选的普通封口、公共27项结果、CI和原始归档摘要；缺项不算通过。
-范围和复现入口见[第一阶段说明](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/README.md)
-及[原证明读回](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/original-readback.md)。
+范围和复现入口见[第一阶段说明](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/README.md)
+及[原证明读回](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/original-readback.md)。
 
 | 视图及动作 | 已有的实际结果 | 尚未完成或不涵盖 |
 |---|---|---|
@@ -902,7 +902,7 @@ Blob提供方摘要陈旧，一次为私有捕获读回键未对应原目录；�
 
 [#748](https://github.com/VeriInfra-Lab/sandproof/pull/748) 已合入
 `ae8e5a564ab3d81652a23acb2b99e242193fa3a2`，接通当前六字段 CaptureHandoff 的真实
-补偿与迟到 Commit 调用方。固定 [capture-caller 入口](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/scripts/verify-capture-caller.sh)
+补偿与迟到 Commit 调用方。固定 [capture-caller 入口](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/scripts/verify-capture-caller.sh)
 和 `proof_native_suite.py run --scope capture-caller` 已交付，不再标为仅待验收接线。
 后续 #749 在精确输入 `00d57c64aa8b46205bda291ebdb93c19c4d53862` 再次完成受影响
 capture-caller 的原生封口及公共形式入口，覆盖 36 份实际文件、131 条审计命令
@@ -940,7 +940,7 @@ SQLite、物理 VM 或 V4 已验证。新增普通 Commit/Stop 根改变共享�
 - 满足正常输入条件时能够成功，并有 VM/槽索引均非空的具体见证；该见证属于函数输入域，不宣称从系统初态可达。
 - 唯一真实错误版仅绕过 Stop 拒绝检查；其实际生成函数能够在当前 Stop 为未知结果时成功，因此违反与正确版相同的 `RequiresStop`。
 
-[公共交付入口](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/pause-publication/README.md)使用同源
+[公共交付入口](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/pause-publication/README.md)使用同源
 `pause-publication` 与受影响的 `capture-caller` 两个有限范围，分别保留原生准入、
 实际重抽取、内核、完整导入闭包服务诊断和依赖审计。公共总根仅导入纯 `Conditions`，
 正错生成环境独立。上述通过结果只适用于该精确输入、工具和环境；新增共享根的
@@ -957,7 +957,7 @@ SQLite 持久提交或物理 VM 退出事实。这些连接仍由实际调用方
 优先转发；旧两分支算法已迁入此处。机器对应针对 `record`、`execute`、
 `commit_snapshot`、`stop_vm` 及其实际调用体，不是手写替代业务函数。
 准确条件见 [V4 规格](formal/04-local-core.md#普通暂停登记与-stop-的函数边界)，
-运行规则见[登记与 Stop 组件](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/pause-stop/README.md)。
+运行规则见[登记与 Stop 组件](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/pause-stop/README.md)。
 
 局部检查覆盖 13 份正例源页，其中 `Conditions` 没有定理声明，其余 12 页共 91 个公开
 定理；正例 `Audit` 逐项审计这 91 个声明。唯一实际 Rust 错误版及其证书另有 65 个
@@ -1086,7 +1086,7 @@ capture-caller、pause-publication、pause-stop 原模块分别为 278.988、328
 中心定向回归使用真实 Redis 与受控的宿主回执。
 无活分支时原名册仍按原 Unload 持久化；空名册使用同一捕获摘要、目标身份及持久 Resume 许可。
 该回归的宿主回执由夹具提供，实际空名册的来宾就绪另走实机验收。
-[WholeMachinePublication](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/BranchCheckpoint/WholeMachinePublication.lean)
+[WholeMachinePublication](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/BranchCheckpoint/WholeMachinePublication.lean)
 在确认名单槽位的假设下建模撤销、到期与原选择重查。该局部条件不提供 Rust、Redis 或宿主实现对应。
 
 传输修订 `97298cd1` 将两种可选回执装箱，在已鉴权的命令读取入口依次检查查询串、
@@ -1123,12 +1123,12 @@ Restore、原父代许可及目标父代，宿主以其新监听摘要安装当�
 后续冻结复核新监听，追加关闭复核原安装结果、撤销凭据并确认资源释放。
 Python 组件回归使用来宾协议处理器和受控进程后端，实际来宾镜像、网络命名空间、
 新代 SDK 联通及连续两次整机恢复仍需组合实机验收。
-原 [WholeMachinePublication](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/BranchCheckpoint/WholeMachinePublication.lean)
+原 [WholeMachinePublication](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/BranchCheckpoint/WholeMachinePublication.lean)
 仍以已确认的名单为前提，不覆盖替换身份的双账本来源、目标代安装或旧凭据撤销。
 原冻结封口保持各自的源输入。本批未更新冻结摘要或添加实现对应。
 
 中心 CI 修订把已随子候选验收的原分支选择参数前移到父提交。关闭键冲突校验抽为同模块方法，
-仍在原位置按部署、生命周期键、检查点键的顺序判定。原 [WholeMachinePublication](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/BranchCheckpoint/WholeMachinePublication.lean)
+仍在原位置按部署、生命周期键、检查点键的顺序判定。原 [WholeMachinePublication](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/BranchCheckpoint/WholeMachinePublication.lean)
 及模型输入未变。中心元数据文件属于既有证明冻结输入，旧封口保留其原始适用树；
 这个源码重构和原 Redis 事务的实现对应仍待验证。
 
@@ -1380,7 +1380,7 @@ controller-service 局部编译、87 个准备视图的源变更核对及登记�
 以同一完整合同取得反例。配置改动文件及其三个实际错误版的局部检查也已通过。
 这些结果是限定的开发证据，不能代替登记的全部正式义务或 ning 封口。
 
-[本包根级输入清单](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/stage1-protocol-inputs.sha256) 已补齐本批组件，
+[本包根级输入清单](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/stage1-protocol-inputs.sha256) 已补齐本批组件，
 仅作为新批验收的准入输入；模块清单迁移字段也不充当成功回执。#742 候选的普通入口
 已通过，范围见本页摘要；当前 43 组件的正式原生封口、完整 V3 形式入口与共享受影响
 证明验收仍未完成，原始证明证据的可读交接仍待确认。
@@ -1481,8 +1481,8 @@ Retire 后才可 Cleaned 的重开结果。物理捕获/退出/删除输入仍�
 ## 协议 4 清单长度与文件集合的局部证明
 
 本包基于 #683 的 `236d40db71fdf06e5ffce3968cabf69eb5244325`，选择性接回旧 #671/#675
-的独有清单证明，生产 Rust 不变。[清单目录](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Lifecycle/Manifest/ManifestFiles.lean)
-与[复现入口](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-manifest/README.md)独立于原 request/Accepted/Recorded
+的独有清单证明，生产 Rust 不变。[清单目录](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Lifecycle/Manifest/ManifestFiles.lean)
+与[复现入口](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-manifest/README.md)独立于原 request/Accepted/Recorded
 入口；旧证明堆叠、公共生成物、根导入和历史冻结未整体迁入或刷新。
 
 `ManifestLengthModel` 与 `ManifestFilesModel` 只导入生成类型，仍以自然数求和、逐文件非零、
@@ -1910,7 +1910,7 @@ Aeneas已越过早退循环和原切片`find`的生命周期约束，进入192�
 
 新增 [原 CenterState 的受限 profile](../crates/center/core/src/lifecycle.rs)、
 [同一 Redis CAS 接线](../crates/center/store/src/authority/lifecycle.rs)和
-[可复现组件](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-center/README.md)，对应 #633/#634/#635。
+[可复现组件](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-center/README.md)，对应 #633/#634/#635。
 本片保存完整相对提交参数与原分配器派生的规范请求、接受版本、owner/固定节点、预留及可枚举 outbox。
 已有键按全文重放；Ready 连接原寿命守卫；Unload 暂不释额，Destroy 保留原终止预留。
 仍未接正式 HTTP/driver、内部到期责任、完整卸载事实和 manager 实机重启；profile 不默认启用，
@@ -2102,8 +2102,8 @@ Create 仍读取其原接受键与启动截止时间。终止、拒绝、错键�
 和 `RecordedLifecycleIntent::matches`。不并存私有 CurrentEnvelope 库，不增加翻译器或独立解释器。
 当前结论来自本候选的实际生成体与原记录，不能仅沿用早期私有原型的结论。
 
-唯一 [ValidationModel](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Lifecycle/Protocol/ValidationModel.lean) 不导入生成函数，
-[ReplayContract](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Lifecycle/Protocol/ReplayContract.lean) 描述全文相等；正确版与错误版
+唯一 [ValidationModel](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Lifecycle/Protocol/ValidationModel.lean) 不导入生成函数，
+[ReplayContract](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Lifecycle/Protocol/ReplayContract.lean) 描述全文相等；正确版与错误版
 使用逐字相同的独立规格和输入见证。已证明的范围如下：
 
 | 真实入口 | 精确性质 | 不由该性质提供 |
@@ -2118,8 +2118,8 @@ Create 仍读取其原接受键与启动截止时间。终止、拒绝、错键�
 Renew 仍要求 Version 形状，但纯守卫不比较 end_at_ms 与当前时间或业务截止；
 原负期限接受见证已保留，寿命政策由业务处理证明。Retention 只检查 slot 为 1..4096，
 不证明当前窗口仍可用，也不要求操作 key 的 window 等于 retention window。
-[Accepted](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Lifecycle/Protocol/Accepted.lean) 与
-[Recorded](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Lifecycle/Protocol/Recorded.lean) 分别连接上述顺序与完整匹配合同。
+[Accepted](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Lifecycle/Protocol/Accepted.lean) 与
+[Recorded](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Lifecycle/Protocol/Recorded.lean) 分别连接上述顺序与完整匹配合同。
 
 本候选的实际检查与复用范围：
 
@@ -2145,7 +2145,7 @@ String.eq、Vec.is_empty、Bool.ne 和 Option.eq；封套的 Option 实例为 U6
 实际 bytes/Serde、TLS/注册到独立 context、完整调用者的顺序/取消、handler/账本/耐久回执真实性，
 以及正常分配之外的 OOM/abort、资源 Drop/unwind、预算、保留前沿和 VM/release 连接不在本组件结论内。
 
-[组件入口](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/README.md) 仍要求当前完整共享 native seal 和当前
+[组件入口](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/README.md) 仍要求当前完整共享 native seal 和当前
 functional 文档检查。上述独立单组件收据及六份形式反例没有补造 complete.json；
 `verify-stage1-protocol.sh` 与 `verify-controller.sh` 尚未取得本候选的完整成功记录。
 本节不宣称 V0、完整 V3、V1/V2 账本或系统闭环已完成。
@@ -2157,9 +2157,9 @@ functional 文档检查。上述独立单组件收据及六份形式反例没有
 当时新增未启用的 codec；其[当前源码位置](../crates/shared/internal-rpc/src/lifecycle.rs)已随唯一实现重构调整。
 当时尚无新 HTTP 路由、持久收件或驱动。该历史提交保留旧路径，不表示当前运行实现仍支持两套合同；以下局部结论只认领列明版本，源码审查和对照测试不是一般性行为对应证明。
 
-[独立 Model](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Lifecycle/Protocol/Model.lean) 不导入被检查的生成 Funs。
+[独立 Model](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Lifecycle/Protocol/Model.lean) 不导入被检查的生成 Funs。
 三个真实生成视图、原完整 LLBC、准确输入/导入闭包和检查器由
-[模块冻结](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/frozen.json)绑定；生成 Lean 未手改。
+[模块冻结](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/frozen.json)绑定；生成 Lean 未手改。
 局部性质及其限制如下，精确候选的实际组件结果、耗时与失败记录见本批 PR，不以本表代替验收回执。
 
 | 文件与声明组 | 对应范围 | 不能推广为 |
@@ -2182,12 +2182,12 @@ functional 文档检查。上述独立单组件收据及六份形式反例没有
 生产字段/codec 的原普通组件记录包含 88 项测试（无失败/忽略，20.519539 秒），
 三份错误 Rust 实际新编译后均被原测试同一断言拒绝（6.387291 秒）。
 这些原始记录按精确 Rust/测试输入核对，不能替代新候选的脚本检查、形式组件或完整共享验收。
-[复现入口](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/README.md)保留原工具重新生成、
+[复现入口](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/README.md)保留原工具重新生成、
 完整 IR/生成物比较、所有实际文件内核/原服务诊断、准确审计和真实错误版；
 源码恢复、单次 run_code 或裸 success 标记均不能代替该入口。
 
-新增 [ReplayContract](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Lifecycle/Protocol/ReplayContract.lean) 与
-[ReplayEquality](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Lifecycle/Protocol/ReplayEquality.lean) 把上述固定 pair 扩展为
+新增 [ReplayContract](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Lifecycle/Protocol/ReplayContract.lean) 与
+[ReplayEquality](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Lifecycle/Protocol/ReplayEquality.lean) 把上述固定 pair 扩展为
 任意两请求的完整值相等：`replay_complete` 总返回 `.ok (decide (request = original))`，
 并给出接受/拒绝充要条件。覆盖 binding 的版本、节点、session、完整 key、expected，
 以及 Create/Unload/Resume/Destroy 的全部字段；Create 的 options 比较包括长度和每个字节，
@@ -2195,7 +2195,7 @@ functional 文档检查。上述独立单组件收据及六份形式反例没有
 但不证明 serde 表示、请求守卫、鉴权、持久账本或跨重启重放。
 
 本扩展的 Rust 输入来自依赖组合 `1c5a085c5df53bdc456c492ff79f9a4488d00e6c`，
-未修改生产 Rust。新增[局部复现入口](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/replay_formal.py)
+未修改生产 Rust。新增[局部复现入口](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/replay_formal.py)
 在独立源码/构建目录内用固定原工具重新抽取两版，保留完整 LLBC 和原样生成文件；
 正确版 15 项审计、key-only 错误版 2 项审计使用逐字节相同的 `FullReplayContract`。
 错误版由原 `negative_native.py` 登记的唯一 Rust 修改生成，形式反例明确否定同一通用合同。
@@ -2205,13 +2205,13 @@ functional 文档检查。上述独立单组件收据及六份形式反例没有
 未刷新原 `frozen.json` 或共享输入摘要，也未完成共享模块登记和整套验收。
 仓库保留的旧生成物仍属原冻结版本；上述新候选的对应检查以局部入口的新生成环境为准。
 
-在全文相等扩展之上，[ValidationModel](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Lifecycle/Protocol/ValidationModel.lean)
+在全文相等扩展之上，[ValidationModel](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Lifecycle/Protocol/ValidationModel.lean)
 独立规定纯请求守卫的接受条件和六类首错，仅读取生成类型，不导入生成函数。
-Create 复用原 `Foundations.CreatePlan.valid`；[Validation](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Lifecycle/Protocol/Validation.lean)
+Create 复用原 `Foundations.CreatePlan.valid`；[Validation](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Lifecycle/Protocol/Validation.lean)
 的 12 项审计连接本次真实生成体，证明完整返回值、成功充要条件、每种首错充要条件和总返回。
 版本→完整节点→deployment→期望类别→操作形状的优先级保持；Create 包括资源正值、单实例、
 非空且至多 65536 字节的 options、期限关系与 checked_add 不溢出，Resume 要求严格更大目标代。
-[ValidationExamples](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Lifecycle/Protocol/ValidationExamples.lean) 另给出四种操作的正常接受见证。
+[ValidationExamples](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Lifecycle/Protocol/ValidationExamples.lean) 另给出四种操作的正常接受见证。
 
 本扩展仍使用 `1c5a085c` 的同一生产 Rust，未增加协议功能；实际 same-incarnation Rust 变体
 把 `<=` 改成 `<`，错误接受同代请求，两个形式反例目标明确否定同一个 `FullValidationContract`。
@@ -2241,9 +2241,9 @@ T1/T2/V0、完整 V3 及系统闭环均未因此闭合。
 
 | 组件 | 已有证明及实际连接 | 仍依赖或不覆盖 |
 |---|---|---|
-| [BTreeSet 插入](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/BtreeSetBinding/Refinement.lean) | 五个真实 Rust 透明委托的原生成体；22项正确/辅助及2项返回值取反错误版目标；新键/重复键、原集合连续回写，原生同性质断言 | 固定普通键/Global/正常分配及实际比较的 A6 条件；不含任意 Ord/allocator/资源键、contains/collect/迭代或完整 validator |
-| [Metadata 目录判断](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Boundaries/ProtectedDirectory/Refinement.lean) | 原 directory 函数的完整比较/掩码/返回，14项正确/辅助及2项真实错误版目标，原生产/抽取工具与16份实际Lean文件 | A3/B4仅同一已有Metadata的3个getter；路径/FD取得、owner选择、替换竞态和完整受保护读取尚未证明 |
-| [Tokio Mutex](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Boundaries/TokioMutex.lean) | 21项条件模型目标，七组原操作绑定，真实Session提前释放副本的原生断言 | A6/B2机械异步接线仍可信；非async Rust机器证明。业务写入/授权/取消清理/IO及退出仍归调用者 |
+| [BTreeSet 插入](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/BtreeSetBinding/Refinement.lean) | 五个真实 Rust 透明委托的原生成体；22项正确/辅助及2项返回值取反错误版目标；新键/重复键、原集合连续回写，原生同性质断言 | 固定普通键/Global/正常分配及实际比较的 A6 条件；不含任意 Ord/allocator/资源键、contains/collect/迭代或完整 validator |
+| [Metadata 目录判断](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Boundaries/ProtectedDirectory/Refinement.lean) | 原 directory 函数的完整比较/掩码/返回，14项正确/辅助及2项真实错误版目标，原生产/抽取工具与16份实际Lean文件 | A3/B4仅同一已有Metadata的3个getter；路径/FD取得、owner选择、替换竞态和完整受保护读取尚未证明 |
+| [Tokio Mutex](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Boundaries/TokioMutex.lean) | 21项条件模型目标，七组原操作绑定，真实Session提前释放副本的原生断言 | A6/B2机械异步接线仍可信；非async Rust机器证明。业务写入/授权/取消清理/IO及退出仍归调用者 |
 
 本批全局入口只共同导入可兼容模块；目录判断错误版和正确版保持独立生成环境，全部实际对应和反例进入原形式任务。保留集合登记新增61个唯一审计目标；最终数量及实际执行/复用以同一候选的完整结果核对，登记数量不表示验收通过。G1/G2 尚未发布的新证明、BTreeSet contains 预检和 open_checked 失败试点均未纳入本组合。
 
@@ -2279,9 +2279,9 @@ P项表示公共能力尚未交付或需最小预检确认，C项可能仍需真
 
 来源 PR 为 [#617](https://github.com/VeriInfra-Lab/sandproof/pull/617)（封口 `e50f6b5b`）、[#619](https://github.com/VeriInfra-Lab/sandproof/pull/619)（`28facbba`）和 [#620](https://github.com/VeriInfra-Lab/sandproof/pull/620)（`74e9f53d`）。四个来源已由 [#622](https://github.com/VeriInfra-Lab/sandproof/pull/622) 正常 squash 合入 integration `139f4db6990f67c1ed9cd28c4ce28af707d469f9`，与完整验收候选 `22383847` 同树。ning 原入口 1914.273 秒、52份实际成功记录（58次使用含6次同批去重），a6000 原入口 2339.072 秒、27项全部 RUN；1506个唯一命名审计（含辅助/见证/错误版）与预期一致、27份全局实际文件服务诊断完整非陈旧，当前四项 CI 首次通过。实际合入后完整2138个跟踪文件、配置/工具及原始证据核对一致，ning2.631秒、a6000 29.885秒采用证据复用，没有重新测试、抽取或证明；详细摘要及失败见[最终验收](https://github.com/VeriInfra-Lab/sandproof/pull/622#issuecomment-6304788365)。生产 Rust、Charon/Aeneas 和固定工具版本均未改。
 
-- [ChildObservation](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Boundaries/ChildObservation.lean)：正常返回下，真实隔离同步核心与具体调用方已由原生成函数证明；成功有原 Child 的完整同一退出观察，未知返回前交出原 Child/Slot。15 项核心、3 项具体调用方和4项同性质错误版审计共22个不同目标；重复视图不重复计数。九个机械 API 仍依 [A2/A3/A6/A8/B4](formal/dependencies.md#a2a3a6a8b4-原-child-的退出观察与未知交接)。生产未采用候选，一般新旧等价、异常后态、整个 reaper 和 V6 生命周期未完成。
-- [CallbackState](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/CallbackState.lean)：真实 helper 生成体及有条件的状态/访问/幸存行组合，24 项正例与2/3项实际错误版审计共29个不同目标。原外部状态/参数接线依 A6/B4；toggle 是隔离代表，trace/calls 有原测试来源。不能据此声称所有生产闭包、panic 堆语义或完整 FnMut 机器精化。
-- [OS/存储目录](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/os-boundary-catalogue/README.md)：25类/71位置有限源码与合同审查，沿用原818项/60变体来源记录；未重新捕获 MIR，没有新增程序定理或信任。目录状态是审查基线快照，不能据其 pending_617 历史文字重新打开已交付接口，也不能把 business_obligation 读为已证。
+- [ChildObservation](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Boundaries/ChildObservation.lean)：正常返回下，真实隔离同步核心与具体调用方已由原生成函数证明；成功有原 Child 的完整同一退出观察，未知返回前交出原 Child/Slot。15 项核心、3 项具体调用方和4项同性质错误版审计共22个不同目标；重复视图不重复计数。九个机械 API 仍依 [A2/A3/A6/A8/B4](formal/dependencies.md#a2a3a6a8b4-原-child-的退出观察与未知交接)。生产未采用候选，一般新旧等价、异常后态、整个 reaper 和 V6 生命周期未完成。
+- [CallbackState](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/CallbackState.lean)：真实 helper 生成体及有条件的状态/访问/幸存行组合，24 项正例与2/3项实际错误版审计共29个不同目标。原外部状态/参数接线依 A6/B4；toggle 是隔离代表，trace/calls 有原测试来源。不能据此声称所有生产闭包、panic 堆语义或完整 FnMut 机器精化。
+- [OS/存储目录](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/os-boundary-catalogue/README.md)：25类/71位置有限源码与合同审查，沿用原818项/60变体来源记录；未重新捕获 MIR，没有新增程序定理或信任。目录状态是审查基线快照，不能据其 pending_617 历史文字重新打开已交付接口，也不能把 business_obligation 读为已证。
 
 子进程原生驱动在共享接线中加强了同 crate 业务测试程序的 package/manifest/src/fresh 检查，逐变体只重建 sandbox-runtime 包，并在结束时收掉其错误版构建缓存；依赖、原二进制证据和 Lean 缓存保留。加强后的驱动已包含在上述候选的本次完整实际验收中，没有沿用旧驱动结果背书新准入。
 
@@ -2297,7 +2297,7 @@ P项表示公共能力尚未交付或需最小预检确认，C项可能仍需真
 
 ## T5/T6 Tokio RwLock：原读守卫与映射观察
 
-生产 Rust 来源为 integration `e576a8475043c2d21b68231b7f6b1ead09be1952`，两份原源码和固定 Tokio 1.49.0 摘要见[来源登记](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/tokio-rwlock-environment.json)。模型首次组件提交为 `924e06a9d2b63d1395cd1edd4189e2d496537d56`；[公共入口](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Boundaries/TokioRwLock.lean)、[接口条件](formal/dependencies.md#a6b2-tokio-rwlock保留原读守卫的共享观察)和[复现说明](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/tokio-rwlock/README.md)分别提供复用入口、保证与检查方式。生产 Rust、Charon/Aeneas、依赖与固定工具均未改。
+生产 Rust 来源为 integration `e576a8475043c2d21b68231b7f6b1ead09be1952`，两份原源码和固定 Tokio 1.49.0 摘要见[来源登记](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/tokio-rwlock-environment.json)。模型首次组件提交为 `924e06a9d2b63d1395cd1edd4189e2d496537d56`；[公共入口](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Boundaries/TokioRwLock.lean)、[接口条件](formal/dependencies.md#a6b2-tokio-rwlock保留原读守卫的共享观察)和[复现说明](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/tokio-rwlock/README.md)分别提供复用入口、保证与检查方式。生产 Rust、Charon/Aeneas、依赖与固定工具均未改。
 
 42 条条件模型声明已通过 a6000 原服务的组合检查，以及五个实际文件的构建、内核依赖审计和完整非陈旧诊断。Core 提供读写排斥、领取/释放/遗忘及调用者写关系下的不变量保持；Mapping 保留同一个原读持有，失败 Err 仍拥有原守卫；Examples 给出非空多读者历史及同一 `ProtectedRead` 对提前解锁的拒绝。实际 A6/B2 事件、独立 Rust 所有权与整个守卫寿命仍是显式连接条件，不是完整 async Rust 实现证明。
 
@@ -2312,7 +2312,7 @@ P项表示公共能力尚未交付或需最小预检确认，C项可能仍需真
 
 ## T5/T6 Condvar：原守卫等待与重新持锁
 
-本批在 integration `646fc2c8569083cf4f03554f9acb2ca67bf22e6e`（#615）上开发，代码与正式接线冻结于 `75044cd8b68edbd5ef267364e25d598aadb31cfb`。生产 Rust、Charon/Aeneas、Cargo 依赖和固定工具配置未改。[公共入口](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Boundaries/Condvar.lean)导出原守卫核心和有限等待协议；[实验说明](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/condvar/README.md)、[依赖合同](formal/dependencies.md#a6b2-condvar等待时释放返回前重新持有原锁)与[七组实际来源](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/condvar-environment.json)分别给出复现、适用条件和业务提供方。
+本批在 integration `646fc2c8569083cf4f03554f9acb2ca67bf22e6e`（#615）上开发，代码与正式接线冻结于 `75044cd8b68edbd5ef267364e25d598aadb31cfb`。生产 Rust、Charon/Aeneas、Cargo 依赖和固定工具配置未改。[公共入口](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Boundaries/Condvar.lean)导出原守卫核心和有限等待协议；[实验说明](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/condvar/README.md)、[依赖合同](formal/dependencies.md#a6b2-condvar等待时释放返回前重新持有原锁)与[七组实际来源](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/condvar-environment.json)分别给出复现、适用条件和业务提供方。
 
 46 项条件审计目标由 Core 20 项、Protocol 22 项及 Examples 4 项组成：等待暂停旧逻辑持锁权限而非执行守卫 Drop；正常返回或中毒错误均重新持有原 Mutex，保留被传入的守卫值及最初的 panic 标记；超时错误保留完整元组。协议要求匹配的活跃等待已可返回且原锁空闲，裸 `resume` 只是值构造器。其它线程的写入必须由调用者证明保持业务不变量。合法有限历史同时表明虚假唤醒不建立队列谓词、通知不缓存许可、超时观察不保证已重新取得锁或在硬时限内返回。范围限一次活跃等待，不包含多等待者、notify_all、公平性或一般异常清理。
 
@@ -2331,11 +2331,11 @@ a6000 的原完整 `verify-controller.sh` 退出 0（入口 1480.961 秒，批�
 
 本批在 integration `2165f57f` 上保留 #609（`5b176a31`）、#611（`fb13711e`）、#613（`8320e736`）原封口提交的来源；共享接线与验收代码冻结于 `4302cc59ed70e2d664bf1359dd71ccc43a271a82`，统一交付见 [PR #615](https://github.com/VeriInfra-Lab/sandproof/pull/615)。生产 Rust、Charon/Aeneas 和工具版本未改。下面记录该精确候选已完成的验收；最终报告提交、当前 CI、正式合入及实际合入适用性由该 PR 和 #333 绑定，不能沿用上一批 1216 项审计背书新增模块。
 
-- [Status 模块](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Boundaries/SchemaDomains.lean)：22 项真实同步守卫对应和 24 项条件字节声明；两个实际错误版先编译抽取，再由同合同反驳。标准引擎/派生/原对象接线仍依 A6/B4；服务器有界 Writer 另见本页独立接口候选与验收范围，普通 Vec 响应编码只为参考。
-- [共享查询模块](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/LoopCallbacks.lean)：21 项原 Store::get/contains_key 及四个真实委托的对应；两种实际错误版分别由同一 QueryContract/MembershipContract 反驳。普通值共享借用、lawful 比较和单射投影条件保留；有状态回调和全部调用者业务不由本模块证明，源码邻域不等于完整调用图。
-- [SQLite 模块](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Boundaries/SqliteStatements/Model.lean)：隔离候选条件 UPDATE/修订计算的 38 项正例与 7 项错误版审计；固定五参数执行联合合同包含 raw_bind 失败和 step/reset 原次序，不把编码成功当绑定成功。保持独立完整生成视图，公共根只导入纯行模型；一般候选等价、完整事务/恢复和生产部署未闭合。
+- [Status 模块](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Boundaries/SchemaDomains.lean)：22 项真实同步守卫对应和 24 项条件字节声明；两个实际错误版先编译抽取，再由同合同反驳。标准引擎/派生/原对象接线仍依 A6/B4；服务器有界 Writer 另见本页独立接口候选与验收范围，普通 Vec 响应编码只为参考。
+- [共享查询模块](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/LoopCallbacks.lean)：21 项原 Store::get/contains_key 及四个真实委托的对应；两种实际错误版分别由同一 QueryContract/MembershipContract 反驳。普通值共享借用、lawful 比较和单射投影条件保留；有状态回调和全部调用者业务不由本模块证明，源码邻域不等于完整调用图。
+- [SQLite 模块](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Boundaries/SqliteStatements/Model.lean)：隔离候选条件 UPDATE/修订计算的 38 项正例与 7 项错误版审计；固定五参数执行联合合同包含 raw_bind 失败和 step/reset 原次序，不把编码成功当绑定成功。保持独立完整生成视图，公共根只导入纯行模型；一般候选等价、完整事务/恢复和生产部署未闭合。
 
-[依赖保证](formal/dependencies.md)列明具体 A4/A6/B4、普通值/Drop、失败与下游提供方；[真实使用登记](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/use-inventory/responsibilities.json)将本批来源/模块/条件挂到原编译器清单，仍不是完整语义调用图。原生产 Rust/Cargo 来源未变，原准入实际核对 818 项来源、60 个编译变体和 27 项已观察自定义 Drop 责任后采用原始 MIR 捕获，没有重复采集；新增验证根均经原工具实际重建与生成物核对，不能用清单代替证明。
+[依赖保证](formal/dependencies.md)列明具体 A4/A6/B4、普通值/Drop、失败与下游提供方；[真实使用登记](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/use-inventory/responsibilities.json)将本批来源/模块/条件挂到原编译器清单，仍不是完整语义调用图。原生产 Rust/Cargo 来源未变，原准入实际核对 818 项来源、60 个编译变体和 27 项已观察自定义 Drop 责任后采用原始 MIR 捕获，没有重复采集；新增验证根均经原工具实际重建与生成物核对，不能用清单代替证明。
 
 ning 的完整原生入口在 `4302cc59` 退出 0（763.863 秒）：47 份完整成功记录、53 次使用中 52 次复用；包含原 13 阶段 Linux 基础检查，其当前全部跟踪输入对应的功能门槛本轮实际执行。118 项定向准入回归通过（7.131 秒）。未变化的 Rust/组件/原生错误版记录按原完整输入和原始日志摘要复用，不称本轮重新测试；三项新增 case 均已进入正式入口。原生封口摘要为 `dbc528bbe6a2d61cd17123768f77430e9e754a523e310e9e87370228d92e4532`。
 
@@ -2349,7 +2349,7 @@ Status/TLS 的生成辅助声明同名，Status 公共根采用纯值词汇，�
 
 ## T5/T6 标准 Mutex：原守卫与真实唯一借用
 
-本批从 integration `489f1ed5` 开始，集成来源更新到 `b973b40b`（含 #604 诊断、#610 Redis 重确认与 #612 测试失败诊断）；三份代表生产源码未改变，生产 Rust 和 Charon/Aeneas 均未修改。正式范围见[依赖合同](formal/dependencies.md#a6b2-标准-mutex原守卫中毒与唯一借用)和[十三组来源/责任登记](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/std-mutex-environment.json)。[公共模块](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Boundaries/StdMutex.lean)包含 35 条条件守卫声明、7 条真实 get_mut/借用声明及 4 条连接声明，共 46 个正式审计目标。
+本批从 integration `489f1ed5` 开始，集成来源更新到 `b973b40b`（含 #604 诊断、#610 Redis 重确认与 #612 测试失败诊断）；三份代表生产源码未改变，生产 Rust 和 Charon/Aeneas 均未修改。正式范围见[依赖合同](formal/dependencies.md#a6b2-标准-mutex原守卫中毒与唯一借用)和[十三组来源/责任登记](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/std-mutex-environment.json)。[公共模块](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Boundaries/StdMutex.lean)包含 35 条条件守卫声明、7 条真实 get_mut/借用声明及 4 条连接声明，共 46 个正式审计目标。
 
 原守卫模型区分忙碌与持有原守卫的中毒错误、恢复不回滚/清除、正常 Drop 不析构原 payload、取得时已 unwind 的建议性中毒、遗忘守卫仍锁住及独立的唯一借用条件。原 SerialMutex::get_mut 保留透明 Rust 函数体，由固定原工具生成 Types/Funs 并证明原调用、正常/中毒分支和回写保持；库模型仍依 A6。实际吞错版先编译抽取，再由同一 GetMutContract 的否定定理反驳；专用 into_inner 绑定只准入实际 PoisonError<&mut T> 调用。
 
@@ -2359,7 +2359,7 @@ ning 隔离试验已通过十一项原源码正确用例、严格 Clippy 和两�
 
 ## T5/T6 JoinSet：原任务组收齐
 
-来源为 integration `886f2dd6`，生产 Rust 与固定 Charon/Aeneas 未改。[两个条件模型](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Boundaries/JoinSet.lean)以 36 条声明为审计目标，覆盖组历史守恒、已完成未取出仍计数、原任务/正常值/完整原错误表示与至多一次交付、取消等待和 abort/Drop 的区别、逐 spawn 检查的容量与正常收齐。合法非空执行、提前 Drop 和只 abort 的同性质反例一并保留；[依赖合同](formal/dependencies.md#a6b2b3-joinset收齐原任务与返回值)和[十五组操作/责任登记](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/joinset-environment.json)限定范围。
+来源为 integration `886f2dd6`，生产 Rust 与固定 Charon/Aeneas 未改。[两个条件模型](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Boundaries/JoinSet.lean)以 36 条声明为审计目标，覆盖组历史守恒、已完成未取出仍计数、原任务/正常值/完整原错误表示与至多一次交付、取消等待和 abort/Drop 的区别、逐 spawn 检查的容量与正常收齐。合法非空执行、提前 Drop 和只 abort 的同性质反例一并保留；[依赖合同](formal/dependencies.md#a6b2b3-joinset收齐原任务与返回值)和[十五组操作/责任登记](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/joinset-environment.json)限定范围。
 
 本批代表连接是中心 `supervise`、受保护 HTTP 连接组与 Guest `Listener::serve`。隔离测试追加到原模块，使用原函数/类型；正确用例覆盖原回调收尾、正常返回值及原 JoinError panic 载荷中的许可、取消等待期间完成、abort 后新 spawn、析构 panic 与独立阻塞工作。两个错误版仅在私有副本去掉中心或 Guest 原收齐循环，须先新编译，再被正确版同一即时原任务断言拒绝。固定原工具对真实 Guest 异步入口的预检与部分 LLBC 单独保留，不交给 Aeneas 当成成功生成物。
 
@@ -2367,7 +2367,7 @@ ning 隔离试验已通过十一项原源码正确用例、严格 Clippy 和两�
 
 ## T5/T6 Notify：PTY 广播与原 Record 通知
 
-本批来源 integration `70d08fd0`，生产 Rust 与 Charon/Aeneas 未改。[模型](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Boundaries/Notify.lean)以 30 条条件声明为审计目标，分别覆盖单消费者通知合并、分配/消费/取消与数量上界，及先登记后检查的关闭广播、原身份和正常完成后的无漏通知。合法初态、非空成功、迟到拒绝和错误替换反例一起保留；[依赖合同](formal/dependencies.md#a6b2b3-notify关闭广播与单接收者通知)与[七组接线及两项责任登记](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/notify-environment.json)约束范围。
+本批来源 integration `70d08fd0`，生产 Rust 与 Charon/Aeneas 未改。[模型](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Boundaries/Notify.lean)以 30 条条件声明为审计目标，分别覆盖单消费者通知合并、分配/消费/取消与数量上界，及先登记后检查的关闭广播、原身份和正常完成后的无漏通知。合法初态、非空成功、迟到拒绝和错误替换反例一起保留；[依赖合同](formal/dependencies.md#a6b2b3-notify关闭广播与单接收者通知)与[七组接线及两项责任登记](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/notify-environment.json)约束范围。
 
 隔离 Lean 候选已在 a6000 原服务检查通过；ning 的 9 个确定性原生用例及严格 Clippy 已通过，其中原 `PtyMaster::close/read/write_all` 的广播错误版新编译后，被正确版同一即时 poll 断言拒绝。原 Record 类型/原 reserve 许可的测试只核对通知不直接归还原许可，不执行或证明 `publish/run` 的业务决定。原 Charon 预检在实际 `PtyMaster::read` 报告 coroutine 不支持；失败原文及部分 LLBC 保留，不作为语义反例，也不交给 Aeneas 当成功产物。
 
@@ -2375,7 +2375,7 @@ ning 隔离试验已通过十一项原源码正确用例、严格 Clippy 和两�
 
 ## T5/T6 Guest 持额消息
 
-从 integration `81885df6` 开展，未修改生产 Rust 或 Charon/Aeneas。有限范围为真实 `CommandOutput` 的 mpsc/oneshot 交接、许可/引用随对象持有，以及 `Producer::frame` 到最后一个 Bytes 所有者正常析构的接线；[依赖合同](formal/dependencies.md#a6b3b4-guest-持额消息)、[逐操作登记](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/owned-message-environment.json)和复现入口共同约束范围。
+从 integration `81885df6` 开展，未修改生产 Rust 或 Charon/Aeneas。有限范围为真实 `CommandOutput` 的 mpsc/oneshot 交接、许可/引用随对象持有，以及 `Producer::frame` 到最后一个 Bytes 所有者正常析构的接线；[依赖合同](formal/dependencies.md#a6b3b4-guest-持额消息)、[逐操作登记](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/owned-message-environment.json)和复现入口共同约束范围。
 
 本批以 53 条条件模型定理为审计目标，其中最后一个引用正在析构、尚未归还许可的阶段仍保留计费；原真实服务与完整项目的检查结果按下述精确回执采用，包含原身份、持额、正常析构、FIFO、oneshot 单次接收及接收方丢失后的发送收尾、空 oneshot 关闭时发送方仍活着的返回，以及有界 mpsc 的真实 None 条件。它们证明所声明模型，不是实际 async Rust 机器证明。真实 `CommandSubscription::next` 的原 Charon 预检在该函数报告不支持 Coroutine；失败原文与部分 LLBC 保留，不算业务反例。隔离组件使用原生产类型/函数，在消息检查前先中止并回收私有 helper，不执行命令驱动或会话业务；九个原源码正确用例、一个引用归零但资源尚未归还的受控原语用例、严格 Clippy 和先编译再由同一持额断言拒绝的提前释放版均列入原生验收。正式组合版本、原工具预检、完整项目构建、真实文件诊断、完整双机验收及 CI 的实际结果，以 #333 中本接口 PR 的精确回执为准。局部通过不能代替这些门槛，不据此关闭 T5/T6/V0。
 
@@ -2397,13 +2397,13 @@ Data-before-End、授权、消费者掉线策略、全部字节副本/引用的�
 
 ## Redis 提交结果：隔离候选与完整验收（#564）
 
-[冻结候选](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/redis-result/candidate.json)更新到生产基线 `f60e81f81629b23a512da52e6511b5f46699535f`，保留 #604 新增诊断；生产 Rust 和原 Charon/Aeneas 未改。隔离候选中的日志仅经已获批的窄输出接口调用，健康判断、返回码、配置与围栏仍由原工具抽取。接口模型保留写失败、抑制、panic 和不返回；不能据正常后态保证异常后围栏、物理日志写入或进展。精确合同见[依赖明细](formal/dependencies.md#a11b4-redis-提交结果接口的具体范围)。
+[冻结候选](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/redis-result/candidate.json)更新到生产基线 `f60e81f81629b23a512da52e6511b5f46699535f`，保留 #604 新增诊断；生产 Rust 和原 Charon/Aeneas 未改。隔离候选中的日志仅经已获批的窄输出接口调用，健康判断、返回码、配置与围栏仍由原工具抽取。接口模型保留写失败、抑制、panic 和不返回；不能据正常后态保证异常后围栏、物理日志写入或进展。精确合同见[依赖明细](formal/dependencies.md#a11b4-redis-提交结果接口的具体范围)。
 
 审计入口保留原 131 项，另登记日志效果 13 项、错误助手 2 项和原业务字段保持 1 项，共 147 项；正常健康回写仅额外允许零资源日志端点的逻辑历史变化，原五项非连接字段仍不变。新生成物、完整 AST/Drop、来源回归、实际错误版及两个完整入口的最终适用提交与回执以 #333 和本次 PR 验收记录为准；这里不将局部抽取或旧组合结果当成当前完整通过。具体 codec/schema、Lua、一般旧新等价和部署闭合仍未因此完成。
 
 以下保留旧 `824abe2b` 候选在 `dfaf79a7` 上的历史结论与原始证据；它们不背书 #604 后的新组合。
 
-正式库包含[结果与写围栏](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/aeneas/storage/SandproofStorage/Results.lean)、[健康检查回写范围](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/aeneas/storage/SandproofStorage/Health.lean)、[泛型调用链的未知围栏](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/aeneas/storage/SandproofStorage/Caller.lean)及[原完整载荷和新修订来源](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/aeneas/storage/SandproofStorage/Success.lean)，共 40 项核心与辅助声明；[具体见证](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/aeneas/storage/SandproofStorage/Examples.lean)另有 91 项见证及辅助声明。中央 Audit 逐项审计全部 131 项，只依赖标准逻辑。成功性质显式要求同一 codec 状态链的往返，正常错误范围由自有 codec 提供，未把这些业务义务移入外部边界。示例 codec 会拒绝超容量和非法字节，并证明自己的条件；完整成功见证经过实际生成的写前健康、修订推进、CAS、写后健康和 Committed 构造，不实例化生产 JsonCodec/schema、物理租约或部署条件。
+正式库包含[结果与写围栏](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/aeneas/storage/SandproofStorage/Results.lean)、[健康检查回写范围](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/aeneas/storage/SandproofStorage/Health.lean)、[泛型调用链的未知围栏](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/aeneas/storage/SandproofStorage/Caller.lean)及[原完整载荷和新修订来源](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/aeneas/storage/SandproofStorage/Success.lean)，共 40 项核心与辅助声明；[具体见证](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/aeneas/storage/SandproofStorage/Examples.lean)另有 91 项见证及辅助声明。中央 Audit 逐项审计全部 131 项，只依赖标准逻辑。成功性质显式要求同一 codec 状态链的往返，正常错误范围由自有 codec 提供，未把这些业务义务移入外部边界。示例 codec 会拒绝超容量和非法字节，并证明自己的条件；完整成功见证经过实际生成的写前健康、修订推进、CAS、写后健康和 Committed 构造，不实例化生产 JsonCodec/schema、物理租约或部署条件。
 
 两个不同私有目录的原工具重建通过，完整核心/公开 LLBC 摘要一致，三个生成文件逐字一致；仅按既有规则规范化无序 short_names 字典，不删除其余 AST。七类公开接线错误和五类源码/析构准入错误被拒绝。全部 27 个不透明调用、52 个由原工具处理的内建/全局/析构声明、363 个 Drop 位置及两版标准库/固定 Redis 源码均有登记。真实 Rust 错误版只将 fence_unknown 的赋值 true 改为 false，编译、原 Charon/Aeneas 抽取及生成 Funs 构建先成功；原 Results 仅更换 import 后，被同一 fence_unknown_exact 与 eval_error_returns_unknown 性质拒绝，三个内核反例/允许输入声明完成依赖审计，未手改生成 Lean 或改弱性质。
 
@@ -2432,7 +2432,7 @@ SDK 修复的可执行代码冻结于 0a80a9468cf6f3c35a42446e51e9844f3a094020�
 
 [#577](https://github.com/VeriInfra-Lab/sandproof/issues/577) 的隔离来源候选基于固定 #556（398b114d），实际生产来源仍为 integration `8a33bc230dbbaefd7bc6855e715c1dd5e63c1173`；相对该依赖不修改生产 Rust、Cargo.lock 或 Charon/Aeneas。原生采集代码冻结于 `1d051915`，发布/准入实现为 `570c8997`，两者的 Rust 输入和编译配置相同。采集由原生产 Rust 1.97.0 完成，不经过新的解释器，也不产生新的 Lean 程序定理。
 
-[固定入口](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/use-inventory/config.json)的五组开发/普通发布构建在 a6000 全部退出 0，完整采集退出 0（611.036 秒）；覆盖 18 个自有包、60 个实际编译单位变体与 798 项 Rust/Cargo 输入。45,129 个函数体记录包含配置重复，不能读作独立函数已证明；完整原文、调用/局部类型/终结语句及实际 Cargo 产物保留在忽略的证据目录。[登记结果](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/use-inventory/catalogue.json)与原文回执核对，[责任清单](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/use-inventory/responsibilities.json)精确匹配 25 项已观察自定义 Drop。解锁、计数、Unknown、取消、转交子进程与是否归还仍保留原业务责任，不新增整类可信假设。
+[固定入口](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/use-inventory/config.json)的五组开发/普通发布构建在 a6000 全部退出 0，完整采集退出 0（611.036 秒）；覆盖 18 个自有包、60 个实际编译单位变体与 798 项 Rust/Cargo 输入。45,129 个函数体记录包含配置重复，不能读作独立函数已证明；完整原文、调用/局部类型/终结语句及实际 Cargo 产物保留在忽略的证据目录。[登记结果](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/use-inventory/catalogue.json)与原文回执核对，[责任清单](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/use-inventory/responsibilities.json)精确匹配 25 项已观察自定义 Drop。解锁、计数、Unknown、取消、转交子进程与是否归还仍保留原业务责任，不新增整类可信假设。
 
 初版十组编译均成功，索引因发布 MIR 的单行/匿名常量等格式退出 1；该轮原文和失败完整保留，修正后重新执行上述整轮采集。四个保留抽取根另外实际重建，生成 Lean 逐字一致，完整 LLBC 按原允许规则一致；本批只更新已审查的文档、新增来源检查入口及相应摘要，没有更换工具或修改生成语义。发布/来源回归及真实缺项错误对照的结果见 #577。
 
@@ -2448,9 +2448,9 @@ SDK 修复的可执行代码冻结于 0a80a9468cf6f3c35a42446e51e9844f3a094020�
 收敛验收状态见本文开头的“本批 V3 固定收敛”；以下旧提交与耗时保持原身份，
 不表示当前实现仍未采用该核心，也不自动背书当前完整入口。
 
-[#570](https://github.com/VeriInfra-Lab/sandproof/issues/570) 的 Rust 输入固定为 integration `8a33bc230dbbaefd7bc6855e715c1dd5e63c1173`；本批验证代码冻结于 `c47c42329560cd226ae1ca48674d206f5d509fc3`，依赖固定 PR #556（398b114d）的最新 B1 接线复核。候选仅在私有副本应用[固定补丁](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/sqlite-commit/candidate.patch)，原 WorldTransaction::commit_with/Drop 实际调用新增同步核心。生产 Rust、锁文件和 Charon/Aeneas 没有因此改动。正式源、生成物和条件分别见[候选清单](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/sqlite-commit/candidate.json)、[环境与完整析构登记](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/sqlite-commit/environment.json)及[接口保证](formal/dependencies.md#a4b2b4-sqlite-提交回执与缓存发布接口)。
+[#570](https://github.com/VeriInfra-Lab/sandproof/issues/570) 的 Rust 输入固定为 integration `8a33bc230dbbaefd7bc6855e715c1dd5e63c1173`；本批验证代码冻结于 `c47c42329560cd226ae1ca48674d206f5d509fc3`，依赖固定 PR #556（398b114d）的最新 B1 接线复核。候选仅在私有副本应用[固定补丁](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/sqlite-commit/candidate.patch)，原 WorldTransaction::commit_with/Drop 实际调用新增同步核心。生产 Rust、锁文件和 Charon/Aeneas 没有因此改动。正式源、生成物和条件分别见[候选清单](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/sqlite-commit/candidate.json)、[环境与完整析构登记](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/sqlite-commit/environment.json)及[接口保证](formal/dependencies.md#a4b2b4-sqlite-提交回执与缓存发布接口)。
 
-[Results](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/aeneas/sqlite/SandproofSqlite/Results.lean) 的 13 条核心/通用状态性质连接原清空、回调结果分类、事务槽消耗、原候选发布和 rollback 分支；正常返回须取得原 live 事务，正常成功必须由原回调确认。[Examples](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/aeneas/sqlite/SandproofSqlite/Examples.lean) 的 5 条允许输入/结果见证分别保留提交未知的写前、写后结局，两者都不能保留旧缓存。18 项声明由原标准依赖命令与真实物理 Audit 文件检查，不增加自定义假设。这些是隔离候选真实核心的条件性质，不是整个生产事务外壳已证。
+[Results](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/aeneas/sqlite/SandproofSqlite/Results.lean) 的 13 条核心/通用状态性质连接原清空、回调结果分类、事务槽消耗、原候选发布和 rollback 分支；正常返回须取得原 live 事务，正常成功必须由原回调确认。[Examples](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/aeneas/sqlite/SandproofSqlite/Examples.lean) 的 5 条允许输入/结果见证分别保留提交未知的写前、写后结局，两者都不能保留旧缓存。18 项声明由原标准依赖命令与真实物理 Audit 文件检查，不增加自定义假设。这些是隔离候选真实核心的条件性质，不是整个生产事务外壳已证。
 
 A4 提供固定 SQLite/rusqlite 的原事务结果；B2/B4 连接原事务句柄、两个原缓存单元及给定值/结果传递，要求不同单元、正常借用、回调及捕获值析构不额外改写缓存。逻辑状态表示两单元的值，不声称机器证明 RefCell 的堆实现。核心后态早于外层 WorldTransaction 候选字段销毁；普通 World 值域及原事务内部结束按登记限制，不提供物理关闭/回滚/释放、终止、panic/unwind、abort 或崩溃后保证，也没有证明原版/候选任意行为等价。
 
@@ -2462,7 +2462,7 @@ A4 提供固定 SQLite/rusqlite 的原事务结果；B2/B4 连接原事务句柄
 
 ## T8 边界：TLS 首叶指纹隔离候选
 
-[模型与对应](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Boundaries/TlsPin.lean)及[候选范围](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/tls-pin-environment.json)提供两个实际同步 Rust 决定体的对应，以及显式 A6/A9/A12/B4 条件下的原完整输入组合。源码来自冻结 integration `8a33bc23`，以 `982bc63d` 为证明父基线；候选只通过[隔离补丁](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/fixtures/tls-pin-candidate.patch)安装到私有副本，生产 Rust 和 Charon/Aeneas 不改。正常功能、失败和剩余责任以[接口合同](formal/dependencies.md#a6b4-tls-叶证书指纹接口)为准。
+[模型与对应](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Boundaries/TlsPin.lean)及[候选范围](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/tls-pin-environment.json)提供两个实际同步 Rust 决定体的对应，以及显式 A6/A9/A12/B4 条件下的原完整输入组合。源码来自冻结 integration `8a33bc23`，以 `982bc63d` 为证明父基线；候选只通过[隔离补丁](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/fixtures/tls-pin-candidate.patch)安装到私有副本，生产 Rust 和 Charon/Aeneas 不改。正常功能、失败和剩余责任以[接口合同](formal/dependencies.md#a6b4-tls-叶证书指纹接口)为准。
 
 验收代码冻结于 `d9d644a1cda45a2e21ce8c37dacecf248c80261a`。固定 Linux 环境的原 `verify-controller.sh` 退出 0（1632.875 秒），原 Linux `check-function.sh` 退出 0（1765.305 秒，13 阶段、1235 项工具测试，无工具跳过）。153 个保留模块及总入口编译，790 个预期唯一声明的实际依赖审计无缺项；最终两个总入口与 TLS 三个文件经原真实 Lean 服务完整、非陈旧诊断（24.417 秒），无警告/错误。1689 个跟踪输入最终一致；原始 LLBC 的无序短名排列差异先封存、按原完整摘要规则确认后恢复，生成 Lean 未改、`.lake` 未清理。完整验收收据 SHA256 为 `12feabf7d58a3a12f190fd7b2927c1b239af50470f6c6eec7e5a090d5227e840`。
 
@@ -2513,11 +2513,11 @@ A4 提供固定 SQLite/rusqlite 的原事务结果；B2/B4 连接原事务句柄
 
 ## T6 边界：Host 公共任务与双池合同
 
-以下保留 [PR #547](https://github.com/VeriInfra-Lab/sandproof/pull/547) 的原冻结记录；该成果已随 #551 进入 integration，后面的历史局部退出码不代表当前组合仍被旧阻断拦截。原生产基线为 integration `4a5dfdafd4465fef8ec2832f89798f1f16dd09b2`，分支承接 #545。当前合同、源码和库版本以[环境清单](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/task-contract-environment.json)、[输入摘要](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/task-contract-inputs.sha256)及[B1 登记](formal/dependencies.md#b1-host-任务与原许可池的逐符号可信适配)为准，不修改生产 Rust 或 Charon/Aeneas。
+以下保留 [PR #547](https://github.com/VeriInfra-Lab/sandproof/pull/547) 的原冻结记录；该成果已随 #551 进入 integration，后面的历史局部退出码不代表当前组合仍被旧阻断拦截。原生产基线为 integration `4a5dfdafd4465fef8ec2832f89798f1f16dd09b2`，分支承接 #545。当前合同、源码和库版本以[环境清单](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/task-contract-environment.json)、[输入摘要](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/task-contract-inputs.sha256)及[B1 登记](formal/dependencies.md#b1-host-任务与原许可池的逐符号可信适配)为准，不修改生产 Rust 或 Charon/Aeneas。
 
 本次复验纳入 integration `8a33bc230dbbaefd7bc6855e715c1dd5e63c1173`，验证代码冻结于 `ed3910ec04d5d9bac5f2f9630676e3d7c9a8d746`。原 `lib.rs/status_admission.rs/facade.rs` 机械接线逐字未变，驱动新增的可选模板校验凭据仍在同一 blocking 回调内传递，测试夹具增加对应计数。环境清单补全五处实际调用及边界；模板凭据与缓存正确性没有移入 B1。本轮 29 条条件模型定理、7 项许可组件和 2 项原状态许可测试通过；三个错误副本各自独立编译出新二进制后，被原资源断言拒绝（测试退出 101）。两个完整入口均通过，精确组合证据见下方撤销等待记录；不将这些结果称为回调业务或实际 async Rust 的机器证明。
 
-[Task](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Boundaries/Task.lean) 提供单次调用的持额／取消／结果来源、任意有限调用集合的双池预算守恒与容量界限。原池绑定、合法执行、逐个析构许可和反例合计 29 条定理纳入模块及总审计。a6000 正式模块编译／29 条实际依赖审计通过，三个正式文件的真实 Lean 服务诊断均 `success=true`、`partial=false`、`stale=false`。这些是接口模型定理，**本模块没有把实际 async Rust 交给 Aeneas 翻译**。
+[Task](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Boundaries/Task.lean) 提供单次调用的持额／取消／结果来源、任意有限调用集合的双池预算守恒与容量界限。原池绑定、合法执行、逐个析构许可和反例合计 29 条定理纳入模块及总审计。a6000 正式模块编译／29 条实际依赖审计通过，三个正式文件的真实 Lean 服务诊断均 `success=true`、`partial=false`、`stale=false`。这些是接口模型定理，**本模块没有把实际 async Rust 交给 Aeneas 翻译**。
 
 真实 Host 普通任务及健康查询使用点以源码审查和隔离测试核对 B1。冻结代码 `bc1c934a1a7a3794a9b95a39a61244b4d5fdf35c` 的第三份干净检出执行完整模块门槛退出 0（211.313 秒）：29 条内核／依赖审计、7 项新增真实 Rust 组件测试及 2 项原状态许可测试全部通过，包含“队列已获额但尚未再次 poll 即取消”。普通提前释放、双许可提前释放和错误池三个真实副本分别以新 Cargo 目标目录构建出新二进制（构建退出 0），再被同组资源断言拒绝（测试退出 101）；不是编译失败反例。原完整证明入口另一次执行同一模块门槛也通过，两个正负复现收据均已核对。旧共用 Cargo 目录的一轮结果已弃用。
 
@@ -2529,7 +2529,7 @@ A4 提供固定 SQLite/rusqlite 的原事务结果；B2/B4 连接原事务句柄
 
 ## T6 边界：撤销等待
 
-[Revocation](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Boundaries/Revocation.lean) 是 [B3-until_revoked](formal/dependencies.md#b3-撤销等待的逐符号可信适配) 的独立条件模型，来源为 integration `a2b8a4b6ce5c170c953130b57abc8c2d6c468d0b`，当前精确输入见 [清单](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/revocation-contract-inputs.sha256)。24 条定理覆盖原信号/工作标签、选择后无新 poll、正常析构凭证、返回分类、允许竞态、错误分支顺序及 B1 组合；正在 poll 的可见前缀可在 panic 或不返回前保留。中断时不补造清理凭证，也不据此认定没有发生析构。**真实 async Rust 未被 Aeneas 抽取；其接线符合性属于登记的可信适配条件。** 这不证明完整网关授权、撤销后再无任何 I/O、relay 退出、持久提交、物理释放或无条件进展，也不关闭整个 T6/V0。
+[Revocation](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Boundaries/Revocation.lean) 是 [B3-until_revoked](formal/dependencies.md#b3-撤销等待的逐符号可信适配) 的独立条件模型，来源为 integration `a2b8a4b6ce5c170c953130b57abc8c2d6c468d0b`，当前精确输入见 [清单](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/revocation-contract-inputs.sha256)。24 条定理覆盖原信号/工作标签、选择后无新 poll、正常析构凭证、返回分类、允许竞态、错误分支顺序及 B1 组合；正在 poll 的可见前缀可在 panic 或不返回前保留。中断时不补造清理凭证，也不据此认定没有发生析构。**真实 async Rust 未被 Aeneas 抽取；其接线符合性属于登记的可信适配条件。** 这不证明完整网关授权、撤销后再无任何 I/O、relay 退出、持久提交、物理释放或无条件进展，也不关闭整个 T6/V0。
 
 本批验证代码冻结于 `ed3910ec04d5d9bac5f2f9630676e3d7c9a8d746`，纳入上述最新 integration。a6000 的原 `verify-controller.sh` 退出 0（1220.163 秒），原 `check-function.sh` 退出 0（1682.707 秒、1199 项工具测试、13 阶段）。全部保留证明编译、实际重抽取一致性及 768 个唯一声明的依赖审计通过；总审计根经原真实 Lean 服务完整、非陈旧诊断，无 Lean 错误（6.966 秒）。本轮十项真实 Rust 正例通过；work-first 副本先独立编译成功，再被原 `prior_revocation_or_lost_authority_never_polls_work` 断言拒绝（101）。编译失败不计为语义反例。
 
@@ -2539,9 +2539,9 @@ A4 提供固定 SQLite/rusqlite 的原事务结果；B2/B4 连接原事务句柄
 
 ## T8 边界：双向字节中继（隔离候选）
 
-归 [#575](https://github.com/VeriInfra-Lab/sandproof/issues/575)/#333，来源为 integration `8a33bc230dbbaefd7bc6855e715c1dd5e63c1173`，证明组合依赖固定 #556 `398b114d516bf9233875823c18a2f9618cf108b7`。代码与证明冻结于 `73789e6840fc926b78dcc13586f53b642596666d`；[候选补丁及复现](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/tunnel-contract/README.md)只在私有副本拆出并实际调用 `decide/finish_upload`，生产 Rust、Charon/Aeneas 与工具版本未改。原 async 入口的 coroutine 不支持及带错误中间表示保留为失败证据，未冒充有效抽取物。
+归 [#575](https://github.com/VeriInfra-Lab/sandproof/issues/575)/#333，来源为 integration `8a33bc230dbbaefd7bc6855e715c1dd5e63c1173`，证明组合依赖固定 #556 `398b114d516bf9233875823c18a2f9618cf108b7`。代码与证明冻结于 `73789e6840fc926b78dcc13586f53b642596666d`；[候选补丁及复现](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/tunnel-contract/README.md)只在私有副本拆出并实际调用 `decide/finish_upload`，生产 Rust、Charon/Aeneas 与工具版本未改。原 async 入口的 coroutine 不支持及带错误中间表示保留为失败证据，未冒充有效抽取物。
 
-[Contract](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/aeneas/tunnel/SandproofTunnel/Contract.lean)/[Results](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/aeneas/tunnel/SandproofTunnel/Results.lean) 的 29 项审计声明由 8 条实际生成体值性质、3 条条件步骤连接和 18 条模型/历史/允许执行性质组成，涉及两个真实 Rust 同步函数，**不是 29 个 async Rust 函数证明**。上传先返回仍等待原下行；下行错误优先，否则保留原上传结果。下行先返回允许结束尚未完成的上传；非 biased select 同时就绪时保留两种选择。复用原 StreamHistory，保持原绑定、两个方向的字节前缀和待写预算，给出零字节、上传未读完即可正常返回及满足预算的任意有限源允许通过等见证。允许轨迹存在不保证实际调度最终完成；本层 Ok、raw EOF 和写端接受字节均不等于 HTTP/Connect 成功、客户端读到、子进程退出或 VM 排空。
+[Contract](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/aeneas/tunnel/SandproofTunnel/Contract.lean)/[Results](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/aeneas/tunnel/SandproofTunnel/Results.lean) 的 29 项审计声明由 8 条实际生成体值性质、3 条条件步骤连接和 18 条模型/历史/允许执行性质组成，涉及两个真实 Rust 同步函数，**不是 29 个 async Rust 函数证明**。上传先返回仍等待原下行；下行错误优先，否则保留原上传结果。下行先返回允许结束尚未完成的上传；非 biased select 同时就绪时保留两种选择。复用原 StreamHistory，保持原绑定、两个方向的字节前缀和待写预算，给出零字节、上传未读完即可正常返回及满足预算的任意有限源允许通过等见证。允许轨迹存在不保证实际调度最终完成；本层 Ok、raw EOF 和写端接受字节均不等于 HTTP/Connect 成功、客户端读到、子进程退出或 VM 排空。
 
 [A6/B3/B4 登记](formal/dependencies.md#a6b3b4-双向字节中继与结果处理隔离候选)约束原 I/O、四个实际管道/TCP 对象、所选结果和动作接线。实际 poll/await/Pin/Drop 到历史的对应仍是已登记的可信符合性条件，不是完整 async Rust 的机器精化。当前实例限于固定匿名管道 Receiver/Sender、原 TcpStream 的两个 owned halves及无可观察资源/共享状态析构效果的错误载荷；自定义 I/O、带业务资源的错误析构或额外许可/FD 捕获不能直接套用。关闭/Drop 不补造真实退出或释放证据，panic/unwind、abort/崩溃和无条件进展仍在范围外；完整请求绑定、授权、协议、预算和退出/排空由 V6/V8 提供。
 
@@ -2553,24 +2553,24 @@ A4 提供固定 SQLite/rusqlite 的原事务结果；B2/B4 连接原事务句柄
 
 ## T5/T6 边界：DataLease 只读判定
 
-归 #515/#510，V0 只复用该接口登记和验证接线，不将网关业务加入 #333 完成前置。生产源码定位为 integration `4a5dfdafd4465fef8ec2832f89798f1f16dd09b2`，本批承接 #544 的依赖复验和 #540 测试修复；实际源码、生成物、模型和验收输入以 [DataLease 输入清单](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/data-drain-inputs.sha256)为准。原文件 `controller-service/src/application/data_drain.rs` SHA256 为 `12833632ecaeb1d37088119d6b9ea7e03c40f550dc484e5d2b0003f6629b02a5`，未修改生产 Rust、Charon/Aeneas 或证明工具版本。
+归 #515/#510，V0 只复用该接口登记和验证接线，不将网关业务加入 #333 完成前置。生产源码定位为 integration `4a5dfdafd4465fef8ec2832f89798f1f16dd09b2`，本批承接 #544 的依赖复验和 #540 测试修复；实际源码、生成物、模型和验收输入以 [DataLease 输入清单](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/data-drain-inputs.sha256)为准。原文件 `controller-service/src/application/data_drain.rs` SHA256 为 `12833632ecaeb1d37088119d6b9ea7e03c40f550dc484e5d2b0003f6629b02a5`，未修改生产 Rust、Charon/Aeneas 或证明工具版本。
 
-独立正式库为 [DataDrain](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Boundaries/DataDrain.lean)，包含自然数／布尔观察策略、实际类型表示和真实生成函数的对应，12 条定理纳入[审计](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Boundaries/DataDrain/Audit.lean)。实际生产文件通过 `#[path]` 引用，两个转调根只调用原 `routes_dropped/drained`；四个可达自有函数均保留实际结构化体。`routes_dropped` 精确判断本次 Arc 强计数是否为 1；`drained` 返回真当且仅当本次计数为 1 且条件读取的 unknown 为假，unknown／非单持有者拒绝及可表示正常接受均已连接。此结论不是整个共享状态协议或排空／释放证明。
+独立正式库为 [DataDrain](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Boundaries/DataDrain.lean)，包含自然数／布尔观察策略、实际类型表示和真实生成函数的对应，12 条定理纳入[审计](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Boundaries/DataDrain/Audit.lean)。实际生产文件通过 `#[path]` 引用，两个转调根只调用原 `routes_dropped/drained`；四个可达自有函数均保留实际结构化体。`routes_dropped` 精确判断本次 Arc 强计数是否为 1；`drained` 返回真当且仅当本次计数为 1 且条件读取的 unknown 为假，unknown／非单持有者拒绝及可表示正常接受均已连接。此结论不是整个共享状态协议或排空／释放证明。
 
 三项标准库读接口的符合性是显式 [A6-data-drain-read](formal/dependencies.md#a6-datalease-只读观察接口) 条件，不是已证明的 Arc／Atomic 实现。观察可以发生在不同时间，模型不承诺原子快照、跨调用稳定或全部写入可见。实际 Acquire 调用、原文件来源、可达函数／类型／外部接口、无错误或析构扩张及两版库源码由独立检查器核对。管理锁、禁止新增 pin、对象绑定、unknown 的建立、持久撤销和物理退出／释放决定仍由使用者提供，不能因本读体证明而整体可信化。
 
-负向复现修改私有副本中唯一真实表达式，删掉 unknown 检查；错误版编译／抽取成功，但原生同一测试以 unknown 断言失败拒绝，Lean 以可表示的 `(count=1, unknown=true)` 输入证明它不满足与正确版相同的 `RustReadSafe`。原文件保持不变，反例经同一服务及独立内核／依赖审计；编译失败或服务失败不算反例。复现命令见[验证链说明](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/README.zh-CN.md)。
+负向复现修改私有副本中唯一真实表达式，删掉 unknown 检查；错误版编译／抽取成功，但原生同一测试以 unknown 断言失败拒绝，Lean 以可表示的 `(count=1, unknown=true)` 输入证明它不满足与正确版相同的 `RustReadSafe`。原文件保持不变，反例经同一服务及独立内核／依赖审计；编译失败或服务失败不算反例。复现命令见[验证链说明](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/README.zh-CN.md)。
 
 正式模块入口为 `scripts/verify-data-drain.sh`，已接入完整控制器验收及总依赖审计；仍分别报告模块结果与完整入口结果。新增库和合同文档影响的公共冻结记录只在原抽取／内核复验后同步。整套入口中的历史生成物迁移仍归 #337，本批不迁移旧业务证明，不新增 V4 生命周期或系统完成性覆盖。
 ## 数据许可登记与重新派发的隔离试点
 
-关联 #510/#515。可审查输入与复现入口见[数据许可实验包](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/data-permit/README.md)，源基线冻结为 integration `0a23b57af60752f61067fc00b0b0b656e98347cb`。包只在独占副本中把实际 `data_access` 路径接入有限同步守卫，不改变生产 Rust、默认抽取根、工具或工具版本；其局部结论不能背书未接入候选的原生产入口。
+关联 #510/#515。可审查输入与复现入口见[数据许可实验包](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/data-permit/README.md)，源基线冻结为 integration `0a23b57af60752f61067fc00b0b0b656e98347cb`。包只在独占副本中把实际 `data_access` 路径接入有限同步守卫，不改变生产 Rust、默认抽取根、工具或工具版本；其局部结论不能背书未接入候选的原生产入口。
 
 本批范围为宿主 gate 前提、撤销通道的保留/新建规则，以及重新派发时的撤销、配置和 VM/代次匹配守卫。原锁、watch/订阅、共享对象与机械调用的符合性保留显式信任条件；真实调用绑定由源码审查及有限应用/SQLite 对照支撑，不称一般性循环或异步精化。该旧包本身不包含凭据、完整授权/寿命/权限算法；下一批局部连接见下。存储/恢复、真实进程启动与退出及完整网关仍未因此证明。局部结果与原整套验收的环境阻断分别记录于实验包和关联 PR，不升级本页其他历史覆盖。
 
 ## 重新派发的凭据、寿命与 Access 隔离连接
 
-关联 #510/#515，冻结实现仍为 integration `0a23b57af60752f61067fc00b0b0b656e98347cb`；输入和复现入口见[授权重查实验包](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/data-authority/README.md)。它依赖上述数据许可包的原冻结守卫，不修改旧包、生产 Rust、默认抽取根或 Charon/Aeneas。
+关联 #510/#515，冻结实现仍为 integration `0a23b57af60752f61067fc00b0b0b656e98347cb`；输入和复现入口见[授权重查实验包](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/data-authority/README.md)。它依赖上述数据许可包的原冻结守卫，不修改旧包、生产 Rust、默认抽取根或 Charon/Aeneas。
 
 隔离调用方实际调用的凭据核心覆盖注册项缺失/代数、反向完整绑定、原字节格式与完整摘要相等；寿命核心覆盖原始 SQL 行的 owner 字节及所有数值/Option 字段、正数转换、时钟、精确 Tenant 归属、Running 和截止瞬间拒绝。原 Access 三分支及其真实 Store 查询、事件和完整 World 复制直接抽取，给出精确错误与成功条件。组合使用同一 world/record/actor/代数的明确参数投影，把实际核心结果连接到格式、摘要、行字段、时间和能力的数学条件，没有用“授权有效”布尔值替代业务算法。局部证明、三个错误版同性质拒绝及原始/候选应用对照的准确结果由包内验收入口和关联 PR 记录。
 
@@ -2578,7 +2578,7 @@ A4 提供固定 SQLite/rusqlite 的原事务结果；B2/B4 连接原事务句柄
 
 ## V0/V4 组合基线的分层验收
 
-本次依赖复验源码组合为 `5fc87754ae8f7814d2cc155f4569041f7ce029c7`：integration `4a5dfdafd4465fef8ec2832f89798f1f16dd09b2` 加入 #540 的启动文件测试修复。实际证明输入仍由本次更新的 [V0 清单](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/foundations-inputs.sha256)、[共享状态清单](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/network-inputs.sha256)、[Linux 首链清单](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/first-chain-linux-inputs.sha256)及[首链模型清单](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/first-chain-inputs.sha256)绑定；没有修改生产 Rust、独立抽取工程、生成 Lean、模型、定理或工具版本。
+本次依赖复验源码组合为 `5fc87754ae8f7814d2cc155f4569041f7ce029c7`：integration `4a5dfdafd4465fef8ec2832f89798f1f16dd09b2` 加入 #540 的启动文件测试修复。实际证明输入仍由本次更新的 [V0 清单](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/foundations-inputs.sha256)、[共享状态清单](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/network-inputs.sha256)、[Linux 首链清单](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/first-chain-linux-inputs.sha256)及[首链模型清单](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/first-chain-inputs.sha256)绑定；没有修改生产 Rust、独立抽取工程、生成 Lean、模型、定理或工具版本。
 
 相对 `8c03525f5671c70d0a3ff5b10a40bb18b0817deb` 的冻结集成，根锁文件新增 `tz-rs` 与自有 `sandproof-stream-codec`，Guest/数据传输的依赖关系及工作区成员改变。固定 Linux 目标下，相关核心在生产工作区和三个独立抽取工程中可达包的版本、依赖关系及解析 features 均与原基线一致；这些解析结果不能单独代替实际抽取。重新使用原 Charon/Aeneas 后，三组生成 Lean 和翻译清单逐字节相同，完整 LLBC 经各原审计器仅允许的无序表规范化比较一致；原始新 LLBC 保留为实验材料，没有手改生成体。
 
@@ -2596,7 +2596,7 @@ A4 提供固定 SQLite/rusqlite 的原事务结果；B2/B4 连接原事务句柄
 
 ## T2 / V0：完整生命周期请求守卫的局部对应
 
-归 #558/#333，开发基线为 #556 的 `398b114d516bf9233875823c18a2f9618cf108b7`，直接 Rust 探针冻结于 `c2c0e707413e612991679488dae28ca15eff3736`。生产 `LifecycleRequest::validate` 未改：身份检查先行，其后核对完整 CreateBinding 和 Renew 非零形状。[模型及合同](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Boundaries/JsonRequest/Model.lean)、[实际生成体对应](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Boundaries/JsonRequest/Guard.lean)复用原 V0 类型和身份/创建参数定理。新校验根在原共享生成链中重新抽取，原 176 个不同名称的透明函数体仍全部存在，未新增不透明接口；没有把自有守卫交给 A6。
+归 #558/#333，开发基线为 #556 的 `398b114d516bf9233875823c18a2f9618cf108b7`，直接 Rust 探针冻结于 `c2c0e707413e612991679488dae28ca15eff3736`。生产 `LifecycleRequest::validate` 未改：身份检查先行，其后核对完整 CreateBinding 和 Renew 非零形状。[模型及合同](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Boundaries/JsonRequest/Model.lean)、[实际生成体对应](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Boundaries/JsonRequest/Guard.lean)复用原 V0 类型和身份/创建参数定理。新校验根在原共享生成链中重新抽取，原 176 个不同名称的透明函数体仍全部存在，未新增不透明接口；没有把自有守卫交给 A6。
 
 a6000 的真实 Lean 服务探索、正式模块构建、12 条实际依赖审计通过，正式审计文件诊断 `success=true`、`partial=false`、`stale=false`，仅有标准逻辑依赖。性质覆盖任意表示请求的接受充要条件、原拒绝顺序、非法创建/零值续租的拒绝，并有合法输入域及真实守卫接受见证。另在独立副本删除原身份检查：先 Rust 编译成功、原工具重新抽取成功；原错误断言以 101 拒绝，Lean 内核又证明同一 `GuardContract` 不成立。负向证书 SHA256 为 `2f4643ee0aa459e86159beded8b5f000ae01fbcbd7a8d8e3d29438b1d5cb090c`，没有把编译失败当作反例。
 
@@ -2610,7 +2610,7 @@ a6000 的真实 Lean 服务探索、正式模块构建、12 条实际依赖审�
 
 状态：本接口局部交付完成，[PR #548](https://github.com/VeriInfra-Lab/sandproof/pull/548) 进入审查，整套证明仍被 #337 历史生成物一致性阻断，不关闭 T2/V0。代码及全部可执行验收冻结于 `498a82fecc9a26370bc086ac53ba86eee90d3542`；最终覆盖记录提交只改本节报告。依赖 #546/#481，原生产协议候选为 `208fb4e1bdba78be269a14626b3185d275249b1a`，未新增生产 Rust 或工具改动，不声称候选已合入 integration。
 
-九个[直接调用根](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/extract-foundations/src/json_ids.rs)覆盖八类编号 Deserialize 和原 String 读取，与原 V0/计数器共享类型。自有解码、校验、TryFrom、错误闭包和 Display 保留原工具生成体；[正式模块](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Boundaries/JsonIdentifiers.lean)的 18 条定理连接实际调用、完整字符串保持、合法接受、非法拒绝和原错误/失败/发散/效果传播。成功值满足独立 `IdentifierSafe` 的非空、最多 128 字节及 ASCII 允许字符条件。固定 Linux 环境中，原公共 260 条与计数器 12 条审计保留通过；新增及四个原模块门槛均实际执行通过。最终八个正式文件的真实 Lean 服务诊断完整、无错误、非陈旧，独立内核审计仅依赖标准逻辑。
+九个[直接调用根](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/extract-foundations/src/json_ids.rs)覆盖八类编号 Deserialize 和原 String 读取，与原 V0/计数器共享类型。自有解码、校验、TryFrom、错误闭包和 Display 保留原工具生成体；[正式模块](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Boundaries/JsonIdentifiers.lean)的 18 条定理连接实际调用、完整字符串保持、合法接受、非法拒绝和原错误/失败/发散/效果传播。成功值满足独立 `IdentifierSafe` 的非空、最多 128 字节及 ASCII 允许字符条件。固定 Linux 环境中，原公共 260 条与计数器 12 条审计保留通过；新增及四个原模块门槛均实际执行通过。最终八个正式文件的真实 Lean 服务诊断完整、无错误、非陈旧，独立内核审计仅依赖标准逻辑。
 
 真实 JSON 的 24 项定向回归覆盖八类编号的借用、转义和拥有字符串、边界与首错顺序。冻结提交归档后的完整负向复现退出 0：正确模块通过，错误版删除真实宏中的校验守卫，在独立 Cargo 目录先编译及抽取成功，再被八条同一安全断言以退出 101 拒绝；真实 Lean 服务和内核另验证同一 `IdentifierSafe` 的通用八类反例。源码归档 SHA256 为 `ee31d1a4faae81c74e0dbf2383af361016eb2501baba78e75f3471b5e5f71122`，未改性质、调用根或生产工作区来制造反例。
 
@@ -2622,9 +2622,9 @@ a6000 的真实 Lean 服务探索、正式模块构建、12 条实际依赖审�
 
 实际采用共享 V0 抽取：60 个生产调用根和一个明确不透明的标准库辅助根均受原准入检查约束。原 260 条公共定理及新增 12 条叶子定理已重新编译、审计，并核对同环境组合导入；没有删除旧根或旧证明。
 
-本批依赖 #481 及其前置真实 Rust 重构，原协议输入为 `208fb4e1bdba78be269a14626b3185d275249b1a`；不表示候选已合入 integration。新根调用原 `PositiveCounter::deserialize`，没有复制校验器或修改生产 Rust、Charon/Aeneas。适用输入/目标/工具和模型见[接口环境](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/json-counter-environment.json)及[输入摘要](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/json-counter-inputs.sha256)；新入口加入原完整证明入口和总审计，未删除旧门槛。
+本批依赖 #481 及其前置真实 Rust 重构，原协议输入为 `208fb4e1bdba78be269a14626b3185d275249b1a`；不表示候选已合入 integration。新根调用原 `PositiveCounter::deserialize`，没有复制校验器或修改生产 Rust、Charon/Aeneas。适用输入/目标/工具和模型见[接口环境](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/json-counter-environment.json)及[输入摘要](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/json-counter-inputs.sha256)；新入口加入原完整证明入口和总审计，未删除旧门槛。
 
-[公共接口](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Boundaries/JsonCounter.lean)的 12 条模型/实现/可实现性定理已在固定 Linux 环境通过真实 Lean 服务、独立内核及依赖审计，仅使用标准逻辑。真实泛型 Deserialize 保持原整数 provider 的错误传播与非零检查顺序；非零值保持，零调用原自有错误映射，模型失败/发散/外部效果保留。`CounterSafe` 要求成功值非零；有限 value reader 提供合法接受及零拒绝见证，它不是 JSON parser 实现。
+[公共接口](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Boundaries/JsonCounter.lean)的 12 条模型/实现/可实现性定理已在固定 Linux 环境通过真实 Lean 服务、独立内核及依赖审计，仅使用标准逻辑。真实泛型 Deserialize 保持原整数 provider 的错误传播与非零检查顺序；非零值保持，零调用原自有错误映射，模型失败/发散/外部效果保留。`CounterSafe` 要求成功值非零；有限 value reader 提供合法接受及零拒绝见证，它不是 JSON parser 实现。
 
 冻结代码 `94dfdcd2a107f7f731bf42ca481483059709f852` 的最终完整负向复现退出 0：真实错误版先编译及原工具抽取成功，再被同一非零成功断言以退出 101 拒绝，并有同一独立 `CounterSafe` 的两个正式反例；真实服务诊断完整、非过期，内核和实际依赖审计通过。正确版 JSON 回归及原 `0 x`/`1 x` 首错回归通过。第三个干净检出的生成 Lean/清单逐字及完整规范化 LLBC 一致；新增门槛和四个原模块入口通过。
 
@@ -2634,7 +2634,7 @@ a6000 的真实 Lean 服务探索、正式模块构建、12 条实际依赖审�
 
 ## V0 公共基础：指定输入的局部证明
 
-归 #333/#101。表写入批次从 `882427adfae74ee3933244b3e5e3c983996e86a3` 展开（依赖未合入的 #362 及其前置证明批次；不含 #364 的 V4 完整状态/输入迁移）；实际生产源码、抽取根、独立模型、库模型和检查脚本以[输入摘要](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/foundations-inputs.sha256)为准，目标/features/cfg、生产/抽取编译器及工具/后端指纹见[环境清单](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/foundations-environment.json)。本记录不将起点提交等同于改动后源码；合入后核对指纹。适用目标已冻结为 `x86_64-unknown-linux-gnu`，同版工具在 Linux 重新抽取并通过本模块验收；不将它解释为 KVM 或服务已验证。
+归 #333/#101。表写入批次从 `882427adfae74ee3933244b3e5e3c983996e86a3` 展开（依赖未合入的 #362 及其前置证明批次；不含 #364 的 V4 完整状态/输入迁移）；实际生产源码、抽取根、独立模型、库模型和检查脚本以[输入摘要](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/foundations-inputs.sha256)为准，目标/features/cfg、生产/抽取编译器及工具/后端指纹见[环境清单](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/foundations-environment.json)。本记录不将起点提交等同于改动后源码；合入后核对指纹。适用目标已冻结为 `x86_64-unknown-linux-gnu`，同版工具在 Linux 重新抽取并通过本模块验收；不将它解释为 KVM 或服务已验证。
 
 | 实际入口/责任 | 已建立的对应或性质 | 仍不覆盖 |
 |---|---|---|
@@ -2645,15 +2645,15 @@ a6000 的真实 Lean 服务探索、正式模块构建、12 条实际依赖审�
 | `CreateBinding::is_valid`（中心创建实际使用的纯守卫） | `create_binding_valid_refines` 覆盖全部布尔守卫与时间加法溢出；`create_plan_init_realizable` 给出实际表示输入被接受 | 模板授权、完整中心创建决定、节点选择、资源预留和派发；本守卫接受不代表有执行权限 |
 | `WorkOutcome<E>::permits_new_attempt/observation` | 泛型结果分类、完整观察保留、干净明确失败才给重试提示、未知/部分失败不直接重试、两个真实抽取根对应 | 宿主证据真实性、重试额度/围栏、回执提交、Ready/Stopped/Cleaned/Released 的真实构造和发布连接 |
 | 本地 `Store::get_copy`（真实有限表查询） | `table_get_copy_loop_refines`、`table_get_copy_refines`：全部合法起点的有限循环终止及首次匹配；`table_u64_query_refines` 连接实际 u64 调用根及相等字典；存在/缺失的独立语义，重复键仍返回首条 | 自有键类型需提供 `TableLawfulEq` 的具体对应，不能将其藏为外部假设；查询不授权维护、退休或窗口推进 |
-| 本地 `Store::put`（真实有限表写入） | [TableWrites](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/TableWrites.lean) 与 [TableWriteContracts](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/TableWriteContracts.lean) 的 17 项定理：任意合法起点有限终止、首次替换/缺失追加、完整有序列表对应、目标键更新/其他键不变、键唯一性保持及自然数表示；真实 u64 写入后读取和可实现空表起点 | 泛型键相等与嵌入单射显式提供；原键存在时无需追加余量，缺失时需长度小于 `Usize.max`；物理 OOM 不属纯 Vec 模型；删除见下行，具体业务修改范围/额度和事务保持仍未证明 |
-| 本地 `Store::retain`（公共筛选） | [TableRetention](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/TableRetention.lean) 的 25 项定理：原记录顺序/内容及行不变量保持、长度不增长、键唯一性保持、纯谓词幂等、目标删除/其他键不变、表示投影、有状态回调的完整顺序语义，以及真实泛型函数和 u64 调用根对应 | 回调字典的正常结果与自有谓词由调用模块证明；纯筛选幂等不推广到有状态回调。重复键首条被删除后可能暴露后条，修改范围定理显式要求相应键所有行保留/删除；不证明业务退休许可、真实内存析构或 panic 后回滚 |
-| `Option::is_none_or` 公共接口与真实 u64 调用根 | [OptionPredicates](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/OptionPredicates.lean) 的 5 项定理：None 短路真、Some 精确单次原回调、失败传播、显式回调合同下的判断对应、实际 u64 判断对应 | None 的 true 不代表授权；V4 的创建检查、原条件/顺序和具体回调仍须实例化，不把标准库模型视为自有守卫证明 |
-| 公共有限复制与缺失前置插入 | [FiniteCopy](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/FiniteCopy.lean)与[FiniteInsert](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/FiniteInsert.lean)的 19 项定理：按序复制、有限终止和游标不溢出、已有值匹配短路、缺失前置插入、成员/长度/去重/幂等/单射投影，以及比较/克隆失败传播；正常空表起点可实现 | 当前是独立公共算法及条件连接，不是当前 Rust `transition::insert_unique` 已对应。V4 须落实真实抽取循环体/包装连接、自有值比较/克隆和状态不变量；已有值分支不要求容量或克隆，缺失分支要求长度余量；不覆盖物理 OOM、析构效果或外部失败回滚 |
-| 公共查询投影 | [TableQueryContracts](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/TableQueryContracts.lean)的 5 项定理：首次匹配的注入键/值投影、真实泛型 `get_copy` 和 u64 根的表示对应、命中保持以及键身份被擦除的反例 | 自有键比较/表示和实际调用者清单仍由相应模块提供；不假定键唯一，不授权维护或变更完整 World |
-| 字符串身份构造与取值 | [Identifiers](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/Identifiers.lean) 与 [IdentityDomain](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/IdentityDomain.lean)：八类真实 String/&str 构造和两类取值入口、原值不变、成功/拒绝域、无别名；有效有限 UTF-8 的正常返回 | JSON 字节解析、所有存储恢复调用、物理分配/OOM；`..`、`001` 仍是合法不透明身份，不能用此谓词代替路径检查或授权 |
-| 中心已分配编号的纯恢复检查 | [AllocatedNumbers](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/AllocatedNumbers.lean)：真实协议解析及中心包装对应；精确前缀、非零、不超过原高水位、规范十进制原文、成功无别名；零高水位拒绝 | 不改变其他本地 ID 的解析规则；完整 CenterState 恢复、前沿真实性、退休/复用/执行许可属于调用者，不能由数值通过推出 |
+| 本地 `Store::put`（真实有限表写入） | [TableWrites](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/TableWrites.lean) 与 [TableWriteContracts](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/TableWriteContracts.lean) 的 17 项定理：任意合法起点有限终止、首次替换/缺失追加、完整有序列表对应、目标键更新/其他键不变、键唯一性保持及自然数表示；真实 u64 写入后读取和可实现空表起点 | 泛型键相等与嵌入单射显式提供；原键存在时无需追加余量，缺失时需长度小于 `Usize.max`；物理 OOM 不属纯 Vec 模型；删除见下行，具体业务修改范围/额度和事务保持仍未证明 |
+| 本地 `Store::retain`（公共筛选） | [TableRetention](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/TableRetention.lean) 的 25 项定理：原记录顺序/内容及行不变量保持、长度不增长、键唯一性保持、纯谓词幂等、目标删除/其他键不变、表示投影、有状态回调的完整顺序语义，以及真实泛型函数和 u64 调用根对应 | 回调字典的正常结果与自有谓词由调用模块证明；纯筛选幂等不推广到有状态回调。重复键首条被删除后可能暴露后条，修改范围定理显式要求相应键所有行保留/删除；不证明业务退休许可、真实内存析构或 panic 后回滚 |
+| `Option::is_none_or` 公共接口与真实 u64 调用根 | [OptionPredicates](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/OptionPredicates.lean) 的 5 项定理：None 短路真、Some 精确单次原回调、失败传播、显式回调合同下的判断对应、实际 u64 判断对应 | None 的 true 不代表授权；V4 的创建检查、原条件/顺序和具体回调仍须实例化，不把标准库模型视为自有守卫证明 |
+| 公共有限复制与缺失前置插入 | [FiniteCopy](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/FiniteCopy.lean)与[FiniteInsert](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/FiniteInsert.lean)的 19 项定理：按序复制、有限终止和游标不溢出、已有值匹配短路、缺失前置插入、成员/长度/去重/幂等/单射投影，以及比较/克隆失败传播；正常空表起点可实现 | 当前是独立公共算法及条件连接，不是当前 Rust `transition::insert_unique` 已对应。V4 须落实真实抽取循环体/包装连接、自有值比较/克隆和状态不变量；已有值分支不要求容量或克隆，缺失分支要求长度余量；不覆盖物理 OOM、析构效果或外部失败回滚 |
+| 公共查询投影 | [TableQueryContracts](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/TableQueryContracts.lean)的 5 项定理：首次匹配的注入键/值投影、真实泛型 `get_copy` 和 u64 根的表示对应、命中保持以及键身份被擦除的反例 | 自有键比较/表示和实际调用者清单仍由相应模块提供；不假定键唯一，不授权维护或变更完整 World |
+| 字符串身份构造与取值 | [Identifiers](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/Identifiers.lean) 与 [IdentityDomain](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/IdentityDomain.lean)：八类真实 String/&str 构造和两类取值入口、原值不变、成功/拒绝域、无别名；有效有限 UTF-8 的正常返回 | JSON 字节解析、所有存储恢复调用、物理分配/OOM；`..`、`001` 仍是合法不透明身份，不能用此谓词代替路径检查或授权 |
+| 中心已分配编号的纯恢复检查 | [AllocatedNumbers](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/AllocatedNumbers.lean)：真实协议解析及中心包装对应；精确前缀、非零、不超过原高水位、规范十进制原文、成功无别名；零高水位拒绝 | 不改变其他本地 ID 的解析规则；完整 CenterState 恢复、前沿真实性、退休/复用/执行许可属于调用者，不能由数值通过推出 |
 | 完整身份的构造输入域 | 八类身份通用构造结论与实际 PositiveCounter 构造连接到完整 bindingView，机器协议/位置字段有界；不支持版本仍由原 validate_node 拒绝 | 是值层及构造条件连接，不是实际 Serde 解码对应；可表示的未知版本/零位置允许先解码，之后按原序拒绝；所有恢复调用建立域仍待连接 |
-| 公共组合框架 | 有限历史精化、内部空事件、传递性和修改范围并集；[Observations](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/Observations.lean)增加观察保持、关键事件不擦除、非空初态、两层传递性与可实现数学见证；指定公共审计扩至 136 项，验收见下段 | 具体关键事件分类/完整观察与真实实现连接尚未闭合；合法正常请求见证、故障步、真实物理证据及无限执行进展不由该框架代替 |
+| 公共组合框架 | 有限历史精化、内部空事件、传递性和修改范围并集；[Observations](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/Observations.lean)增加观察保持、关键事件不擦除、非空初态、两层传递性与可实现数学见证；指定公共审计扩至 136 项，验收见下段 | 具体关键事件分类/完整观察与真实实现连接尚未闭合；合法正常请求见证、故障步、真实物理证据及无限执行进展不由该框架代替 |
 
 协议部分的生产调整为私有非零计数器改用受检查的私有整数表示，以及四分量资源比较改为同顺序显式守卫；对外类型、JSON、零/耗尽拒绝和错误不变。Rust 内存布局不是冻结线协议的一部分，不能宣称二进制布局完全不变；后续新构造路径仍须保持非零不变量。资源比较与原写法边界对照、计数器 JSON 边界及工作区回归检查已执行。本地抽取适配见下段，不将等价重构的工程测试当成新版本地精化已完成。
 
@@ -2687,7 +2687,7 @@ V0 与 V4 的完成条件按 [V0 模块范围](formal/00-foundations.md#5-开工
 
 归 #333/#101，PR #462 依赖 #456 的 `449440c5419497a424901777542e5f159b47d84e`。证明与回归输入为 `ce8a88a890316d3b5fe3b8140821086c6d39d625`；`c4627847e66fd309f8179a95a8ab31c3da5af63c` 只修正网络批次对三份新基础生成物的摘要，Rust、Lean、生成物和测试不变，并在该提交重跑原完整证明门槛。本批不修改生产 Rust、公共接口或任何守卫/拒绝结果，只新增实际 `From<PositiveCounter> for u64` 与 `Resources::values` 的两个委托根及六项对应定理。旧 54 根保留，新集合为 56 根；23 个已审查库接口及其模型、固定工具和检查判据不变。生成文件由 a6000 的原脚本实际重新产生，没有手工改写。
 
-[Counter](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/Counter.lean) 连接实际 `From` 的原值保持、合法构造往返及任意构造成功后的值与域；不以此前 `get` 对应代替实际转换。精确转换定理不增加非零检查，合法域由原构造入口提供。[Resources](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/Resources.lean) 连接实际四元素数组、数学投影及表示下的长度和顺序，完整保留实例、CPU、内存、磁盘，包括零和最大值，不替代 V1 的比率、选点和准入。
+[Counter](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/Counter.lean) 连接实际 `From` 的原值保持、合法构造往返及任意构造成功后的值与域；不以此前 `get` 对应代替实际转换。精确转换定理不增加非零检查，合法域由原构造入口提供。[Resources](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/Resources.lean) 连接实际四元素数组、数学投影及表示下的长度和顺序，完整保留实例、CPU、内存、磁盘，包括零和最大值，不替代 V1 的比率、选点和准入。
 
 两模块在重新构建真实生成依赖后，通过同一 Lean 服务的正式文件完整诊断，均无错误、`stale=false`、`partial=false`；资源长度证明先读取真实目标并隔离试验，再采用成功步骤。六项已登记到原审计入口，公共审计合计 250 项。独立只读复核确认真实透明体、原序、全机器域和零值行为，以及旧根/依赖保留；不是用复核或定理数量替代实际验收。
 
@@ -2737,7 +2737,7 @@ ning 的独立候选在上述最终 API 源码及协议测试摘要 `34ae829e761
 
 归 #333/#101，依赖 #462 的 `2ad30c94ff6fae7517e725898710027d162d11ea`；本批证明/回归输入冻结为 `a62d50832b89aa7bcac5443aabb893910a8b82fd`。生产 Rust、公共接口、守卫顺序与拒绝结果未改变。只新增真实 `InternalError::to_string()` 委托根，可达原 `InternalError::fmt` 保持透明；旧 56 根全部保留，新集合为 57 根，23 个非内置外部接口不变。工具、编译器、Lean 和依赖版本未变，生成物由原脚本实际产生，没有手工编辑。
 
-[ByteArray](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/ByteArray.lean) 的两项引理证明实际 Lean 字节循环/列表的完整内容与次序，包括任意游标和累积量，不是三个字面量的特例。[ErrorMessages](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/ErrorMessages.lean) 的八项定理连接实际三类 Display 及默认 ToString、精确错误文字/类别无混淆、计数器零值拒绝与独立格式化结果，以及外层回调失败/内层格式错误两种分支；最后一项对应原 `expect` 的 panic 类别，不证明 panic 消息或恢复。
+[ByteArray](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/ByteArray.lean) 的两项引理证明实际 Lean 字节循环/列表的完整内容与次序，包括任意游标和累积量，不是三个字面量的特例。[ErrorMessages](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/ErrorMessages.lean) 的八项定理连接实际三类 Display 及默认 ToString、精确错误文字/类别无混淆、计数器零值拒绝与独立格式化结果，以及外层回调失败/内层格式错误两种分支；最后一项对应原 `expect` 的 panic 类别，不证明 panic 消息或恢复。
 
 标准库写入模型限默认 String-backed、有效有限 UTF-8、可表示缓冲与正常分配域；任意 writer、格式选项、物理 OOM/abort 均不在范围内。实际 writer 与 Formatter 委托在原冻结 string.rs/fmt/mod.rs 内，新增两版 result.rs 摘要连接 `expect` 原错误分支；正负审计检查两版登记遗漏。全部传递摘要同时更新，没有放宽原审核器。
 
@@ -2759,10 +2759,10 @@ ning 独立目录在同一冻结提交执行原完整 `check-function.sh` 退出
 
 | 入口/合同 | 本批交付 | 保留的边界 |
 |---|---|---|
-| `numeric::seconds_to_milliseconds`、`bytes_to_mebibytes`、`available_resource` | [Numeric](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/Numeric.lean) 的 22 项：真实 helper 精化、秒转换溢出充要条件、向上取整和 U32 拒绝域、除后加一无溢出/有界 cast 保值、剩余两界/耗尽/账本界、零输入见证 | 只委托调用者原表达式，原检查/观察顺序和错误映射保留；不证明完整时钟、期限、准入、物理观察或清理授权 |
-| 公共 `ActionIdentity`、`ResourceRef`、`WorkReceipt::validate_for` | [Receipts](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/Receipts.lean) 的 30 项：完整字段与输入域、原值构造/相等/单射、版本→全文身份→可选观察资源首拒绝、真实方法精化/成功充要条件、无观察短路、失败传播及合法 attempt 0 | `ResourceGetterExact` 是具体观察提供方的自有义务，不归 A6；检查回执接受不等于工作成功、物理事实、耐久确认或取得重试许可 |
-| 规范编号的一般接受完备性 | [NumberCompleteness](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/NumberCompleteness.lean) 的 7 项：任意可表示非零编号、正确 UTF-8 前缀及足够高水位下，真实协议/中心入口必接受；连接实际十进制渲染/解析，不靠有限样例 | 不能据此相信高水位来源、完整恢复状态、位置退休或授权；库符合性仍受原 A6 条件限制 |
-| 单方向有限字节流 | [StreamHistory](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/StreamHistory.lean) 的 19 项：原字节内容/次序、Read/Written/pending 分解、短写、预算、一步/有限历史保持、合法结束和终态、可实现有限完成轨迹 | 这是公共模型；有效结束、I/O 确认、绑定、所有缓冲及机器计数由 V8 连接。存在完成轨迹不是任意公平运行必完成，不证明真实异步中继 |
+| `numeric::seconds_to_milliseconds`、`bytes_to_mebibytes`、`available_resource` | [Numeric](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/Numeric.lean) 的 22 项：真实 helper 精化、秒转换溢出充要条件、向上取整和 U32 拒绝域、除后加一无溢出/有界 cast 保值、剩余两界/耗尽/账本界、零输入见证 | 只委托调用者原表达式，原检查/观察顺序和错误映射保留；不证明完整时钟、期限、准入、物理观察或清理授权 |
+| 公共 `ActionIdentity`、`ResourceRef`、`WorkReceipt::validate_for` | [Receipts](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/Receipts.lean) 的 30 项：完整字段与输入域、原值构造/相等/单射、版本→全文身份→可选观察资源首拒绝、真实方法精化/成功充要条件、无观察短路、失败传播及合法 attempt 0 | `ResourceGetterExact` 是具体观察提供方的自有义务，不归 A6；检查回执接受不等于工作成功、物理事实、耐久确认或取得重试许可 |
+| 规范编号的一般接受完备性 | [NumberCompleteness](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/NumberCompleteness.lean) 的 7 项：任意可表示非零编号、正确 UTF-8 前缀及足够高水位下，真实协议/中心入口必接受；连接实际十进制渲染/解析，不靠有限样例 | 不能据此相信高水位来源、完整恢复状态、位置退休或授权；库符合性仍受原 A6 条件限制 |
+| 单方向有限字节流 | [StreamHistory](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/StreamHistory.lean) 的 19 项：原字节内容/次序、Read/Written/pending 分解、短写、预算、一步/有限历史保持、合法结束和终态、可实现有限完成轨迹 | 这是公共模型；有效结束、I/O 确认、绑定、所有缓冲及机器计数由 V8 连接。存在完成轨迹不是任意公平运行必完成，不证明真实异步中继 |
 
 V0 抽取增加五个薄根，原四十九根不删除。新增 `Option::is_some_and` 的 None/Some/单次 FnOnce/失败合同显式登记在 A6，全部自有动作、回执、比较与闭包仍透明。外部模型集合和原审计判据不放宽为任意调用。
 
@@ -2830,7 +2830,7 @@ V0 的可写 Lean、Rust 与下载缓存已独立，实际编译产物 inode 与
 
 ## V4 网络策略与授权：指定实现的局部对应
 
-归 #337/#101，依赖 #349/#355 公共基础与 IPv4 候选；网络授权批次从 `3e7e4ec8bba322df8ef86b6c991cb0e2373c0b94` 展开，本地组件迁移从 `b7cfc9dc45712223f1dbc9da320481e50890fa9b` 展开，完整值与运行入口批次从 `882427adfae74ee3933244b3e5e3c983996e86a3` 展开。实际源码/模型/脚本以[共享状态抽取输入摘要](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/network-inputs.sha256)为准，不把起点提交当作改动后源码。固定工具、两版 Rust 编译器/标准库源码及 `x86_64-unknown-linux-gnu` 目标见[环境清单](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/network-environment.json)。环境迁移保持 Lean、Charon、Aeneas 和依赖版本不变，重新核对 Linux 二进制与实际配置摘要。前批 Rust 将原私有目标判断移入生产 `NetworkPolicy::destination_allowed`，三个网段名单查询改为同顺序显式遍历；本地位置批次还对 `reduce_slot` 作下节说明的等价抽取适配。完整值批次不修改生产 Rust。
+归 #337/#101，依赖 #349/#355 公共基础与 IPv4 候选；网络授权批次从 `3e7e4ec8bba322df8ef86b6c991cb0e2373c0b94` 展开，本地组件迁移从 `b7cfc9dc45712223f1dbc9da320481e50890fa9b` 展开，完整值与运行入口批次从 `882427adfae74ee3933244b3e5e3c983996e86a3` 展开。实际源码/模型/脚本以[共享状态抽取输入摘要](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/network-inputs.sha256)为准，不把起点提交当作改动后源码。固定工具、两版 Rust 编译器/标准库源码及 `x86_64-unknown-linux-gnu` 目标见[环境清单](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/network-environment.json)。环境迁移保持 Lean、Charon、Aeneas 和依赖版本不变，重新核对 Linux 二进制与实际配置摘要。前批 Rust 将原私有目标判断移入生产 `NetworkPolicy::destination_allowed`，三个网段名单查询改为同顺序显式遍历；本地位置批次还对 `reduce_slot` 作下节说明的等价抽取适配。完整值批次不修改生产 Rust。
 
 | 实际入口 | 对应和性质 | 前提及未覆盖项 |
 |---|---|---|
@@ -2853,19 +2853,19 @@ Linux 完整基础检查 `scripts/check-function.sh` 已通过，含 1012 项工
 
 ## V4 本地组件：当前骨架与首批迁移
 
-当前 [Local](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Local.lean) 将纯模型、实际表示关系、实现对应及性质分开维护，不依赖旧 `RustRefinement` 的完整业务模型。[State/Model](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Local/State/Model.lean)是不导入 Aeneas 或生成 Rust 类型的独立值模型：整数为自然数，表/向量为有序列表，保留全部当前构造及重复项。[World](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Local/State/World.lean)逐字段连接 20 字段及嵌套维护状态；值映射的单射性保证不同当前值不会因删字段而变成同一模型值。它不要求任意无界自然数模型都可表示，也不提供字段合法性、唯一性或可达状态不变量。共享基础只含通用数学与固定库模型；旧有限扫描公开名字保留兼容封装，不据此声称旧总证明已经恢复通过。
+当前 [Local](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Local.lean) 将纯模型、实际表示关系、实现对应及性质分开维护，不依赖旧 `RustRefinement` 的完整业务模型。[State/Model](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Local/State/Model.lean)是不导入 Aeneas 或生成 Rust 类型的独立值模型：整数为自然数，表/向量为有序列表，保留全部当前构造及重复项。[World](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Local/State/World.lean)逐字段连接 20 字段及嵌套维护状态；值映射的单射性保证不同当前值不会因删字段而变成同一模型值。它不要求任意无界自然数模型都可表示，也不提供字段合法性、唯一性或可达状态不变量。共享基础只含通用数学与固定库模型；旧有限扫描公开名字保留兼容封装，不据此声称旧总证明已经恢复通过。
 
 | 组件 | 当前已证明连接 | 边界与后续义务 |
 |---|---|---|
-| [公共有限扫描](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/FiniteScan.lean)与[克隆](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/Cloning.lean) | 从旧成果迁出全部/任一匹配循环的终止与结果定理，去除业务类型依赖；当前真实 IPv4 循环体先证与公共扫描相同，再复用扫描定理，保留任意起点范围；完整 World 的具体复制调用公共克隆引理 | 实际循环体连接不能由通用定理代替；克隆仍限已落实的值保持字典及原纯分配合同 |
-| [修改范围](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/Focused.lean) | 参数化一块自有状态与其余状态，证明成功只更新自有部分、拒绝对应、其余部分上已成立的不变量保持 | 不建立业务不变量，不自动证明两模块共享字段的竞争或持久原子性 |
-| [完整当前状态与输入值](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Local/State/Properties.lean) | 全部字段及嵌套记录/枚举保真；九组公开输入及每组载荷单射，含维护、IPv4、撤销准备、停止退休；各组真实构造见证，输入值根精确返回，真实初态/克隆连接同一完整状态 | 输入值根只保留类型、不是执行统一入口；构造见证不等于请求已通过准入。九组处理函数及产品子集封闭、业务不变量、窗口/维护行为仍待证 |
-| [真实命令与尝试相等](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Local/State/Commands.lean) | 十二种命令的完整参数、可选恢复来源、三模式策略及当前尝试编号比较对应；完整 EffectId 具体相等字典实例化真实有限表查询 | 只证明比较和首次匹配，不证明派发、去重、回执可信性或重试条件；元素字典没有移入外部假设 |
-| [当前完整运行入口](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Local/Runtime/CurrentRefinement.lean) | `handle_runtime` 三类输入：崩溃、恢复、重复/迟到效果观察的全部成功/拒绝、精确事件和完整自然数 World 对应；所有其他字段保持，崩溃/恢复模型往返，重复/迟到观察精确查询尝试且不改状态 | 迟到观察即使控制器标志为关闭也允许存在检查，与实际实现一致；它不执行或认可宿主动作。不是进程故障、日志重放或 Redis/SQLite 重启恢复；统一控制器分派仍未迁入 |
-| [创建准入](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Local/Creation/GuardRefinement.lean)与[完整创建模型](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Local/Creation/Properties.lean) | 实际 `handle_create` 七项检查依原序对应；全部拒绝与独立规约双向一致，其他请求错误不可能由创建入口返回；操作键、归属及维护编号前沿的具体比较/查询；模型接受充要条件、关闭授权、沙箱/工作区/账本/计划更新、11 个未改字段与维护其余字段保持、初态准入见证 | `guards_exact` 保留实际成功更新而非假定数学后继；`root_success_after_update` 以真实 `begin_create` 成功为显式未闭合前提。完整成功更新、有限容量内正常返回、初始工作入队、可达不变量与生命周期组合仍未证明；条件连接不能计作整个创建处理函数精化 |
-| [当前容器连接](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Local/Containers.lean)与[创建工作索引](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Local/Creation/Containers.lean) | 两个实际 `insert_unique` 生成循环及包装连接固定 V0 顺序复制/查重合同；当前 `Store.put` 真实循环连接公共首次替换/缺失追加；已有值不需克隆或追加余量，缺失需可表示容量；相等/克隆失败保持；唯一性、注入视图、其他键查询保持；完整 EffectId 比较和克隆具体实例、初始围栏尝试的非空见证 | 泛型字典由调用者证明，不作外部前提；完整尝试键已实例化。只证明纯容器值语义，不证明物理 OOM/析构/失败回滚；创建的 commit/enqueue、全部字段更新、容量组合与可达不变量仍待连接 |
-| [创建编号、计划与操作登记](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Local/Creation/Updates.lean) | 实际 `record_identity` 两分支与完整 World 对应；`resource_index` 首次匹配、默认空值及原资源顺序；Create 分支的完整初始计划与账本；实际 `store_new_operation` 的两次写入对应独立 `storeOperation`，其他字段保持；连接真实初态的正常登记见证 | 登记不检查创建准入或授予运行权限；编号前沿递增由准入守卫及可达状态另外保证。两张表各自的分支敏感 `TableWriteCapacity` 是显式调用者义务，不包含物理 OOM；其他操作种类、commit/enqueue、整个 `begin_create` 与容量组合仍待证 |
-| [资源位置](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Local/Slots/Properties.lean) | 当前 `reduce_slot` 四类输入的全分支对应，比较完整五字段身份及精确拒绝；绑定接受充要条件、严格新 VM 编号、释放中不可复用、重复释放幂等、合法首次绑定见证；模型的迟到旧绑定拒绝连接到真实抽取根 | 单位置纯转换不检查位置范围、跨位置唯一性或租户权限；`ConfirmRelease` 不自行证明物理资源消失及持有者排空。全局维护调用、持久串行化、宿主证据和复用后执行隔离仍由 V4/V5/V6/V8 连接 |
+| [公共有限扫描](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/FiniteScan.lean)与[克隆](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/Cloning.lean) | 从旧成果迁出全部/任一匹配循环的终止与结果定理，去除业务类型依赖；当前真实 IPv4 循环体先证与公共扫描相同，再复用扫描定理，保留任意起点范围；完整 World 的具体复制调用公共克隆引理 | 实际循环体连接不能由通用定理代替；克隆仍限已落实的值保持字典及原纯分配合同 |
+| [修改范围](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Foundations/Focused.lean) | 参数化一块自有状态与其余状态，证明成功只更新自有部分、拒绝对应、其余部分上已成立的不变量保持 | 不建立业务不变量，不自动证明两模块共享字段的竞争或持久原子性 |
+| [完整当前状态与输入值](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Local/State/Properties.lean) | 全部字段及嵌套记录/枚举保真；九组公开输入及每组载荷单射，含维护、IPv4、撤销准备、停止退休；各组真实构造见证，输入值根精确返回，真实初态/克隆连接同一完整状态 | 输入值根只保留类型、不是执行统一入口；构造见证不等于请求已通过准入。九组处理函数及产品子集封闭、业务不变量、窗口/维护行为仍待证 |
+| [真实命令与尝试相等](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Local/State/Commands.lean) | 十二种命令的完整参数、可选恢复来源、三模式策略及当前尝试编号比较对应；完整 EffectId 具体相等字典实例化真实有限表查询 | 只证明比较和首次匹配，不证明派发、去重、回执可信性或重试条件；元素字典没有移入外部假设 |
+| [当前完整运行入口](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Local/Runtime/CurrentRefinement.lean) | `handle_runtime` 三类输入：崩溃、恢复、重复/迟到效果观察的全部成功/拒绝、精确事件和完整自然数 World 对应；所有其他字段保持，崩溃/恢复模型往返，重复/迟到观察精确查询尝试且不改状态 | 迟到观察即使控制器标志为关闭也允许存在检查，与实际实现一致；它不执行或认可宿主动作。不是进程故障、日志重放或 Redis/SQLite 重启恢复；统一控制器分派仍未迁入 |
+| [创建准入](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Local/Creation/GuardRefinement.lean)与[完整创建模型](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Local/Creation/Properties.lean) | 实际 `handle_create` 七项检查依原序对应；全部拒绝与独立规约双向一致，其他请求错误不可能由创建入口返回；操作键、归属及维护编号前沿的具体比较/查询；模型接受充要条件、关闭授权、沙箱/工作区/账本/计划更新、11 个未改字段与维护其余字段保持、初态准入见证 | `guards_exact` 保留实际成功更新而非假定数学后继；`root_success_after_update` 以真实 `begin_create` 成功为显式未闭合前提。完整成功更新、有限容量内正常返回、初始工作入队、可达不变量与生命周期组合仍未证明；条件连接不能计作整个创建处理函数精化 |
+| [当前容器连接](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Local/Containers.lean)与[创建工作索引](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Local/Creation/Containers.lean) | 两个实际 `insert_unique` 生成循环及包装连接固定 V0 顺序复制/查重合同；当前 `Store.put` 真实循环连接公共首次替换/缺失追加；已有值不需克隆或追加余量，缺失需可表示容量；相等/克隆失败保持；唯一性、注入视图、其他键查询保持；完整 EffectId 比较和克隆具体实例、初始围栏尝试的非空见证 | 泛型字典由调用者证明，不作外部前提；完整尝试键已实例化。只证明纯容器值语义，不证明物理 OOM/析构/失败回滚；创建的 commit/enqueue、全部字段更新、容量组合与可达不变量仍待连接 |
+| [创建编号、计划与操作登记](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Local/Creation/Updates.lean) | 实际 `record_identity` 两分支与完整 World 对应；`resource_index` 首次匹配、默认空值及原资源顺序；Create 分支的完整初始计划与账本；实际 `store_new_operation` 的两次写入对应独立 `storeOperation`，其他字段保持；连接真实初态的正常登记见证 | 登记不检查创建准入或授予运行权限；编号前沿递增由准入守卫及可达状态另外保证。两张表各自的分支敏感 `TableWriteCapacity` 是显式调用者义务，不包含物理 OOM；其他操作种类、commit/enqueue、整个 `begin_create` 与容量组合仍待证 |
+| [资源位置](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Local/Slots/Properties.lean) | 当前 `reduce_slot` 四类输入的全分支对应，比较完整五字段身份及精确拒绝；绑定接受充要条件、严格新 VM 编号、释放中不可复用、重复释放幂等、合法首次绑定见证；模型的迟到旧绑定拒绝连接到真实抽取根 | 单位置纯转换不检查位置范围、跨位置唯一性或租户权限；`ConfirmRelease` 不自行证明物理资源消失及持有者排空。全局维护调用、持久串行化、宿主证据和复用后执行隔离仍由 V4/V5/V6/V8 连接 |
 
 实际 Rust 适配仅将 Bind 的可选前身份比较改为显式匹配，将派生 VM 顺序比较改为原整数比较；首项身份拒绝、第二项未空闲拒绝、第三项旧编号拒绝及成功绑定保持原序。新增边界对照测试覆盖空记录、全部三相位、缺失/不匹配前身份、零/最大编号与位置；原丢回执/迟到消息及千轮复用回归保留。新根仍直接调用生产函数，不维护另一个待证明控制器实现。位置转换与纯标志切换不启用任何新产品功能。
 
@@ -3237,7 +3237,7 @@ SQLite 原子事务、Linux/pidfd/文件系统观察、Firecracker/jailer 及密
 
 ### 固定工具链的局部抽取评估
 
-以下评估绑定上述代码基线和[固定工具链](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/README.zh-CN.md)。真实 Rust 文件未改写，未升级工具；输出保存在仓库外的独立临时目录，没有覆盖正式 LLBC/Lean 产物。采用 `--preset=aeneas --error-on-warnings --sysroot default`，Cargo 使用 `--lib --locked --offline`；Aeneas 使用 `-backend lean -abort-on-error -warnings-as-errors -split-files -emit-json`。入口是 `charon cargo --start-from <实际函数> --dest-file <独立输出> -- --manifest-path <原 crate/Cargo.toml> --lib --locked --offline`，随后转换同一 LLBC，不手写一份替代 Rust 实现。
+以下评估绑定上述代码基线和[固定工具链](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/README.zh-CN.md)。真实 Rust 文件未改写，未升级工具；输出保存在仓库外的独立临时目录，没有覆盖正式 LLBC/Lean 产物。采用 `--preset=aeneas --error-on-warnings --sysroot default`，Cargo 使用 `--lib --locked --offline`；Aeneas 使用 `-backend lean -abort-on-error -warnings-as-errors -split-files -emit-json`。入口是 `charon cargo --start-from <实际函数> --dest-file <独立输出> -- --manifest-path <原 crate/Cargo.toml> --lib --locked --offline`，随后转换同一 LLBC，不手写一份替代 Rust 实现。
 
 | 选定真实函数 | 已实测层次与阻碍 | 下一步，不是已完成证明 |
 |---|---|---|
@@ -3265,7 +3265,7 @@ R3/R5 的结构整理不新增定理：共享宿主合同只是原声明的唯�
 
 ## V9 首链责任投影模型
 
-归 #342/#101。实现定位基线为 `9eeb815054a0b37d17bff831c23ea34004122892`，本批**不修改、不抽取新增生产 Rust，也不声称实际实现对应已完成**。模型源为 [Record](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/FirstChain/Record.lean)、[System](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/FirstChain/System.lean)、[Scenarios](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/FirstChain/Scenarios.lean)，实际依赖审计为 [Audit](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/FirstChain/Audit.lean)；固定 `lean-toolchain` 的 Lean 4.31.0 与未改变的 `lake-manifest.json`，只依赖标准库。本批不导入未合入的 V0 成果；不重新定义其身份、数值或编码实现。
+归 #342/#101。实现定位基线为 `9eeb815054a0b37d17bff831c23ea34004122892`，本批**不修改、不抽取新增生产 Rust，也不声称实际实现对应已完成**。模型源为 [Record](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/FirstChain/Record.lean)、[System](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/FirstChain/System.lean)、[Scenarios](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/FirstChain/Scenarios.lean)，实际依赖审计为 [Audit](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/FirstChain/Audit.lean)；固定 `lean-toolchain` 的 Lean 4.31.0 与未改变的 `lake-manifest.json`，只依赖标准库。本批不导入未合入的 V0 成果；不重新定义其身份、数值或编码实现。
 
 | 交付 | 已证明结论及边界 |
 |---|---|
@@ -3283,9 +3283,9 @@ R3/R5 的结构整理不新增定理：共享宿主合同只是原声明的唯�
 
 ## V9 首链身份连接
 
-归 #342/#101，依赖 V0 已提交快照 `c7d1afd316d825442492c9012baf236def7d5984`（堆叠 #349，尚未进入 integration）。本分支通过合并提交 `d596c06` 组合该快照与首批模型；没有修改另一窗口的分支或工作区。实际来源和完整 V0 冻结条件见[基础输入摘要](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/foundations-inputs.sha256)及[环境清单](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/foundations-environment.json)，本节模型/连接/审计入口由[首链输入摘要](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/first-chain-inputs.sha256)绑定；适用 `aarch64-apple-darwin`、固定 Lean/Charon/Aeneas，不作 Linux/KVM 或部署证明声明。
+归 #342/#101，依赖 V0 已提交快照 `c7d1afd316d825442492c9012baf236def7d5984`（堆叠 #349，尚未进入 integration）。本分支通过合并提交 `d596c06` 组合该快照与首批模型；没有修改另一窗口的分支或工作区。实际来源和完整 V0 冻结条件见[基础输入摘要](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/foundations-inputs.sha256)及[环境清单](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/foundations-environment.json)，本节模型/连接/审计入口由[首链输入摘要](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/first-chain-inputs.sha256)绑定；适用 `aarch64-apple-darwin`、固定 Lean/Charon/Aeneas，不作 Linux/KVM 或部署证明声明。
 
-新增 [Identity](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/FirstChain/Identity.lean) 复用真实抽取身份检查，并接入原首链检查。19 项新增定理与原 34 项一起审计；不是 19 个生命周期处理函数已证明。
+新增 [Identity](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/FirstChain/Identity.lean) 复用真实抽取身份检查，并接入原首链检查。19 项新增定理与原 34 项一起审计；不是 19 个生命周期处理函数已证明。
 
 | 已建立连接 | 结论与剩余边界 |
 |---|---|
@@ -3304,7 +3304,7 @@ V0 循环重构原样复用；本批公共身份 Lean 定义、抽取脚本、�
 
 ## V9 Linux 生命周期回执检查
 
-归 #342/#101，以 `39c3497c24ce0362e1ce6ab05d2d9fc5f0d4b260` 为组合起点，继续使用冻结 V0 `c7d1afd316d825442492c9012baf236def7d5984`。实际新增入口、生产源码、规约、库模型、生成物及验收脚本由 [Linux 输入摘要](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/first-chain-linux-inputs.sha256)绑定；目标、编译器、工具二进制和 cfg 见 [Linux 环境](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/first-chain-linux-environment.json)。未修改生产 Rust、V0 目录、原 Lake 配置或其输入/环境清单，不将其它窗口在途代码纳入适用范围。
+归 #342/#101，以 `39c3497c24ce0362e1ce6ab05d2d9fc5f0d4b260` 为组合起点，继续使用冻结 V0 `c7d1afd316d825442492c9012baf236def7d5984`。实际新增入口、生产源码、规约、库模型、生成物及验收脚本由 [Linux 输入摘要](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/first-chain-linux-inputs.sha256)绑定；目标、编译器、工具二进制和 cfg 见 [Linux 环境](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/first-chain-linux-environment.json)。未修改生产 Rust、V0 目录、原 Lake 配置或其输入/环境清单，不将其它窗口在途代码纳入适用范围。
 
 固定 Linux Charon/Aeneas 已编译并实测两个直接生产调用根：`ControlIdentity::validate_response`、`LifecycleResponse::validate_for`。根不复制算法；所有可达自有函数和协议版本常量初始化体都检查 LLBC、翻译清单及真实生成定义。Option 相等使用固定 Rust 标准库的真实函数体，并证明 u64 实例对应可选值相等；字符串和逻辑枚举标签的剩余模型责任按 [A6 登记](formal/dependencies.md#a6-公共基础库模型使用登记)保留，不宣称标准库或翻译器已被证明正确。
 
@@ -3315,9 +3315,9 @@ V0 循环重构原样复用；本批公共身份 Lean 定义、抽取脚本、�
 | 就绪的原寿命与范围 | 启动时间严格早于原期限；到期和最大到期精确等于原起点加原寿命，u64 溢出拒绝而不回绕。输入使用自然数表示，没有截断比较 |
 | 接受条件与字段边界 | `lifecycle_success_iff` 双向连接身份和 `FactCompatible`；已证接受保留完整身份。此函数忽略 observation_version，版本/事实等级由中心实际处理另行检查，不视为整个系统缺陷 |
 
-[Identity](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/FirstChainLinux/Identity.lean)、[Lifecycle](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/FirstChainLinux/Lifecycle.lean) 的 15 条定理通过正式 [Audit](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/FirstChainLinux/Audit.lean)，只依赖标准逻辑基础；`verify-first-chain-linux.sh` 的源码/工具核对、重新抽取逐字节比较、LLBC 全内容规范摘要、Rust 格式/静态检查和定理审计通过。标准服务客户端在服务器读取正式目标并返回完整、非过期、无错误或失败依赖的诊断。规范摘要只复用 V0 对无序 short_names 表的排序规则，不过滤其它 AST 字段。生成文件未手改，无占位证明、自定义公理或关闭内核检查。
+[Identity](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/FirstChainLinux/Identity.lean)、[Lifecycle](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/FirstChainLinux/Lifecycle.lean) 的 15 条定理通过正式 [Audit](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/FirstChainLinux/Audit.lean)，只依赖标准逻辑基础；`verify-first-chain-linux.sh` 的源码/工具核对、重新抽取逐字节比较、LLBC 全内容规范摘要、Rust 格式/静态检查和定理审计通过。标准服务客户端在服务器读取正式目标并返回完整、非过期、无错误或失败依赖的诊断。规范摘要只复用 V0 对无序 short_names 表的排序规则，不过滤其它 AST 字段。生成文件未手改，无占位证明、自定义公理或关闭内核检查。
 
-本窗口的证明、抽取、编译和测试在隔离 Linux 工作区执行，本机只编辑、检查 Git/元数据和同步文件。工具修订不变；Linux 工具二进制、cfg 与 Mac 不混记。独立 [Lake 视图](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/lake-first-chain.toml) 必须保持原配置全文，只追加新库；检查器拒绝其它差异。两个生成类型集合的全局枚举实例可能重名，故分别编译审计并复用同一数学合同，不同时导入或手改生成类型。
+本窗口的证明、抽取、编译和测试在隔离 Linux 工作区执行，本机只编辑、检查 Git/元数据和同步文件。工具修订不变；Linux 工具二进制、cfg 与 Mac 不混记。独立 [Lake 视图](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/lake-first-chain.toml) 必须保持原配置全文，只追加新库；检查器拒绝其它差异。两个生成类型集合的全局枚举实例可能重名，故分别编译审计并复用同一数学合同，不同时导入或手改生成类型。
 
 完整 Linux 基础检查已通过，包含真实固定 Redis、Rust 工作区和 983 项工具测试；清单完备性最终自查后，全部 985 项 Linux 工具测试及文档/提交检查重新通过，其中 9 项为本批检查器测试。函数、常量或初始化体遗漏、错误目标/不透明体均被拒绝。首次目录权限、构建资源及测试配置失败作为环境证据保留，没有通过改弱原检查解决；私有执行入口统一安全 umask、固定 Redis 和资源上限。未运行真实 SDK/KVM 或题集，不把局部验收替代整套门槛。
 
@@ -3327,18 +3327,18 @@ V0 循环重构原样复用；本批公共身份 Lean 定义、抽取脚本、�
 
 ## V9 Linux 中心回执分类
 
-归 #342/#101。组合起点为 `a45eef28f8259f4ab643a3acb82bf3aff8d48dbd`，接入 V0 #367 的已提交 Linux 快照并继续合并收尾提交 `9f2a37d702897156f53503795f6267066a6a6014`，没有修改另一窗口工作区。实际源码、独立规约、库模型、抽取配置及产物由 [Linux 输入摘要](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/first-chain-linux-inputs.sha256)绑定；V0 尚有其计划所列剩余项，不能将 13 个入口及 69 条局部定理说成 V0 全部完成。
+归 #342/#101。组合起点为 `a45eef28f8259f4ab643a3acb82bf3aff8d48dbd`，接入 V0 #367 的已提交 Linux 快照并继续合并收尾提交 `9f2a37d702897156f53503795f6267066a6a6014`，没有修改另一窗口工作区。实际源码、独立规约、库模型、抽取配置及产物由 [Linux 输入摘要](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/first-chain-linux-inputs.sha256)绑定；V0 尚有其计划所列剩余项，不能将 13 个入口及 69 条局部定理说成 V0 全部完成。
 
 生产 `CenterState::apply_response` 实际调用只读的 `Operation::classify_response`：检查回执是否符合原请求 → 完整重复回执 → 旧观察版本 → 不推进的事实等级 → 接受推进。原状态校验、实例/操作选择、状态更新和后继校验均留在原调用者；拆分不改变业务条件或拒绝顺序，也不证明原请求准入合法性。显式错误匹配避免捕获空闭包的析构胶水，不增加自有不透明函数或抽取豁免。新增两项 Rust 回归包含 3024 组旧判定对照及无效重复/有效旧观察重复的顺序边界；它们是测试证据，不是完整中心入口等价证明。
 
 | 实际新增连接 | 已证明内容及边界 |
 |---|---|
-| 完整结果对应 | `operation_response_refines` 将实际抽取的分类与独立 [ResponseModel](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/FirstChainLinux/ResponseModel.lean) 对应；涵盖全部类型输入及精确 Duplicate/Advance/Stale 结果，不只证明成功后继 |
+| 完整结果对应 | `operation_response_refines` 将实际抽取的分类与独立 [ResponseModel](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/FirstChainLinux/ResponseModel.lean) 对应；涵盖全部类型输入及精确 Duplicate/Advance/Stale 结果，不只证明成功后继 |
 | 接受充要条件 | 重复要求原请求检查通过和完整回执相等；推进还要求非重复、观察版本严格更新和事实等级严格推进。等级不代替完整身份或事实载荷相等 |
 | 拒绝及身份 | 无效重放、非重复旧观察及非推进事实被拒绝；接受推进保持完整原身份。已达最高等级仅禁止同一原操作继续推进，不禁止新续期/销毁操作 |
 | 可接受见证 | 存在分类可接受的输入；不说明它通过中心准入、初始化或存在真实虚拟机 |
 
-新增 [ResponseClassification](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/FirstChainLinux/ResponseClassification.lean) 的 17 条定理连同既有 15 条，共 32 条进入真实依赖审计。三个实际生产调用根全部重新抽取；Option 相等和协议事实/回执相等保留实际函数体，字符串、Option 共享借用、逻辑标签及内置模型的外部责任见 [A6](formal/dependencies.md#a6-公共基础库模型使用登记)。固定工具修订不变；复用已登记的 Linux 二进制并重新测量/冻结，不以改指纹替代重抽取。
+新增 [ResponseClassification](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/FirstChainLinux/ResponseClassification.lean) 的 17 条定理连同既有 15 条，共 32 条进入真实依赖审计。三个实际生产调用根全部重新抽取；Option 相等和协议事实/回执相等保留实际函数体，字符串、Option 共享借用、逻辑标签及内置模型的外部责任见 [A6](formal/dependencies.md#a6-公共基础库模型使用登记)。固定工具修订不变；复用已登记的 Linux 二进制并重新测量/冻结，不以改指纹替代重抽取。
 
 V0/共享状态及首链抽取的输出路径按实际驱动工作目录冻结；每次先保留旧 LLBC，再要求本次新文件生成成功。完整中间表示摘要不删除输出配置或 AST 字段。V0/共享生成 Lean 和翻译清单不变，重新抽取与 69/43/85/23 条局部审计通过，既有首链 53 条及本批 Linux 32 条审计通过；47 项抽取检查器正负测试通过。
 
@@ -3360,14 +3360,14 @@ V0/共享状态及首链抽取的输出路径按实际驱动工作目录冻结�
 | --- | --- |
 | 原守卫的完整结果、接受条件和首个拒绝 | 检查原版本、完整节点、槽位、创建参数及三个 intent 的形状；不提供授权、寿命准入、持久提交或接收回调业务结论 |
 | 全字段表示及逐值相等 | 保留身份、资源、32字节摘要、options、时间和 intent；投影相等推出原请求相等，没有隐藏截断或省略字段 |
-| 完整字段读写、往返和有界合法接受 | [具体组合](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Boundaries/JsonRequest/SliceBinding.lean)使用原叶子/转换与固定标准派生、SliceRead和紧凑渲染条件；原输入域及创建守卫推出存在不超过270336字节的编码和逐值往返，含非空初态见证。往返保持请求值，不要求原始JSON的空白、字段顺序或转义逐字不变 |
+| 完整字段读写、往返和有界合法接受 | [具体组合](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Boundaries/JsonRequest/SliceBinding.lean)使用原叶子/转换与固定标准派生、SliceRead和紧凑渲染条件；原输入域及创建守卫推出存在不超过270336字节的编码和逐值往返，含非空初态见证。往返保持请求值，不要求原始JSON的空白、字段顺序或转义逐字不变 |
 | 原错误及容器/文档结束顺序 | 原编号/计数器错误文本、类别和初始位置有对应；容器结束在visitor普通错误后仍可能推进游标，原错误优先，已有位置不被外层改写；最外层document end仅在解码成功后执行。不计算任意输入的parser位置，也不把失败解释成输入状态回滚 |
 
 固定 serde/serde_core/serde_derive 1.0.228、serde_json 1.0.142 的扫描、UTF-8/转义、数值、标准派生、普通Clone及正常分配/有限渲染，实际切片、原错误字典和参数/结果机械绑定，仍由A6/B4提供。源码审查、完整AST准入和原生对照支持这些条件的采用，不是JSON库或async外壳的机器精化。普通String、Vec<u8>及无自定义IO来源的SliceRead/Vec错误属于本域；自定义可观察Drop、FD/许可/锁、panic/unwind、OOM/abort、异步取消及任意有状态序列化器没有据此覆盖。
 
-[调用登记](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/json-request-binding.json)绑定五份生产源、十份相关库源、实际编译特性、完整字段/属性/声明顺序、两个完整根AST及完整LLBC摘要。标准结构体按实际派生接受对象或声明顺序的序列；固定Create/Destroy单元分支忽略可成功解析的额外字段，Renew拒绝未知字段，生产策略没有改变。原HTTP输入上限由真实`Limited`提供，options上限仍由原守卫提供，不能把`from_slice`本身当作HTTP限额。旧180个透明生成定义逐字不变，只加入两个真实守卫函数及对应类型；完整中间表示只沿用原无序`short_names`表排序规则，其余有序字段、清理记录和完整源文件文本全部保留。
+[调用登记](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/json-request-binding.json)绑定五份生产源、十份相关库源、实际编译特性、完整字段/属性/声明顺序、两个完整根AST及完整LLBC摘要。标准结构体按实际派生接受对象或声明顺序的序列；固定Create/Destroy单元分支忽略可成功解析的额外字段，Renew拒绝未知字段，生产策略没有改变。原HTTP输入上限由真实`Limited`提供，options上限仍由原守卫提供，不能把`from_slice`本身当作HTTP限额。旧180个透明生成定义逐字不变，只加入两个真实守卫函数及对应类型；完整中间表示只沿用原无序`short_names`表排序规则，其余有序字段、清理记录和完整源文件文本全部保留。
 
-本模块67条声明进入[依赖审计](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/SandboxModel/Boundaries/JsonRequest/Audit.lean)。真实extraction crate的39项回归、严格Clippy和原客户端→mTLS→服务器字段/拒绝检查通过；后者为组件接线证据。永久错误版只移除原身份守卫，先构建和实际重抽取成功，再被原Rust错误顺序断言及同一`GuardContract`的否定证书拒绝，真实Lean服务和内核均核对通过；编译失败不算性质反例。
+本模块67条声明进入[依赖审计](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/SandboxModel/Boundaries/JsonRequest/Audit.lean)。真实extraction crate的39项回归、严格Clippy和原客户端→mTLS→服务器字段/拒绝检查通过；后者为组件接线证据。永久错误版只移除原身份守卫，先构建和实际重抽取成功，再被原Rust错误顺序断言及同一`GuardContract`的否定证书拒绝，真实Lean服务和内核均核对通过；编译失败不算性质反例。
 
 可执行代码和测试冻结于`a5b43c9b76eec060fbc201737d67c7bcbf451104`。a6000隔离Linux的原完整`verify-controller.sh`退出0（1172.612秒），157份保留项目Lean文件及入口编译、835个唯一声明审计和占位检查通过；原完整`check-function.sh`退出0（1734.82秒，1210项工具测试、13阶段）。1680项跟踪输入前后一致，仅对既有无序短名表采用原规范摘要；本模块与总审计的最终真实服务诊断均完整、非陈旧、无错误/失败依赖，证明源码指纹相同。最终报告只更新本覆盖小节，可执行/证明输入与该验收提交相同，并另核对文档及全部保留冻结清单。
 
@@ -3377,7 +3377,7 @@ V0/共享状态及首链抽取的输出路径按实际驱动工作目录冻结�
 
 ### V3 卸载来源存活检查的独立生成环境（#635）
 
-[source-live](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/source-live/README.md) 对应未改动的
+[source-live](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/source-live/README.md) 对应未改动的
 `snapshot.rs::live_native`、实际 `SourceObservationGuard::allows` 和启动时间闭包。
 `FullLiveContract` 对任意完整已解码输入给出同步结果等式，包含接受/拒绝、总性、
 未读字段及合法边界；不增加原 Rust 没有的 owner/VM 非零、start 非负等条件。
@@ -3424,10 +3424,10 @@ Option 按原 A6 逐符号模型接入，业务守卫和闭包保持透明，没
 
 ## V3 首次 Unload 的读回、登记与提交顺序候选
 
-本批整理 [#779 至 #939 的首次卸载证明](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/unload-parent-link/README.md)。
+本批整理 [#779 至 #939 的首次卸载证明](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/unload-parent-link/README.md)。
 证明开发证据保留原提交和生成物身份。父调用的来源行、完整原选项及回执连接以
 `c265145f` 为生产基线。当前 revision 读取、事务开始、首错前缀及保存后段各有
-独立生成环境。[保存与提交说明](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/unload-parent-link/finish/README.md)
+独立生成环境。[保存与提交说明](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/unload-parent-link/finish/README.md)
 列出 `7b278764` 上的三个抽取入口、实际 Lean 文件与调序反例。其合同在既有 V5
 条件下连接同一事务、原 SQLite 错误及提交后钩子的原结果。提交未知仍需经原账本
 读回判断。保存内部的 SQL 与编解码、Drop 的物理回滚及完整父调用的实现连接仍待完成。
@@ -3439,7 +3439,7 @@ Option 按原 A6 逐符号模型接入，业务守卫和闭包保持透明，没
 
 ### V3 来源记录保存的首错顺序（#635）
 
-[保存顺序的独立验收入口](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/source-save-order/unload-parent-link/README.md)
+[保存顺序的独立验收入口](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/source-save-order/unload-parent-link/README.md)
 固定生产来源 `3ac27735` 的源码树。适用函数为 `source_work::codec::save`。原顺序
 的机械分段由源码审查和真实 SQLite 原生对照核对。Lean 视图覆盖该分段的实际生成体，
 并检查父入口转发原连接、各阶段原参数和原返回值。
@@ -3452,9 +3452,9 @@ JSON/SHA 及事务持久性沿各自接口继续验证。适用版本、三份�
 
 ## #1201 历史分支首授权等待
 
-[局部实现对应](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/branch-observation-wait/README.md)以实际
+[局部实现对应](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/branch-observation-wait/README.md)以实际
 #1201 集成后继 `e7b4351b` 为父，生产守卫为 `1ec391fb` 和 `739b1381`。
-[生成体对应](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/branch-observation-wait/Transition.lean)
+[生成体对应](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/branch-observation-wait/Transition.lean)
 覆盖同步 `pre_dispatch::decide` 的及时资格、初授权重试保留同一观察对象、拒绝及
 两个错误版。原中心守卫对应完整父载体的同节点／沙箱／owner／VM／原生代比较。
 合取资格依真实持久路由来源、管理锁、原凭据、可信 listener 观察和时钟采样。

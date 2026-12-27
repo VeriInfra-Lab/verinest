@@ -496,7 +496,7 @@ host="$SANDPROOF_STAGE1_STORAGE_ROOT/bin/stage1-host"
 交接给回收工具。保留期从正式登记退休起算。失败现场记录仍需保留的文件、负责人和
 释放条件。准入空间不足时先检查已登记退休清单；提前删除需要对应批次的明确授权。
 
-单模块重任务支持独立的 [64 CPU 运行模式](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/inbox-lookup/README.md)。
+单模块重任务支持独立的 [64 CPU 运行模式](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/inbox-lookup/README.md)。
 该模式将全文查找的四个真实 Rust 变体各分配 16 个 CPU 和 16 个 Cargo 构建槽，四组互不重叠。
 按原协调锁单独运行，结果保留原断言、命令、实际亲和性与提交。完整 Stage1 的多模块
 调度按各自已登记的条件执行。切换到独立模式时先核对原运行状态，避免重复派发。

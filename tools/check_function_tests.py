@@ -57,12 +57,9 @@ PRIVILEGED_GROUPS = {
         ('mkfs.btrfs', 'btrfs', 'zstd', 'mksquashfs'),
     ),
 }
-# Exact historical test cases in the frozen pre-crates/ stage1-protocol harness
-# that assert Nov 2026 SHA-256 digests of Cargo.toml/Cargo.lock or removed
-# pre-refactor paths (controller-core/src/maintenance.rs,
-# sandbox-internal/src/server/lifecycle.rs). The five wrapper files stay
-# byte-identical because verification/*.sha256 and module_acceptance.py hash
-# them; active verification runs via `qedup` v1.0 (docs/proof-coverage.md).
+# Legacy pre-crates/ stage1-protocol harness tests were archived in Git tag
+# `archive/legacy-pre-qedup-20261227`; active verification runs via `qedup` v1.0
+# (docs/proof-coverage.md). Kept empty so selection tests retain the contract.
 FROZEN_STAGE1_PROTOCOL_REASON = (
     'frozen pre-crates/ stage1-protocol SHA-256 snapshot superseded by qedup v1.0'
 )

@@ -56,6 +56,8 @@ pub use snapshot_restore::template_create::{
 pub use snapshot_restore::{
     LoadedSnapshotObservation, LoadedSnapshotState, SnapshotRestoreOptions,
 };
+#[cfg(feature = "experimental-uffd-balloon")]
+pub use snapshot_restore::{balloon, uffd};
 #[path = "snapshot_layout.rs"]
 mod snapshot_layout;
 pub use snapshot_layout::{FullMaterialRetirement, SnapshotLayout};

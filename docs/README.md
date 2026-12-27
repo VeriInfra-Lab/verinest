@@ -20,7 +20,7 @@
 | 工程 | [统一 Firecracker 内核](unified-firecracker-kernel.md) | Mode 1 与 Mode 2 共用 Firecracker v1.16.1 与零补丁 Linux 6.1.176 (`CONFIG_BTRFS_FS=y`) 的配置、构建与冒烟验证 | 运行时维护者 |
 | 评测工具 | [Terminal-Bench 评测](../benchmarks/README.md) | 2.0/2.1 的独立版本锁与工具入口；验收判据和两题晋升范围链接至测试清单 | C |
 
-证明工具链的专门细节见 [verification 说明](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/README.zh-CN.md)；固定外部源码出处见[证据索引](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/references/code-evidence.md)。它们是叶子资料，不是第二份项目计划。
+证明工具链的专门细节见 [verification 说明](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/README.zh-CN.md)；固定外部源码出处见[证据索引](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/references/code-evidence.md)。它们是叶子资料，不是第二份项目计划。
 
 ## 证明详细计划
 

@@ -1,6 +1,6 @@
 # 证明开发工作流
 
-[文档目录](README.md) · [通用开发规则](../CONTRIBUTING.md) · [工具链](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/README.zh-CN.md) · [验证设计](formal-verification-design.md)
+[文档目录](README.md) · [通用开发规则](../CONTRIBUTING.md) · [工具链](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/README.zh-CN.md) · [验证设计](formal-verification-design.md)
 
 本文用于证明开发批次。当前 V1 功能开发按[项目蓝图](project-blueprint.md)
 与[测试计划](testing-plan.md)推进，不要求新增功能逐项先完成证明。
@@ -198,7 +198,7 @@ V3 的独立交付使用显式 `--scope stage1-protocol`，仍执行完整 Linux
 失败或证据损坏均拒绝。该记录仅供 `verify-stage1-protocol.sh` 的原组件与全部登记证明消费，
 不是全项目验收。默认原生入口保持 `all` 的全部原义务，`verify-controller.sh` 及其它模块
 不能把 V3 限定记录当作全项目完成。全局旧首链或冻结失败如实保留；独立交付不删除它们、
-不修改其断言，也不自动完成其迁移。具体范围和命令见 [V3 组件入口](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/README.md#验收入口)。
+不修改其断言，也不自动完成其迁移。具体范围和命令见 [V3 组件入口](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/README.md#验收入口)。
 
 Create 的固定交付另用原生 `--scope stage1-create-delivery`，以及同一个证明脚本的
 显式参数 `--profile create-delivery`。它包含完整 Linux `functional`、固定发布的
@@ -217,7 +217,7 @@ Create 的固定交付另用原生 `--scope stage1-create-delivery`，以及同�
 精确候选的验收结果在 #635 和覆盖记录中登记，入口和候选摘要本身不等于通过。
 
 该批另登记 `SANDPROOF_STAGE1_CREATE_SOURCE_ARCHIVE`：只有
-[清单](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/native-source-inputs.json)固定的六份 Aeneas
+[清单](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/native-source-inputs.json)固定的六份 Aeneas
 后端 Lean 文本，供原库来源检查读取哈希。它不是工具安装包，普通机不会执行 Lean、
 Charon 或 Aeneas。原生入口在完整 `functional` 前核对整包和每个成员，只把缺失的
 六份源文件只读放入本次隔离源码的 `.tools` 相应位置，已有不同内容一律拒绝覆盖；
@@ -259,7 +259,7 @@ bash scripts/verify-capture-caller.sh
 
 暂停发布切片使用独立 `--scope pause-publication`，固定包含完整 Linux `functional`
 及当前 `pause-publication` 原生组件；形式入口为 `scripts/verify-pause-publication.sh`。
-原组件及准备状态见[暂停发布入口](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/pause-publication/README.md)，
+原组件及准备状态见[暂停发布入口](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/pause-publication/README.md)，
 实际验收结果见覆盖记录。不得以原捕获调用方或 V3 的封口替代本范围；默认 `all`
 保留原全部义务并登记本组件一次，有限交付不因此要求在本批启动 `all`。
 共享生成闭包受影响时，另运行原 `capture-caller` 有限入口，两份封口各自保持原范围。
@@ -268,7 +268,7 @@ bash scripts/verify-capture-caller.sh
 
 普通暂停的登记与停止使用独立 `--scope pause-stop`，固定包含完整 Linux
 `functional` 及 `pause-stop` 原组件；形式入口为 `scripts/verify-pause-stop.sh`。
-接口和正错规则见[登记与 Stop 组件](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/pause-stop/README.md)，
+接口和正错规则见[登记与 Stop 组件](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/pause-stop/README.md)，
 实际实测和待验收范围只在覆盖记录维护。原生正确、错误和恢复版均经实际
 `handle_worker`；错误版须真实编译并被同一许可性质拒绝，格式、编译或工具失败不能
 代替性质反例。最终文件、必需定理、冻结输入、实际生成物或审计缺失时拒绝入场，
@@ -430,11 +430,11 @@ BTreeSet 插入、Metadata 目录判断和 Tokio Mutex 各有独立原生 case�
 
 ## 收件查找的定向验收
 
-从提交干净的检出运行[定向入口](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/inbox-lookup/module_acceptance.py)，用 `--base <基线提交> --plan` 查看变更和下游。计划允许局部验收时，用 `--output <新建私有证据路径>`、`--formal-lock <现有证明锁路径>` 替代 `--plan`。入口执行原 Rust 测试和两份原 Lean 检查，`module-result.json` 记录实际候选、执行和复用范围。共享生产入口、合同或未知输入变化时，按计划扩展验收。计划本身只列检查项。
+从提交干净的检出运行[定向入口](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/inbox-lookup/module_acceptance.py)，用 `--base <基线提交> --plan` 查看变更和下游。计划允许局部验收时，用 `--output <新建私有证据路径>`、`--formal-lock <现有证明锁路径>` 替代 `--plan`。入口执行原 Rust 测试和两份原 Lean 检查，`module-result.json` 记录实际候选、执行和复用范围。共享生产入口、合同或未知输入变化时，按计划扩展验收。计划本身只列检查项。
 
 只修改没有下游消费者的 `InboxLookupWrong.lean.in` 以及其派生摘要时，可以复用独立的原生收据。用同一入口从干净基线运行 `--prepare-native --base HEAD --output <新建私有证据路径>`，实际执行四个原 Rust 变体并写入 `lookup-native-receipt.json`。再从后继提交用 `--base <原收据提交>`、`--reuse-native <收据路径>` 和 `--reuse-native-sha256 <收据摘要>` 运行，保留原结果及命令日志。复用限于已登记的固定工具与配置。后继仍实际运行原 Lean 正确版和错误版检查，所产收据只覆盖这个模块。
 
-使用宿主已安装的观察器时，独立验收可用[托管入口](../tools/ci_lookup_acceptance.py)直接运行。运行前登记两个抽取 `extract-target`。如果本轮新跑原生检查，也登记它创建的四个 Cargo `target`，复用原生收据时只处理本轮的两个抽取目录。原模块输出位于 `$run/module`，保留收据、源码、LLBC、日志和 `.lake`。收尾待办时，在相同候选上执行 `closeout`，只读回原证据并续办回收。
+使用宿主已安装的观察器时，独立验收可用[托管入口](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/tools/ci_lookup_acceptance.py)直接运行。运行前登记两个抽取 `extract-target`。如果本轮新跑原生检查，也登记它创建的四个 Cargo `target`，复用原生收据时只处理本轮的两个抽取目录。原模块输出位于 `$run/module`，保留收据、源码、LLBC、日志和 `.lake`。收尾待办时，在相同候选上执行 `closeout`，只读回原证据并续办回收。
 
 ```sh
 bash scripts/python-entry.sh -m tools.ci_lookup_acceptance run \

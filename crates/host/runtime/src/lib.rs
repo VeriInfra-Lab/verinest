@@ -47,6 +47,8 @@ pub use linux::{
     decide_mmds_auth_config, inspect_template_snapshot_bundle,
     open_and_inspect_template_snapshot_bundle, timing_log_enabled,
 };
+#[cfg(all(target_os = "linux", feature = "experimental-uffd-balloon"))]
+pub use linux::{balloon, uffd};
 #[cfg(target_os = "linux")]
 pub use snapshot_store::material_retirement::allow_artifact_retirement;
 
