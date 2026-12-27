@@ -1005,7 +1005,7 @@ theorem decide_settled_cycle_compaction_exhaustive_ok :
       intro hLt
       have := hPerm.mpr hLt
       rw [hb] at this
-      cases this
+      simp at this
     simp only [Bool.false_eq_true, ↓reduceIte, ok.injEq, reduceCtorEq, false_iff,
       show ¬(op_count.val <
         if is_destroy then operations_per_sandbox.val else operations_per_sandbox.val - 1) from hNotLt]
@@ -1020,13 +1020,10 @@ theorem decide_settled_cycle_compaction_exhaustive_ok :
         have hSub : ∃ i1 : Std.Usize,
             core.convert.num.FromUsizeU16.from operations_per_sandbox - 1#usize = ok i1 ∧
             i1.val = operations_per_sandbox.val - 1 := by
-          have hSpec := Usize.sub_spec (by scalar_tac :
-            (1#usize : Std.Usize).val ≤
-              (core.convert.num.FromUsizeU16.from operations_per_sandbox).val)
-          cases hEq : core.convert.num.FromUsizeU16.from operations_per_sandbox - 1#usize with
-          | ok i1 => exact ⟨i1, rfl, by rw [hEq] at hSpec; omega⟩
-          | fail e => rw [hEq] at hSpec; exact False.elim hSpec
-          | div => rw [hEq] at hSpec; exact False.elim hSpec
+          obtain ⟨i1, hi1, _⟩ := Aeneas.Std.WP.spec_imp_exists
+            (Usize.sub_spec (x := core.convert.num.FromUsizeU16.from operations_per_sandbox)
+              (y := 1#usize) (by scalar_tac))
+          exact ⟨i1, hi1, by scalar_tac⟩
         rcases hSub with ⟨i1, hi1, hi1Val⟩
         rw [hi1]
         simp only [bind_tc_ok]
@@ -1104,14 +1101,15 @@ theorem valid_compacted_version_link_exact_ok :
       intro h
       have := hSdk.mpr h
       rw [hb] at this
-      cases this
+      simp at this
     cases expected with
     | Absent => simp
     | Version exp =>
+      simp only
       cases compacted_cycle_through with
       | none =>
         constructor
-        · intro h; cases h
+        · intro h; simp at h
         · rintro ⟨w, hW, hDisj⟩
           cases hW
           rcases hDisj with hEq | hSdkCase | ⟨_, hNone, _⟩
@@ -1119,6 +1117,7 @@ theorem valid_compacted_version_link_exact_ok :
           · exact False.elim (hSdkFalse ⟨exp, rfl, Or.inr hSdkCase⟩)
           · cases hNone
       | some through =>
+        simp only
         by_cases h1 : prior_version < exp
         · rw [if_pos h1]
           by_cases h2 : exp <= through
@@ -1135,7 +1134,7 @@ theorem valid_compacted_version_link_exact_ok :
               · cases hT; scalar_tac
           · rw [if_neg h2]
             constructor
-            · intro h; cases h
+            · intro h; simp at h
             · rintro ⟨w, hW, hDisj⟩
               cases hW
               rcases hDisj with hEq | hSdkCase | ⟨t, hT, _, hLe, _⟩
@@ -1144,7 +1143,7 @@ theorem valid_compacted_version_link_exact_ok :
               · cases hT; exact h2 (by scalar_tac)
         · rw [if_neg h1]
           constructor
-          · intro h; cases h
+          · intro h; simp at h
           · rintro ⟨w, hW, hDisj⟩
             cases hW
             rcases hDisj with hEq | hSdkCase | ⟨t, hT, hLt, _, _⟩
@@ -1174,12 +1173,11 @@ theorem next_capture_with_highwater_monotone_ok :
       · intro hErr
         by_contra hNe
         have hLt : compacted_capture_highwater.val < Std.U64.max := by
-          have := u64_le_cmax compacted_capture_highwater
-          change compacted_capture_highwater.val ≤ Std.U64.max at this
+          have hLeMax : compacted_capture_highwater.val ≤ Std.U64.max := by scalar_tac
           omega
         rcases hNext.2 hLt with ⟨next, hOk, _⟩
         rw [hOk] at hErr
-        cases hErr
+        simp only [ok.injEq, reduceCtorEq] at hErr
     · intro hLt
       rcases hNext.2 hLt with ⟨next, hOk, hVal⟩
       exact ⟨next, hOk, hVal, by omega, by scalar_tac⟩
@@ -1193,12 +1191,11 @@ theorem next_capture_with_highwater_monotone_ok :
       · intro hErr
         by_contra hNe
         have hLt : history_max_capture.val < Std.U64.max := by
-          have := u64_le_cmax history_max_capture
-          change history_max_capture.val ≤ Std.U64.max at this
+          have hLeMax : history_max_capture.val ≤ Std.U64.max := by scalar_tac
           omega
         rcases hNext.2 hLt with ⟨next, hOk, _⟩
         rw [hOk] at hErr
-        cases hErr
+        simp only [ok.injEq, reduceCtorEq] at hErr
     · intro hLt
       rcases hNext.2 hLt with ⟨next, hOk, hVal⟩
       exact ⟨next, hOk, hVal, by scalar_tac, by omega⟩

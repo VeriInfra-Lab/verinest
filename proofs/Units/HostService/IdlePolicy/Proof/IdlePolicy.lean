@@ -23,11 +23,9 @@ theorem decide_idle_action_exhaustive_ok : DecideIdleActionExhaustive := by
     have hGe : last_activity_ms.val ≤ now_ms.val := by scalar_tac
     have hSub : ∃ diff : Std.U64, now_ms - last_activity_ms = ok diff ∧
         diff.val = now_ms.val - last_activity_ms.val := by
-      have hSpec := U64.sub_spec (by scalar_tac : last_activity_ms.val ≤ now_ms.val)
-      cases hEq : now_ms - last_activity_ms with
-      | ok diff => exact ⟨diff, rfl, by rw [hEq] at hSpec; exact hSpec⟩
-      | fail e => rw [hEq] at hSpec; exact False.elim hSpec
-      | div => rw [hEq] at hSpec; exact False.elim hSpec
+      obtain ⟨diff, hDiff, hDiffVal⟩ := Aeneas.Std.WP.spec_imp_exists
+        (U64.sub_spec (x := now_ms) (y := last_activity_ms) (by scalar_tac))
+      exact ⟨diff, hDiff, by scalar_tac⟩
     refine ⟨?_, ?_, ?_, ?_⟩
     · simp only [ok.injEq, reduceCtorEq, false_iff]
       cases phase_is_running <;> try simp
@@ -60,7 +58,8 @@ theorem decide_idle_action_exhaustive_ok : DecideIdleActionExhaustive := by
               · rcases hSub with ⟨diff, hDiff, hDiffVal⟩
                 simp only [↓reduceIte, hL, hT, hA, Bool.false_eq_true, hDiff, bind_tc_ok]
                 by_cases hLt : diff < idle_timeout_ms
-                · simp [hLt, hGe, show now_ms.val - last_activity_ms.val < idle_timeout_ms.val by omega]
+                · have hLtNat : diff.val < idle_timeout_ms.val := by scalar_tac
+                  simp [hLt, hGe, show now_ms.val - last_activity_ms.val < idle_timeout_ms.val by omega]
                 · rw [if_neg hLt]
                   have hGeT : idle_timeout_ms.val ≤ now_ms.val - last_activity_ms.val := by
                     have : ¬(diff.val < idle_timeout_ms.val) := by

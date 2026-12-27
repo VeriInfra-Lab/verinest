@@ -52,6 +52,7 @@ theorem unloading_waits_before_resume_ok : UnloadingWaitsBeforeResume := by
 @[qedup.proof of := SessionPhaseToAutoResumeKindExhaustive]
 theorem session_phase_to_auto_resume_kind_exhaustive_ok :
     SessionPhaseToAutoResumeKindExhaustive := by
+  unfold SessionPhaseToAutoResumeKindExhaustive
   simp [session_phase_to_auto_resume_kind]
 
 end Proofs.Units.CenterService.AutoResume
