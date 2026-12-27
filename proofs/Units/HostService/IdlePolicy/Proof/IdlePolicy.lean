@@ -26,24 +26,25 @@ theorem decide_idle_action_exhaustive_ok : DecideIdleActionExhaustive := by
       obtain ⟨diff, hDiff, hDiffVal⟩ := Aeneas.Std.WP.spec_imp_exists
         (U64.sub_spec (x := now_ms) (y := last_activity_ms) (by scalar_tac))
       exact ⟨diff, hDiff, by scalar_tac⟩
+    have hNotLt : ¬(now_ms.val < last_activity_ms.val) := by omega
     refine ⟨?_, ?_, ?_, ?_⟩
     · cases phase_is_running
-      · simp; scalar_tac
+      · simp [hNotLt]
       · by_cases hL : active_user_leases > 0#u64
-        · simp [hL]; scalar_tac
+        · simp [hL, hNotLt]
         · by_cases hP : has_pending_intent
-          · simp [hL, hP]; scalar_tac
+          · simp [hL, hP, hNotLt]
           · by_cases hT : idle_timeout_ms = 0#u64
-            · simp [hL, hP, hT]; scalar_tac
+            · simp [hL, hP, hT, hNotLt]
             · by_cases hA : last_activity_ms = 0#u64
-              · simp [hL, hP, hT, hA]; scalar_tac
+              · simp [hL, hP, hT, hA, hNotLt]
               · rcases hSub with ⟨diff, hDiff, _⟩
                 rw [if_neg hL, if_neg hP, if_neg hT, if_neg hA, hDiff]
                 simp only [bind_tc_ok]
                 by_cases hLt : diff < idle_timeout_ms
-                · simp [hLt]; scalar_tac
+                · simp [hLt, hNotLt]
                 · rw [if_neg hLt]
-                  cases on_timeout <;> (simp; scalar_tac)
+                  cases on_timeout <;> simp [hNotLt]
     · cases phase_is_running
       · simp [hGe]
       · by_cases hL : active_user_leases > 0#u64
