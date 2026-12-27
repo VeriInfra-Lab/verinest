@@ -290,7 +290,7 @@ def validate_go(expected):
 def load_go_expected():
     root = Path(__file__).resolve().parents[1]
     profile = json.loads((root / 'tests/system/base-inputs.json').read_text(), object_pairs_hook=unique)
-    baseline = json.loads((root / 'references/v1-baseline.json').read_text(), object_pairs_hook=unique)
+    baseline = json.loads((root / 'crates/guest/v1-baseline.json').read_text(), object_pairs_hook=unique)
     envd = profile['envd']
     require(envd['source_commit'] == baseline['source_revisions']['e2b_runtime_behavior_reference'])
     expected = {key: envd[key] for key in ('bytes', 'sha256')}

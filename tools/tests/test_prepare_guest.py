@@ -37,7 +37,7 @@ class GuestPreparationTests(unittest.TestCase):
         (self.checkout / 'tools').mkdir()
         for name in ('prepare_guest.py', 'guest_artifacts.py', '__init__.py'):
             (self.checkout / 'tools' / name).write_bytes((preparation.ROOT / 'tools' / name).read_bytes())
-        (self.checkout / 'references').mkdir()
+        (self.checkout / 'crates/guest').mkdir(parents=True)
         self.lock = b'controlled Cargo lock input\n'
         (self.checkout / 'Cargo.lock').write_bytes(self.lock)
         (self.checkout / 'Cargo.toml').write_text('[workspace]\n')
@@ -61,7 +61,7 @@ class GuestPreparationTests(unittest.TestCase):
             env=dict(os.environ, GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_NOSYSTEM='1'), timeout=10).decode().strip()
 
     def save_baseline(self):
-        (self.checkout / 'references/v1-baseline.json').write_text(json.dumps(self.baseline))
+        (self.checkout / 'crates/guest/v1-baseline.json').write_text(json.dumps(self.baseline))
 
     def commit(self):
         self.git('add', '.')

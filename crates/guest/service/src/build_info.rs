@@ -25,7 +25,7 @@ mod tests {
     #[test]
     fn service_identifiers_match_registered_inputs() {
         let lock: serde_json::Value =
-            serde_json::from_str(include_str!("../../../../references/v1-baseline.json")).unwrap();
+            serde_json::from_str(include_str!("../../v1-baseline.json")).unwrap();
         let guest = &lock["code_baseline"]["rust_guest"];
         let info = service();
         assert_eq!(info["package_version"], guest["service_package_version"]);

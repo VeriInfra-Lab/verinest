@@ -3,24 +3,25 @@
 //! Pure safe Rust (`#![forbid(unsafe_code)]`).
 
 use super::super::RuntimeError;
+use rustix::fs::{Advice, fadvise};
+#[cfg(feature = "experimental-uffd-balloon")]
 use rustix::{
     cmsg_space,
-    fs::{Advice, fadvise},
     net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg, sockopt},
 };
 use serde::{Deserialize, Serialize};
+use std::{fs::File, path::Component};
+#[cfg(feature = "experimental-uffd-balloon")]
 use std::{
-    fs::File,
     io::IoSliceMut,
     mem::MaybeUninit,
     num::NonZeroU64,
     os::{fd::OwnedFd, unix::net::UnixStream},
-    path::Component,
 };
 
-#[allow(dead_code)]
+#[cfg(feature = "experimental-uffd-balloon")]
 const MAX_UFFD_HANDSHAKE_BYTES: usize = 65_536;
-#[allow(dead_code)]
+#[cfg(feature = "experimental-uffd-balloon")]
 const MIN_PAGE_SIZE: u64 = 4096;
 const UNIX_PATH_MAX: usize = 108;
 
@@ -140,8 +141,8 @@ impl SnapshotLoadRequest {
 
     /// Standard `/snapshot/load` payload for `/restore/restore-state.bin` using
     /// the `File` backend with `resume_vm: false`.
+    #[cfg(any(test, feature = "experimental-uffd-balloon"))]
     #[must_use]
-    #[allow(dead_code)]
     pub fn default_paused_file(track_dirty_pages: bool) -> Self {
         Self {
             snapshot_path: "/restore/restore-state.bin".into(),
@@ -157,7 +158,7 @@ impl SnapshotLoadRequest {
     ///
     /// # Errors
     /// Returns [`RuntimeError::Json`] if serialization fails.
-    #[allow(dead_code)]
+    #[cfg(any(test, feature = "experimental-uffd-balloon"))]
     pub fn to_json_value(&self) -> Result<serde_json::Value, RuntimeError> {
         Ok(serde_json::to_value(self)?)
     }
@@ -173,9 +174,9 @@ impl SnapshotLoadRequest {
 
 /// Guest memory region descriptor sent by Firecracker over the UFFD Unix
 /// domain socket alongside the `userfaultfd` `SCM_RIGHTS` file descriptor.
+#[cfg(feature = "experimental-uffd-balloon")]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[allow(dead_code)]
 pub struct GuestRegionUffdMapping {
     pub base_host_virt_addr: u64,
     pub size: u64,
@@ -188,13 +189,14 @@ pub struct GuestRegionUffdMapping {
 
 /// Parsed UFFD handshake from Firecracker: validated guest memory mappings
 /// paired with the transferred `userfaultfd` descriptor.
+#[cfg(feature = "experimental-uffd-balloon")]
 #[derive(Debug)]
-#[allow(dead_code)]
 pub struct UffdHandshake {
     pub mappings: Vec<GuestRegionUffdMapping>,
     pub uffd: OwnedFd,
 }
 
+#[cfg(feature = "experimental-uffd-balloon")]
 fn check_peer_uid(actual_uid: u32, expected_uid: u32) -> Result<u32, RuntimeError> {
     if actual_uid != expected_uid {
         return Err(RuntimeError::Protocol("UFFD socket peer UID mismatch"));
@@ -207,18 +209,13 @@ fn check_peer_uid(actual_uid: u32, expected_uid: u32) -> Result<u32, RuntimeErro
 /// # Errors
 /// Returns [`RuntimeError`] if `SO_PEERCRED` fails or the peer UID does not
 /// match `expected_uid`.
-#[allow(
-    dead_code,
-    reason = "experimental UFFD pager; hardened ahead of production activation"
-)]
-pub(crate) fn verify_uffd_peer_uid(
-    socket: &UnixStream,
-    expected_uid: u32,
-) -> Result<u32, RuntimeError> {
+#[cfg(feature = "experimental-uffd-balloon")]
+pub fn verify_uffd_peer_uid(socket: &UnixStream, expected_uid: u32) -> Result<u32, RuntimeError> {
     let cred = sockopt::socket_peercred(socket).map_err(std::io::Error::from)?;
     check_peer_uid(cred.uid.as_raw(), expected_uid)
 }
 
+#[cfg(feature = "experimental-uffd-balloon")]
 fn region_page_size(region: &GuestRegionUffdMapping) -> Result<u64, RuntimeError> {
     if matches!(region.page_size_kib, Some(0)) {
         return Err(RuntimeError::Protocol("invalid UFFD region page_size_kib"));
@@ -246,11 +243,8 @@ fn region_page_size(region: &GuestRegionUffdMapping) -> Result<u64, RuntimeError
 ///
 /// # Errors
 /// Returns [`RuntimeError::Protocol`] on any invalid or out-of-bounds fault.
-#[allow(
-    dead_code,
-    reason = "experimental UFFD pager; hardened ahead of production activation"
-)]
-pub(crate) fn validate_uffd_fault_range(
+#[cfg(feature = "experimental-uffd-balloon")]
+pub fn validate_uffd_fault_range(
     region: &GuestRegionUffdMapping,
     fault_addr: u64,
     len: u64,
@@ -309,13 +303,8 @@ pub(crate) fn validate_uffd_fault_range(
 /// # Errors
 /// Returns [`RuntimeError`] on malformed JSON, empty/oversized payloads,
 /// unaligned region offsets/sizes, or overlapping virtual address ranges.
-#[allow(
-    dead_code,
-    reason = "experimental UFFD pager; hardened ahead of production activation"
-)]
-pub(crate) fn parse_uffd_mappings(
-    payload: &[u8],
-) -> Result<Vec<GuestRegionUffdMapping>, RuntimeError> {
+#[cfg(feature = "experimental-uffd-balloon")]
+pub fn parse_uffd_mappings(payload: &[u8]) -> Result<Vec<GuestRegionUffdMapping>, RuntimeError> {
     if payload.is_empty() || payload.len() > MAX_UFFD_HANDSHAKE_BYTES {
         return Err(RuntimeError::Protocol("invalid UFFD mapping payload size"));
     }
@@ -369,11 +358,8 @@ pub(crate) fn parse_uffd_mappings(
 /// # Errors
 /// Returns [`RuntimeError`] if peer UID verification fails, the socket read
 /// fails, no descriptor is attached, or the region JSON fails validation.
-#[allow(
-    dead_code,
-    reason = "experimental UFFD pager; hardened ahead of production activation"
-)]
-pub(crate) fn receive_uffd_handshake(
+#[cfg(feature = "experimental-uffd-balloon")]
+pub fn receive_uffd_handshake(
     socket: &UnixStream,
     expected_peer_uid: u32,
 ) -> Result<UffdHandshake, RuntimeError> {
@@ -429,12 +415,8 @@ pub(crate) fn advise_lazy_file_backing(memory_file: &File) -> Result<(), Runtime
 ///
 /// # Errors
 /// Returns [`RuntimeError::Io`] if `posix_fadvise` fails.
-#[allow(dead_code)]
-pub(crate) fn advise_hot_window(
-    memory_file: &File,
-    offset: u64,
-    len: u64,
-) -> Result<(), RuntimeError> {
+#[cfg(feature = "experimental-uffd-balloon")]
+pub fn advise_hot_window(memory_file: &File, offset: u64, len: u64) -> Result<(), RuntimeError> {
     let Some(nonzero_len) = NonZeroU64::new(len) else {
         return Ok(());
     };
@@ -446,8 +428,12 @@ pub(crate) fn advise_hot_window(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
-    use std::{io::IoSlice, os::unix::fs::MetadataExt as _};
+    use std::os::unix::fs::MetadataExt as _;
+    #[cfg(feature = "experimental-uffd-balloon")]
+    use {
+        rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg},
+        std::io::IoSlice,
+    };
 
     #[test]
     fn mem_backend_file_and_uffd_serialize_and_validate() {
@@ -505,6 +491,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "experimental-uffd-balloon")]
     #[test]
     fn uffd_handshake_parses_regions_and_receives_scm_rights_fd() {
         let (tx, rx) = UnixStream::pair().unwrap();
@@ -568,6 +555,7 @@ mod tests {
         assert_eq!(parsed[0].page_size_kib, Some(4096));
     }
 
+    #[cfg(feature = "experimental-uffd-balloon")]
     #[test]
     fn parse_uffd_mappings_rejects_file_offset_overflow_and_overlap() {
         let offset_overflow = serde_json::to_vec(&vec![GuestRegionUffdMapping {
@@ -622,6 +610,7 @@ mod tests {
         assert_eq!(file.metadata().unwrap().blocks(), 0);
     }
 
+    #[cfg(feature = "experimental-uffd-balloon")]
     #[test]
     fn b6_verify_uffd_peer_uid_rejects_mismatch_and_accepts_expected() {
         let (_tx, rx) = UnixStream::pair().unwrap();
@@ -633,6 +622,7 @@ mod tests {
         assert!(check_peer_uid(1001, 1000).is_err());
     }
 
+    #[cfg(feature = "experimental-uffd-balloon")]
     #[test]
     fn b6_validate_uffd_fault_range_rejects_overflow_oob_and_unaligned() {
         let region = GuestRegionUffdMapping {

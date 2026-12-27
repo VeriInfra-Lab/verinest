@@ -366,7 +366,7 @@ python3 -B -m tools.ci_retention --root /var/lib/sandproof-retention/$(id -un) r
 | 现有 SDK 合同隔离来宾 | 已实现 `scripts/check-distributed-contract.sh` 独立步骤；选定中心/协议/存储 Rust 组件、真实固定 Redis 与受控节点；安装和运行证据归 PR/issue | 回环专用账本、受控证书，无 KVM/生产凭据；缺固定材料报错，不用假库或 skip 代替 Redis 故障验收 |
 | 可信 KVM 监督器 | 同候选中心＋Redis＋一个真实宿主，经双向认证 HTTPS；先 DK 故障组，再既有两题从中心入口运行 | 独立账号/目录/端口/身份，两端摘要绑定候选；故障组、评分、清理和报告均成功才发布原 App/检查名 |
 
-固定 Redis、证书工具与依赖在[输入锁](../references/v1-baseline.json)登记；定向组件脚本、固定黄金盘预热配方及普通 SDK 工作流步骤已实现，实际受控安装与验收以关联 PR/issue 的精确证据为准，不能临时用 latest。组件运行前的制备入口见[存储基础检查](testing-plan.md#已实现的存储基础检查)。新增普通步骤只跑选定组件，不恢复每 PR 全 workspace Rust。真实 KVM 把中心和 Redis 计入原资源预算、准入与独占，不能省略内部鉴权、直连本地函数或取消他人任务。只读预装模板可按合同复用，每轮账本与工作盘独立。
+固定 Redis、证书工具与依赖在[输入锁](../crates/guest/v1-baseline.json)登记；定向组件脚本、固定黄金盘预热配方及普通 SDK 工作流步骤已实现，实际受控安装与验收以关联 PR/issue 的精确证据为准，不能临时用 latest。组件运行前的制备入口见[存储基础检查](testing-plan.md#已实现的存储基础检查)。新增普通步骤只跑选定组件，不恢复每 PR 全 workspace Rust。真实 KVM 把中心和 Redis 计入原资源预算、准入与独占，不能省略内部鉴权、直连本地函数或取消他人任务。只读预装模板可按合同复用，每轮账本与工作盘独立。
 
 按实现批次切换，不等整个 #292 完成才修改测试。未接入生产入口的组件先在开发环境执行基础/定向检查，现有普通与两题检查继续验收现役链路，不将旧链路绿灯记为双服务通过。真实 Redis 步骤启用前，先制备和实测固定依赖的隔离来宾，再接入普通 SDK 任务；缺材料仍失败，不以动态 skip 或探测到旧版本就回退来过渡。
 
@@ -496,7 +496,7 @@ host="$SANDPROOF_STAGE1_STORAGE_ROOT/bin/stage1-host"
 交接给回收工具。保留期从正式登记退休起算。失败现场记录仍需保留的文件、负责人和
 释放条件。准入空间不足时先检查已登记退休清单；提前删除需要对应批次的明确授权。
 
-单模块重任务支持独立的 [64 CPU 运行模式](../verification/experiments/stage1-protocol/inbox-lookup/README.md)。
+单模块重任务支持独立的 [64 CPU 运行模式](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/inbox-lookup/README.md)。
 该模式将全文查找的四个真实 Rust 变体各分配 16 个 CPU 和 16 个 Cargo 构建槽，四组互不重叠。
 按原协调锁单独运行，结果保留原断言、命令、实际亲和性与提交。完整 Stage1 的多模块
 调度按各自已登记的条件执行。切换到独立模式时先核对原运行状态，避免重复派发。

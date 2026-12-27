@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = []
+experimental-uffd-balloon = []
+
 [dependencies]
 sandbox-controller-core = { path = "../controller/core", features = ["serde"] }
 sandproof-protocol = { path = "../../shared/protocol" }

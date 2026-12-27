@@ -130,8 +130,16 @@ class RustSourceAdmissionTests(unittest.TestCase):
             target = 'x86_64-unknown-linux-gnu'
             pin = root / stage1_host.SERDE_RUST_SOURCE_PIN
             pin.parent.mkdir(parents=True)
-            original = Path(stage1_host.__file__).resolve().parents[1] / stage1_host.SERDE_RUST_SOURCE_PIN
-            inputs = json.loads(original.read_text())['library_inputs']['standard_library']
+            expected_files = (
+                'std/src/io/mod.rs',
+                'std/src/io/impls.rs',
+                'core/src/convert/mod.rs',
+                'core/src/result.rs',
+            )
+            inputs = {
+                channel: {relative: '' for relative in expected_files}
+                for channel in ('1.97.0', 'nightly-2026-02-07')
+            }
             sources = {}
             for channel, files in inputs.items():
                 sysroot = rustup_home / 'toolchains' / f'{channel}-{target}'

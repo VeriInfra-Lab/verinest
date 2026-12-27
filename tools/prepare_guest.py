@@ -86,7 +86,7 @@ def source_inputs(source):
     # Do not permit an old tree omitting the two current entry modules.
     if not {'prepare_guest.py', 'guest_artifacts.py'} <= {p.name for p in candidates}:
         raise ValueError('candidate lacks the guest preparation recipe')
-    input_info, raw = artifacts.fingerprint(source / 'references/v1-baseline.json', 1024**2, content=True)
+    input_info, raw = artifacts.fingerprint(source / 'crates/guest/v1-baseline.json', 1024**2, content=True)
     baseline = json.loads(raw, object_pairs_hook=unique_keys)['code_baseline']
     artifacts.versions(baseline['rust_guest'])
     lock = artifacts.fingerprint(source / 'Cargo.lock', 4 * 1024**2)

@@ -20,8 +20,8 @@ else:
     from build_hot_fanout_guest import put_file
 
 PROJECT = Path(__file__).resolve().parents[1]
-LOCK = PROJECT / "references/checkpoint-guest.json"
-LANE8_LOCK = PROJECT / "references/checkpoint-guest-lane8-criu411.json"
+LOCK = PROJECT / "deploy/guest/checkpoint-guest.json"
+LANE8_LOCK = PROJECT / "deploy/guest/checkpoint-guest-lane8-criu411.json"
 REVISIONS = {"pilot": LOCK, "lane8-criu411": LANE8_LOCK}
 INSTALL = "/usr/lib/sandproof-checkpoint"
 DISK_BYTES = 10 * 1024**3

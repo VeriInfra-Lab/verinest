@@ -45,7 +45,7 @@ ProtectControlGroups=yes
 """
 PRODUCT_CONFIG = "/etc/sandproof-checkpoint"
 PROJECT = Path(__file__).resolve().parents[1]
-GATE_A_PROFILE = PROJECT / "references/checkpoint-gate-a-profile.json"
+GATE_A_PROFILE = PROJECT / "deploy/guest/checkpoint-gate-a-profile.json"
 GATE_A_WORKER_SHA256 = "79fa61847f92f9099c1c5b710144ac068b77d64793f9d5a15ff8d01bb479238b"
 NESTED = "/work/checkpoint-probe-" + "b" * 32
 WORKER_UNIT = "/etc/systemd/system/sandproof-checkpoint-worker.service"

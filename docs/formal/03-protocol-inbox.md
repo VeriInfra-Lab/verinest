@@ -66,16 +66,16 @@ V0 提供数值/JSON/TLS 结果基础；V1/V2 提供当前授权意图和耐久�
 快照阶段、原本地操作或结果时间链条件。证明薄根只转发这些实际函数，正确视图不得
 在私有副本中再次替换业务算法；错误视图才局部修改被检验的真实表达式。
 
-[Resume 完整值合同](../../verification/experiments/stage1-protocol/resume-observation/README.md)
+[Resume 完整值合同](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/resume-observation/README.md)
 包含 Continued-Unload 的 StateLost，但同一实例确定退出、原继续资格、材料和授权事实
 仍由 V4/V5/V6/V7 提供。原“允许该 StateLost”错误版随旧合同保留在历史中，当前反例
 检查绕过实际仍必需的原来源绑定。
 
-[完整收件合同](../../verification/experiments/stage1-protocol/inbox-record-total/README.md)、
-[查询组合](../../verification/experiments/stage1-protocol/inbox-position/README.md)、
-[寿命](../../verification/experiments/stage1-protocol/inbox-lifetimes/README.md)、
-[续期确认](../../verification/experiments/stage1-protocol/inbox-renewal-session/README.md)和
-[卸载决议](../../verification/experiments/stage1-protocol/inbox-unload-resolution/README.md)
+[完整收件合同](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/inbox-record-total/README.md)、
+[查询组合](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/inbox-position/README.md)、
+[寿命](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/inbox-lifetimes/README.md)、
+[续期确认](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/inbox-renewal-session/README.md)和
+[卸载决议](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/inbox-unload-resolution/README.md)
 分别给出值规格和条件。库模型采用、实际编码实例、同事务接线和完整持久收件的
 未闭合义务必须单列；新增候选、局部通过和当前实现已验收的范围只在覆盖记录维护。
 
@@ -88,10 +88,10 @@ V0 提供数值/JSON/TLS 结果基础；V1/V2 提供当前授权意图和耐久�
 ## 6. 同步收件链的采用边界
 
 后续同步切片沿当前唯一实现连接
-[load](../../verification/experiments/stage1-protocol/inbox-load/README.md) →
-[完整查找与 record](../../verification/experiments/stage1-protocol/inbox-record-total/README.md) →
-[完整 validate](../../verification/experiments/stage1-protocol/inbox-validation/README.md) →
-[save](../../verification/experiments/stage1-protocol/inbox-save/README.md)，复用原
+[load](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/inbox-load/README.md) →
+[完整查找与 record](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/inbox-record-total/README.md) →
+[完整 validate](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/inbox-validation/README.md) →
+[save](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/inbox-save/README.md)，复用原
 FullLoad / FullRecord / FullInbox / FullSave 合同。正确视图只追加透明调用根；
 不重新应用历史业务候选。当前源、局部检查与正式验收状态由覆盖记录分别登记。
 
@@ -142,7 +142,7 @@ Manifest 的任意已解码文件列表校验，与原文件白名单、实际�
 `attach_create` 先从原 load 的同一 Inbox 调用 `create_attachment_selection`，
 全文查找后按 terminal、refusal、当前版本不等、已有 local、Create 形状检查，返回原
 session/entry 位置和 startup deadline。随后由
-[`check_existing_create_owner`](../../verification/experiments/stage1-protocol/create-owner-check/README.md)
+[`check_existing_create_owner`](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/create-owner-check/README.md)
 按完整外部 owner 查找首次匹配；该行本地 owner 不等时立即 Conflict，相等时返回已有映射。
 只有没有匹配才读取 World，并调用 `check_new_create_owner`，由原
 `create_owner_successor` 排除本次新 sandbox，重算 owner 最大值与高水位的受检后继。
@@ -150,17 +150,17 @@ session/entry 位置和 startup deadline。随后由
 替换成 owner 数字。两个只读守卫的完整值合同不代替整个父函数或同事务对应。
 
 只读 helper 返回不表示映射已保存。原父函数在 owner 检查之后调用
-[`create_attachment_install`](../../verification/experiments/stage1-protocol/create-install/README.md)，
+[`create_attachment_install`](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/create-install/README.md)，
 按原 session.owner 完整匹配决定是否追加映射；追加时把高水位赋为本次 local.owner，
 已有映射时保留原表和高水位。写入完整 local 和选中 entry.local_operation 后，其余完整 Inbox、
 session 和 entry 字段保留。索引由原完整选择给出；
-[容量连接](../../verification/experiments/stage1-protocol/create-load-capacity/README.md)
+[容量连接](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/create-load-capacity/README.md)
 在同一次真实抽取的 Inbox 表示下，从完整 load/validate 接受结果给出 owner 数量上限，
 供给完整写入的追加空间条件。该结论只约束实际返回的同一个值；不把合成解码/摘要效果
 当作真实 JSON/SHA/SQL 或同事务证明。当前存储格式为 24，旧 Store23 冻结保持其原范围，
 不直接改摘要沿用。
 
-[高水位组合](../../verification/experiments/stage1-protocol/create-high-water/README.md)
+[高水位组合](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/create-high-water/README.md)
 继续复用原 FullExistingContract、FullNewContract 和 FullInstallContract，以同一完整
 Inbox/World/local binding 陈述检查成功到整个 Inbox 写入的合同。已有 owner 分支
 保持高水位；缺失分支须由实际 new 守卫成功推出新编号严格大于原高水位，再连接
@@ -168,7 +168,7 @@ Inbox/World/local binding 陈述检查成功到整个 Inbox 写入的合同。�
 从合法 load 和完整选择开始的正常见证仅说明此前缀可执行；写后整个 Inbox 仍可能
 由后续校验/save 拒绝，不能把安装成功当成持久接受。
 
-[deadline helper](../../verification/experiments/stage1-protocol/create-deadline/README.md)
+[deadline helper](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/create-deadline/README.md)
 只承接原 UPDATE 第一项参数的转换／错误映射，保留原 receiver 与身份参数位置。
 其纯值合同区分成功值不变和超出 i64 上限时的 UnsupportedInput，正常数值见证不等于
 完整 Create 接受。固定 Std 的透明转换、完整错误载体与原 Result 模型分别登记，
@@ -179,7 +179,7 @@ Inbox/World/local binding 陈述检查成功到整个 Inbox 写入的合同。�
 写入实现，保留 load 前、寿命 UPDATE receiver 前及 save 前的三个原连接解引用位置。
 已有 owner 分支不读取 World；缺失时才取完整 owned World。完整字段、首错、短路、
 中间效果状态及正常／错误版的同一规格见
-[完整同步流程](../../verification/experiments/stage1-protocol/create-attachment-flow/README.md)。
+[完整同步流程](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/create-attachment-flow/README.md)。
 
 原寿命 UPDATE 不检查成功行数，不能据此宣称它检查了恰好一行；最后的收件 save 仍有
 独立的一行检查。固定 ID 的双输入十进制格式、普通共享借用、原 SQL 两参数及标准
@@ -187,7 +187,7 @@ JSON／SHA 实例仍须逐符号连接。外层同事务插入、提交未知与
 来源继续分别连接。采用、实际生成体对应与完整组合分开验收；当前适用版本、候选结果
 和缺口仍由覆盖记录及 #635 维护，不从合成效果下的正常见证推出真实持久接受。
 
-[两参数寿命 UPDATE](../../verification/experiments/stage1-protocol/create-lifetime-sql/README.md)
+[两参数寿命 UPDATE](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/create-lifetime-sql/README.md)
 只连接实际 API 的完整 deadline／sandbox、槽位顺序、首错及 Sqlite 转换；原成功行数
 原样返回，包括零。原 i64 的 Owned(Integer) 与采用后 Borrowed(Integer) 仅在实际
 ValueRef 转换后有效值一致，不能称原始载体相等。原动态参数宏仍有固定后端翻译限制，
@@ -223,7 +223,7 @@ World 的普通共享借用／克隆表示复用已有标准 Create 提供方，
 责任连接。将小段机械委托按既有 B4 条件核对时，覆盖记录必须列出具体转调语句和
 尚未抽取的外壳，不称整个 trait、数据库或端点已由机器证明。
 
-卸载来源的父调用连接使用[独立连接包](../../verification/experiments/stage1-protocol/unload-parent-link/README.md)
+卸载来源的父调用连接使用[独立连接包](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/unload-parent-link/README.md)
 复用原完整请求、来源行、原 Create 选项及启动/继续回执规格。共享的生成 transaction
 和完整 World 直接传递，原 connection 来自该 transaction；独立生成的错误类型须
 保持全部构造器与 payload。正常请求连接与首错/短路分别证明：选项编码失败不调用

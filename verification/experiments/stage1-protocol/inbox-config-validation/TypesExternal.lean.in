@@ -1,4 +1,0 @@
-import SandproofFoundations.TypesExternal
-namespace SandproofStage1RequestRust
-abbrev core.str.iter.Bytes := SandproofFoundationsRust.core.str.iter.Bytes
-end SandproofStage1RequestRust
