@@ -49,7 +49,8 @@ pub trait DataRouteAuthorizer: Send + Sync + 'static {
         headers: &HeaderMap,
         token: &str,
     ) -> Result<DataRouteResolution, PortError> {
-        self.resolve(headers, token).map(DataRouteResolution::Ready)
+        self.resolve(headers, token)
+            .map(|route| DataRouteResolution::Ready(Box::new(route)))
     }
 
     /// Trigger an internal auto-resume for an `Unloaded` sandbox.
@@ -153,7 +154,7 @@ impl<T: TemplateProvider> DataRouteAuthorizer for BuildRoutes<T> {
                 .ok_or(PortError::Invalid)?;
             self.app
                 .resolve_private_data_route(&tenant, token)
-                .map(DataRouteResolution::Ready)
+                .map(|route| DataRouteResolution::Ready(Box::new(route)))
         } else {
             self.app.resolve_data_route_or_wake_target(token)
         }
@@ -186,6 +187,7 @@ struct Gateway {
     wake_map: Arc<SingleflightWakeMap>,
     wake_timeout: Duration,
 }
+#[cfg(test)]
 type AuthorizedRoute = (
     DataRoute,
     sandproof_internal::InternalClient,
@@ -193,6 +195,7 @@ type AuthorizedRoute = (
     Arc<RequestLease>,
 );
 
+#[cfg(test)]
 async fn authorize(
     routes: Arc<dyn DataRouteAuthorizer>,
     hosts: RegisteredHosts,
@@ -297,7 +300,7 @@ struct ResolvedReady {
 }
 
 enum AuthorizeStep {
-    Ready(ResolvedReady),
+    Ready(Box<ResolvedReady>),
     NeedsGate {
         owner: TenantId,
         session: SessionId,
@@ -332,12 +335,12 @@ async fn resolve_step(
                 } else {
                     None
                 };
-                Ok(AuthorizeStep::Ready(ResolvedReady {
-                    route,
+                Ok(AuthorizeStep::Ready(Box::new(ResolvedReady {
+                    route: *route,
                     client,
                     deadline,
                     refreshed_token,
-                }))
+                })))
             }
             DataRouteResolution::NeedsGate {
                 owner,
@@ -390,7 +393,7 @@ impl Gateway {
                 terminal_or_destroyed,
                 current_version,
             ) = match step {
-                Ok(AuthorizeStep::Ready(ready)) => return Ok(ready),
+                Ok(AuthorizeStep::Ready(ready)) => return Ok(*ready),
                 Ok(AuthorizeStep::NeedsGate {
                     owner,
                     session,
@@ -445,34 +448,9 @@ impl Gateway {
                         )
                         .await;
                 }
-                WakeGateOutcome::JoinFollower(mut rx) => loop {
-                    let status = *rx.borrow_and_update();
-                    match status {
-                        WakeStatus::Pending => {
-                            let remaining = wake_deadline
-                                .saturating_duration_since(tokio::time::Instant::now());
-                            if remaining.is_zero() {
-                                return Err(service_unavailable_retry_after());
-                            }
-                            match tokio::time::timeout(remaining, rx.changed()).await {
-                                Ok(Ok(())) => {}
-                                Ok(Err(_)) => {
-                                    if *rx.borrow_and_update() == WakeStatus::Ready {
-                                        break;
-                                    }
-                                    return Err(service_unavailable_retry_after());
-                                }
-                                Err(_) => {
-                                    return Err(service_unavailable_retry_after());
-                                }
-                            }
-                        }
-                        WakeStatus::Ready => break,
-                        WakeStatus::Failed => {
-                            return Err(service_unavailable_retry_after());
-                        }
-                    }
-                },
+                WakeGateOutcome::JoinFollower(rx) => {
+                    self.wait_for_follower(rx, wake_deadline).await?;
+                }
                 WakeGateOutcome::WaitStateChange | WakeGateOutcome::WaitUnloading => {
                     if !self.wait_wake_step(wake_deadline).await {
                         return Err(service_unavailable_retry_after());
@@ -530,7 +508,7 @@ impl Gateway {
             {
                 Ok(AuthorizeStep::Ready(ready)) => {
                     guard.mark_ready();
-                    return Ok(ready);
+                    return Ok(*ready);
                 }
                 Ok(AuthorizeStep::NeedsGate {
                     phase,
@@ -560,6 +538,32 @@ impl Gateway {
             if !self.wait_wake_step(wake_deadline).await {
                 drop(guard);
                 return Err(service_unavailable_retry_after());
+            }
+        }
+    }
+
+    async fn wait_for_follower(
+        &self,
+        mut rx: tokio::sync::watch::Receiver<WakeStatus>,
+        wake_deadline: tokio::time::Instant,
+    ) -> Result<(), Response<Body>> {
+        loop {
+            let status = *rx.borrow_and_update();
+            match status {
+                WakeStatus::Pending => {
+                    let remaining =
+                        wake_deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        return Err(service_unavailable_retry_after());
+                    }
+                    match tokio::time::timeout(remaining, rx.changed()).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) if *rx.borrow_and_update() == WakeStatus::Ready => return Ok(()),
+                        Ok(Err(_)) | Err(_) => return Err(service_unavailable_retry_after()),
+                    }
+                }
+                WakeStatus::Ready => return Ok(()),
+                WakeStatus::Failed => return Err(service_unavailable_retry_after()),
             }
         }
     }
@@ -675,10 +679,6 @@ impl Gateway {
 }
 
 #[cfg(test)]
-#[path = "../../../shared/protocol/tests/support/lifecycle.rs"]
-mod test_wire;
-
-#[cfg(test)]
 #[path = "gateway/tests.rs"]
 mod tests;
 
@@ -698,7 +698,7 @@ mod auto_resume_tests {
     use tokio::sync::Mutex as AsyncMutex;
     use tower::ServiceExt;
 
-    use super::test_wire as wire;
+    use super::tests::wire;
 
     #[derive(Clone, Copy)]
     enum MockState {
@@ -795,9 +795,9 @@ mod auto_resume_tests {
                     terminal_or_destroyed: false,
                     current_version: 2,
                 }),
-                MockState::Running { version } => Ok(DataRouteResolution::Ready(
+                MockState::Running { version } => Ok(DataRouteResolution::Ready(Box::new(
                     Self::route_with_version(version),
-                )),
+                ))),
             }
         }
 
@@ -951,9 +951,9 @@ mod auto_resume_tests {
             MockState::UnloadedDisabled,
             MockState::Terminal,
         ] {
-            let routes = Arc::new(MockRoutes::new(state, true));
+            let authorizer = Arc::new(MockRoutes::new(state, true));
             let router = gateway_router_with_wake_timeout(
-                Arc::clone(&routes) as Arc<dyn DataRouteAuthorizer>,
+                Arc::clone(&authorizer) as Arc<dyn DataRouteAuthorizer>,
                 dummy_hosts(),
                 test_admission(),
                 test_limits(),
@@ -962,12 +962,12 @@ mod auto_resume_tests {
             .unwrap();
             let resp = router.oneshot(data_request("valid-token")).await.unwrap();
             assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-            assert_eq!(routes.trigger_count.load(Ordering::SeqCst), 0);
+            assert_eq!(authorizer.trigger_count.load(Ordering::SeqCst), 0);
         }
 
-        let routes = Arc::new(MockRoutes::new(MockState::UnloadedEnabled, true));
+        let authorizer = Arc::new(MockRoutes::new(MockState::UnloadedEnabled, true));
         let router = gateway_router_with_wake_timeout(
-            Arc::clone(&routes) as Arc<dyn DataRouteAuthorizer>,
+            Arc::clone(&authorizer) as Arc<dyn DataRouteAuthorizer>,
             dummy_hosts(),
             test_admission(),
             test_limits(),
@@ -976,14 +976,14 @@ mod auto_resume_tests {
         .unwrap();
         let resp = router.oneshot(data_request("invalid-token")).await.unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(routes.trigger_count.load(Ordering::SeqCst), 0);
+        assert_eq!(authorizer.trigger_count.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn gateway_wake_timeout_coalesces_ten_requests_and_returns_503_with_retry_after() {
-        let routes = Arc::new(MockRoutes::new(MockState::UnloadedEnabled, false));
+        let authorizer = Arc::new(MockRoutes::new(MockState::UnloadedEnabled, false));
         let router = gateway_router_with_wake_timeout(
-            Arc::clone(&routes) as Arc<dyn DataRouteAuthorizer>,
+            Arc::clone(&authorizer) as Arc<dyn DataRouteAuthorizer>,
             dummy_hosts(),
             test_admission(),
             test_limits(),
@@ -994,11 +994,11 @@ mod auto_resume_tests {
         let barrier = Arc::new(tokio::sync::Barrier::new(10));
         let mut tasks = Vec::with_capacity(10);
         for _ in 0..10 {
-            let router = router.clone();
+            let app = router.clone();
             let barrier = Arc::clone(&barrier);
             tasks.push(tokio::spawn(async move {
                 barrier.wait().await;
-                router.oneshot(data_request("valid-token")).await.unwrap()
+                app.oneshot(data_request("valid-token")).await.unwrap()
             }));
         }
         for task in tasks {
@@ -1011,7 +1011,7 @@ mod auto_resume_tests {
                 Some("1")
             );
         }
-        assert_eq!(routes.trigger_count.load(Ordering::SeqCst), 1);
+        assert_eq!(authorizer.trigger_count.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1070,9 +1070,9 @@ mod auto_resume_tests {
         )
         .unwrap();
 
-        let routes = Arc::new(MockRoutes::new(MockState::UnloadedEnabled, true));
+        let authorizer = Arc::new(MockRoutes::new(MockState::UnloadedEnabled, true));
         let router = gateway_router_with_wake_timeout(
-            Arc::clone(&routes) as Arc<dyn DataRouteAuthorizer>,
+            Arc::clone(&authorizer) as Arc<dyn DataRouteAuthorizer>,
             hosts,
             test_admission(),
             test_limits(),
@@ -1083,11 +1083,11 @@ mod auto_resume_tests {
         let barrier = Arc::new(tokio::sync::Barrier::new(10));
         let mut tasks = Vec::with_capacity(10);
         for _ in 0..10 {
-            let router = router.clone();
+            let app = router.clone();
             let barrier = Arc::clone(&barrier);
             tasks.push(tokio::spawn(async move {
                 barrier.wait().await;
-                router.oneshot(data_request("valid-token")).await.unwrap()
+                app.oneshot(data_request("valid-token")).await.unwrap()
             }));
         }
         for task in tasks {
@@ -1106,7 +1106,7 @@ mod auto_resume_tests {
                 Some("refreshed-v3")
             );
         }
-        assert_eq!(routes.trigger_count.load(Ordering::SeqCst), 1);
+        assert_eq!(authorizer.trigger_count.load(Ordering::SeqCst), 1);
 
         let _ = stop_tx.send(());
         let _ = server_task.await;

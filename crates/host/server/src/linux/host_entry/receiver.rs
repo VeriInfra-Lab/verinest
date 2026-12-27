@@ -898,7 +898,7 @@ mod idle_candidate_tests {
             collect_idle_candidates(&tracker, &policies, 11_000),
             vec![
                 HostIdleCandidate {
-                    session: pause_session,
+                    session: pause_session.clone(),
                     action: TimeoutAction::Pause,
                     last_activity_ms: 10_000,
                     active_user_leases: 0,

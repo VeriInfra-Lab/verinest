@@ -117,7 +117,10 @@ impl WakeLeaderGuard {
     /// Broadcast `WakeStatus::Ready` to all followers and clear the map entry.
     pub fn mark_ready(mut self) {
         {
-            let mut map = self.map.lock().unwrap_or_else(|poison| poison.into_inner());
+            let mut map = self
+                .map
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if map
                 .get(&self.session)
                 .is_some_and(|entry| Arc::ptr_eq(entry, &self.wake))
@@ -133,7 +136,10 @@ impl WakeLeaderGuard {
 impl Drop for WakeLeaderGuard {
     fn drop(&mut self) {
         if !self.finalized {
-            let mut map = self.map.lock().unwrap_or_else(|poison| poison.into_inner());
+            let mut map = self
+                .map
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if map
                 .get(&self.session)
                 .is_some_and(|entry| Arc::ptr_eq(entry, &self.wake))
@@ -179,9 +185,8 @@ impl SingleflightWakeMap {
         is_user_data_request: bool,
         terminal_or_destroyed: bool,
     ) -> WakeGateOutcome {
-        let mut map = match self.inner.lock() {
-            Ok(map) => map,
-            Err(_) => return WakeGateOutcome::WaitStateChange,
+        let Ok(mut map) = self.inner.lock() else {
+            return WakeGateOutcome::WaitStateChange;
         };
         let key = session.as_protocol_id();
         let inflight_wake_exists = map.contains_key(key);
@@ -308,7 +313,10 @@ mod tests {
             decide_auto_resume_gate(AutoResumePhaseKind::Unloaded, true, true, true, false),
             AutoResumeGateDecision::JoinInflightResume
         );
+    }
 
+    #[test]
+    fn session_phase_to_auto_resume_kind_covers_all_variants() {
         // Verify phase mapper covers every SessionPhase variant.
         assert_eq!(
             session_phase_to_auto_resume_kind(SessionPhase::Running),

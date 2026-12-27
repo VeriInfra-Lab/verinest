@@ -28,7 +28,7 @@ pub struct DataRoute {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DataRouteResolution {
-    Ready(DataRoute),
+    Ready(Box<DataRoute>),
     NeedsGate {
         owner: TenantId,
         session: SessionId,
@@ -281,7 +281,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         token: &str,
     ) -> Result<DataRouteResolution, PortError> {
         match self.resolve_data_route(token) {
-            Ok(route) => return Ok(DataRouteResolution::Ready(route)),
+            Ok(route) => return Ok(DataRouteResolution::Ready(Box::new(route))),
             Err(PortError::NotFound) => {}
             Err(error) => return Err(error),
         }
@@ -349,7 +349,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                     return Err(PortError::Busy);
                 }
                 let route = route_for_record(&view.state, record, now)?;
-                resolution = Some(DataRouteResolution::Ready(route));
+                resolution = Some(DataRouteResolution::Ready(Box::new(route)));
             } else {
                 let terminal_or_destroyed = matches!(
                     phase,

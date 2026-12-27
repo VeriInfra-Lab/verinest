@@ -6,7 +6,7 @@ use sandproof_api::admission::RequestAdmissionLimits;
 use sandproof_internal::{ClientTls, InternalClient, Limits, RegisteredEndpoint};
 use std::sync::{Condvar, Mutex};
 #[path = "../../../../shared/protocol/tests/support/lifecycle.rs"]
-mod wire;
+pub(super) mod wire;
 
 struct Routes {
     entered: Arc<tokio::sync::Notify>,

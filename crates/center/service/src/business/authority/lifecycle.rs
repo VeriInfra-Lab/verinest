@@ -760,44 +760,15 @@ impl SharedBusinessAuthority {
                         if blocks_public_unload(current, owner, session) {
                             return Err(DecisionError::Conflict.into());
                         }
-                        let observed = match (observation, resumed_obs) {
-                            (Some(_), Some(_)) => return Err(DecisionError::Invalid.into()),
-                            (Some(obs), None) => {
-                                let CurrentCreateReadiness::Observed { facts } = &obs.readiness
-                                else {
-                                    return Err(DecisionError::Unavailable.into());
-                                };
-                                if obs.request.request.binding.key.owner != *owner
-                                    || &obs.request.request.binding.session != session
-                                    || now_ms >= facts.end_at_ms
-                                {
-                                    return Err(DecisionError::Stale.into());
-                                }
-                                current.center.accept_lifecycle_create_observation(obs)?
-                            }
-                            (None, Some(obs)) => {
-                                let CurrentResumeReadiness::Observed { facts } = &obs.readiness
-                                else {
-                                    return Err(DecisionError::Unavailable.into());
-                                };
-                                if obs.request.request.binding.key.owner != *owner
-                                    || &obs.request.request.binding.session != session
-                                    || now_ms >= facts.end_at_ms
-                                {
-                                    return Err(DecisionError::Stale.into());
-                                }
-                                super::branch_restore::guard_resume_publication(current, obs)?;
-                                current.center.accept_lifecycle_resume_observation(obs)?
-                            }
-                            (None, None) => {
-                                let facts =
-                                    record.current_running().ok_or(DecisionError::Unavailable)?;
-                                if now_ms >= facts.end_at_ms || now_ms >= facts.max_end_at_ms {
-                                    return Err(DecisionError::Stale.into());
-                                }
-                                current.center.clone()
-                            }
-                        };
+                        let observed = observe_idle_unload_state(
+                            current,
+                            record,
+                            owner,
+                            session,
+                            observation,
+                            resumed_obs,
+                            now_ms,
+                        )?;
                         let submission = LifecycleSubmission::Unload {
                             key: observed.next_sdk_operation_key(owner)?,
                             session: session.clone(),
@@ -897,6 +868,52 @@ impl SharedBusinessAuthority {
     ) -> Result<PublicSessionView, PortError> {
         let record = self.public_lifecycle_record(owner, session)?;
         public_view(&record)
+    }
+}
+
+fn observe_idle_unload_state(
+    current: &Envelope,
+    record: &sandproof_center_core::Sandbox,
+    owner: &TenantId,
+    session: &SessionId,
+    observation: Option<&CreateObservation>,
+    resumed_obs: Option<&ResumeObservation>,
+    now_ms: u64,
+) -> Result<CenterState, sandproof_center_store::authority::AuthorityError> {
+    match (observation, resumed_obs) {
+        (Some(_), Some(_)) => Err(DecisionError::Invalid.into()),
+        (Some(obs), None) => {
+            let CurrentCreateReadiness::Observed { facts } = &obs.readiness else {
+                return Err(DecisionError::Unavailable.into());
+            };
+            if obs.request.request.binding.key.owner != *owner
+                || &obs.request.request.binding.session != session
+                || now_ms >= facts.end_at_ms
+            {
+                return Err(DecisionError::Stale.into());
+            }
+            Ok(current.center.accept_lifecycle_create_observation(obs)?)
+        }
+        (None, Some(obs)) => {
+            let CurrentResumeReadiness::Observed { facts } = &obs.readiness else {
+                return Err(DecisionError::Unavailable.into());
+            };
+            if obs.request.request.binding.key.owner != *owner
+                || &obs.request.request.binding.session != session
+                || now_ms >= facts.end_at_ms
+            {
+                return Err(DecisionError::Stale.into());
+            }
+            super::branch_restore::guard_resume_publication(current, obs)?;
+            Ok(current.center.accept_lifecycle_resume_observation(obs)?)
+        }
+        (None, None) => {
+            let facts = record.current_running().ok_or(DecisionError::Unavailable)?;
+            if now_ms >= facts.end_at_ms || now_ms >= facts.max_end_at_ms {
+                return Err(DecisionError::Stale.into());
+            }
+            Ok(current.center.clone())
+        }
     }
 }
 
