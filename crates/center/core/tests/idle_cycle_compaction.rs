@@ -811,11 +811,11 @@ fn accept_sdk_renewal_at(
 }
 
 #[test]
-fn two_disjoint_compacted_cycles_across_pinned_confirmed_and_unconfirmed_sdk_renewal() {
-    // Part A: exact CR-M3-a trace with operations_per_sandbox = 8 and a pinned confirmed_renewal.
+fn two_disjoint_compacted_cycles_across_pinned_confirmed_renewal() {
+    // Exact CR-M3-a trace with operations_per_sandbox = 8 and a pinned confirmed_renewal.
     let owner: TenantId = "1".try_into().unwrap();
     let (mut state, original) = running_sandbox(8);
-    let session = original.request.binding.session.clone();
+    let session = original.request.binding.session;
     let mut cursor = RoundCursor {
         owner: owner.clone(),
         session: session.clone(),
@@ -893,8 +893,11 @@ fn two_disjoint_compacted_cycles_across_pinned_confirmed_and_unconfirmed_sdk_ren
         cursor.now_ms += 20;
         assert!(state.is_valid(), "state invalid after round {round}");
     }
+}
 
-    // Part B: two disjoint compacted cycles separated by an unconfirmed SDK renewal.
+#[test]
+fn two_disjoint_compacted_cycles_across_unconfirmed_sdk_renewal() {
+    let owner: TenantId = "1".try_into().unwrap();
     let (mut state, original) = running_sandbox(8);
     let session = original.request.binding.session;
     let mut cursor = RoundCursor {

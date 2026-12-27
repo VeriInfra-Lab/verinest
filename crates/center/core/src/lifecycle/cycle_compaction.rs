@@ -359,9 +359,9 @@ impl Sandbox {
             if next_op.intent.request.binding.expected
                 != ExpectedSession::Version(span.through_version)
                 || source_incarnation.get() != span.end_incarnation
-                || !prev_op
+                || prev_op
                     .running_incarnation()
-                    .is_some_and(|prev_inc| span.end_incarnation > prev_inc.get())
+                    .is_none_or(|prev_inc| span.end_incarnation <= prev_inc.get())
                 || !self.is_sdk_bridged_before(prev_op.intent.accepted_version, span.first_version)
             {
                 return false;
