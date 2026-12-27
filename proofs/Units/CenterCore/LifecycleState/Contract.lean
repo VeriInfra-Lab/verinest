@@ -379,19 +379,19 @@ that `is_destroy = true` never compacts and always uses the reserved `Destroy` s
 def DecideSettledCycleCompactionExhaustive : Prop :=
   ∀ (op_count : Std.Usize) (operations_per_sandbox : Std.U16)
     (has_compactable_settled_cycle is_destroy : Bool),
-    (decide_settled_cycle_compaction op_count operations_per_sandbox
+    (cycle_compaction.decide_settled_cycle_compaction op_count operations_per_sandbox
         has_compactable_settled_cycle is_destroy =
         ok cycle_compaction.CycleCompactionDecision.NoCompactionNeeded ↔
       op_count.val <
         (if is_destroy then operations_per_sandbox.val else operations_per_sandbox.val - 1)) ∧
-    (decide_settled_cycle_compaction op_count operations_per_sandbox
+    (cycle_compaction.decide_settled_cycle_compaction op_count operations_per_sandbox
         has_compactable_settled_cycle is_destroy =
         ok cycle_compaction.CycleCompactionDecision.CompactOldestSettledCycle ↔
       (is_destroy = false ∧
        4 ≤ operations_per_sandbox.val ∧
        op_count.val = operations_per_sandbox.val - 1 ∧
        has_compactable_settled_cycle = true)) ∧
-    (decide_settled_cycle_compaction op_count operations_per_sandbox
+    (cycle_compaction.decide_settled_cycle_compaction op_count operations_per_sandbox
         has_compactable_settled_cycle is_destroy =
         ok cycle_compaction.CycleCompactionDecision.RejectCapacity ↔
       ((if is_destroy then operations_per_sandbox.val else operations_per_sandbox.val - 1) ≤

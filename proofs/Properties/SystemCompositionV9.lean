@@ -10,6 +10,7 @@ import Proofs.Properties.SystemRefinement.Contract
 import Proofs.Units.CenterCore.LifecycleState.Proof.LifecycleState
 import Proofs.Units.CenterCore.Proof.NextLifecycleVersion
 import Proofs.Units.CenterCore.ValidityProof.Proof.ValidityProof
+import Proofs.Units.CenterService.AutoResume.Proof.AutoResume
 import Proofs.Units.CenterService.LifecycleDispatch.Proof.LifecycleDispatch
 import Proofs.Units.ControllerCore.AccessGate.Proof.AccessGate
 import Proofs.Units.ControllerCore.CoreSteps.Proof.CoreSteps
@@ -25,6 +26,7 @@ import Proofs.Units.ControllerService.LifecycleInbox.Proof.LifecycleInbox
 import Proofs.Units.ControllerService.StartupInventory.Proof.StartupInventory
 import Proofs.Units.HostNode.Inventory.Proof.Inventory
 import Proofs.Units.HostNode.PrewarmPool.Proof.PrewarmPool
+import Proofs.Units.HostService.IdlePolicy.Proof.IdlePolicy
 import Proofs.Units.HostService.Scheduler.Proof.Scheduler
 import Proofs.Units.Protocol.Lifecycle.Proof.Lifecycle
 import Proofs.Units.SandboxRuntime.EgressFirewall.Proof.EgressFirewall
@@ -77,6 +79,7 @@ open Proofs.Properties.SystemRefinement
 open Proofs.Units.CenterCore
 open Proofs.Units.CenterCore.LifecycleState
 open Proofs.Units.CenterCore.ValidityProof
+open Proofs.Units.CenterService.AutoResume
 open Proofs.Units.CenterService.LifecycleDispatch
 open Proofs.Units.ControllerCore.AccessGate
 open Proofs.Units.ControllerCore.CoreSteps
@@ -92,6 +95,7 @@ open Proofs.Units.ControllerService.LifecycleInbox
 open Proofs.Units.ControllerService.StartupInventory
 open Proofs.Units.HostNode.Inventory
 open Proofs.Units.HostNode.PrewarmPool
+open Proofs.Units.HostService.IdlePolicy
 open Proofs.Units.HostService.Scheduler
 open Proofs.Units.Protocol.Lifecycle
 open Proofs.Units.SandboxRuntime.EgressFirewall
@@ -564,7 +568,10 @@ and unloaded capture progression guards (`L3:KernelProved`, 0 external axioms). 
     "unit:center_core::lifecycle_state#next_capture_value_exact",
     "unit:center_core::lifecycle_state#resumed_renew_facts_match_prior_exact",
     "unit:center_core::lifecycle_state#permits_unload_record_clock_domain_exact",
-    "unit:center_core::lifecycle_state#permits_followup_operation_slot_exact"
+    "unit:center_core::lifecycle_state#permits_followup_operation_slot_exact",
+    "unit:center_core::lifecycle_state#decide_settled_cycle_compaction_exhaustive",
+    "unit:center_core::lifecycle_state#valid_compacted_version_link_exact",
+    "unit:center_core::lifecycle_state#next_capture_with_highwater_monotone"
   ],
   stack := "pure_lean"]
 def V9CenterLifecycleStateSafety : Prop :=
@@ -582,7 +589,10 @@ def V9CenterLifecycleStateSafety : Prop :=
   NextCaptureValueExact ∧
   ResumedRenewFactsMatchPriorExact ∧
   PermitsUnloadRecordClockDomainExact ∧
-  PermitsFollowupOperationSlotExact
+  PermitsFollowupOperationSlotExact ∧
+  DecideSettledCycleCompactionExhaustive ∧
+  ValidCompactedVersionLinkExact ∧
+  NextCaptureWithHighwaterMonotone
 
 @[qedup.proof of := V9CenterLifecycleStateSafety]
 theorem v9_center_lifecycle_state_safety_ok : V9CenterLifecycleStateSafety :=
@@ -600,7 +610,10 @@ theorem v9_center_lifecycle_state_safety_ok : V9CenterLifecycleStateSafety :=
    next_capture_value_exact_ok,
    resumed_renew_facts_match_prior_exact_ok,
    permits_unload_record_clock_domain_exact_ok,
-   permits_followup_operation_slot_exact_ok⟩
+   permits_followup_operation_slot_exact_ok,
+   decide_settled_cycle_compaction_exhaustive_ok,
+   valid_compacted_version_link_exact_ok,
+   next_capture_with_highwater_monotone_ok⟩
 
 /-- V5 `sandproof-controller-service` lifecycle inbox bounds, SQLite row/codec guards,
 native retirement readiness, full-capture reservation, and local access/checkpoint routing
@@ -1182,10 +1195,52 @@ theorem v9_egress_and_jailer_safety_ok : V9EgressAndJailerSafety :=
     v9_host_runtime_safety_ok,
     mode2_branchd_isolation_safety_ok⟩⟩
 
+/-- M3 idle $0 safe auto-pause (`sandproof_host_service::data_gateway::activity`) and
+singleflight transparent auto-resume (`sandproof_center_service::auto_resume`) safety guards
+(`L3:KernelProved`, 0 external axioms). -/
+@[qedup.property id := "v9_idle_auto_pause_and_auto_resume_safety",
+  uses := [
+    "unit:host_service::idle_policy#decide_idle_action_exhaustive",
+    "unit:host_service::idle_policy#active_lease_forbids_idle_unload",
+    "unit:host_service::idle_policy#clock_regression_fails_closed",
+    "unit:host_service::idle_policy#default_timeout_never_destroys",
+    "unit:host_service::idle_policy#uninitialized_activity_stays_running",
+    "unit:center_service::auto_resume#decide_auto_resume_gate_exhaustive",
+    "unit:center_service::auto_resume#singleflight_prevents_duplicate_resume",
+    "unit:center_service::auto_resume#terminal_session_never_auto_resumed",
+    "unit:center_service::auto_resume#unloading_waits_before_resume",
+    "unit:center_service::auto_resume#session_phase_to_auto_resume_kind_exhaustive"
+  ],
+  stack := "pure_lean"]
+def V9IdleAutoPauseAndAutoResumeSafety : Prop :=
+  DecideIdleActionExhaustive ∧
+  ActiveLeaseForbidsIdleUnload ∧
+  ClockRegressionFailsClosed ∧
+  DefaultTimeoutNeverDestroys ∧
+  UninitializedActivityStaysRunning ∧
+  DecideAutoResumeGateExhaustive ∧
+  SingleflightPreventsDuplicateResume ∧
+  TerminalSessionNeverAutoResumed ∧
+  UnloadingWaitsBeforeResume ∧
+  SessionPhaseToAutoResumeKindExhaustive
+
+@[qedup.proof of := V9IdleAutoPauseAndAutoResumeSafety]
+theorem v9_idle_auto_pause_and_auto_resume_safety_ok : V9IdleAutoPauseAndAutoResumeSafety :=
+  ⟨decide_idle_action_exhaustive_ok,
+   active_lease_forbids_idle_unload_ok,
+   clock_regression_fails_closed_ok,
+   default_timeout_never_destroys_ok,
+   uninitialized_activity_stays_running_ok,
+   decide_auto_resume_gate_exhaustive_ok,
+   singleflight_prevents_duplicate_resume_ok,
+   terminal_session_never_auto_resumed_ok,
+   unloading_waits_before_resume_ok,
+   session_phase_to_auto_resume_kind_exhaustive_ok⟩
+
 /-- Safety Class 1: Crash-Safe Lifecycle Persistence (`L3:KernelProved`, 0 external axioms).
 Assembles `LifecycleKernel` (`LC-G1..G4`, bounded transition-state liveness & convergence),
 M1–M3 counterexample rejections, `SystemRefinement`, `CrossServiceLiveness`, and all
-verified center/protocol/controller/runtime/host lifecycle persistence modules (30 `uses`
+verified center/protocol/controller/runtime/host lifecycle persistence modules (31 `uses`
 entries, within Lean 4.31's 32-element literal limit; each property conjoined once). -/
 @[qedup.property id := "v9_crash_safe_lifecycle_persistence",
   uses := [
@@ -1218,7 +1273,8 @@ entries, within Lean 4.31's 32-element literal limit; each property conjoined on
     "prop:system_composition_v9#v9_runtime_template_restore_safety",
     "prop:system_composition_v9#v9_runtime_retirement_safety",
     "prop:system_composition_v9#v9_host_scheduler_safety",
-    "prop:system_composition_v9#v9_host_prewarm_pool_safety"
+    "prop:system_composition_v9#v9_host_prewarm_pool_safety",
+    "prop:system_composition_v9#v9_idle_auto_pause_and_auto_resume_safety"
   ],
   stack := "pure_lean"]
 def V9CrashSafeLifecyclePersistence : Prop :=
@@ -1253,7 +1309,8 @@ def V9CrashSafeLifecyclePersistence : Prop :=
   V9RuntimeTemplateRestoreSafety ∧
   V9RuntimeRetirementSafety ∧
   V9HostSchedulerSafety ∧
-  V9HostPrewarmPoolSafety
+  V9HostPrewarmPoolSafety ∧
+  V9IdleAutoPauseAndAutoResumeSafety
 
 @[qedup.proof of := V9CrashSafeLifecyclePersistence]
 theorem v9_crash_safe_lifecycle_persistence_ok : V9CrashSafeLifecyclePersistence :=
@@ -1288,7 +1345,8 @@ theorem v9_crash_safe_lifecycle_persistence_ok : V9CrashSafeLifecyclePersistence
    v9_runtime_template_restore_safety_ok,
    v9_runtime_retirement_safety_ok,
    v9_host_scheduler_safety_ok,
-   v9_host_prewarm_pool_safety_ok⟩
+   v9_host_prewarm_pool_safety_ok,
+   v9_idle_auto_pause_and_auto_resume_safety_ok⟩
 
 /-- Safety Class 2: Isolation and Access Containment (`L3:KernelProved`, 0 external axioms).
 Assembles multi-tenant `AccessGate` (14 unique specs) + canonical `StateMachine.AuthorizedIff`,

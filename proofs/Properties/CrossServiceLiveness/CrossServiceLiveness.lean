@@ -4,6 +4,8 @@ import Proofs.Units.CenterService.LifecycleDispatch.Proof.LifecycleDispatch
 import Proofs.Units.CenterCore.LifecycleState.Proof.LifecycleState
 import Proofs.Units.CenterCore.Transitions.Proof.Transitions
 import Proofs.Units.CenterCore.Leaf.Proof.Leaf
+import Proofs.Units.HostService.IdlePolicy.Proof.IdlePolicy
+import Proofs.Units.CenterService.AutoResume.Proof.AutoResume
 
 /-!
 # V9 Cross-Service Liveness & Consistency (`Center ↔ Host`)
@@ -35,6 +37,8 @@ open Proofs.Units.CenterService.LifecycleDispatch
 open Proofs.Units.CenterCore.LifecycleState
 open Proofs.Units.CenterCore.Transitions
 open Proofs.Units.CenterCore.Leaf
+open Proofs.Units.HostService.IdlePolicy
+open Proofs.Units.CenterService.AutoResume
 
 private abbrev HostCapSlots :=
   Extracted.SandproofControllerService.controller.lifecycle_inbox.audit.LifecycleCapacitySlots
@@ -1338,6 +1342,12 @@ the capacity gate of `lifecycle/resume.rs:312` (`permits_resume_admission` with
 @[qedup.property id := "cross_service_followup_slot_resume_equiv",
   uses := [
     "unit:center_core::lifecycle_state#permits_followup_operation_slot_exact",
+    "unit:center_core::lifecycle_state#decide_settled_cycle_compaction_exhaustive",
+    "unit:center_core::lifecycle_state#valid_compacted_version_link_exact",
+    "unit:center_core::lifecycle_state#next_capture_with_highwater_monotone",
+    "unit:host_service::idle_policy#decide_idle_action_exhaustive",
+    "unit:host_service::idle_policy#active_lease_forbids_idle_unload",
+    "unit:center_service::auto_resume#decide_auto_resume_gate_exhaustive",
     "unit:center_core::transitions#permits_resume_admission_guards"
   ],
   stack := "pure_lean"]
@@ -1395,6 +1405,12 @@ without exceeding `operations_per_sandbox`. -/
 @[qedup.property id := "cross_service_destroy_slot_reserved_at_boundary",
   uses := [
     "unit:center_core::lifecycle_state#permits_followup_operation_slot_exact",
+    "unit:center_core::lifecycle_state#decide_settled_cycle_compaction_exhaustive",
+    "unit:center_core::lifecycle_state#valid_compacted_version_link_exact",
+    "unit:center_core::lifecycle_state#next_capture_with_highwater_monotone",
+    "unit:host_service::idle_policy#decide_idle_action_exhaustive",
+    "unit:host_service::idle_policy#active_lease_forbids_idle_unload",
+    "unit:center_service::auto_resume#decide_auto_resume_gate_exhaustive",
     "unit:center_core::transitions#permits_resume_admission_guards"
   ],
   stack := "pure_lean"]
@@ -1450,6 +1466,12 @@ terminal pipeline (`decide_reconcile_target` → `decide_reconcile_terminal_obse
 @[qedup.property id := "cross_service_destroy_boundary_converges",
   uses := [
     "unit:center_core::lifecycle_state#permits_followup_operation_slot_exact",
+    "unit:center_core::lifecycle_state#decide_settled_cycle_compaction_exhaustive",
+    "unit:center_core::lifecycle_state#valid_compacted_version_link_exact",
+    "unit:center_core::lifecycle_state#next_capture_with_highwater_monotone",
+    "unit:host_service::idle_policy#decide_idle_action_exhaustive",
+    "unit:host_service::idle_policy#active_lease_forbids_idle_unload",
+    "unit:center_service::auto_resume#decide_auto_resume_gate_exhaustive",
     "unit:center_core::transitions#permits_resume_admission_guards",
     "unit:center_service::lifecycle_dispatch#decide_reconcile_target_routing",
     "unit:center_service::lifecycle_dispatch#decide_reconcile_terminal_observation_iff",
@@ -1532,7 +1554,201 @@ theorem cross_service_destroy_boundary_converges_ok :
   exact ⟨true, target, obsDec, confDec, hRegFalse, hResCap, hDestroy, rfl,
     hTgt, hObs, hConf, hRoute, hObsIff, hRec, hRet, hConfIff, hWaitP, hWaitA⟩
 
-/-! ## 4. Combined Master Theorem (`CrossServiceLivenessMaster`) -/
+/-! ## 4. M3 Idle Auto-Pause & Singleflight Auto-Resume Cross-Service Composition -/
+
+/-- End-to-end M3 liveness composition: when an idle running sandbox with `on_timeout = Pause`
+triggers `decide_idle_action = TriggerSafeUnload`, and the host holds a full retention lane
+(`unused_lanes = 0`) with at least one free physical slot fitting CPU/memory, piping host
+capacity into center `resume_node_fits_free` permits `Resume`, and `decide_auto_resume_gate`
+routes the first authenticated user request to `StartSingleflightResume` and concurrent followers
+to `JoinInflightResume` (while `Unloading` routes to `WaitForUnloadingThenResume`). -/
+@[qedup.property id := "idle_unload_then_auto_resume_preserves_liveness",
+  uses := [
+    "unit:host_service::idle_policy#decide_idle_action_exhaustive",
+    "unit:controller_service::lifecycle_inbox#decide_lifecycle_capacity_slots_exact",
+    "unit:controller_service::lifecycle_inbox#available_resource_exact",
+    "unit:center_core::lifecycle_state#resume_node_fits_free_exact",
+    "unit:center_service::auto_resume#decide_auto_resume_gate_exhaustive"
+  ],
+  stack := "pure_lean"]
+def IdleUnloadThenAutoResumePreservesLiveness : Prop :=
+  ∀ (now_ms last_activity_ms idle_timeout_ms : Std.U64)
+    (physical unused_lanes pending_unmapped_exec : Std.U64)
+    (node : CenterNodeSnap) (budgets : HostResourceBudgets) (required : CenterResources),
+    last_activity_ms.val ≤ now_ms.val →
+    0 < idle_timeout_ms.val →
+    0 < last_activity_ms.val →
+    idle_timeout_ms.val ≤ now_ms.val - last_activity_ms.val →
+    unused_lanes.val = 0 →
+    pending_unmapped_exec.val = 0 →
+    1 ≤ physical.val →
+    required.instances.val ≤
+      min (budgets.max_active_global.val - budgets.used_instances.val) physical.val →
+    required.cpu.val ≤
+      min (budgets.max_vcpus_global.val - budgets.used_cpu.val) budgets.host_cpu.val →
+    required.memory_bytes.val ≤
+      min (budgets.max_memory_bytes_global.val - budgets.used_memory_bytes.val)
+        budgets.host_memory_bytes.val →
+    Extracted.SandproofHostService.data_gateway.activity.decide_idle_action
+        true 0#u64 false now_ms last_activity_ms idle_timeout_ms
+        Extracted.SandproofHostService.sandproof_protocol.lifecycle.idle.TimeoutAction.Pause =
+      ok Extracted.SandproofHostService.data_gateway.activity.IdleTransitionDecision.TriggerSafeUnload ∧
+    Extracted.SandproofCenterService.auto_resume.decide_auto_resume_gate
+        Extracted.SandproofCenterService.auto_resume.AutoResumePhaseKind.Unloading
+        true false true false =
+      ok Extracted.SandproofCenterService.auto_resume.AutoResumeGateDecision.WaitForUnloadingThenResume ∧
+    (∃ (out : HostCapSlots) (mirrored : CenterNodeSnap),
+      hostDecideCapSlots physical unused_lanes pending_unmapped_exec = ok out ∧
+      out.create_slots.val = 0 ∧
+      out.execution_slots = physical ∧
+      mirrorHostCapacity node budgets out = ok mirrored ∧
+      mirrored.free.instances.val = 0 ∧
+      centerResumeFits (some mirrored) required = ok true) ∧
+    Extracted.SandproofCenterService.auto_resume.decide_auto_resume_gate
+        Extracted.SandproofCenterService.auto_resume.AutoResumePhaseKind.Unloaded
+        true false true false =
+      ok Extracted.SandproofCenterService.auto_resume.AutoResumeGateDecision.StartSingleflightResume ∧
+    Extracted.SandproofCenterService.auto_resume.decide_auto_resume_gate
+        Extracted.SandproofCenterService.auto_resume.AutoResumePhaseKind.Unloaded
+        true true true false =
+      ok Extracted.SandproofCenterService.auto_resume.AutoResumeGateDecision.JoinInflightResume
+
+@[qedup.proof of := IdleUnloadThenAutoResumePreservesLiveness]
+theorem idle_unload_then_auto_resume_preserves_liveness_ok :
+    IdleUnloadThenAutoResumePreservesLiveness := by
+  intro now_ms last_activity_ms idle_timeout_ms
+    physical unused_lanes pending_unmapped_exec node budgets required
+    hGe hTPos hAPos hElapsed hUnused hPending hPhys hInst hCpu hMem
+  have hIdle :=
+    (decide_idle_action_exhaustive_ok true 0#u64 false now_ms last_activity_ms idle_timeout_ms
+      Extracted.SandproofHostService.sandproof_protocol.lifecycle.idle.TimeoutAction.Pause).2.2.1.mpr
+      ⟨hGe, rfl, rfl, rfl, hTPos, hAPos, hElapsed, rfl⟩
+  have hWait :=
+    (decide_auto_resume_gate_exhaustive_ok
+      Extracted.SandproofCenterService.auto_resume.AutoResumePhaseKind.Unloading
+      true false true false).2.2.2.1.mpr ⟨rfl, rfl, rfl, rfl⟩
+  have hCap := cross_service_capacity_full_lane_paused_ok
+    physical unused_lanes pending_unmapped_exec node budgets required
+    hUnused hPending hPhys hInst hCpu hMem
+  have hLeader :=
+    (decide_auto_resume_gate_exhaustive_ok
+      Extracted.SandproofCenterService.auto_resume.AutoResumePhaseKind.Unloaded
+      true false true false).2.2.2.2.2.mpr ⟨rfl, rfl, rfl, rfl, rfl⟩
+  have hFollower :=
+    (decide_auto_resume_gate_exhaustive_ok
+      Extracted.SandproofCenterService.auto_resume.AutoResumePhaseKind.Unloaded
+      true true true false).2.2.2.2.1.mpr ⟨rfl, rfl, rfl, Or.inr (Or.inr ⟨rfl, rfl⟩)⟩
+  exact ⟨hIdle, hWait, hCap, hLeader, hFollower⟩
+
+/-- An active user data lease (`0 < active_user_leases`) prevents idle unload or destruction
+on the host while the center gateway keeps forwarding directly to the `Running` sandbox. -/
+@[qedup.property id := "idle_unload_never_preempts_inflight_write",
+  uses := [
+    "unit:host_service::idle_policy#active_lease_forbids_idle_unload",
+    "unit:center_service::auto_resume#decide_auto_resume_gate_exhaustive"
+  ],
+  stack := "pure_lean"]
+def IdleUnloadNeverPreemptsInflightWrite : Prop :=
+  ∀ (active_user_leases now_ms last_activity_ms idle_timeout_ms : Std.U64)
+    (on_timeout : Extracted.SandproofHostService.sandproof_protocol.lifecycle.idle.TimeoutAction)
+    (has_pending_intent auto_resume_enabled inflight_wake_exists is_user_data_request : Bool),
+    0 < active_user_leases.val →
+    last_activity_ms.val ≤ now_ms.val →
+    Extracted.SandproofHostService.data_gateway.activity.decide_idle_action
+        true active_user_leases has_pending_intent now_ms last_activity_ms idle_timeout_ms
+        on_timeout =
+      ok Extracted.SandproofHostService.data_gateway.activity.IdleTransitionDecision.KeepRunning ∧
+    Extracted.SandproofHostService.data_gateway.activity.decide_idle_action
+        true active_user_leases has_pending_intent now_ms last_activity_ms idle_timeout_ms
+        on_timeout ≠
+      ok Extracted.SandproofHostService.data_gateway.activity.IdleTransitionDecision.TriggerSafeUnload ∧
+    Extracted.SandproofHostService.data_gateway.activity.decide_idle_action
+        true active_user_leases has_pending_intent now_ms last_activity_ms idle_timeout_ms
+        on_timeout ≠
+      ok Extracted.SandproofHostService.data_gateway.activity.IdleTransitionDecision.TriggerDestroy ∧
+    Extracted.SandproofCenterService.auto_resume.decide_auto_resume_gate
+        Extracted.SandproofCenterService.auto_resume.AutoResumePhaseKind.Running
+        auto_resume_enabled inflight_wake_exists is_user_data_request false =
+      ok Extracted.SandproofCenterService.auto_resume.AutoResumeGateDecision.ForwardToRunning
+
+@[qedup.proof of := IdleUnloadNeverPreemptsInflightWrite]
+theorem idle_unload_never_preempts_inflight_write_ok :
+    IdleUnloadNeverPreemptsInflightWrite := by
+  intro active_user_leases now_ms last_activity_ms idle_timeout_ms on_timeout
+    has_pending_intent auto_resume_enabled inflight_wake_exists is_user_data_request hPos hGe
+  rcases active_lease_forbids_idle_unload_ok true active_user_leases has_pending_intent
+    now_ms last_activity_ms idle_timeout_ms on_timeout hPos with ⟨hNoUnload, hNoDestroy, hKeep⟩
+  have hFwd :=
+    (decide_auto_resume_gate_exhaustive_ok
+      Extracted.SandproofCenterService.auto_resume.AutoResumePhaseKind.Running
+      auto_resume_enabled inflight_wake_exists is_user_data_request false).2.1.mpr ⟨rfl, rfl⟩
+  exact ⟨hKeep hGe, hNoUnload, hNoDestroy, hFwd⟩
+
+/-- Rolling idle-cycle compaction composes `decide_settled_cycle_compaction`,
+`valid_compacted_version_link`, and `next_capture_with_highwater`: at the boundary
+`op_count = operations_per_sandbox - 1` (`operations_per_sandbox ≥ 4`), a non-`Destroy`
+followup with a settled cycle triggers `CompactOldestSettledCycle` while `Destroy` uses its
+reserved slot without compaction; compacted version links remain valid; and capture IDs advance
+strictly above both the compacted highwater and retained history max. -/
+@[qedup.property id := "rolling_idle_cycle_preserves_destroy_slot_and_monotonicity",
+  uses := [
+    "unit:center_core::lifecycle_state#decide_settled_cycle_compaction_exhaustive",
+    "unit:center_core::lifecycle_state#valid_compacted_version_link_exact",
+    "unit:center_core::lifecycle_state#next_capture_with_highwater_monotone"
+  ],
+  stack := "pure_lean"]
+def RollingIdleCyclePreservesDestroySlotAndMonotonicity : Prop :=
+  ∀ (op_count : Std.Usize) (operations_per_sandbox : Std.U16)
+    (prior_version exp through current_max_version : Std.U64)
+    (compacted_sdk_through confirmed_version : Option Std.U64)
+    (compacted_capture_highwater history_max_capture : Std.U64),
+    4 ≤ operations_per_sandbox.val →
+    op_count.val = operations_per_sandbox.val - 1 →
+    prior_version.val < exp.val →
+    exp.val ≤ through.val →
+    exp.val < current_max_version.val →
+    max compacted_capture_highwater.val history_max_capture.val < Std.U64.max →
+    Extracted.SandproofCenterCore.lifecycle.cycle_compaction.decide_settled_cycle_compaction
+        op_count operations_per_sandbox true false =
+      ok Extracted.SandproofCenterCore.lifecycle.cycle_compaction.CycleCompactionDecision.CompactOldestSettledCycle ∧
+    Extracted.SandproofCenterCore.lifecycle.cycle_compaction.decide_settled_cycle_compaction
+        op_count operations_per_sandbox true true =
+      ok Extracted.SandproofCenterCore.lifecycle.cycle_compaction.CycleCompactionDecision.NoCompactionNeeded ∧
+    Extracted.SandproofCenterCore.lifecycle.cycle_compaction.valid_compacted_version_link
+        prior_version
+        (Extracted.SandproofCenterCore.sandproof_protocol.lifecycle.identity.ExpectedSession.Version exp)
+        compacted_sdk_through confirmed_version (some through) current_max_version =
+      ok true ∧
+    (∃ next : Std.U64,
+      Extracted.SandproofCenterCore.lifecycle.cycle_compaction.next_capture_with_highwater
+          compacted_capture_highwater history_max_capture =
+        ok (core.result.Result.Ok next) ∧
+      compacted_capture_highwater.val < next.val ∧
+      history_max_capture.val < next.val)
+
+@[qedup.proof of := RollingIdleCyclePreservesDestroySlotAndMonotonicity]
+theorem rolling_idle_cycle_preserves_destroy_slot_and_monotonicity_ok :
+    RollingIdleCyclePreservesDestroySlotAndMonotonicity := by
+  intro op_count operations_per_sandbox prior_version exp through current_max_version
+    compacted_sdk_through confirmed_version compacted_capture_highwater history_max_capture
+    h4 hAt hLt1 hLe hLt2 hCapLt
+  have hCompact :=
+    (decide_settled_cycle_compaction_exhaustive_ok op_count operations_per_sandbox true false).2.1.mpr
+      ⟨rfl, h4, hAt, rfl⟩
+  have hDestroy :=
+    (decide_settled_cycle_compaction_exhaustive_ok op_count operations_per_sandbox true true).1.mpr
+      (by simp; omega)
+  have hLink :=
+    (valid_compacted_version_link_exact_ok prior_version
+      (Extracted.SandproofCenterCore.sandproof_protocol.lifecycle.identity.ExpectedSession.Version exp)
+      compacted_sdk_through confirmed_version (some through) current_max_version).mpr
+      ⟨exp, rfl, Or.inr (Or.inr ⟨through, rfl, hLt1, hLe, hLt2⟩)⟩
+  rcases (next_capture_with_highwater_monotone_ok
+    compacted_capture_highwater history_max_capture).2 hCapLt with
+    ⟨next, hNext, _, hGt1, hGt2⟩
+  exact ⟨hCompact, hDestroy, hLink, ⟨next, hNext, hGt1, hGt2⟩⟩
+
+/-! ## 5. Combined Master Theorem (`CrossServiceLivenessMaster`) -/
 
 /-- Combined PR-4 `Center ↔ Host` cross-service liveness & consistency master theorem uniting
 capacity round-trip consistency (via real extracted `available_resource` +
@@ -1555,6 +1771,12 @@ convergence, host unload quiescence, and reserved `Destroy`-slot termination gua
     "unit:center_service::lifecycle_dispatch#decide_wait_terminal_present_iff",
     "unit:center_service::lifecycle_dispatch#decide_wait_terminal_absent_iff",
     "unit:center_core::lifecycle_state#permits_followup_operation_slot_exact",
+    "unit:center_core::lifecycle_state#decide_settled_cycle_compaction_exhaustive",
+    "unit:center_core::lifecycle_state#valid_compacted_version_link_exact",
+    "unit:center_core::lifecycle_state#next_capture_with_highwater_monotone",
+    "unit:host_service::idle_policy#decide_idle_action_exhaustive",
+    "unit:host_service::idle_policy#active_lease_forbids_idle_unload",
+    "unit:center_service::auto_resume#decide_auto_resume_gate_exhaustive",
     "unit:center_core::lifecycle_state#resume_node_fits_free_exact",
     "unit:center_core::lifecycle_state#valid_create_refusal_session_exact",
     "unit:center_core::lifecycle_state#permits_unload_record_clock_domain_exact",
@@ -1580,7 +1802,10 @@ def CrossServiceLivenessMaster : Prop :=
   CrossServiceTerminalObservationConvergence ∧
   CrossServiceFollowupSlotResumeEquiv ∧
   CrossServiceDestroySlotReservedAtBoundary ∧
-  CrossServiceDestroyBoundaryConverges
+  CrossServiceDestroyBoundaryConverges ∧
+  IdleUnloadThenAutoResumePreservesLiveness ∧
+  IdleUnloadNeverPreemptsInflightWrite ∧
+  RollingIdleCyclePreservesDestroySlotAndMonotonicity
 
 @[qedup.proof of := CrossServiceLivenessMaster]
 theorem cross_service_liveness_master_ok : CrossServiceLivenessMaster :=
@@ -1594,6 +1819,9 @@ theorem cross_service_liveness_master_ok : CrossServiceLivenessMaster :=
    cross_service_terminal_observation_convergence_ok,
    cross_service_followup_slot_resume_equiv_ok,
    cross_service_destroy_slot_reserved_at_boundary_ok,
-   cross_service_destroy_boundary_converges_ok⟩
+   cross_service_destroy_boundary_converges_ok,
+   idle_unload_then_auto_resume_preserves_liveness_ok,
+   idle_unload_never_preempts_inflight_write_ok,
+   rolling_idle_cycle_preserves_destroy_slot_and_monotonicity_ok⟩
 
 end Proofs.Properties.CrossServiceLiveness
