@@ -19,7 +19,7 @@ use axum::{
 use sandproof_api::{
     PRIVATE_BUILD_CREDENTIAL_HEADER, PRIVATE_BUILD_TENANT_HEADER, PortError,
     PrivateBuildCredential,
-    admission::{RequestAdmission, RequestClass, RequestLease},
+    admission::{RequestAdmission, RequestClass},
 };
 use sandproof_center_core::SessionPhase;
 use sandproof_controller_service::application::fault::{FaultContext, FaultRecord, FaultStage};
@@ -192,7 +192,7 @@ type AuthorizedRoute = (
     DataRoute,
     sandproof_internal::InternalClient,
     tokio::time::Instant,
-    Arc<RequestLease>,
+    Arc<sandproof_api::admission::RequestLease>,
 );
 
 #[cfg(test)]
@@ -201,7 +201,7 @@ async fn authorize(
     hosts: RegisteredHosts,
     headers: HeaderMap,
     token: String,
-    lease: Arc<RequestLease>,
+    lease: Arc<sandproof_api::admission::RequestLease>,
 ) -> Result<AuthorizedRoute, PortError> {
     tokio::task::spawn_blocking(move || {
         let observed_at = tokio::time::Instant::now();

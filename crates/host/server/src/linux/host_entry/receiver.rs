@@ -898,19 +898,49 @@ mod idle_candidate_tests {
             collect_idle_candidates(&tracker, &policies, 11_000),
             vec![
                 HostIdleCandidate {
-                    session: pause_session.clone(),
+                    session: pause_session,
                     action: TimeoutAction::Pause,
                     last_activity_ms: 10_000,
                     active_user_leases: 0,
                 },
                 HostIdleCandidate {
-                    session: destroy_session.clone(),
+                    session: destroy_session,
                     action: TimeoutAction::Destroy,
                     last_activity_ms: 10_000,
                     active_user_leases: 0,
                 },
             ]
         );
+    }
+
+    #[test]
+    fn collect_idle_candidates_resets_on_resume_generation_and_prunes_inactive() {
+        let tracker = SandboxActivityTracker::new();
+        let pause_session = SessionId::try_from("sb-pause").unwrap();
+        let destroy_session = SessionId::try_from("sb-destroy").unwrap();
+        let initial_policies = vec![
+            (
+                pause_session.clone(),
+                IdlePolicy {
+                    idle_timeout_ms: 1_000,
+                    on_timeout: TimeoutAction::Pause,
+                    auto_resume: true,
+                },
+                false,
+                1,
+            ),
+            (
+                destroy_session.clone(),
+                IdlePolicy {
+                    idle_timeout_ms: 500,
+                    on_timeout: TimeoutAction::Destroy,
+                    auto_resume: false,
+                },
+                false,
+                1,
+            ),
+        ];
+        assert!(collect_idle_candidates(&tracker, &initial_policies, 10_000).is_empty());
 
         // Resuming sb-pause at generation 2 resets its idle grace window.
         let resumed_policies = vec![(
