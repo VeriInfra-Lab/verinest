@@ -118,6 +118,12 @@ def _add_deployment_init_args(subparser: argparse.ArgumentParser) -> None:
         default=None,
         help="Retained session inbox capacity (default: max(slots, 4))",
     )
+    subparser.add_argument(
+        "--operations-per-sandbox",
+        type=int,
+        default=None,
+        help="Maximum retained lifecycle operations per sandbox (8..=128, default: 8)",
+    )
     subparser.add_argument("--vcpu", type=int, default=None, help="vCPU count per VM (default: 1)")
     subparser.add_argument("--memory-mib", type=int, default=None, help="Guest RAM in MiB (default: 512)")
     subparser.add_argument("--project-id", type=int, default=None, help="XFS project quota ID")
@@ -173,6 +179,8 @@ def _collect_init_kwargs(args: argparse.Namespace) -> dict[str, Any]:
         kwargs["max_active"] = args.slots
     if args.inbox_sessions is not None:
         kwargs["retention_slots"] = args.inbox_sessions
+    if args.operations_per_sandbox is not None:
+        kwargs["operations_per_sandbox"] = args.operations_per_sandbox
     if args.vcpu is not None:
         kwargs["vcpu_count"] = args.vcpu
     if args.memory_mib is not None:
@@ -281,6 +289,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_create.add_argument("--allow-internet", action="store_true", default=False)
     p_create.add_argument("--env", action="append", default=[], help="Environment variable KEY=VALUE")
     p_create.add_argument("--meta", action="append", default=[], help="Metadata entry KEY=VALUE")
+    p_create.add_argument(
+        "--idle-timeout-s",
+        type=int,
+        default=None,
+        help="Idle timeout in seconds before automatic pause or destroy",
+    )
+    p_create.add_argument(
+        "--on-timeout",
+        choices=("pause", "destroy"),
+        default=None,
+        help="Action to take when idle timeout expires (default when --idle-timeout-s is set: pause)",
+    )
+    p_create.add_argument(
+        "--auto-resume",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Transparently auto-resume on data-plane requests after idle pause (default when --idle-timeout-s is set: enabled)",
+    )
     p_create.add_argument("--json", action="store_true", dest="cmd_json")
 
     p_exec = sub.add_parser("exec", help="Execute a command inside a sandbox")
@@ -456,13 +482,17 @@ def main(argv: list[str] | None = None) -> int:
         if cmd == "create":
             envs = _parse_kv_pairs(args.env, flag="--env") or None
             meta = _parse_kv_pairs(args.meta, flag="--meta") or None
-            sb = client.create(
-                template=args.template,
-                timeout=args.timeout,
-                allow_internet_access=args.allow_internet,
-                metadata=meta,
-                env_vars=envs,
-            )
+            create_kwargs: dict[str, Any] = {
+                "template": args.template,
+                "timeout": args.timeout,
+                "allow_internet_access": args.allow_internet,
+                "metadata": meta,
+                "env_vars": envs,
+                "idle_timeout_s": args.idle_timeout_s,
+                "on_timeout": args.on_timeout,
+                "auto_resume": args.auto_resume,
+            }
+            sb = client.create(**create_kwargs)
             if as_json:
                 print(json.dumps(sb.to_dict(), indent=2))
             else:

@@ -39,6 +39,9 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "object",
                     "additionalProperties": {"type": "string"},
                 },
+                "idle_timeout_s": {"type": "integer", "minimum": 1},
+                "on_timeout": {"type": "string", "enum": ["pause", "destroy"]},
+                "auto_resume": {"type": "boolean"},
                 "name": {
                     "type": "string",
                     "description": "Optional logical alias to reuse across tool calls.",
@@ -329,13 +332,17 @@ class VeriNestMcpServer:
 
     def _call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         if name == "sandbox_create":
-            sb = self.client.create(
-                template=str(args.get("template") or self.default_template),
-                timeout=args.get("timeout"),
-                allow_internet_access=bool(args.get("allow_internet_access", False)),
-                metadata=args.get("metadata"),
-                env_vars=args.get("env_vars"),
-            )
+            create_kwargs: dict[str, Any] = {
+                "template": str(args.get("template") or self.default_template),
+                "timeout": args.get("timeout"),
+                "allow_internet_access": bool(args.get("allow_internet_access", False)),
+                "metadata": args.get("metadata"),
+                "env_vars": args.get("env_vars"),
+                "idle_timeout_s": args.get("idle_timeout_s"),
+                "on_timeout": args.get("on_timeout"),
+                "auto_resume": args.get("auto_resume"),
+            }
+            sb = self.client.create(**create_kwargs)
             alias = str(args.get("name") or self.default_name)
             self._register_sandbox(sb, name=alias)
             return {"name": alias, **sb.to_dict()}
