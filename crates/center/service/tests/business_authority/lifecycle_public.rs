@@ -456,13 +456,15 @@ async fn actual_public_http_port_commits_only_authenticated_full_input_and_repla
 
 #[derive(Clone, Default)]
 struct IdleMockHost {
-    create_obs_calls: Arc<AtomicUsize>,
-    resume_obs_calls: Arc<AtomicUsize>,
-    records: Arc<std::sync::Mutex<Vec<sandproof_protocol::lifecycle::AcceptedLifecycleIntent>>>,
+    create_obs_calls: std::sync::Arc<AtomicUsize>,
+    resume_obs_calls: std::sync::Arc<AtomicUsize>,
+    records: std::sync::Arc<
+        std::sync::Mutex<Vec<sandproof_protocol::lifecycle::AcceptedLifecycleIntent>>,
+    >,
     next_create_obs:
-        Arc<std::sync::Mutex<Option<sandproof_protocol::lifecycle::CreateObservation>>>,
+        std::sync::Arc<std::sync::Mutex<Option<sandproof_protocol::lifecycle::CreateObservation>>>,
     next_resume_obs:
-        Arc<std::sync::Mutex<Option<sandproof_protocol::lifecycle::ResumeObservation>>>,
+        std::sync::Arc<std::sync::Mutex<Option<sandproof_protocol::lifecycle::ResumeObservation>>>,
 }
 
 impl sandproof_center_service::HostPort for IdleMockHost {

@@ -1812,10 +1812,70 @@ fn idle_target_returns_current_intent_and_observes_after_renew_and_continued() {
     assert_eq!(cont_obs.current_request, cont_intent);
 }
 
-#[test]
-fn idle_target_observes_after_resume_and_renew_and_cas_rejects_after_destroy() {
+fn apply_resumed_renew_to_state(
+    state: &CenterState,
+    owner: &TenantId,
+    session_id: &SessionId,
+    resumed_intent: &AcceptedLifecycleIntent,
+    expected_version: u64,
+    prior: &CurrentReadyFacts,
+    now: u64,
+) -> (CenterState, AcceptedLifecycleIntent) {
     use sandproof_protocol::lifecycle::{CurrentResumeReadiness, ResumeObservation};
 
+    let (renewing, ren_intent) = state
+        .accept_lifecycle(
+            owner,
+            &LifecycleSubmission::Renew {
+                key: state.next_sdk_operation_key(owner).unwrap(),
+                session: session_id.clone(),
+                expected_version,
+                timeout_secs: 400,
+                extend_only: true,
+            },
+            now,
+        )
+        .unwrap();
+    let renewed = renewing
+        .accept_lifecycle_resume_observation(&ResumeObservation {
+            request: resumed_intent.clone(),
+            current_request: ren_intent.clone(),
+            readiness: CurrentResumeReadiness::Observed {
+                facts: CurrentReadyFacts {
+                    observed_at_ms: now,
+                    end_at_ms: now + 400_000,
+                    ..prior.clone()
+                },
+            },
+        })
+        .unwrap();
+    (renewed, ren_intent)
+}
+
+fn resume_obs_for(
+    request: &AcceptedLifecycleIntent,
+    current_request: &AcceptedLifecycleIntent,
+    now: u64,
+    end_at_ms: u64,
+    prior: &CurrentReadyFacts,
+) -> sandproof_protocol::lifecycle::ResumeObservation {
+    use sandproof_protocol::lifecycle::{CurrentResumeReadiness, ResumeObservation};
+
+    ResumeObservation {
+        request: request.clone(),
+        current_request: current_request.clone(),
+        readiness: CurrentResumeReadiness::Observed {
+            facts: CurrentReadyFacts {
+                observed_at_ms: now,
+                end_at_ms,
+                ..prior.clone()
+            },
+        },
+    }
+}
+
+#[test]
+fn idle_target_observes_after_resume_and_renew_and_cas_rejects_after_destroy() {
     let owner: TenantId = "1".try_into().unwrap();
     let (app, host, clock) = idle_obs_app();
     let session = app.create("1", command()).unwrap();
@@ -1852,16 +1912,13 @@ fn idle_target_observes_after_resume_and_renew_and_cas_rejects_after_destroy() {
         crate::lifecycle::idle_candidate_target(record).unwrap();
     assert_eq!(res_target, resumed_intent);
     assert!(is_resumed);
-    *host.resume_obs.lock().unwrap() = Some(ResumeObservation {
-        request: resumed_intent.clone(),
-        current_request: resumed_intent.clone(),
-        readiness: CurrentResumeReadiness::Observed {
-            facts: CurrentReadyFacts {
-                observed_at_ms: now,
-                ..prior.clone()
-            },
-        },
-    });
+    *host.resume_obs.lock().unwrap() = Some(resume_obs_for(
+        &resumed_intent,
+        &resumed_intent,
+        now,
+        prior.end_at_ms,
+        &prior,
+    ));
     assert_eq!(
         app.current_resume_observation_before(&res_target, app.reply_deadline().unwrap())
             .unwrap()
@@ -1871,35 +1928,17 @@ fn idle_target_observes_after_resume_and_renew_and_cas_rejects_after_destroy() {
 
     let (res_ren_state, res_ren_intent) = {
         let mut guard = app.authority.lock().unwrap();
-        let (renewing, ren_intent) = guard
-            .state
-            .accept_lifecycle(
-                &owner,
-                &LifecycleSubmission::Renew {
-                    key: guard.state.next_sdk_operation_key(&owner).unwrap(),
-                    session: session_id.clone(),
-                    expected_version: res_ver,
-                    timeout_secs: 400,
-                    extend_only: true,
-                },
-                now,
-            )
-            .unwrap();
-        let renewed = renewing
-            .accept_lifecycle_resume_observation(&ResumeObservation {
-                request: resumed_intent.clone(),
-                current_request: ren_intent.clone(),
-                readiness: CurrentResumeReadiness::Observed {
-                    facts: CurrentReadyFacts {
-                        observed_at_ms: now,
-                        end_at_ms: now + 400_000,
-                        ..prior.clone()
-                    },
-                },
-            })
-            .unwrap();
-        guard.state = renewed.clone();
-        (renewed, ren_intent)
+        let out = apply_resumed_renew_to_state(
+            &guard.state,
+            &owner,
+            &session_id,
+            &resumed_intent,
+            res_ver,
+            &prior,
+            now,
+        );
+        guard.state = out.0.clone();
+        out
     };
     let rr_record = res_ren_state
         .lifecycle_session(&owner, &session_id)
@@ -1908,31 +1947,36 @@ fn idle_target_observes_after_resume_and_renew_and_cas_rejects_after_destroy() {
         crate::lifecycle::idle_candidate_target(rr_record).unwrap();
     assert_eq!(rr_target, res_ren_intent);
     assert!(rr_is_resumed);
-    *host.resume_obs.lock().unwrap() = Some(ResumeObservation {
-        request: resumed_intent,
-        current_request: res_ren_intent.clone(),
-        readiness: CurrentResumeReadiness::Observed {
-            facts: CurrentReadyFacts {
-                observed_at_ms: now,
-                end_at_ms: now + 400_000,
-                ..prior
-            },
-        },
-    });
+    *host.resume_obs.lock().unwrap() = Some(resume_obs_for(
+        &resumed_intent,
+        &res_ren_intent,
+        now,
+        now + 400_000,
+        &prior,
+    ));
     assert_eq!(
         app.current_resume_observation_before(&rr_target, app.reply_deadline().unwrap())
             .unwrap()
             .current_request,
         res_ren_intent
     );
+    assert_destroy_blocks_stale_unload(&res_ren_state, &owner, &session_id, rr_ver, now);
+}
 
-    let (after_destroy, _) = res_ren_state
+fn assert_destroy_blocks_stale_unload(
+    state: &CenterState,
+    owner: &TenantId,
+    session_id: &SessionId,
+    expected_version: u64,
+    now: u64,
+) {
+    let (after_destroy, _) = state
         .accept_lifecycle(
-            &owner,
+            owner,
             &LifecycleSubmission::Destroy {
-                key: res_ren_state.next_sdk_operation_key(&owner).unwrap(),
+                key: state.next_sdk_operation_key(owner).unwrap(),
                 session: session_id.clone(),
-                expected_version: rr_ver,
+                expected_version,
             },
             now,
         )
@@ -1940,16 +1984,78 @@ fn idle_target_observes_after_resume_and_renew_and_cas_rejects_after_destroy() {
     assert!(
         after_destroy
             .accept_lifecycle(
-                &owner,
+                owner,
                 &LifecycleSubmission::Unload {
-                    key: after_destroy.next_sdk_operation_key(&owner).unwrap(),
-                    session: session_id,
-                    expected_version: rr_ver,
+                    key: after_destroy.next_sdk_operation_key(owner).unwrap(),
+                    session: session_id.clone(),
+                    expected_version,
                 },
                 now,
             )
             .is_err()
     );
+}
+
+fn cycle_unload_and_resume_in_fixture(
+    f: &Fixture,
+    owner: &TenantId,
+    session_id: &SessionId,
+    prior: &CurrentReadyFacts,
+    now: u64,
+    token: &str,
+    round: u8,
+) {
+    let unload_ver = {
+        let mut guard = f.app.authority.lock().unwrap();
+        let cur = guard
+            .state
+            .lifecycle_session(owner, session_id)
+            .unwrap()
+            .current_version()
+            .unwrap();
+        let (unloaded, u_intent) = apply_unload_observation_to_state(
+            &guard.state,
+            owner,
+            session_id,
+            cur,
+            prior,
+            now,
+            round + 1,
+        );
+        guard.state = unloaded;
+        u_intent.accepted_version
+    };
+    assert!(matches!(
+        f.app.resolve_data_route_or_wake_target(token).unwrap(),
+        DataRouteResolution::NeedsGate {
+            phase: sandproof_center_core::SessionPhase::Unloaded,
+            auto_resume_enabled: true,
+            terminal_or_destroyed: false,
+            ..
+        }
+    ));
+    {
+        let mut guard = f.app.authority.lock().unwrap();
+        guard.state = apply_resume_observation_to_state(
+            &guard.state,
+            owner,
+            session_id,
+            unload_ver,
+            prior,
+            now,
+        )
+        .0;
+    }
+    match f.app.resolve_data_route_or_wake_target(token).unwrap() {
+        DataRouteResolution::Ready {
+            route,
+            refreshed_token,
+        } => {
+            assert_eq!(route.identity.incarnation.get(), u64::from(round) + 2);
+            assert_eq!(refreshed_token.as_deref(), Some(token));
+        }
+        DataRouteResolution::NeedsGate { .. } => panic!("expected Ready after Resume"),
+    }
 }
 
 #[test]
@@ -1979,63 +2085,15 @@ fn resolve_data_route_or_wake_target_keeps_symmetric_token_for_auto_resume() {
     let now = f.clock.0.load(Ordering::SeqCst);
 
     for round in 0..2u8 {
-        let unload_ver = {
-            let mut guard = f.app.authority.lock().unwrap();
-            let cur = guard
-                .state
-                .lifecycle_session(&owner, &session_id)
-                .unwrap()
-                .current_version()
-                .unwrap();
-            let (unloaded, u_intent) = apply_unload_observation_to_state(
-                &guard.state,
-                &owner,
-                &session_id,
-                cur,
-                &prior,
-                now,
-                round + 1,
-            );
-            guard.state = unloaded;
-            u_intent.accepted_version
-        };
-        assert!(matches!(
-            f.app
-                .resolve_data_route_or_wake_target(&initial_token)
-                .unwrap(),
-            DataRouteResolution::NeedsGate {
-                phase: sandproof_center_core::SessionPhase::Unloaded,
-                auto_resume_enabled: true,
-                terminal_or_destroyed: false,
-                ..
-            }
-        ));
-        {
-            let mut guard = f.app.authority.lock().unwrap();
-            let (running, _) = apply_resume_observation_to_state(
-                &guard.state,
-                &owner,
-                &session_id,
-                unload_ver,
-                &prior,
-                now,
-            );
-            guard.state = running;
-        }
-        match f
-            .app
-            .resolve_data_route_or_wake_target(&initial_token)
-            .unwrap()
-        {
-            DataRouteResolution::Ready {
-                route,
-                refreshed_token,
-            } => {
-                assert_eq!(route.identity.incarnation.get(), u64::from(round) + 2);
-                assert_eq!(refreshed_token.as_deref(), Some(initial_token.as_str()));
-            }
-            DataRouteResolution::NeedsGate { .. } => panic!("expected Ready after Resume"),
-        }
+        cycle_unload_and_resume_in_fixture(
+            &f,
+            &owner,
+            &session_id,
+            &prior,
+            now,
+            &initial_token,
+            round,
+        );
     }
     assert_eq!(
         f.app
