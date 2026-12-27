@@ -812,8 +812,7 @@ fn idle_auto_pause_and_auto_resume_end_to_end_on_shared_business_authority() {
     let ren_intent = auth
         .renew_current(&owner, session.as_protocol_id(), 5, true, 150)
         .unwrap();
-    let host = IdleMockHost::default();
-    *host.next_create_obs.lock().unwrap() = Some(CreateObservation {
+    let ren_obs = CreateObservation {
         request: create_intent.clone(),
         current_request: ren_intent,
         historical_create_succeeded: true,
@@ -823,7 +822,10 @@ fn idle_auto_pause_and_auto_resume_end_to_end_on_shared_business_authority() {
                 ..facts.clone()
             },
         },
-    });
+    };
+    auth.accept_lifecycle_create_observation(&ren_obs).unwrap();
+    let host = IdleMockHost::default();
+    *host.next_create_obs.lock().unwrap() = Some(ren_obs);
     let clock_ms = Arc::new(AtomicU64::new(150));
     let app = setup_idle_test_app(&business, host.clone(), Arc::clone(&clock_ms));
 
