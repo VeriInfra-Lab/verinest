@@ -559,9 +559,9 @@ fn setup_idle_test_app(
         host,
         templates::template_provider(business),
         sandproof_center_service::CenterConfig {
-            domain: "example.invalid".into(),
-            max_timeout_secs: 5,
-            max_lifetime_secs: 5,
+            domain: "sandbox.test".into(),
+            max_timeout_secs: 300,
+            max_lifetime_secs: 300,
             startup_timeout_secs: 1,
             reply_timeout: Duration::from_secs(1),
             poll_interval: Duration::from_millis(10),
@@ -799,7 +799,7 @@ fn idle_auto_pause_and_auto_resume_end_to_end_on_shared_business_authority() {
 
     let fixture = Engine::new();
     let proxy = reply_loss::ReplyLoss::new(fixture.address);
-    let business = setup(&fixture, &proxy);
+    let business = setup_with_operation_limit(&fixture, proxy.address, 8);
     let owner: TenantId = "8".try_into().unwrap();
     let node = business.snapshot().unwrap().center.nodes()[0]
         .identity
