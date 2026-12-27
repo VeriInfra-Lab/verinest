@@ -27,8 +27,7 @@ theorem decide_idle_action_exhaustive_ok : DecideIdleActionExhaustive := by
         (U64.sub_spec (x := now_ms) (y := last_activity_ms) (by scalar_tac))
       exact ⟨diff, hDiff, by scalar_tac⟩
     refine ⟨?_, ?_, ?_, ?_⟩
-    · simp only [ok.injEq, reduceCtorEq, false_iff]
-      cases phase_is_running
+    · cases phase_is_running
       · simp; scalar_tac
       · by_cases hL : active_user_leases > 0#u64
         · simp [hL]; scalar_tac
