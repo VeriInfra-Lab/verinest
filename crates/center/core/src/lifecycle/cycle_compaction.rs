@@ -2,6 +2,7 @@
 //! Preserves Create(v1), confirmed SDK renewal, unconfirmed SDK renewal, and
 //! the latest `Unload` boundary while keeping `operations.len() < operations_per_sandbox`.
 use super::{DecisionError, LifecycleOperationRecord, Sandbox};
+use crate::CompactedCycleSpan;
 use sandproof_protocol::lifecycle::{ExpectedSession, LifecycleOperation};
 use std::ops::Range;
 
@@ -126,9 +127,6 @@ impl Sandbox {
             let start_op = &self.operations[start];
             let prev_op = &self.operations[start - 1];
             let resume_op = &self.operations[start + 1];
-            let start_after_compacted = self
-                .compacted_cycle_through
-                .is_none_or(|through| start_op.intent.accepted_version > through);
             let start_is_settled_unload = matches!(
                 start_op.intent.request.operation,
                 LifecycleOperation::Unload { .. }
@@ -145,11 +143,7 @@ impl Sandbox {
             let prev_has_running =
                 prev_op.running().is_some() && prev_op.running_incarnation().is_some();
 
-            if start_after_compacted
-                && prev_has_running
-                && start_is_settled_unload
-                && next_is_settled_resume
-            {
+            if prev_has_running && start_is_settled_unload && next_is_settled_resume {
                 let mut end = start + 2;
                 while end < len {
                     let candidate = &self.operations[end];
@@ -178,6 +172,23 @@ impl Sandbox {
         let Some(range) = self.find_oldest_compactable_cycle() else {
             return false;
         };
+        if range.start == 0 || range.end >= self.operations.len() {
+            return false;
+        }
+        let prev_version = self.operations[range.start - 1].intent.accepted_version;
+        let next_op = &self.operations[range.end];
+        let next_version = next_op.intent.accepted_version;
+        let ExpectedSession::Version(next_expected) = next_op.intent.request.binding.expected
+        else {
+            return false;
+        };
+        let LifecycleOperation::Unload {
+            source_incarnation, ..
+        } = next_op.intent.request.operation
+        else {
+            return false;
+        };
+        let mut first_version = self.operations[range.start].intent.accepted_version;
         let mut max_version = 0u64;
         let mut max_capture = 0u64;
         let mut max_sampled_ms = 0u64;
@@ -202,27 +213,49 @@ impl Sandbox {
             }
             index += 1;
         }
-        if max_version < 2 || max_capture < 1 || !saw_sampled {
+        if first_version < 2
+            || max_version < 2
+            || max_capture < 1
+            || !saw_sampled
+            || next_expected < max_version
+            || next_expected >= next_version
+        {
             return false;
         }
-        self.compacted_cycle_through =
-            Some(self.compacted_cycle_through.map_or(max_version, |prev| {
-                if prev > max_version {
-                    prev
-                } else {
-                    max_version
+
+        let mut remaining_spans = Vec::with_capacity(self.compacted_cycle_spans.len() + 1);
+        for span in self.compacted_cycle_spans.drain(..) {
+            if span.first_version > prev_version && span.through_version < next_version {
+                if span.first_version < first_version {
+                    first_version = span.first_version;
                 }
-            }));
-        self.compacted_capture_highwater = Some(self.compacted_capture_highwater.map_or(
+                if span.max_capture > max_capture {
+                    max_capture = span.max_capture;
+                }
+            } else {
+                remaining_spans.push(span);
+            }
+        }
+        let merged = CompactedCycleSpan {
+            first_version,
+            through_version: next_expected,
             max_capture,
-            |prev| {
-                if prev > max_capture {
-                    prev
-                } else {
-                    max_capture
-                }
-            },
-        ));
+            end_incarnation: source_incarnation.get(),
+        };
+        let insert_at = remaining_spans
+            .iter()
+            .position(|span| span.first_version > merged.first_version)
+            .unwrap_or(remaining_spans.len());
+        remaining_spans.insert(insert_at, merged);
+        self.compacted_cycle_spans = remaining_spans;
+        self.compacted_cycle_through = self
+            .compacted_cycle_spans
+            .last()
+            .map(|span| span.through_version);
+        self.compacted_capture_highwater = self
+            .compacted_cycle_spans
+            .last()
+            .map(|span| span.max_capture);
         self.compacted_cycle_sampled_max_ms = Some(self.compacted_cycle_sampled_max_ms.map_or(
             max_sampled_ms,
             |prev| {
@@ -237,25 +270,114 @@ impl Sandbox {
         true
     }
 
-    pub(crate) fn valid_cycle_compaction_fields(&self, last_accepted_version: u64) -> bool {
-        match self.compacted_cycle_through {
-            None => {
-                self.compacted_capture_highwater.is_none()
-                    && self.compacted_cycle_sampled_max_ms.is_none()
-            }
-            Some(through) => {
-                through >= 2
-                    && through < last_accepted_version
-                    && !self
-                        .operations
-                        .iter()
-                        .any(|record| record.intent.accepted_version == through)
-                    && self.compacted_cycle_sampled_max_ms.is_some()
-                    && self
-                        .compacted_capture_highwater
-                        .is_some_and(|capture| capture >= 1)
+    pub(crate) fn is_sdk_bridged_before(&self, prior_version: u64, first_version: u64) -> bool {
+        if first_version == prior_version.saturating_add(1) {
+            return true;
+        }
+        let Some(sdk_version) = first_version.checked_sub(1) else {
+            return false;
+        };
+        self.compacted_sdk_through
+            .is_some_and(|sdk| sdk_version <= sdk)
+            && self
+                .confirmed_renewal
+                .as_ref()
+                .is_some_and(|confirmed| sdk_version < confirmed.request.accepted_version)
+    }
+
+    pub(crate) fn matching_cycle_span(
+        &self,
+        prior_version: u64,
+        expected: ExpectedSession,
+    ) -> Option<&CompactedCycleSpan> {
+        let ExpectedSession::Version(expected_version) = expected else {
+            return None;
+        };
+        self.compacted_cycle_spans.iter().find(|span| {
+            span.through_version == expected_version
+                && prior_version < span.first_version
+                && self.is_sdk_bridged_before(prior_version, span.first_version)
+                && !self.operations.iter().any(|record| {
+                    record.intent.accepted_version > prior_version
+                        && record.intent.accepted_version <= span.through_version
+                })
+        })
+    }
+
+    pub(crate) fn compacted_capture_highwater_before(&self, version: u64) -> u64 {
+        let mut highwater = 0u64;
+        for span in &self.compacted_cycle_spans {
+            if span.through_version < version && span.max_capture > highwater {
+                highwater = span.max_capture;
             }
         }
+        highwater
+    }
+
+    pub(crate) fn valid_cycle_compaction_fields(&self, last_accepted_version: u64) -> bool {
+        if self.compacted_cycle_spans.is_empty() {
+            return self.compacted_cycle_through.is_none()
+                && self.compacted_capture_highwater.is_none()
+                && self.compacted_cycle_sampled_max_ms.is_none();
+        }
+        if self.compacted_cycle_spans.len() >= self.operations.len()
+            || self.compacted_cycle_sampled_max_ms.is_none()
+        {
+            return false;
+        }
+        let mut prev_span: Option<&CompactedCycleSpan> = None;
+        for span in &self.compacted_cycle_spans {
+            if span.first_version < 2
+                || span.first_version >= span.through_version
+                || span.through_version >= last_accepted_version
+                || span.max_capture < 1
+                || span.end_incarnation < 2
+            {
+                return false;
+            }
+            if let Some(prev) = prev_span
+                && (prev.through_version >= span.first_version
+                    || prev.max_capture >= span.max_capture
+                    || prev.end_incarnation >= span.end_incarnation)
+            {
+                return false;
+            }
+            let Some(pair_index) = self.operations.windows(2).position(|pair| {
+                pair[0].intent.accepted_version < span.first_version
+                    && span.through_version < pair[1].intent.accepted_version
+            }) else {
+                return false;
+            };
+            let prev_op = &self.operations[pair_index];
+            let next_op = &self.operations[pair_index + 1];
+            let LifecycleOperation::Unload {
+                source_incarnation, ..
+            } = next_op.intent.request.operation
+            else {
+                return false;
+            };
+            if next_op.intent.request.binding.expected
+                != ExpectedSession::Version(span.through_version)
+                || source_incarnation.get() != span.end_incarnation
+                || !prev_op
+                    .running_incarnation()
+                    .is_some_and(|prev_inc| span.end_incarnation > prev_inc.get())
+                || !self.is_sdk_bridged_before(prev_op.intent.accepted_version, span.first_version)
+            {
+                return false;
+            }
+            prev_span = Some(span);
+        }
+        self.compacted_cycle_through
+            == self
+                .compacted_cycle_spans
+                .last()
+                .map(|span| span.through_version)
+            && self.compacted_capture_highwater
+                == self
+                    .compacted_cycle_spans
+                    .last()
+                    .map(|span| span.max_capture)
     }
 
     pub(crate) fn compact_for_followup_if_needed(

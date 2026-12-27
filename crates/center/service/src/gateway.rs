@@ -50,7 +50,10 @@ pub trait DataRouteAuthorizer: Send + Sync + 'static {
         token: &str,
     ) -> Result<DataRouteResolution, PortError> {
         self.resolve(headers, token)
-            .map(|route| DataRouteResolution::Ready(Box::new(route)))
+            .map(|route| DataRouteResolution::Ready {
+                route: Box::new(route),
+                refreshed_token: None,
+            })
     }
 
     /// Trigger an internal auto-resume for an `Unloaded` sandbox.
@@ -67,14 +70,6 @@ pub trait DataRouteAuthorizer: Send + Sync + 'static {
     }
 
     fn wait_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
-        None
-    }
-
-    fn auto_resume_enabled_for_token(&self, _route: &DataRoute) -> bool {
-        false
-    }
-
-    fn issue_token_for_route(&self, _route: &DataRoute) -> Option<String> {
         None
     }
 }
@@ -113,12 +108,8 @@ impl<A: AuthorityPort, T: TemplateProvider> DataRouteAuthorizer for PublicRoutes
         self.0.trigger_auto_resume(owner, session, expected_version)
     }
 
-    fn auto_resume_enabled_for_token(&self, route: &DataRoute) -> bool {
-        self.0.auto_resume_enabled_for_route(route)
-    }
-
-    fn issue_token_for_route(&self, route: &DataRoute) -> Option<String> {
-        self.0.issue_token_for_route(route)
+    fn wait_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
+        Some(Arc::clone(self.0.lifecycle_state_notify()))
     }
 }
 struct BuildRoutes<T: TemplateProvider> {
@@ -154,7 +145,10 @@ impl<T: TemplateProvider> DataRouteAuthorizer for BuildRoutes<T> {
                 .ok_or(PortError::Invalid)?;
             self.app
                 .resolve_private_data_route(&tenant, token)
-                .map(|route| DataRouteResolution::Ready(Box::new(route)))
+                .map(|route| DataRouteResolution::Ready {
+                    route: Box::new(route),
+                    refreshed_token: None,
+                })
         } else {
             self.app.resolve_data_route_or_wake_target(token)
         }
@@ -170,12 +164,8 @@ impl<T: TemplateProvider> DataRouteAuthorizer for BuildRoutes<T> {
             .trigger_auto_resume(owner, session, expected_version)
     }
 
-    fn auto_resume_enabled_for_token(&self, route: &DataRoute) -> bool {
-        self.app.auto_resume_enabled_for_route(route)
-    }
-
-    fn issue_token_for_route(&self, route: &DataRoute) -> Option<String> {
-        self.app.issue_token_for_route(route)
+    fn wait_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
+        Some(Arc::clone(self.app.lifecycle_state_notify()))
     }
 }
 struct Gateway {
@@ -320,7 +310,10 @@ async fn resolve_step(
     tokio::task::spawn_blocking(move || {
         let observed_at = tokio::time::Instant::now();
         match routes.resolve_or_wake(&headers, &token)? {
-            DataRouteResolution::Ready(route) => {
+            DataRouteResolution::Ready {
+                route,
+                refreshed_token,
+            } => {
                 let client = hosts.client(&route.identity.node)?;
                 let remaining = route
                     .max_end_at_ms
@@ -330,11 +323,6 @@ async fn resolve_step(
                 let deadline = observed_at
                     .checked_add(Duration::from_millis(remaining))
                     .ok_or(PortError::Busy)?;
-                let refreshed_token = if routes.auto_resume_enabled_for_token(&route) {
-                    routes.issue_token_for_route(&route)
-                } else {
-                    None
-                };
                 Ok(AuthorizeStep::Ready(Box::new(ResolvedReady {
                     route: *route,
                     client,
@@ -363,6 +351,10 @@ async fn resolve_step(
     .map_err(|_| PortError::Busy)?
 }
 
+fn is_health_probe_path(path: &str) -> bool {
+    path.trim_end_matches('/') == "/health"
+}
+
 fn service_unavailable_retry_after() -> Response<Body> {
     let mut resp = response(StatusCode::SERVICE_UNAVAILABLE);
     resp.headers_mut()
@@ -371,13 +363,23 @@ fn service_unavailable_retry_after() -> Response<Body> {
 }
 
 impl Gateway {
+    fn arm_wait_notify(&self) -> Option<std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>> {
+        self.routes.wait_notify().map(|notify| {
+            let mut fut = Box::pin(notify.notified_owned());
+            fut.as_mut().enable();
+            fut
+        })
+    }
+
     async fn resolve_authorized(
         &self,
         headers: &HeaderMap,
         token: &str,
+        is_user_data_request: bool,
     ) -> Result<ResolvedReady, Response<Body>> {
         let wake_deadline = tokio::time::Instant::now() + self.wake_timeout;
         loop {
+            let notified = self.arm_wait_notify();
             let step = resolve_step(
                 Arc::clone(&self.routes),
                 self.hosts.clone(),
@@ -427,7 +429,7 @@ impl Gateway {
                 &session,
                 session_phase_to_auto_resume_kind(phase),
                 auto_resume_enabled,
-                true,
+                is_user_data_request,
                 terminal_or_destroyed,
             ) {
                 WakeGateOutcome::ForwardToRunning => {
@@ -452,7 +454,7 @@ impl Gateway {
                     self.wait_for_follower(rx, wake_deadline).await?;
                 }
                 WakeGateOutcome::WaitStateChange | WakeGateOutcome::WaitUnloading => {
-                    if !self.wait_wake_step(wake_deadline).await {
+                    if !self.wait_wake_step(notified, wake_deadline).await {
                         return Err(service_unavailable_retry_after());
                     }
                 }
@@ -488,7 +490,7 @@ impl Gateway {
             Ok(()) => false,
             Err(PortError::Conflict) => true,
             Err(PortError::NotFound | PortError::Invalid) => {
-                drop(guard);
+                guard.mark_unauthorized();
                 return Err(response(StatusCode::UNAUTHORIZED));
             }
             Err(_) => {
@@ -498,6 +500,7 @@ impl Gateway {
         };
 
         loop {
+            let notified = self.arm_wait_notify();
             match resolve_step(
                 Arc::clone(&self.routes),
                 self.hosts.clone(),
@@ -521,7 +524,7 @@ impl Gateway {
                         || matches!(phase_kind, AutoResumePhaseKind::Terminal)
                         || !auto_resume_enabled
                     {
-                        drop(guard);
+                        guard.mark_unauthorized();
                         return Err(response(StatusCode::UNAUTHORIZED));
                     }
                     if had_cas_race && matches!(phase_kind, AutoResumePhaseKind::Unloaded) {
@@ -530,12 +533,12 @@ impl Gateway {
                     }
                 }
                 Err(PortError::NotFound | PortError::Invalid) => {
-                    drop(guard);
+                    guard.mark_unauthorized();
                     return Err(response(StatusCode::UNAUTHORIZED));
                 }
                 Err(_) => {}
             }
-            if !self.wait_wake_step(wake_deadline).await {
+            if !self.wait_wake_step(notified, wake_deadline).await {
                 drop(guard);
                 return Err(service_unavailable_retry_after());
             }
@@ -559,23 +562,31 @@ impl Gateway {
                     match tokio::time::timeout(remaining, rx.changed()).await {
                         Ok(Ok(())) => {}
                         Ok(Err(_)) if *rx.borrow_and_update() == WakeStatus::Ready => return Ok(()),
+                        Ok(Err(_)) if *rx.borrow_and_update() == WakeStatus::Unauthorized => {
+                            return Err(response(StatusCode::UNAUTHORIZED));
+                        }
                         Ok(Err(_)) | Err(_) => return Err(service_unavailable_retry_after()),
                     }
                 }
                 WakeStatus::Ready => return Ok(()),
+                WakeStatus::Unauthorized => return Err(response(StatusCode::UNAUTHORIZED)),
                 WakeStatus::Failed => return Err(service_unavailable_retry_after()),
             }
         }
     }
 
-    async fn wait_wake_step(&self, wake_deadline: tokio::time::Instant) -> bool {
+    async fn wait_wake_step(
+        &self,
+        notified: Option<std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>>,
+        wake_deadline: tokio::time::Instant,
+    ) -> bool {
         let remaining = wake_deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             return false;
         }
         let wait_for = remaining.min(Duration::from_millis(50));
-        if let Some(notify) = self.routes.wait_notify() {
-            let _ = tokio::time::timeout(wait_for, notify.notified()).await;
+        if let Some(notified) = notified {
+            let _ = tokio::time::timeout(wait_for, notified).await;
         } else {
             tokio::time::sleep(wait_for).await;
         }
@@ -600,12 +611,16 @@ impl Gateway {
         let Some(_request_lease) = self.admission.try_acquire(class) else {
             return response(StatusCode::TOO_MANY_REQUESTS);
         };
+        let is_user_data_request = !is_health_probe_path(request.uri().path());
         let ResolvedReady {
             route,
             client,
             deadline,
             refreshed_token,
-        } = match self.resolve_authorized(request.headers(), &token).await {
+        } = match self
+            .resolve_authorized(request.headers(), &token, is_user_data_request)
+            .await
+        {
             Ok(ready) => ready,
             Err(rejection) => return rejection,
         };
@@ -795,9 +810,10 @@ mod auto_resume_tests {
                     terminal_or_destroyed: false,
                     current_version: 2,
                 }),
-                MockState::Running { version } => Ok(DataRouteResolution::Ready(Box::new(
-                    Self::route_with_version(version),
-                ))),
+                MockState::Running { version } => Ok(DataRouteResolution::Ready {
+                    route: Box::new(Self::route_with_version(version)),
+                    refreshed_token: Some(format!("refreshed-v{version}")),
+                }),
             }
         }
 
@@ -821,14 +837,6 @@ mod auto_resume_tests {
 
         fn wait_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
             Some(Arc::clone(&self.notify))
-        }
-
-        fn auto_resume_enabled_for_token(&self, _route: &DataRoute) -> bool {
-            true
-        }
-
-        fn issue_token_for_route(&self, route: &DataRoute) -> Option<String> {
-            Some(format!("refreshed-v{}", route.identity.accepted_version))
         }
     }
 
@@ -1110,5 +1118,226 @@ mod auto_resume_tests {
 
         let _ = stop_tx.send(());
         let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn gateway_health_probes_do_not_wake_unloaded_sandbox() {
+        for path in ["/health", "/health/"] {
+            let authorizer = Arc::new(MockRoutes::new(MockState::UnloadedEnabled, true));
+            let router = gateway_router_with_wake_timeout(
+                Arc::clone(&authorizer) as Arc<dyn DataRouteAuthorizer>,
+                dummy_hosts(),
+                test_admission(),
+                test_limits(),
+                Duration::from_millis(50),
+            )
+            .unwrap();
+            let req = Request::builder()
+                .version(axum::http::Version::HTTP_11)
+                .method(axum::http::Method::GET)
+                .uri(path)
+                .header("x-access-token", "valid-token")
+                .body(Body::empty())
+                .unwrap();
+            let resp = router.oneshot(req).await.unwrap();
+            let expected = if path == "/health" {
+                StatusCode::UNAUTHORIZED
+            } else {
+                StatusCode::NOT_FOUND
+            };
+            assert_eq!(resp.status(), expected, "path={path}");
+            assert_eq!(authorizer.trigger_count.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    struct ScriptedRoutes {
+        state: AsyncMutex<MockState>,
+        notify: Arc<tokio::sync::Notify>,
+        trigger_result: Result<(), PortError>,
+        trigger_count: AtomicUsize,
+        leader_started: Arc<tokio::sync::Notify>,
+        release_leader: Arc<tokio::sync::Notify>,
+    }
+
+    impl DataRouteAuthorizer for ScriptedRoutes {
+        fn resolve(&self, _: &HeaderMap, _: &str) -> Result<DataRoute, PortError> {
+            Err(PortError::NotFound)
+        }
+
+        fn resolve_or_wake(
+            &self,
+            _: &HeaderMap,
+            _: &str,
+        ) -> Result<DataRouteResolution, PortError> {
+            let state = *self.state.blocking_lock();
+            let owner: TenantId = "1".try_into().unwrap();
+            let session: SessionId = "sandbox-auto-1".try_into().unwrap();
+            match state {
+                MockState::Unauthenticated => Err(PortError::NotFound),
+                MockState::UnloadedEnabled => Ok(DataRouteResolution::NeedsGate {
+                    owner,
+                    session,
+                    phase: SessionPhase::Unloaded,
+                    auto_resume_enabled: true,
+                    terminal_or_destroyed: false,
+                    current_version: 2,
+                }),
+                MockState::Terminal => Ok(DataRouteResolution::NeedsGate {
+                    owner,
+                    session,
+                    phase: SessionPhase::Terminating,
+                    auto_resume_enabled: true,
+                    terminal_or_destroyed: true,
+                    current_version: 2,
+                }),
+                MockState::UnloadedDisabled => Ok(DataRouteResolution::NeedsGate {
+                    owner,
+                    session,
+                    phase: SessionPhase::Unloaded,
+                    auto_resume_enabled: false,
+                    terminal_or_destroyed: false,
+                    current_version: 2,
+                }),
+                MockState::Running { version } => Ok(DataRouteResolution::Ready {
+                    route: Box::new(MockRoutes::route_with_version(version)),
+                    refreshed_token: None,
+                }),
+            }
+        }
+
+        fn trigger_auto_resume(
+            &self,
+            _owner: &TenantId,
+            _session: &SessionId,
+            _expected_version: u64,
+        ) -> Result<(), PortError> {
+            self.trigger_count.fetch_add(1, Ordering::SeqCst);
+            self.leader_started.notify_waiters();
+            tokio::runtime::Handle::current().block_on(self.release_leader.notified());
+            self.trigger_result
+        }
+
+        fn wait_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
+            Some(Arc::clone(&self.notify))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn gateway_cas_race_returns_503_and_leader_unauthorized_propagates_401() {
+        // CAS race (PortError::Conflict) while still Unloaded returns 503 Retry-After: 1.
+        let cas_routes = Arc::new(ScriptedRoutes {
+            state: AsyncMutex::new(MockState::UnloadedEnabled),
+            notify: Arc::new(tokio::sync::Notify::new()),
+            trigger_result: Err(PortError::Conflict),
+            trigger_count: AtomicUsize::new(0),
+            leader_started: Arc::new(tokio::sync::Notify::new()),
+            release_leader: Arc::new(tokio::sync::Notify::new()),
+        });
+        let router = gateway_router_with_wake_timeout(
+            Arc::clone(&cas_routes) as Arc<dyn DataRouteAuthorizer>,
+            dummy_hosts(),
+            test_admission(),
+            test_limits(),
+            Duration::from_millis(500),
+        )
+        .unwrap();
+        let release = Arc::clone(&cas_routes.release_leader);
+        let started = Arc::clone(&cas_routes.leader_started);
+        let leader = {
+            let app = router.clone();
+            tokio::spawn(async move { app.oneshot(data_request("valid-token")).await.unwrap() })
+        };
+        started.notified().await;
+        let follower = {
+            let app = router.clone();
+            tokio::spawn(async move { app.oneshot(data_request("valid-token")).await.unwrap() })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        release.notify_waiters();
+        for resp in [leader.await.unwrap(), follower.await.unwrap()] {
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                resp.headers()
+                    .get(header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok()),
+                Some("1")
+            );
+        }
+        assert_eq!(cas_routes.trigger_count.load(Ordering::SeqCst), 1);
+
+        // Leader permanent rejection (NotFound) propagates 401 directly to followers.
+        let unauth_routes = Arc::new(ScriptedRoutes {
+            state: AsyncMutex::new(MockState::UnloadedEnabled),
+            notify: Arc::new(tokio::sync::Notify::new()),
+            trigger_result: Err(PortError::NotFound),
+            trigger_count: AtomicUsize::new(0),
+            leader_started: Arc::new(tokio::sync::Notify::new()),
+            release_leader: Arc::new(tokio::sync::Notify::new()),
+        });
+        let router = gateway_router_with_wake_timeout(
+            Arc::clone(&unauth_routes) as Arc<dyn DataRouteAuthorizer>,
+            dummy_hosts(),
+            test_admission(),
+            test_limits(),
+            Duration::from_millis(500),
+        )
+        .unwrap();
+        let release = Arc::clone(&unauth_routes.release_leader);
+        let started = Arc::clone(&unauth_routes.leader_started);
+        let leader = {
+            let app = router.clone();
+            tokio::spawn(async move { app.oneshot(data_request("valid-token")).await.unwrap() })
+        };
+        started.notified().await;
+        let follower = {
+            let app = router.clone();
+            tokio::spawn(async move { app.oneshot(data_request("valid-token")).await.unwrap() })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        release.notify_waiters();
+        assert_eq!(leader.await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(follower.await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn gateway_dropped_leader_guard_wakes_follower_with_503_retry_after() {
+        let wake_map = Arc::new(SingleflightWakeMap::new());
+        let session: SessionId = "sandbox-drop".try_into().unwrap();
+        let WakeGateOutcome::StartLeader(guard) =
+            wake_map.enter_gate(&session, AutoResumePhaseKind::Unloaded, true, true, false)
+        else {
+            panic!("expected leader");
+        };
+        let WakeGateOutcome::JoinFollower(rx) =
+            wake_map.enter_gate(&session, AutoResumePhaseKind::Unloaded, true, true, false)
+        else {
+            panic!("expected follower");
+        };
+        let gateway = Gateway {
+            routes: Arc::new(MockRoutes::new(MockState::UnloadedEnabled, false)),
+            hosts: dummy_hosts(),
+            admission: test_admission(),
+            transfers: TransferBudget::new(test_limits()).unwrap(),
+            limits: test_limits(),
+            wake_map: Arc::clone(&wake_map),
+            wake_timeout: Duration::from_secs(2),
+        };
+        let started = tokio::time::Instant::now();
+        let follower = tokio::spawn(async move {
+            gateway
+                .wait_for_follower(rx, tokio::time::Instant::now() + Duration::from_secs(2))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(guard);
+        let resp = follower.await.unwrap().unwrap_err();
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            resp.headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
     }
 }

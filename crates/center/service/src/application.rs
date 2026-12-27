@@ -32,6 +32,7 @@ pub struct CenterApplication<A: AuthorityPort, H: HostPort, T: TemplateProvider>
     pub(crate) lifecycle_dispatch_slots: Arc<tokio::sync::Semaphore>,
     lifecycle_wakeup: Arc<tokio::sync::Notify>,
     lifecycle_state_changed: Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
+    lifecycle_state_notify: Arc<tokio::sync::Notify>,
     branch_wakeup: Arc<tokio::sync::Notify>,
     checkpoint_wakeup: Arc<tokio::sync::Notify>,
     material_wakeup: Arc<tokio::sync::Notify>,
@@ -62,6 +63,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             lifecycle_dispatch_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             lifecycle_wakeup: Arc::new(tokio::sync::Notify::new()),
             lifecycle_state_changed: Arc::new((Mutex::new(0), std::sync::Condvar::new())),
+            lifecycle_state_notify: Arc::new(tokio::sync::Notify::new()),
             branch_wakeup: Arc::new(tokio::sync::Notify::new()),
             checkpoint_wakeup: Arc::new(tokio::sync::Notify::new()),
             material_wakeup: Arc::new(tokio::sync::Notify::new()),
@@ -88,11 +90,17 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         &self.material_wakeup
     }
 
+    #[must_use]
+    pub const fn lifecycle_state_notify(&self) -> &Arc<tokio::sync::Notify> {
+        &self.lifecycle_state_notify
+    }
+
     pub fn notify_lifecycle_state_changed(&self) {
         if let Ok(mut seq) = self.lifecycle_state_changed.0.lock() {
             *seq = seq.wrapping_add(1);
             self.lifecycle_state_changed.1.notify_all();
         }
+        self.lifecycle_state_notify.notify_waiters();
     }
 
     pub fn wake_lifecycle(&self) {

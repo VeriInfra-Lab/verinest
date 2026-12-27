@@ -36,7 +36,7 @@ mod workflow;
 pub use host_contract::{
     AdmissionError, AdmissionLimits, BoundedHostConfig, ConsolePolicy, CreateNetwork,
     CreateNetworking, CreateOptions, DEFAULT_STARTUP_TIMEOUT_SECS, DEFAULT_TIMEOUT_SECS,
-    HostEvidence, HostSaveBacking, HostSlotContext, WorkerTransportError,
+    HostEvidence, HostSaveBacking, HostSlotContext, RunningIdlePolicy, WorkerTransportError,
 };
 
 // Original inbox remains only while its assertions move to the current path.

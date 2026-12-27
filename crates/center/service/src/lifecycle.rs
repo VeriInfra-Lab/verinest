@@ -545,16 +545,21 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
         if candidates.is_empty() {
             return;
         }
-        let Ok(snapshot) = self.snapshot() else {
+        let Ok(view) = self.public_snapshot() else {
             return;
         };
+        let mut seen_sessions = std::collections::BTreeSet::new();
         let mut any_accepted = false;
         for candidate in candidates {
-            if candidate.active_user_leases > 0 {
+            if candidate.active_user_leases > 0
+                || candidate.last_activity_ms == 0
+                || !seen_sessions.insert(candidate.session.as_protocol_id().as_str())
+            {
                 continue;
             }
-            let Some(record) = snapshot.sandboxes().iter().find(|record| {
-                record.phase() == SessionPhase::Running
+            let Some(record) = view.state.sandboxes().iter().find(|record| {
+                view.visible(record)
+                    && record.phase() == SessionPhase::Running
                     && !record.terminating()
                     && record.operations().last().is_some_and(|op| {
                         let binding = &op.intent().request.binding;
@@ -563,7 +568,7 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
             }) else {
                 continue;
             };
-            let Some((owner, origin_intent, expected_version, is_resumed)) =
+            let Some((owner, current_intent, expected_version, is_resumed)) =
                 idle_candidate_target(record)
             else {
                 continue;
@@ -575,7 +580,7 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
             let (create_obs, resume_obs) = match candidate.action {
                 TimeoutAction::Pause => {
                     if is_resumed {
-                        match self.current_resume_observation_before(&origin_intent, deadline) {
+                        match self.current_resume_observation_before(&current_intent, deadline) {
                             Ok(obs) => (None, Some(obs)),
                             Err(error) => {
                                 diagnostics::emit(
@@ -586,7 +591,7 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
                             }
                         }
                     } else {
-                        match self.current_create_observation_before(&origin_intent, deadline) {
+                        match self.current_create_observation_before(&current_intent, deadline) {
                             Ok(obs) => (Some(obs), None),
                             Err(error) => {
                                 diagnostics::emit(
@@ -770,12 +775,13 @@ pub(crate) fn idle_candidate_target(
 ) -> Option<(TenantId, AcceptedLifecycleIntent, u64, bool)> {
     let first = record.operations().first()?;
     let last = record.operations().last()?;
-    let origin_intent = record.current_execution_origin()?.clone();
+    let origin_intent = record.current_execution_origin()?;
+    let current_intent = last.intent().clone();
     let owner = first.intent().request.binding.key.owner.clone();
-    let expected_version = last.intent().accepted_version;
+    let expected_version = current_intent.accepted_version;
     let is_resumed = matches!(
         origin_intent.request.operation,
         LifecycleOperation::Resume { .. }
     );
-    Some((owner, origin_intent, expected_version, is_resumed))
+    Some((owner, current_intent, expected_version, is_resumed))
 }

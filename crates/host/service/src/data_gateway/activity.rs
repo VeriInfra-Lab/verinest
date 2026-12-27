@@ -152,7 +152,21 @@ impl SandboxActivityTracker {
     /// Acquire an active user data lease for `sandbox_id` and record activity at `now_ms`.
     #[must_use]
     pub fn begin_user_lease(&self, sandbox_id: &str, now_ms: u64) -> ActivityLeaseGuard {
+        self.begin_user_lease_for_generation(sandbox_id, 0, now_ms)
+    }
+
+    /// Acquire an active user data lease for `sandbox_id` at a known runtime `generation`.
+    #[must_use]
+    pub fn begin_user_lease_for_generation(
+        &self,
+        sandbox_id: &str,
+        generation: u64,
+        now_ms: u64,
+    ) -> ActivityLeaseGuard {
         let slot = self.get_or_insert_slot(sandbox_id, now_ms);
+        if generation > 0 {
+            slot.generation.fetch_max(generation, Ordering::SeqCst);
+        }
         slot.active_user_leases.fetch_add(1, Ordering::SeqCst);
         if now_ms > 0 {
             slot.last_user_activity_ms
@@ -197,23 +211,38 @@ impl SandboxActivityTracker {
     /// Cold-boot adoption for already-running sandboxes so host restart never
     /// triggers an immediate idle-pause avalanche.
     pub fn adopt_running_sandboxes(&self, sandbox_ids: &[String], boot_now_ms: u64) {
-        if boot_now_ms == 0 || sandbox_ids.is_empty() {
+        let entries: Vec<(String, u64)> = sandbox_ids.iter().map(|id| (id.clone(), 0)).collect();
+        self.adopt_running_sandboxes_with_generations(&entries, boot_now_ms);
+    }
+
+    /// Cold-boot adoption carrying each running sandbox's current runtime `generation`.
+    pub fn adopt_running_sandboxes_with_generations(
+        &self,
+        entries: &[(String, u64)],
+        boot_now_ms: u64,
+    ) {
+        if boot_now_ms == 0 || entries.is_empty() {
             return;
         }
         let mut slots = self
             .slots
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for sandbox_id in sandbox_ids {
+        for (sandbox_id, generation) in entries {
             match slots.entry(sandbox_id.clone()) {
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(Arc::new(SandboxActivitySlot::with_activity(boot_now_ms)));
+                    entry.insert(Arc::new(SandboxActivitySlot::with_activity_and_generation(
+                        boot_now_ms,
+                        *generation,
+                    )));
                 }
                 std::collections::hash_map::Entry::Occupied(entry) => {
-                    entry
-                        .get()
-                        .last_user_activity_ms
+                    let slot = entry.get();
+                    slot.last_user_activity_ms
                         .fetch_max(boot_now_ms, Ordering::SeqCst);
+                    if *generation > 0 {
+                        slot.generation.fetch_max(*generation, Ordering::SeqCst);
+                    }
                 }
             }
         }
@@ -223,8 +252,10 @@ impl SandboxActivityTracker {
     ///
     /// - If `now_ms == 0`, does nothing (never seeds zero).
     /// - If absent, inserts `(last_user_activity_ms = now_ms, generation)`.
-    /// - If present with `generation == 0`, atomically adopts `generation` and
-    ///   seeds `last_user_activity_ms` only if it is still `0`.
+    /// - If present with `generation == 0`, atomically adopts `generation`;
+    ///   when `generation > 1` (resumed from unknown gen `0`), refreshes
+    ///   `last_user_activity_ms` via `fetch_max(now_ms)`, otherwise preserves
+    ///   any already-seeded timestamp.
     /// - If present with `0 < prev_gen < generation` (a freshly resumed
     ///   incarnation), advances `generation` and resets `last_user_activity_ms`
     ///   via `fetch_max(now_ms)` so the resumed sandbox gets a fresh idle grace
@@ -244,12 +275,17 @@ impl SandboxActivityTracker {
                         Ordering::SeqCst,
                     ) {
                         Ok(_) => {
-                            let _ = slot.last_user_activity_ms.compare_exchange(
-                                0,
-                                now_ms,
-                                Ordering::SeqCst,
-                                Ordering::SeqCst,
-                            );
+                            if generation > 1 {
+                                slot.last_user_activity_ms
+                                    .fetch_max(now_ms, Ordering::SeqCst);
+                            } else {
+                                let _ = slot.last_user_activity_ms.compare_exchange(
+                                    0,
+                                    now_ms,
+                                    Ordering::SeqCst,
+                                    Ordering::SeqCst,
+                                );
+                            }
                             break;
                         }
                         Err(current) => prev = current,
@@ -615,5 +651,71 @@ mod tests {
         assert!(tracker.slot_for_read("sb-leased").is_some());
         assert!(tracker.slot_for_read("sb-gone").is_none());
         assert!(tracker.slot_for_read("sb-adopted").is_none());
+    }
+
+    #[test]
+    fn unknown_gen_resume_refreshes_grace_while_gen_one_and_explicit_gen_preserve_semantics() {
+        let tracker = SandboxActivityTracker::new();
+
+        // Unknown generation-0 slot resumed to generation >= 2 before any status poll
+        // must refresh last_user_activity_ms so it does not pause immediately.
+        tracker.adopt_running_sandboxes(&["sb-skip-poll".to_owned()], 1_000);
+        tracker.sync_running_generation("sb-skip-poll", 2, 5_000);
+        assert_eq!(
+            tracker.evaluate_idle_action(
+                "sb-skip-poll",
+                true,
+                false,
+                5_499,
+                500,
+                TimeoutAction::Pause
+            ),
+            (IdleTransitionDecision::KeepRunning, 5_000, 0)
+        );
+        assert_eq!(
+            tracker.evaluate_idle_action(
+                "sb-skip-poll",
+                true,
+                false,
+                5_500,
+                500,
+                TimeoutAction::Pause
+            ),
+            (IdleTransitionDecision::TriggerSafeUnload, 5_000, 0)
+        );
+
+        // Cold-boot adoption carrying explicit generation 1 preserves boot_now_ms on sync(1).
+        tracker.adopt_running_sandboxes_with_generations(&[("sb-boot-gen1".to_owned(), 1)], 2_000);
+        tracker.sync_running_generation("sb-boot-gen1", 1, 3_000);
+        assert_eq!(
+            tracker.evaluate_idle_action(
+                "sb-boot-gen1",
+                true,
+                false,
+                3_000,
+                500,
+                TimeoutAction::Pause
+            ),
+            (IdleTransitionDecision::TriggerSafeUnload, 2_000, 0)
+        );
+
+        // Explicit generation lease records generation and blocks idle pause while active.
+        let lease = tracker.begin_user_lease_for_generation("sb-gen-lease", 3, 4_000);
+        assert_eq!(
+            tracker.evaluate_idle_action(
+                "sb-gen-lease",
+                true,
+                false,
+                9_000,
+                500,
+                TimeoutAction::Pause
+            ),
+            (IdleTransitionDecision::KeepRunning, 4_000, 1)
+        );
+        drop(lease);
+        // Same generation 3 after lease drop does not reset timestamp via sync(3).
+        tracker.sync_running_generation("sb-gen-lease", 3, 10_000);
+        let slot = tracker.slot_for_read("sb-gen-lease").unwrap();
+        assert_eq!(slot.generation.load(Ordering::SeqCst), 3);
     }
 }

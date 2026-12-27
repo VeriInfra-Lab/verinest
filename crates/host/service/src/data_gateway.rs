@@ -236,7 +236,7 @@ async fn handle_prepared_for_session<P: DataAuthorization>(
     + 'static,
 ) -> Response<Body> {
     let control = control_request(&request);
-    let is_user_activity = request.uri().path() != "/health";
+    let is_user_activity = request.uri().path().trim_end_matches('/') != "/health";
     let request_lease = match admit_request(gateway.as_deref(), control) {
         Ok(lease) => lease,
         Err(status) => return response(status),
@@ -272,9 +272,11 @@ async fn handle_prepared_for_session<P: DataAuthorization>(
     };
     let activity_lease = match (&gateway, session_id.as_deref()) {
         (Some(gateway), Some(session_id)) if is_user_activity => Some(Arc::new(
-            gateway
-                .activity()
-                .begin_user_lease(session_id, activity::current_unix_ms()),
+            gateway.activity().begin_user_lease_for_generation(
+                session_id,
+                destination.generation,
+                activity::current_unix_ms(),
+            ),
         )),
         _ => None,
     };

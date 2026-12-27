@@ -187,15 +187,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
     pub fn lifecycle_running_idle_policies(
         &self,
         node: &NodeIdentity,
-    ) -> Result<
-        Vec<(
-            sandproof_protocol::lifecycle::SessionId,
-            sandproof_protocol::lifecycle::IdlePolicy,
-            bool,
-            u64,
-        )>,
-        ApplicationError,
-    > {
+    ) -> Result<Vec<crate::RunningIdlePolicy>, ApplicationError> {
         self.inner
             .lock()
             .map_err(|_| ApplicationError::Busy)?

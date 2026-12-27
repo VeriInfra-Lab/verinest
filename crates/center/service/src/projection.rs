@@ -28,7 +28,10 @@ pub struct DataRoute {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DataRouteResolution {
-    Ready(Box<DataRoute>),
+    Ready {
+        route: Box<DataRoute>,
+        refreshed_token: Option<String>,
+    },
     NeedsGate {
         owner: TenantId,
         session: SessionId,
@@ -37,6 +40,12 @@ pub enum DataRouteResolution {
         terminal_or_destroyed: bool,
         current_version: u64,
     },
+}
+
+fn auto_resume_enabled_for_create(create: &CreateBinding) -> Result<bool, PortError> {
+    let options: CreateOptions =
+        serde_json::from_slice(&create.options).map_err(|_| PortError::Busy)?;
+    Ok(options.idle_policy.is_some_and(|policy| policy.auto_resume))
 }
 pub(crate) fn live(record: &Sandbox, now: u64) -> bool {
     record.phase() == SessionPhase::Running
@@ -164,13 +173,19 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         record: &Sandbox,
         template: &PublicTemplate,
     ) -> Result<InstanceDetail, PortError> {
-        let (_, create) = original_create(record)?;
+        let (original_intent, create) = original_create(record)?;
         let options: CreateOptions =
             serde_json::from_slice(&create.options).map_err(|_| PortError::Busy)?;
+        let auto_resume_enabled = options.idle_policy.is_some_and(|policy| policy.auto_resume);
         let route = route_for_record(state, record, self.now()?)?;
+        let envd_access_token = if auto_resume_enabled {
+            self.tokens.issue_initial(original_intent)?
+        } else {
+            self.tokens.issue(&route.identity)?
+        };
         Ok(InstanceDetail {
             info: Self::info(tenant, record, template)?,
-            envd_access_token: self.tokens.issue(&route.identity)?,
+            envd_access_token,
             domain: self.config.domain.clone(),
             allow_internet_access: options
                 .networking
@@ -216,8 +231,15 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             if !view.visible(record) || !live(record, now) {
                 continue;
             }
+            let (original_intent, create) = original_create(record)?;
+            let auto_resume_enabled = auto_resume_enabled_for_create(create)?;
             let route = route_for_record(&view.state, record, now)?;
-            if self.tokens.verify(&route.identity, token) {
+            let token_matches = if auto_resume_enabled {
+                self.tokens.verify_initial(original_intent, token)
+            } else {
+                self.tokens.verify(&route.identity, token)
+            };
+            if token_matches {
                 if view.restored_routes.iter().any(|replacement| {
                     matches!(&replacement.execution.target, TargetId::Original { .. })
                         && replacement.matches_parent(&route.identity)
@@ -280,12 +302,6 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         &self,
         token: &str,
     ) -> Result<DataRouteResolution, PortError> {
-        match self.resolve_data_route(token) {
-            Ok(route) => return Ok(DataRouteResolution::Ready(Box::new(route))),
-            Err(PortError::NotFound) => {}
-            Err(error) => return Err(error),
-        }
-
         let view = self.public_snapshot()?;
         let now = self.now()?;
         let mut resolution: Option<DataRouteResolution> = None;
@@ -295,32 +311,14 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                 continue;
             }
             let (original_intent, create) = original_create(record)?;
-            let options: CreateOptions =
-                serde_json::from_slice(&create.options).map_err(|_| PortError::Busy)?;
-            let auto_resume_enabled = options.idle_policy.is_some_and(|policy| policy.auto_resume);
+            let auto_resume_enabled = auto_resume_enabled_for_create(create)?;
             let identity = identity_for_record(record)?;
-
-            let current_matches = self.tokens.verify(&identity, token);
-            let initial_matches =
-                auto_resume_enabled && self.tokens.verify_initial(original_intent, token);
-            let source_matches = auto_resume_enabled
-                && match record
-                    .operations()
-                    .last()
-                    .map(|op| &op.intent().request.operation)
-                {
-                    Some(LifecycleOperation::Resume {
-                        source_incarnation, ..
-                    }) => {
-                        let source_identity = LifecycleAccessIdentity {
-                            incarnation: *source_incarnation,
-                            ..identity.clone()
-                        };
-                        self.tokens.verify(&source_identity, token)
-                    }
-                    _ => false,
-                };
-            if !current_matches && !initial_matches && !source_matches {
+            let token_matches = if auto_resume_enabled {
+                self.tokens.verify_initial(original_intent, token)
+            } else {
+                self.tokens.verify(&identity, token)
+            };
+            if !token_matches {
                 continue;
             }
 
@@ -349,7 +347,15 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                     return Err(PortError::Busy);
                 }
                 let route = route_for_record(&view.state, record, now)?;
-                resolution = Some(DataRouteResolution::Ready(Box::new(route)));
+                let refreshed_token = if auto_resume_enabled {
+                    self.tokens.issue_initial(original_intent).ok()
+                } else {
+                    None
+                };
+                resolution = Some(DataRouteResolution::Ready {
+                    route: Box::new(route),
+                    refreshed_token,
+                });
             } else {
                 let terminal_or_destroyed = matches!(
                     phase,
@@ -365,39 +371,41 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                 });
             }
         }
+        for selector in &view.branch_routes {
+            if !self.tokens.verify_branch(selector, token) {
+                continue;
+            }
+            if view
+                .restored_routes
+                .iter()
+                .any(|route| replaces_branch(route, selector))
+            {
+                return Err(PortError::NotFound);
+            }
+            if resolution.is_some() {
+                return Err(PortError::Busy);
+            }
+            let mut route = Self::branch_route(&view, selector, now)?;
+            route.branch = Some(selector.clone());
+            resolution = Some(DataRouteResolution::Ready {
+                route: Box::new(route),
+                refreshed_token: None,
+            });
+        }
+        for restored in &view.restored_routes {
+            if self.tokens.verify_restored(restored, token) {
+                if resolution.is_some() {
+                    return Err(PortError::Busy);
+                }
+                let route = Self::restored_route(&view, restored, now)?;
+                resolution = Some(DataRouteResolution::Ready {
+                    route: Box::new(route),
+                    refreshed_token: None,
+                });
+            }
+        }
 
         resolution.ok_or(PortError::NotFound)
-    }
-
-    pub(crate) fn auto_resume_enabled_for_route(&self, route: &DataRoute) -> bool {
-        if route.branch.is_some() || route.restored.is_some() {
-            return false;
-        }
-        let Ok(snapshot) = self.snapshot() else {
-            return false;
-        };
-        let Some(record) =
-            snapshot.lifecycle_session(&route.identity.operation.owner, &route.identity.session)
-        else {
-            return false;
-        };
-        let Ok((_, create)) = original_create(record) else {
-            return false;
-        };
-        let Ok(options) = serde_json::from_slice::<CreateOptions>(&create.options) else {
-            return false;
-        };
-        options.idle_policy.is_some_and(|policy| policy.auto_resume)
-    }
-
-    pub(crate) fn issue_token_for_route(&self, route: &DataRoute) -> Option<String> {
-        if let Some(restored) = &route.restored {
-            self.tokens.issue_restored(restored).ok()
-        } else if let Some(branch) = &route.branch {
-            self.tokens.issue_branch(branch).ok()
-        } else {
-            self.tokens.issue(&route.identity).ok()
-        }
     }
 
     pub(crate) fn branch_session_attempt(

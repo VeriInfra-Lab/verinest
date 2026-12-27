@@ -206,15 +206,7 @@ impl ControllerJournal {
     pub fn lifecycle_running_idle_policies(
         &self,
         node: &NodeIdentity,
-    ) -> Result<
-        Vec<(
-            sandproof_protocol::lifecycle::SessionId,
-            sandproof_protocol::lifecycle::IdlePolicy,
-            bool,
-            u64,
-        )>,
-        JournalError,
-    > {
+    ) -> Result<Vec<crate::RunningIdlePolicy>, JournalError> {
         let world = self.world()?;
         let tx = self.journal.connection.unchecked_transaction()?;
         self.committed_world.check_identity(&tx)?;
@@ -252,26 +244,34 @@ impl ControllerJournal {
             if policy.idle_timeout_ms == 0 {
                 continue;
             }
-            let has_pending_intent = record.current_operation.is_some()
-                || session.entries.iter().any(|entry| {
-                    entry.intent.accepted_version == session.current_version
-                        && match entry.intent.request.operation {
-                            LifecycleOperation::Create { .. }
-                            | LifecycleOperation::Resume { .. } => entry.local_operation.is_none(),
-                            LifecycleOperation::Unload { .. } => entry
-                                .unload_resolution
-                                .as_ref()
-                                .is_none_or(|r| r.result().is_none()),
-                            LifecycleOperation::Destroy {} => true,
-                            LifecycleOperation::Renew { .. } => entry.applied_deadline.is_none(),
+            let has_pending_intent = record.current_operation.is_some_and(|op| {
+                matches!(
+                    op.status,
+                    core::OperationStatus::Pending
+                        | core::OperationStatus::OutcomeUnknown
+                        | core::OperationStatus::Compensating(_)
+                )
+            }) || session.entries.iter().any(|entry| {
+                entry.intent.accepted_version == session.current_version
+                    && match entry.intent.request.operation {
+                        LifecycleOperation::Create { .. } | LifecycleOperation::Resume { .. } => {
+                            entry.local_operation.is_none()
                         }
-                });
-            results.push((
-                session.id.clone(),
+                        LifecycleOperation::Unload { .. } => entry
+                            .unload_resolution
+                            .as_ref()
+                            .is_none_or(|r| r.result().is_none()),
+                        LifecycleOperation::Destroy {} => true,
+                        LifecycleOperation::Renew { .. } => entry.applied_deadline.is_none(),
+                    }
+            });
+            results.push(crate::RunningIdlePolicy {
+                session: session.id.clone(),
                 policy,
                 has_pending_intent,
-                record.generation,
-            ));
+                generation: record.generation,
+                phase_is_running: record.phase == core::Phase::Running,
+            });
         }
         tx.commit()?;
         Ok(results)

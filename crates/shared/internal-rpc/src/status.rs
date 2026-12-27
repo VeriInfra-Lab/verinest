@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 pub const STATUS_PATH: &str = "/internal/node-status";
 pub const STATUS_REQUEST_BYTES: usize = 1024;
 pub const STATUS_RESPONSE_BYTES: usize = 64 * 1024;
+pub const MAX_IDLE_CANDIDATES_PER_STATUS: usize = 128;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -62,15 +63,19 @@ impl HostStatus {
     /// # Errors
     /// Responses for a different node or generation cannot refresh registration.
     pub fn validate_for(&self, request: &StatusRequest) -> Result<(), TransportError> {
+        let mut seen_sessions = std::collections::BTreeSet::new();
         if self.node != request.node
             || self.retention_slots == 0
             || self.retention_slots > 4096
             || self
                 .free_execution_slots
                 .is_some_and(|slots| slots < self.free.instances)
-            || self.idle_candidates.len() > usize::from(self.retention_slots)
+            || self.idle_candidates.len()
+                > usize::from(self.retention_slots).min(MAX_IDLE_CANDIDATES_PER_STATUS)
             || self.idle_candidates.iter().any(|candidate| {
-                candidate.active_user_leases != 0 || candidate.last_activity_ms == 0
+                candidate.active_user_leases != 0
+                    || candidate.last_activity_ms == 0
+                    || !seen_sessions.insert(candidate.session.as_protocol_id().as_str())
             })
         {
             return Err(TransportError::InvalidResponse);
@@ -156,7 +161,7 @@ mod tests {
         });
         assert!(zero_activity.validate_for(&request).is_err());
 
-        let mut too_many = base_status(node);
+        let mut too_many = base_status(node.clone());
         too_many.retention_slots = 1;
         too_many.idle_candidates = vec![
             HostIdleCandidate {
@@ -173,5 +178,35 @@ mod tests {
             },
         ];
         assert!(too_many.validate_for(&request).is_err());
+
+        let mut duplicate = base_status(node.clone());
+        duplicate.retention_slots = 4;
+        duplicate.idle_candidates = vec![
+            HostIdleCandidate {
+                session: SessionId::try_from("sb-dup").unwrap(),
+                action: TimeoutAction::Pause,
+                last_activity_ms: 1_000,
+                active_user_leases: 0,
+            },
+            HostIdleCandidate {
+                session: SessionId::try_from("sb-dup").unwrap(),
+                action: TimeoutAction::Pause,
+                last_activity_ms: 1_000,
+                active_user_leases: 0,
+            },
+        ];
+        assert!(duplicate.validate_for(&request).is_err());
+
+        let mut over_batch_cap = base_status(node);
+        over_batch_cap.retention_slots = 512;
+        over_batch_cap.idle_candidates = (0..=MAX_IDLE_CANDIDATES_PER_STATUS)
+            .map(|idx| HostIdleCandidate {
+                session: SessionId::try_from(format!("sb-{idx}").as_str()).unwrap(),
+                action: TimeoutAction::Pause,
+                last_activity_ms: 1_000,
+                active_user_leases: 0,
+            })
+            .collect();
+        assert!(over_batch_cap.validate_for(&request).is_err());
     }
 }

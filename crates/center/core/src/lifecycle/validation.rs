@@ -404,21 +404,29 @@ impl CenterState {
         let Some(previous) = previous else {
             return self.valid_lifecycle_create_record(op, position);
         };
+        if !super::cycle_compaction::valid_compacted_version_link(
+            previous.intent.accepted_version,
+            op.intent.request.binding.expected,
+            session.compacted_sdk_through,
+            session
+                .confirmed_renewal
+                .as_ref()
+                .map(|checkpoint| checkpoint.request.accepted_version),
+            session.compacted_cycle_through,
+            session
+                .operations
+                .last()
+                .map_or(0, |last| last.intent.accepted_version),
+        ) {
+            return false;
+        }
         if !session.valid_version_link(previous, op)
-            && !super::cycle_compaction::valid_compacted_version_link(
-                previous.intent.accepted_version,
-                op.intent.request.binding.expected,
-                session.compacted_sdk_through,
-                session
-                    .confirmed_renewal
-                    .as_ref()
-                    .map(|checkpoint| checkpoint.request.accepted_version),
-                session.compacted_cycle_through,
-                session
-                    .operations
-                    .last()
-                    .map_or(0, |last| last.intent.accepted_version),
-            )
+            && session
+                .matching_cycle_span(
+                    previous.intent.accepted_version,
+                    op.intent.request.binding.expected,
+                )
+                .is_none()
         {
             return false;
         }
@@ -607,27 +615,22 @@ impl CenterState {
                 Some(*source_incarnation) == previous.running_incarnation()
             }
             std::cmp::Ordering::Greater => {
-                let cycle_bridged = session.compacted_cycle_through.is_some_and(|through| {
-                    previous.intent.accepted_version < through && expected_version <= through
-                });
-                if cycle_bridged {
-                    previous
-                        .running_incarnation()
-                        .is_some_and(|prev| source_incarnation.get() > prev.get())
+                if let Some(span) = session.matching_cycle_span(
+                    previous.intent.accepted_version,
+                    ExpectedSession::Version(expected_version),
+                ) {
+                    source_incarnation.get() == span.end_incarnation
+                        && previous
+                            .running_incarnation()
+                            .is_some_and(|prev| span.end_incarnation > prev.get())
                 } else {
                     Some(*source_incarnation) == previous.running_incarnation()
                 }
             }
             std::cmp::Ordering::Less => false,
         };
-        let capture_highwater = if session
-            .compacted_cycle_through
-            .is_some_and(|through| op.intent.accepted_version > through)
-        {
-            session.compacted_capture_highwater.unwrap_or(0)
-        } else {
-            0
-        };
+        let capture_highwater =
+            session.compacted_capture_highwater_before(op.intent.accepted_version);
         request.binding.expected == ExpectedSession::Version(expected_version)
             && named == &request.binding.session
             && valid_predecessor_effective_end(

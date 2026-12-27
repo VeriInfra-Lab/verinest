@@ -332,6 +332,16 @@ pub trait HostEvidence: ResourceEvidence {
     }
 }
 
+/// Read-only snapshot entry for one running sandbox carrying an active `IdlePolicy`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunningIdlePolicy {
+    pub session: sandproof_protocol::lifecycle::SessionId,
+    pub policy: sandproof_protocol::lifecycle::IdlePolicy,
+    pub has_pending_intent: bool,
+    pub generation: u64,
+    pub phase_is_running: bool,
+}
+
 /// An interrupted transport does not prove whether the worker ran the action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkerTransportError {

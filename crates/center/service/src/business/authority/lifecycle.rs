@@ -889,6 +889,7 @@ fn observe_idle_unload_state(
             if obs.request.request.binding.key.owner != *owner
                 || &obs.request.request.binding.session != session
                 || now_ms >= facts.end_at_ms
+                || now_ms >= facts.max_end_at_ms
             {
                 return Err(DecisionError::Stale.into());
             }
@@ -901,6 +902,7 @@ fn observe_idle_unload_state(
             if obs.request.request.binding.key.owner != *owner
                 || &obs.request.request.binding.session != session
                 || now_ms >= facts.end_at_ms
+                || now_ms >= facts.max_end_at_ms
             {
                 return Err(DecisionError::Stale.into());
             }

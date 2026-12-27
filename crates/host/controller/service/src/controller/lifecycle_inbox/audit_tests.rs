@@ -142,3 +142,118 @@ fn corrupt_cached_confirmation_cannot_be_exported_as_a_cleaned_result() {
         Err(JournalError::CorruptStore)
     ));
 }
+
+#[test]
+fn lifecycle_running_idle_policies_tracks_pending_completed_and_filtered_sessions() {
+    use super::super::super::tests_support::lifecycle_application as app_fixture;
+    use app_fixture::fixture::{State, TestEpoch};
+    use sandproof_protocol::lifecycle::{IdlePolicy, SessionId, TimeoutAction};
+    use std::sync::{Arc, Mutex};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let state = Arc::new(Mutex::new(State {
+        epoch: TestEpoch::Matching,
+        ..State::default()
+    }));
+    let app = app_fixture::application(&path, state, true);
+    let mut create = app_fixture::request();
+    let node = create.request.binding.node.clone();
+    let policy = IdlePolicy {
+        idle_timeout_ms: 5_000,
+        on_timeout: TimeoutAction::Pause,
+        auto_resume: true,
+    };
+    if let LifecycleOperation::Create { create: body, .. } = &mut create.request.operation {
+        let mut options: crate::CreateOptions = serde_json::from_slice(&body.options).unwrap();
+        options.idle_policy = Some(policy);
+        body.options = serde_json::to_vec(&options).unwrap();
+    }
+    app.record_lifecycle_intent(&create, &app_fixture::context())
+        .unwrap();
+    // Before the sandbox reaches Running, it is not returned as an idle candidate.
+    assert!(
+        app.lifecycle_running_idle_policies(&node)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Foreign node is rejected with Conflict.
+    let mut foreign_node = node.clone();
+    foreign_node.node_id = "other-node".try_into().unwrap();
+    assert!(app.lifecycle_running_idle_policies(&foreign_node).is_err());
+
+    app.establish_lifecycle_host_epoch().unwrap();
+    let _local = app
+        .advance_lifecycle_create_with_verification(
+            &create,
+            &app_fixture::context(),
+            Some(app_fixture::fixture::template()),
+            app_fixture::fixture::compute(),
+            None,
+        )
+        .unwrap()
+        .local
+        .unwrap();
+    let policies = app.lifecycle_running_idle_policies(&node).unwrap();
+    assert_eq!(policies.len(), 1);
+    assert_eq!(policies[0].session, create.request.binding.session);
+    assert_eq!(policies[0].policy, policy);
+    assert!(!policies[0].has_pending_intent);
+    assert!(policies[0].phase_is_running);
+    assert!(policies[0].generation >= 1);
+
+    // Recording a pending Renew sets has_pending_intent = true.
+    let mut renew = create.clone();
+    renew.accepted_version = 2;
+    renew.request.binding.expected = sandproof_protocol::lifecycle::ExpectedSession::Version(1);
+    renew.request.binding.key.sequence = 2.try_into().unwrap();
+    renew.request.operation = LifecycleOperation::Renew {
+        incarnation: 101.try_into().unwrap(),
+        end_at_ms: 200_000,
+        extend_only: true,
+    };
+    app.record_lifecycle_intent(&renew, &app_fixture::context())
+        .unwrap();
+    let pending = app.lifecycle_running_idle_policies(&node).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(pending[0].has_pending_intent);
+
+    // Applying the Renew clears has_pending_intent back to false.
+    let _ = app
+        .apply_lifecycle_renew(&renew, &app_fixture::context())
+        .unwrap();
+    let cleared = app.lifecycle_running_idle_policies(&node).unwrap();
+    assert_eq!(cleared.len(), 1);
+    assert!(!cleared[0].has_pending_intent);
+
+    // A Running session with idle_timeout_ms = 0 is filtered out.
+    let mut disabled = app_fixture::request();
+    disabled.request.binding.session = SessionId::try_from("session-disabled").unwrap();
+    disabled.request.binding.key.sequence = 3.try_into().unwrap();
+    disabled.retention.slot = 2;
+    if let LifecycleOperation::Create { create: body, .. } = &mut disabled.request.operation {
+        let mut disabled_options: crate::CreateOptions =
+            serde_json::from_slice(&body.options).unwrap();
+        disabled_options.idle_policy = Some(IdlePolicy {
+            idle_timeout_ms: 0,
+            on_timeout: TimeoutAction::Pause,
+            auto_resume: false,
+        });
+        body.options = serde_json::to_vec(&disabled_options).unwrap();
+    }
+    app.record_lifecycle_intent(&disabled, &app_fixture::context())
+        .unwrap();
+    let _ = app
+        .advance_lifecycle_create_with_verification(
+            &disabled,
+            &app_fixture::context(),
+            Some(app_fixture::fixture::template()),
+            app_fixture::fixture::compute(),
+            None,
+        )
+        .unwrap();
+    let after_disabled = app.lifecycle_running_idle_policies(&node).unwrap();
+    assert_eq!(after_disabled.len(), 1);
+    assert_eq!(after_disabled[0].session, create.request.binding.session);
+}

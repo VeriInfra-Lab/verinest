@@ -59,15 +59,11 @@ impl Tokens {
         self.verify_message(|| Self::message(identity), token)
     }
 
-    pub(crate) fn verify_initial(
-        &self,
+    fn initial_identity(
         original_create: &AcceptedLifecycleIntent,
-        token: &str,
-    ) -> bool {
-        let Ok(incarnation) = IncarnationId::try_from(1) else {
-            return false;
-        };
-        let initial_identity = LifecycleAccessIdentity {
+    ) -> Result<LifecycleAccessIdentity, PortError> {
+        let incarnation = IncarnationId::try_from(1).map_err(|_| PortError::Invalid)?;
+        Ok(LifecycleAccessIdentity {
             protocol_version: PROTOCOL_VERSION,
             center: original_create.center.clone(),
             node: original_create.request.binding.node.clone(),
@@ -75,6 +71,24 @@ impl Tokens {
             operation: original_create.request.binding.key.clone(),
             accepted_version: original_create.accepted_version,
             incarnation,
+        })
+    }
+
+    pub(crate) fn issue_initial(
+        &self,
+        original_create: &AcceptedLifecycleIntent,
+    ) -> Result<String, PortError> {
+        let identity = Self::initial_identity(original_create)?;
+        self.issue(&identity)
+    }
+
+    pub(crate) fn verify_initial(
+        &self,
+        original_create: &AcceptedLifecycleIntent,
+        token: &str,
+    ) -> bool {
+        let Ok(initial_identity) = Self::initial_identity(original_create) else {
+            return false;
         };
         self.verify(&initial_identity, token)
     }

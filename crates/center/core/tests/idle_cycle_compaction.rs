@@ -324,20 +324,21 @@ fn sixty_unload_resume_rounds_with_capacity_five_and_destroy() {
 }
 
 fn setup_renew_and_continued_cycle(
+    operations_per_sandbox: u16,
     owner: &TenantId,
     session: &sandproof_protocol::lifecycle::SessionId,
 ) -> (CenterState, AcceptedLifecycleIntent, CurrentReadyFacts) {
     let mut cursor = RoundCursor {
         owner: owner.clone(),
         session: session.clone(),
-        operations_per_sandbox: 6,
+        operations_per_sandbox,
         seq: 2,
         prev_version: 1,
         prev_incarnation: 1,
         prev_capture: 0,
         now_ms: 200,
     };
-    let (state, _) = running_sandbox(6);
+    let (state, _) = running_sandbox(operations_per_sandbox);
     let unloaded = step_unload(&state, &mut cursor, 1);
     let s = step_resume(&unloaded, &mut cursor, 1);
     let r1 = s.sandboxes()[0]
@@ -456,7 +457,7 @@ fn cycle_compaction_handles_renew_and_continued_unload_while_preserving_sdk_chec
     let owner: TenantId = "1".try_into().unwrap();
     let (_, original) = running_sandbox(6);
     let session = original.request.binding.session;
-    let (s, u2_cont, prior) = setup_renew_and_continued_cycle(&owner, &session);
+    let (s, u2_cont, _) = setup_renew_and_continued_cycle(6, &owner, &session);
     assert_eq!(s.sandboxes()[0].operations().len(), 5);
 
     assert_eq!(
@@ -472,9 +473,7 @@ fn cycle_compaction_handles_renew_and_continued_unload_while_preserving_sdk_chec
         Err(DecisionError::Capacity)
     );
 
-    let mut wire = serde_json::to_value(&s).unwrap();
-    wire["bounds"]["operations_per_sandbox"] = 7.into();
-    let s7: CenterState = serde_json::from_value(wire).unwrap();
+    let (s7, u2_cont, prior) = setup_renew_and_continued_cycle(7, &owner, &session);
     let (s7, u3) = s7
         .accept_lifecycle(
             &owner,
@@ -737,4 +736,199 @@ fn tampered_cycle_compaction_fields_fail_validation_and_block_early_retention() 
         .unwrap();
     assert!(rollback_cleaned.is_valid());
     assert!(!rollback_cleaned.sandboxes()[0].result_retention_elapsed(u64::MAX));
+
+    // 9. Tampered compacted_cycle_spans (wrong end_incarnation, stray span, scalar mismatch) -> invalid.
+    let mut json = serde_json::to_value(&compacted).unwrap();
+    let end_inc = json["sandboxes"][0]["compacted_cycle_spans"][0]["end_incarnation"]
+        .as_u64()
+        .unwrap();
+    json["sandboxes"][0]["compacted_cycle_spans"][0]["end_incarnation"] = (end_inc + 1).into();
+    let tampered: CenterState = serde_json::from_value(json).unwrap();
+    assert!(!tampered.is_valid());
+
+    let mut json = serde_json::to_value(&compacted).unwrap();
+    json["sandboxes"][0]["compacted_cycle_spans"] = serde_json::Value::Array(Vec::new());
+    let tampered: CenterState = serde_json::from_value(json).unwrap();
+    assert!(!tampered.is_valid());
+
+    let mut json = serde_json::to_value(&uncompacted).unwrap();
+    json["sandboxes"][0]["compacted_cycle_spans"] = serde_json::json!([
+        { "first_version": 2, "through_version": 3, "max_capture": 1, "end_incarnation": 2 }
+    ]);
+    let tampered: CenterState = serde_json::from_value(json).unwrap();
+    assert!(!tampered.is_valid());
+}
+
+fn accept_sdk_renewal_at(
+    state: &CenterState,
+    owner: &TenantId,
+    session: &sandproof_protocol::lifecycle::SessionId,
+    resume_intent: &AcceptedLifecycleIntent,
+    prior: &CurrentReadyFacts,
+    now_ms: u64,
+    confirm: bool,
+) -> (CenterState, AcceptedLifecycleIntent) {
+    let sdk_key = state.next_sdk_operation_key(owner).unwrap();
+    let (next, sdk_ren) = state
+        .accept_lifecycle(
+            owner,
+            &LifecycleSubmission::Renew {
+                key: sdk_key,
+                session: session.clone(),
+                expected_version: resume_intent.accepted_version,
+                timeout_secs: 300,
+                extend_only: true,
+            },
+            now_ms,
+        )
+        .unwrap();
+    let next = next
+        .accept_lifecycle_resume_observation(&ResumeObservation {
+            request: resume_intent.clone(),
+            current_request: sdk_ren.clone(),
+            readiness: CurrentResumeReadiness::Observed {
+                facts: CurrentReadyFacts {
+                    started_at_ms: prior.started_at_ms,
+                    end_at_ms: now_ms + 300_000,
+                    max_end_at_ms: prior.max_end_at_ms,
+                    startup_deadline_ms: prior.startup_deadline_ms,
+                    observed_at_ms: now_ms + 5,
+                },
+            },
+        })
+        .unwrap();
+    if confirm {
+        let confirmed = ConfirmedRenewal {
+            result: next.lifecycle_renewal_confirmation(&sdk_ren).unwrap(),
+        };
+        let next = next.confirm_lifecycle_renewal(&confirmed).unwrap();
+        assert!(next.is_valid());
+        (next, sdk_ren)
+    } else {
+        assert!(next.is_valid());
+        (next, sdk_ren)
+    }
+}
+
+#[test]
+fn two_disjoint_compacted_cycles_across_pinned_confirmed_and_unconfirmed_sdk_renewal() {
+    // Part A: exact CR-M3-a trace with operations_per_sandbox = 8 and a pinned confirmed_renewal.
+    let owner: TenantId = "1".try_into().unwrap();
+    let (mut state, original) = running_sandbox(8);
+    let session = original.request.binding.session.clone();
+    let mut cursor = RoundCursor {
+        owner: owner.clone(),
+        session: session.clone(),
+        operations_per_sandbox: 8,
+        seq: 2,
+        prev_version: 1,
+        prev_incarnation: 1,
+        prev_capture: 0,
+        now_ms: 200,
+    };
+
+    // Round 1 & 2: v2(U1), v3(R1), v4(U2), v5(R2)
+    for round in 1..=2 {
+        let unloaded = step_unload(&state, &mut cursor, round);
+        state = step_resume(&unloaded, &mut cursor, round);
+        cursor.now_ms += 20;
+    }
+    let r2 = state.sandboxes()[0]
+        .operations()
+        .last()
+        .unwrap()
+        .intent()
+        .clone();
+    let prior = state.sandboxes()[0].last_running().unwrap().clone();
+    // v6: confirmed SDK renewal pinned in history.
+    let (after_ren, _sdk1) =
+        accept_sdk_renewal_at(&state, &owner, &session, &r2, &prior, cursor.now_ms, true);
+    state = after_ren;
+    cursor.prev_version = state.sandboxes()[0].current_version().unwrap();
+    cursor.now_ms += 20;
+
+    // v7(U3) -> len 7; v8(R3) compacts [v2, v3]; v9(U4) -> len 7; v10(R4) compacts [v7, v8] (second disjoint span!).
+    for round in 3..=12 {
+        let unloaded = step_unload(&state, &mut cursor, round);
+        state = step_resume(&unloaded, &mut cursor, round);
+        cursor.now_ms += 20;
+        assert!(state.is_valid(), "state invalid after round {round}");
+    }
+    assert_eq!(state.sandboxes()[0].compacted_cycle_spans.len(), 2);
+    assert_eq!(
+        state.sandboxes()[0].compacted_cycle_spans[0].through_version,
+        3
+    );
+    assert!(state.sandboxes()[0].compacted_cycle_spans[1].first_version > 6);
+
+    // JSON roundtrip preserves multiple disjoint spans.
+    let roundtripped: CenterState =
+        serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+    assert_eq!(roundtripped, state);
+    assert!(roundtripped.is_valid());
+
+    // Confirming a newer SDK renewal prunes v6, and the next compaction stays valid.
+    let last_resume = state.sandboxes()[0]
+        .operations()
+        .last()
+        .unwrap()
+        .intent()
+        .clone();
+    let prior_after = state.sandboxes()[0].last_running().unwrap().clone();
+    let (after_ren2, _) = accept_sdk_renewal_at(
+        &state,
+        &owner,
+        &session,
+        &last_resume,
+        &prior_after,
+        cursor.now_ms,
+        true,
+    );
+    state = after_ren2;
+    cursor.prev_version = state.sandboxes()[0].current_version().unwrap();
+    cursor.now_ms += 20;
+    for round in 13..=16 {
+        let unloaded = step_unload(&state, &mut cursor, round);
+        state = step_resume(&unloaded, &mut cursor, round);
+        cursor.now_ms += 20;
+        assert!(state.is_valid(), "state invalid after round {round}");
+    }
+
+    // Part B: two disjoint compacted cycles separated by an unconfirmed SDK renewal.
+    let (mut state, original) = running_sandbox(8);
+    let session = original.request.binding.session;
+    let mut cursor = RoundCursor {
+        owner: owner.clone(),
+        session: session.clone(),
+        operations_per_sandbox: 8,
+        seq: 2,
+        prev_version: 1,
+        prev_incarnation: 1,
+        prev_capture: 0,
+        now_ms: 200,
+    };
+    for round in 1..=2 {
+        let unloaded = step_unload(&state, &mut cursor, round);
+        state = step_resume(&unloaded, &mut cursor, round);
+        cursor.now_ms += 20;
+    }
+    let r2 = state.sandboxes()[0]
+        .operations()
+        .last()
+        .unwrap()
+        .intent()
+        .clone();
+    let prior = state.sandboxes()[0].last_running().unwrap().clone();
+    let (after_unconf, _) =
+        accept_sdk_renewal_at(&state, &owner, &session, &r2, &prior, cursor.now_ms, false);
+    state = after_unconf;
+    cursor.prev_version = state.sandboxes()[0].current_version().unwrap();
+    cursor.now_ms += 20;
+    for round in 3..=6 {
+        let unloaded = step_unload(&state, &mut cursor, round);
+        state = step_resume(&unloaded, &mut cursor, round);
+        cursor.now_ms += 20;
+        assert!(state.is_valid(), "unconfirmed invalid after round {round}");
+    }
+    assert_eq!(state.sandboxes()[0].compacted_cycle_spans.len(), 2);
 }

@@ -98,6 +98,7 @@ pub enum WakeStatus {
     Pending,
     Ready,
     Failed,
+    Unauthorized,
 }
 
 struct InflightWake {
@@ -105,7 +106,7 @@ struct InflightWake {
 }
 
 /// RAII leader guard that removes the session entry and broadcasts
-/// `WakeStatus::Failed` on drop if `mark_ready` was not called.
+/// `WakeStatus::Failed` on drop if not finalized.
 pub struct WakeLeaderGuard {
     map: Arc<Mutex<HashMap<SandboxId, Arc<InflightWake>>>>,
     session: SandboxId,
@@ -114,8 +115,7 @@ pub struct WakeLeaderGuard {
 }
 
 impl WakeLeaderGuard {
-    /// Broadcast `WakeStatus::Ready` to all followers and clear the map entry.
-    pub fn mark_ready(mut self) {
+    fn finalize(mut self, status: WakeStatus) {
         {
             let mut map = self
                 .map
@@ -127,9 +127,19 @@ impl WakeLeaderGuard {
             {
                 map.remove(&self.session);
             }
-            self.wake.tx.send_replace(WakeStatus::Ready);
+            self.wake.tx.send_replace(status);
         }
         self.finalized = true;
+    }
+
+    /// Broadcast `WakeStatus::Ready` to all followers and clear the map entry.
+    pub fn mark_ready(self) {
+        self.finalize(WakeStatus::Ready);
+    }
+
+    /// Broadcast `WakeStatus::Unauthorized` to all followers and clear the map entry.
+    pub fn mark_unauthorized(self) {
+        self.finalize(WakeStatus::Unauthorized);
     }
 }
 
@@ -185,9 +195,10 @@ impl SingleflightWakeMap {
         is_user_data_request: bool,
         terminal_or_destroyed: bool,
     ) -> WakeGateOutcome {
-        let Ok(mut map) = self.inner.lock() else {
-            return WakeGateOutcome::WaitStateChange;
-        };
+        let mut map = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let key = session.as_protocol_id();
         let inflight_wake_exists = map.contains_key(key);
         match decide_auto_resume_gate(

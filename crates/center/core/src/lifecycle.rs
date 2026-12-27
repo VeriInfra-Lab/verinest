@@ -808,6 +808,7 @@ impl CenterState {
             confirmed_renewal: None,
             compacted_sdk_through: None,
             compacted_sampled_acceptance_max_ms: None,
+            compacted_cycle_spans: Vec::new(),
             compacted_cycle_through: None,
             compacted_capture_highwater: None,
             compacted_cycle_sampled_max_ms: None,

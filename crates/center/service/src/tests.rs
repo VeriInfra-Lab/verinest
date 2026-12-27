@@ -1546,63 +1546,634 @@ fn poll_pause_wakes_immediately_on_notify_lifecycle_state_changed() {
 }
 
 #[test]
-fn idle_target_uses_execution_origin_after_renew_and_cas_rejects_after_destroy() {
+fn idle_target_returns_current_intent_and_observes_after_renew_continued_and_resume() {
     use sandproof_center_core::LifecycleSubmission;
-    use sandproof_protocol::lifecycle::SessionId;
+    use sandproof_protocol::lifecycle::{
+        ContentDigest, CurrentResumeReadiness, ResumeObservation, SessionId, UnloadObservation,
+        UnloadOutcome, UnloadedFacts,
+    };
 
-    let f = fixture();
-    let session = f.app.create("1", command()).unwrap();
+    #[derive(Clone)]
+    struct IdleObsHost {
+        inner: Host,
+        resume_obs: Arc<Mutex<Option<ResumeObservation>>>,
+    }
+    impl HostPort for IdleObsHost {
+        fn record_lifecycle(
+            &self,
+            intent: &AcceptedLifecycleIntent,
+            budget: Duration,
+        ) -> Result<RecordedLifecycleIntent, PortError> {
+            self.inner.record_lifecycle(intent, budget)
+        }
+        fn observe_lifecycle_create(
+            &self,
+            original: &AcceptedLifecycleIntent,
+            budget: Duration,
+        ) -> Result<CreateObservation, PortError> {
+            self.inner.observe_lifecycle_create(original, budget)
+        }
+        fn observe_lifecycle_resume(
+            &self,
+            _origin: &AcceptedLifecycleIntent,
+            _budget: Duration,
+        ) -> Result<ResumeObservation, PortError> {
+            self.resume_obs
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or(PortError::NotFound)
+        }
+        fn observe_lifecycle_terminal(
+            &self,
+            intent: &AcceptedLifecycleIntent,
+            budget: Duration,
+        ) -> Result<TerminalLifecycleObservation, PortError> {
+            self.inner.observe_lifecycle_terminal(intent, budget)
+        }
+        fn confirm_lifecycle_terminal(
+            &self,
+            result: &TerminalLifecycleObservation,
+            budget: Duration,
+        ) -> Result<ConfirmedLifecycleResult, PortError> {
+            self.inner.confirm_lifecycle_terminal(result, budget)
+        }
+        fn confirm_lifecycle_renewal(
+            &self,
+            result: &RenewalConfirmation,
+            budget: Duration,
+        ) -> Result<ConfirmedRenewal, PortError> {
+            self.inner.confirm_lifecycle_renewal(result, budget)
+        }
+        fn close_lifecycle_window(
+            &self,
+            request: &LifecycleWindowClose,
+            budget: Duration,
+        ) -> Result<ClosedLifecycleWindow, PortError> {
+            self.inner.close_lifecycle_window(request, budget)
+        }
+    }
+
     let owner: TenantId = "1".try_into().unwrap();
+    let clock = TestClock(Arc::new(AtomicU64::new(1000)));
+    let inner_host = Host {
+        clock: clock.clone(),
+        ..Host::default()
+    };
+    let host = IdleObsHost {
+        inner: inner_host.clone(),
+        resume_obs: Arc::new(Mutex::new(None)),
+    };
+    let authority = MemoryAuthority {
+        state: state(),
+        clock: clock.clone(),
+        hidden_sandboxes: Vec::new(),
+        query_templates: vec![template()],
+        unreadable: Arc::new(AtomicBool::new(false)),
+        unknown_create: Arc::new(AtomicBool::new(false)),
+        projection_steps: std::collections::VecDeque::new(),
+        projection_reads: 0,
+        renewal_views: std::collections::VecDeque::new(),
+        fence_after_stale: false,
+        retirement_step: None,
+    };
+    let app = CenterApplication::new(
+        authority,
+        host.clone(),
+        Templates {
+            bound_reads: Arc::new(AtomicU64::new(0)),
+        },
+        config(),
+        &[7; 32],
+    )
+    .unwrap()
+    .with_clock(Arc::new(clock.clone()))
+    .with_lifecycle_observation_policy(NodeObservationPolicy {
+        health_window_ms: 5_000,
+        max_clock_skew_ms: 100,
+    })
+    .unwrap();
+    let session = app.create("1", command()).unwrap();
     let session_id: SessionId = session.sandbox_id.as_str().try_into().unwrap();
 
-    // Issue a Renew so last.intent() != current_execution_origin().
-    f.app
-        .connect("1", &session.sandbox_id, ConnectCommand::default())
+    // 1. Create -> Renew: idle_candidate_target returns current Renew intent, and
+    // current_create_observation_before accepts it (previously failed with Superseded).
+    app.connect("1", &session.sandbox_id, ConnectCommand::default())
         .unwrap();
-    let state = f.app.snapshot().unwrap();
+    let state = app.snapshot().unwrap();
     let record = state.lifecycle_session(&owner, &session_id).unwrap();
-    let last = record.operations().last().unwrap().intent();
-    assert!(matches!(
-        last.request.operation,
-        LifecycleOperation::Renew { .. }
-    ));
-
-    let (target_owner, origin, expected_version, is_resumed) =
+    let last_renew = record.operations().last().unwrap().intent().clone();
+    let (target_owner, target_intent, expected_version, is_resumed) =
         crate::lifecycle::idle_candidate_target(record).unwrap();
     assert_eq!(target_owner, owner);
+    assert_eq!(target_intent, last_renew);
     assert!(matches!(
-        origin.request.operation,
-        LifecycleOperation::Create { .. }
+        target_intent.request.operation,
+        LifecycleOperation::Renew { .. }
     ));
-    assert_eq!(expected_version, last.accepted_version);
-    assert!(expected_version > origin.accepted_version);
+    assert_eq!(expected_version, last_renew.accepted_version);
     assert!(!is_resumed);
+    let obs = app
+        .current_create_observation_before(&target_intent, app.reply_deadline().unwrap())
+        .unwrap();
+    assert_eq!(obs.current_request, last_renew);
+
+    // 2. Create -> Renew -> Unload(OriginalContinued): still observes cleanly.
+    let prior = record.last_running().unwrap().clone();
+    let now = clock.0.load(Ordering::SeqCst);
+    let (after_cont, cont_intent) = {
+        let mut guard = app.authority.lock().unwrap();
+        let (unloading, u_intent) = guard
+            .state
+            .accept_lifecycle(
+                &owner,
+                &LifecycleSubmission::Unload {
+                    key: guard.state.next_sdk_operation_key(&owner).unwrap(),
+                    session: session_id.clone(),
+                    expected_version,
+                },
+                now,
+            )
+            .unwrap();
+        let after = unloading
+            .accept_lifecycle_unload_observation(
+                &UnloadObservation {
+                    request: u_intent.clone(),
+                    outcome: UnloadOutcome::OriginalContinued {
+                        facts: CurrentReadyFacts {
+                            observed_at_ms: now,
+                            ..prior.clone()
+                        },
+                    },
+                },
+                now,
+            )
+            .unwrap();
+        guard.state = after.clone();
+        drop(guard);
+        inner_host.records.lock().unwrap().push(u_intent.clone());
+        (after, u_intent)
+    };
+    let cont_record = after_cont.lifecycle_session(&owner, &session_id).unwrap();
+    let (_, cont_target, cont_ver, cont_resumed) =
+        crate::lifecycle::idle_candidate_target(cont_record).unwrap();
+    assert_eq!(cont_target, cont_intent);
+    assert_eq!(cont_ver, cont_intent.accepted_version);
+    assert!(!cont_resumed);
+    let cont_obs = app
+        .current_create_observation_before(&cont_target, app.reply_deadline().unwrap())
+        .unwrap();
+    assert_eq!(cont_obs.current_request, cont_intent);
+
+    // 3. Create -> Unload(Unloaded) -> Resume: observes resumed execution cleanly.
+    let (resumed_intent, resumed_state) = {
+        let mut guard = app.authority.lock().unwrap();
+        let (unloading, u_intent) = guard
+            .state
+            .accept_lifecycle(
+                &owner,
+                &LifecycleSubmission::Unload {
+                    key: guard.state.next_sdk_operation_key(&owner).unwrap(),
+                    session: session_id.clone(),
+                    expected_version: cont_ver,
+                },
+                now,
+            )
+            .unwrap();
+        let LifecycleOperation::Unload {
+            source_incarnation,
+            capture,
+        } = u_intent.request.operation
+        else {
+            unreachable!();
+        };
+        let unloaded = unloading
+            .accept_lifecycle_unload_observation(
+                &UnloadObservation {
+                    request: u_intent.clone(),
+                    outcome: UnloadOutcome::Unloaded {
+                        facts: UnloadedFacts {
+                            source_incarnation,
+                            capture,
+                            manifest_digest: ContentDigest::from_sha256([9; 32]),
+                            material_bytes: 1024,
+                            started_at_ms: prior.started_at_ms,
+                            end_at_ms: prior.end_at_ms,
+                            max_end_at_ms: prior.max_end_at_ms,
+                            startup_deadline_ms: prior.startup_deadline_ms,
+                        },
+                    },
+                },
+                now,
+            )
+            .unwrap();
+        let (resuming, r_intent) = unloaded
+            .accept_lifecycle(
+                &owner,
+                &LifecycleSubmission::Resume {
+                    key: unloaded.next_sdk_operation_key(&owner).unwrap(),
+                    session: session_id.clone(),
+                    expected_version: u_intent.accepted_version,
+                },
+                now,
+            )
+            .unwrap();
+        let running = resuming
+            .accept_lifecycle_resume_observation(&ResumeObservation {
+                request: r_intent.clone(),
+                current_request: r_intent.clone(),
+                readiness: CurrentResumeReadiness::Observed {
+                    facts: CurrentReadyFacts {
+                        observed_at_ms: now,
+                        ..prior.clone()
+                    },
+                },
+            })
+            .unwrap();
+        guard.state = running.clone();
+        (r_intent, running)
+    };
+    let resumed_record = resumed_state
+        .lifecycle_session(&owner, &session_id)
+        .unwrap();
+    let (_, res_target, res_ver, res_is_resumed) =
+        crate::lifecycle::idle_candidate_target(resumed_record).unwrap();
+    assert_eq!(res_target, resumed_intent);
+    assert_eq!(res_ver, resumed_intent.accepted_version);
+    assert!(res_is_resumed);
+    *host.resume_obs.lock().unwrap() = Some(ResumeObservation {
+        request: resumed_intent.clone(),
+        current_request: resumed_intent.clone(),
+        readiness: CurrentResumeReadiness::Observed {
+            facts: CurrentReadyFacts {
+                observed_at_ms: now,
+                ..prior.clone()
+            },
+        },
+    });
+    let res_obs = app
+        .current_resume_observation_before(&res_target, app.reply_deadline().unwrap())
+        .unwrap();
+    assert_eq!(res_obs.current_request, resumed_intent);
+
+    // 4. Create -> Unload -> Resume -> Renew: still uses Resume origin & current Renew intent!
+    let (res_ren_intent, res_ren_state) = {
+        let mut guard = app.authority.lock().unwrap();
+        let (renewing, ren_intent) = guard
+            .state
+            .accept_lifecycle(
+                &owner,
+                &LifecycleSubmission::Renew {
+                    key: guard.state.next_sdk_operation_key(&owner).unwrap(),
+                    session: session_id.clone(),
+                    expected_version: res_ver,
+                    timeout_secs: 400,
+                    extend_only: true,
+                },
+                now,
+            )
+            .unwrap();
+        let renewed = renewing
+            .accept_lifecycle_resume_observation(&ResumeObservation {
+                request: resumed_intent.clone(),
+                current_request: ren_intent.clone(),
+                readiness: CurrentResumeReadiness::Observed {
+                    facts: CurrentReadyFacts {
+                        observed_at_ms: now,
+                        end_at_ms: now + 400_000,
+                        ..prior.clone()
+                    },
+                },
+            })
+            .unwrap();
+        guard.state = renewed.clone();
+        (ren_intent, renewed)
+    };
+    let res_ren_record = res_ren_state
+        .lifecycle_session(&owner, &session_id)
+        .unwrap();
+    let (_, rr_target, rr_ver, rr_is_resumed) =
+        crate::lifecycle::idle_candidate_target(res_ren_record).unwrap();
+    assert_eq!(rr_target, res_ren_intent);
+    assert_eq!(rr_ver, res_ren_intent.accepted_version);
+    assert!(rr_is_resumed);
+    *host.resume_obs.lock().unwrap() = Some(ResumeObservation {
+        request: resumed_intent,
+        current_request: res_ren_intent.clone(),
+        readiness: CurrentResumeReadiness::Observed {
+            facts: CurrentReadyFacts {
+                observed_at_ms: now,
+                end_at_ms: now + 400_000,
+                ..prior
+            },
+        },
+    });
+    let rr_obs = app
+        .current_resume_observation_before(&rr_target, app.reply_deadline().unwrap())
+        .unwrap();
+    assert_eq!(rr_obs.current_request, res_ren_intent);
 
     // Concurrent Destroy advances accepted_version; stale idle Unload CAS must fail.
-    let destroy_key = state.next_sdk_operation_key(&owner).unwrap();
-    let (after_destroy, _destroy_intent) = state
+    let (after_destroy, _destroy_intent) = res_ren_state
         .accept_lifecycle(
             &owner,
             &LifecycleSubmission::Destroy {
-                key: destroy_key,
+                key: res_ren_state.next_sdk_operation_key(&owner).unwrap(),
                 session: session_id.clone(),
-                expected_version,
+                expected_version: rr_ver,
             },
-            f.clock.0.load(Ordering::SeqCst),
+            now,
         )
         .unwrap();
-    let stale_unload_key = after_destroy.next_sdk_operation_key(&owner).unwrap();
     assert!(
         after_destroy
             .accept_lifecycle(
                 &owner,
                 &LifecycleSubmission::Unload {
-                    key: stale_unload_key,
+                    key: after_destroy.next_sdk_operation_key(&owner).unwrap(),
                     session: session_id,
-                    expected_version,
+                    expected_version: rr_ver,
                 },
-                f.clock.0.load(Ordering::SeqCst),
+                now,
             )
             .is_err()
+    );
+}
+
+#[test]
+fn resolve_data_route_or_wake_target_keeps_symmetric_token_for_auto_resume_and_rejects_terminal() {
+    use sandproof_center_core::LifecycleSubmission;
+    use sandproof_protocol::lifecycle::{
+        ContentDigest, CurrentResumeReadiness, IdlePolicy, ResumeObservation, SessionId,
+        TimeoutAction, UnloadObservation, UnloadOutcome, UnloadedFacts,
+    };
+
+    let f = fixture();
+    let mut cmd = command();
+    cmd.idle_policy = Some(IdlePolicy {
+        idle_timeout_ms: 10_000,
+        on_timeout: TimeoutAction::Pause,
+        auto_resume: true,
+    });
+    let session = f.app.create("1", cmd).unwrap();
+    let owner: TenantId = "1".try_into().unwrap();
+    let session_id: SessionId = session.sandbox_id.as_str().try_into().unwrap();
+    let initial_token = session.envd_access_token.clone();
+
+    // Unload -> Resume twice (incarnation 1 -> 2 -> 3): initial token stays valid
+    // on both Ready (with matching refreshed_token) and NeedsGate, zero asymmetry.
+    let prior = f
+        .app
+        .snapshot()
+        .unwrap()
+        .lifecycle_session(&owner, &session_id)
+        .unwrap()
+        .last_running()
+        .unwrap()
+        .clone();
+    let now = f.clock.0.load(Ordering::SeqCst);
+    for round in 0..2 {
+        {
+            let mut guard = f.app.authority.lock().unwrap();
+            let current_ver = guard
+                .state
+                .lifecycle_session(&owner, &session_id)
+                .unwrap()
+                .current_version()
+                .unwrap();
+            let (unloading, u_intent) = guard
+                .state
+                .accept_lifecycle(
+                    &owner,
+                    &LifecycleSubmission::Unload {
+                        key: guard.state.next_sdk_operation_key(&owner).unwrap(),
+                        session: session_id.clone(),
+                        expected_version: current_ver,
+                    },
+                    now,
+                )
+                .unwrap();
+            let LifecycleOperation::Unload {
+                source_incarnation,
+                capture,
+            } = u_intent.request.operation
+            else {
+                unreachable!();
+            };
+            let unloaded = unloading
+                .accept_lifecycle_unload_observation(
+                    &UnloadObservation {
+                        request: u_intent.clone(),
+                        outcome: UnloadOutcome::Unloaded {
+                            facts: UnloadedFacts {
+                                source_incarnation,
+                                capture,
+                                manifest_digest: ContentDigest::from_sha256([round + 1; 32]),
+                                material_bytes: 512,
+                                started_at_ms: prior.started_at_ms,
+                                end_at_ms: prior.end_at_ms,
+                                max_end_at_ms: prior.max_end_at_ms,
+                                startup_deadline_ms: prior.startup_deadline_ms,
+                            },
+                        },
+                    },
+                    now,
+                )
+                .unwrap();
+            guard.state = unloaded;
+        }
+        match f
+            .app
+            .resolve_data_route_or_wake_target(&initial_token)
+            .unwrap()
+        {
+            DataRouteResolution::NeedsGate {
+                phase,
+                auto_resume_enabled,
+                terminal_or_destroyed,
+                ..
+            } => {
+                assert_eq!(phase, sandproof_center_core::SessionPhase::Unloaded);
+                assert!(auto_resume_enabled);
+                assert!(!terminal_or_destroyed);
+            }
+            DataRouteResolution::Ready { .. } => panic!("expected NeedsGate while Unloaded"),
+        }
+        {
+            let mut guard = f.app.authority.lock().unwrap();
+            let current_ver = guard
+                .state
+                .lifecycle_session(&owner, &session_id)
+                .unwrap()
+                .current_version()
+                .unwrap();
+            let (resuming, r_intent) = guard
+                .state
+                .accept_lifecycle(
+                    &owner,
+                    &LifecycleSubmission::Resume {
+                        key: guard.state.next_sdk_operation_key(&owner).unwrap(),
+                        session: session_id.clone(),
+                        expected_version: current_ver,
+                    },
+                    now,
+                )
+                .unwrap();
+            let running = resuming
+                .accept_lifecycle_resume_observation(&ResumeObservation {
+                    request: r_intent.clone(),
+                    current_request: r_intent,
+                    readiness: CurrentResumeReadiness::Observed {
+                        facts: CurrentReadyFacts {
+                            observed_at_ms: now,
+                            ..prior.clone()
+                        },
+                    },
+                })
+                .unwrap();
+            guard.state = running;
+        }
+        match f
+            .app
+            .resolve_data_route_or_wake_target(&initial_token)
+            .unwrap()
+        {
+            DataRouteResolution::Ready {
+                route,
+                refreshed_token,
+            } => {
+                assert_eq!(route.identity.incarnation.get(), u64::from(round) + 2);
+                assert_eq!(refreshed_token.as_deref(), Some(initial_token.as_str()));
+            }
+            DataRouteResolution::NeedsGate { .. } => panic!("expected Ready after Resume"),
+        }
+    }
+
+    // Re-fetching via get() returns the same stable token for auto_resume = true.
+    let detail = f.app.get("1", &session.sandbox_id).unwrap();
+    assert_eq!(detail.envd_access_token, initial_token);
+
+    // Destroyed/terminal sandbox reports terminal_or_destroyed = true.
+    {
+        let mut guard = f.app.authority.lock().unwrap();
+        let current_ver = guard
+            .state
+            .lifecycle_session(&owner, &session_id)
+            .unwrap()
+            .current_version()
+            .unwrap();
+        let (terminating, _) = guard
+            .state
+            .accept_lifecycle(
+                &owner,
+                &LifecycleSubmission::Destroy {
+                    key: guard.state.next_sdk_operation_key(&owner).unwrap(),
+                    session: session_id,
+                    expected_version: current_ver,
+                },
+                now,
+            )
+            .unwrap();
+        guard.state = terminating;
+    }
+    match f
+        .app
+        .resolve_data_route_or_wake_target(&initial_token)
+        .unwrap()
+    {
+        DataRouteResolution::NeedsGate {
+            terminal_or_destroyed,
+            ..
+        } => assert!(terminal_or_destroyed),
+        DataRouteResolution::Ready { .. } => panic!("expected NeedsGate while Terminating"),
+    }
+
+    // For auto_resume = false, the incarnation-1 token is rejected after Resume to incarnation 2.
+    let mut no_auto_cmd = command();
+    no_auto_cmd.idle_policy = Some(IdlePolicy {
+        idle_timeout_ms: 10_000,
+        on_timeout: TimeoutAction::Pause,
+        auto_resume: false,
+    });
+    let no_auto = f.app.create("1", no_auto_cmd).unwrap();
+    let no_auto_sid: SessionId = no_auto.sandbox_id.as_str().try_into().unwrap();
+    let no_auto_v1_token = no_auto.envd_access_token.clone();
+    let no_auto_prior = f
+        .app
+        .snapshot()
+        .unwrap()
+        .lifecycle_session(&owner, &no_auto_sid)
+        .unwrap()
+        .last_running()
+        .unwrap()
+        .clone();
+    {
+        let mut guard = f.app.authority.lock().unwrap();
+        let (unloading, u_intent) = guard
+            .state
+            .accept_lifecycle(
+                &owner,
+                &LifecycleSubmission::Unload {
+                    key: guard.state.next_sdk_operation_key(&owner).unwrap(),
+                    session: no_auto_sid.clone(),
+                    expected_version: 1,
+                },
+                now,
+            )
+            .unwrap();
+        let LifecycleOperation::Unload {
+            source_incarnation,
+            capture,
+        } = u_intent.request.operation
+        else {
+            unreachable!();
+        };
+        let unloaded = unloading
+            .accept_lifecycle_unload_observation(
+                &UnloadObservation {
+                    request: u_intent.clone(),
+                    outcome: UnloadOutcome::Unloaded {
+                        facts: UnloadedFacts {
+                            source_incarnation,
+                            capture,
+                            manifest_digest: ContentDigest::from_sha256([5; 32]),
+                            material_bytes: 512,
+                            started_at_ms: no_auto_prior.started_at_ms,
+                            end_at_ms: no_auto_prior.end_at_ms,
+                            max_end_at_ms: no_auto_prior.max_end_at_ms,
+                            startup_deadline_ms: no_auto_prior.startup_deadline_ms,
+                        },
+                    },
+                },
+                now,
+            )
+            .unwrap();
+        let (resuming, r_intent) = unloaded
+            .accept_lifecycle(
+                &owner,
+                &LifecycleSubmission::Resume {
+                    key: unloaded.next_sdk_operation_key(&owner).unwrap(),
+                    session: no_auto_sid,
+                    expected_version: u_intent.accepted_version,
+                },
+                now,
+            )
+            .unwrap();
+        guard.state = resuming
+            .accept_lifecycle_resume_observation(&ResumeObservation {
+                request: r_intent.clone(),
+                current_request: r_intent,
+                readiness: CurrentResumeReadiness::Observed {
+                    facts: CurrentReadyFacts {
+                        observed_at_ms: now,
+                        ..no_auto_prior
+                    },
+                },
+            })
+            .unwrap();
+    }
+    assert_eq!(
+        f.app.resolve_data_route_or_wake_target(&no_auto_v1_token),
+        Err(PortError::NotFound)
     );
 }

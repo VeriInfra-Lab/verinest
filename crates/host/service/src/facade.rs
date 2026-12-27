@@ -84,12 +84,7 @@ impl<H: ControllerHost + Send + 'static> HostFacade<H> {
         &self,
         node: &sandproof_protocol::internal::NodeIdentity,
     ) -> Result<
-        Vec<(
-            sandproof_protocol::lifecycle::SessionId,
-            sandproof_protocol::lifecycle::IdlePolicy,
-            bool,
-            u64,
-        )>,
+        Vec<sandproof_controller_service::RunningIdlePolicy>,
         sandproof_controller_service::application::ApplicationError,
     > {
         self.application.lifecycle_running_idle_policies(node)
