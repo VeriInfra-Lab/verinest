@@ -553,7 +553,7 @@ try:
             "backend_path": str(merged_mem),
             "backend_type": "File",
         },
-        "enable_diff_snapshots": True,
+        "track_dirty_pages": True,
         "resume_vm": True,
     })
 

@@ -56,6 +56,31 @@ impl<H: ControllerHost> ControllerApplication<H> {
         record.current_vm.ok_or(ApplicationError::NotFound)
     }
 
+    /// Resolve the current running `VmId` for a Center `SessionId` via the
+    /// durable `lifecycle_inbox` mapping to the host's local `SandboxId`.
+    ///
+    /// # Errors
+    /// Rejects unknown, unmapped, non-running, or terminal sessions.
+    pub fn resolve_lifecycle_session_current_vm(
+        &self,
+        session: &sandproof_protocol::lifecycle::SessionId,
+    ) -> Result<core::VmId, ApplicationError> {
+        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let sandbox = inner
+            .journal
+            .lifecycle_session_local_sandbox(session)
+            .map_err(map_journal)?
+            .ok_or(ApplicationError::NotFound)?;
+        let world = inner.journal.world().map_err(map_journal)?;
+        let record = world
+            .sandbox_record(sandbox)
+            .ok_or(ApplicationError::NotFound)?;
+        if record.phase != core::Phase::Running || record.terminal {
+            return Err(ApplicationError::NotFound);
+        }
+        record.current_vm.ok_or(ApplicationError::NotFound)
+    }
+
     /// # Errors
     /// Rejects expired, revoked, unknown or non-running credentials.
     pub fn authorize_data(
@@ -220,6 +245,28 @@ pub(crate) fn permits_relay_spawn(
     }
 }
 
+fn verify_egress_allowlist(
+    world: &core::World,
+    sandbox: core::SandboxId,
+    vm: core::VmId,
+    slot: core::NetSlotId,
+    endpoints: &[core::Endpoint],
+) -> Result<(), ApplicationError> {
+    for endpoint in endpoints {
+        core::handle_controller(
+            world,
+            core::ControllerInput::Access(core::AccessInput::Egress(
+                sandbox,
+                vm,
+                slot,
+                endpoint.clone(),
+            )),
+        )
+        .map_err(|_| ApplicationError::NotFound)?;
+    }
+    Ok(())
+}
+
 impl<H: ControllerHost> ControllerApplication<H> {
     /// Recheck authority at the exact durable relay-launch boundary. The
     /// process remains gated until its host route-cell identity is committed.
@@ -313,6 +360,9 @@ impl<H: ControllerHost> ControllerApplication<H> {
             )),
         )
         .map_err(|_| ApplicationError::NotFound)?;
+        if let core::NetworkPolicy::StaticAllowlist(endpoints) = &record.policy {
+            verify_egress_allowlist(&world, permit.sandbox, permit.target.vm, slot, endpoints)?;
+        }
         let reaper = RelayReaper::new()?;
         inner
             .host

@@ -74,6 +74,10 @@ pub trait Mode2WinnerCleaner: Send + Sync + 'static {
     /// during `PinAndApply` so dynamic cleaners can resolve that VM's protected
     /// `fanout.vsock` control socket during `CommitAndSettle`.
     fn observe_target_vm(&self, _session: &SessionId, _promote_key: &str, _vm_id: u64) {}
+
+    /// Evict any cached VM target binding for `(session, promote_key)` once the
+    /// promotion has settled to avoid unbounded cache growth.
+    fn forget_target_vm(&self, _session: &SessionId, _promote_key: &str) {}
 }
 
 /// Default fail-closed cleaner used when no `branchd` control socket is configured.
@@ -530,6 +534,33 @@ enum PinRecoverPlan {
     ResumeApplying { diff_applied: bool },
 }
 
+async fn authorize_and_record_target_vm<H: ControllerHost + Send + 'static>(
+    app: &Arc<sandproof_controller_service::application::ControllerApplication<H>>,
+    mode2_winner_cleaner: &Arc<dyn Mode2WinnerCleaner>,
+    context: &AuthenticatedCenterContext,
+    input: &PinAndApplyInputs,
+) -> Result<(), ReceiveError> {
+    let app_auth = Arc::clone(app);
+    let access_auth = input.access.clone();
+    let ctx_auth = context.clone();
+    let pk_vm = input.promote_key.clone();
+    let vm_id = tokio::task::spawn_blocking(move || {
+        let (permit, _) = app_auth
+            .lifecycle_data_authorization(&access_auth, &ctx_auth, DataKind::FileWrite)
+            .map_err(map_app_error)?;
+        let vm_id = permit.target.vm.0;
+        drop(permit);
+        app_auth
+            .record_promote_target_vm(&pk_vm, vm_id)
+            .map_err(map_app_error)?;
+        Ok::<u64, ReceiveError>(vm_id)
+    })
+    .await
+    .map_err(|_| ReceiveError::Unavailable)??;
+    mode2_winner_cleaner.observe_target_vm(&input.session, &input.promote_key, vm_id);
+    Ok(())
+}
+
 async fn pin_and_begin_mode1_apply<H: ControllerHost + Send + 'static>(
     app: &Arc<sandproof_controller_service::application::ControllerApplication<H>>,
     mode2_winner_cleaner: &Arc<dyn Mode2WinnerCleaner>,
@@ -542,18 +573,7 @@ async fn pin_and_begin_mode1_apply<H: ControllerHost + Send + 'static>(
         input.diff_bytes,
         input.diff_manifest.as_ref(),
     )?;
-    let app_auth = Arc::clone(app);
-    let access_auth = input.access.clone();
-    let ctx_auth = context.clone();
-    let vm_id = tokio::task::spawn_blocking(move || {
-        app_auth
-            .lifecycle_data_authorization(&access_auth, &ctx_auth, DataKind::FileWrite)
-            .map(|(permit, _)| permit.target.vm.0)
-            .map_err(map_app_error)
-    })
-    .await
-    .map_err(|_| ReceiveError::Unavailable)??;
-    mode2_winner_cleaner.observe_target_vm(&input.session, &input.promote_key, vm_id);
+    authorize_and_record_target_vm(app, mode2_winner_cleaner, context, input).await?;
 
     let digest_bytes = *input.diff_digest.as_bytes();
     let app_pin = Arc::clone(app);
@@ -814,6 +834,7 @@ async fn drive_commit_and_settle<H: ControllerHost + Send + 'static>(
 
     let allow_already_removed = match plan {
         CommitRecoverPlan::AlreadySettled(settled, meta) => {
+            mode2_winner_cleaner.forget_target_vm(&input.session, &input.promote_key);
             return Ok(HostPromoteReply {
                 view: promote_view(&input.session, input.promote_key, input.key, settled, meta),
             });
@@ -829,6 +850,7 @@ async fn drive_commit_and_settle<H: ControllerHost + Send + 'static>(
     let pk_settle = input.promote_key.clone();
     let session_target = input.session.clone();
     let pk_target = input.promote_key.clone();
+    let cleaner_forget = Arc::clone(&mode2_winner_cleaner);
     let (settled, meta) = tokio::task::spawn_blocking(move || {
         app_settle
             .promote_settle_with_metadata(&pk_settle, |pinned| {
@@ -845,6 +867,7 @@ async fn drive_commit_and_settle<H: ControllerHost + Send + 'static>(
     })
     .await
     .map_err(|_| ReceiveError::Unavailable)??;
+    cleaner_forget.forget_target_vm(&input.session, &input.promote_key);
     Ok(HostPromoteReply {
         view: promote_view(&input.session, input.promote_key, input.key, settled, meta),
     })

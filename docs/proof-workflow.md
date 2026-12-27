@@ -68,9 +68,8 @@ PR 作者在正文列出受影响的 Rust、Lean 源文件和原抽取、正反�
 - `scripts/lean-mcp-server.sh` 启动真实的 lean-lsp-mcp，仅走本机标准输入输出。
   已关闭外部搜索和工具内的构建入口；完整验收仍由项目原有脚本负责。
 - Codex 注册名为 `sandbox-lean`。注册成功不代表当前会话已经重新加载工具。
-  在客户端重新加载前，可以通过
-  `.tools/lean-mcp/bin/python tools/lean_session.py` 使用同一个服务的标准客户端。
-  该客户端仅转发请求、记录版本和结果，不代替 Lean 检查证明。
+  在客户端重新加载前，原历史转发客户端 `tools/lean_session.py` 已归档至
+  [`archive/legacy-pre-qedup-20261227`](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/tools/lean_session.py)（当前统一通过已注册的 `sandbox-lean` / `qedup` 服务交互）。
 
 开始执行前先查本批私有环境交接，确认当前角色的固定 wrapper、实际工具/依赖、
 源码/缓存/证据目录及重任务锁。证明隔离环境显示的虚拟路径与宿主物理路径分别记录；
@@ -195,7 +194,7 @@ SDK、Harbor、分布式合同继续由现有 CI 原入口检查，不能用这�
 
 V3 的独立交付使用显式 `--scope stage1-protocol`，仍执行完整 Linux 基础检查、
 原协议组件和已登记的全部 V3 原生正确/错误版。记录必须标明范围；任何必需组件缺失、
-失败或证据损坏均拒绝。该记录仅供 `verify-stage1-protocol.sh` 的原组件与全部登记证明消费，
+失败或证据损坏均拒绝。该记录仅供历史 `verify-stage1-protocol.sh`（已归档至 `archive/legacy-pre-qedup-20261227`，当前统一使用 `qedup`）的原组件与全部登记证明消费，
 不是全项目验收。默认原生入口保持 `all` 的全部原义务，`verify-controller.sh` 及其它模块
 不能把 V3 限定记录当作全项目完成。全局旧首链或冻结失败如实保留；独立交付不删除它们、
 不修改其断言，也不自动完成其迁移。具体范围和命令见 [V3 组件入口](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/stage1-protocol/README.md#验收入口)。
@@ -305,8 +304,7 @@ V3 原正式入口的登记子任务可通过 `SANDPROOF_STAGE1_JOBS=2` 并行�
 
 V3 的固定成果批次另有显式 `protocol-convergence` 范围，定义只在
 `verification/experiments/stage1-protocol/convergence.py` 维护。普通入口指定
-`--scope stage1-protocol-convergence`，形式入口指定
-`scripts/verify-stage1-protocol.sh --profile protocol-convergence`；不提供任意选择
+`--scope stage1-protocol-convergence`，形式入口原为 `scripts/verify-stage1-protocol.sh --profile protocol-convergence`（已归档至 `archive/legacy-pre-qedup-20261227`；当前统一使用 `qedup verify --full --pin`）；不提供任意选择
 子模块、只验正确版或减少原错误版的参数。该范围包括原恢复、来源、暂停、标准
 读写和摘要使用点、标准 Create 转发、完整 Create 同步流程与收件调用方，以及
 具体 JSON 组合和 SQLite 提交组件。普通入口仍要求当前全部跟踪输入的 Linux
@@ -370,16 +368,16 @@ bash scripts/verify-controller.sh
 bash scripts/verify-controller.sh --recompute
 ```
 
-有限 TLS 来源与共享字段目录由 `verify-use-inventory.sh` 强制核对各自源码、完整树或原捕获引用及独立冻结清单。两份清单引用已有父清单，因此作为必经准入叶子登记，不把它们或含父摘要的目录 JSON 反写入祖先，避免摘要循环。它们没有新增 Lean 定理，也不把有限目录当成全部生产调用覆盖。
+有限 TLS 来源与共享字段目录原由 `verify-use-inventory.sh`（已归档至 `archive/legacy-pre-qedup-20261227`）强制核对各自源码、完整树或原捕获引用及独立冻结清单。两份清单引用已有父清单，因此作为必经准入叶子登记，不把它们或含父摘要的目录 JSON 反写入祖先，避免摘要循环。它们没有新增 Lean 定理，也不把有限目录当成全部生产调用覆盖。
 
-MIR 捕获须通过 `v0_use_inventory.py check-published`；已有捕获仍适用于当前输入时
+历史 MIR 捕获原通过 `v0_use_inventory.py check-published`（已归档至 `archive/legacy-pre-qedup-20261227`）；已有捕获仍适用于当前输入时
 不重做十组编译。清单是防漏证据，不能解释成全部调用或异步行为已经证明。
 各单模块入口仍可单独运行，原生步骤同样要求上述原生验收证据；不经批次协调时，
 公共抽取步骤会正常重新执行，不存在无凭据的“跳过检查”开关。
 
 ### 一批去重与跨批复用
 
-`tools/proof_batch.py` 保留全部原模块，以及未被根文件导入的每一个保留 Lean
+历史 `tools/proof_batch.py`（已归档至 `archive/legacy-pre-qedup-20261227`，当前统一使用 `qedup`）保留全部原模块，以及未被根文件导入的每一个保留 Lean
 文件、总审计和全部登记真实文件的服务诊断。相同输入的 foundations 生成和嵌套
 foundations 检查只执行一次。原脚本的生成物比较、错误版、反例、AST/Drop 检查
 和依赖审计仍在模块任务内部执行，不以一次默认构建代替它们。

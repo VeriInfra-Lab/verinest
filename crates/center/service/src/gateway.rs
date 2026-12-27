@@ -362,6 +362,25 @@ fn service_unavailable_retry_after() -> Response<Body> {
     resp
 }
 
+fn admission_limit_429(message: &str) -> Response<Body> {
+    let body = serde_json::json!({
+        "code": 429,
+        "reason": "request_admission_limit",
+        "message": message,
+    });
+    let bytes = serde_json::to_vec(&body).unwrap_or_else(|_| {
+        br#"{"code":429,"reason":"request_admission_limit","message":"request admission limit reached"}"#
+            .to_vec()
+    });
+    let mut resp = Response::new(Body::from(bytes));
+    *resp.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    resp
+}
+
 impl Gateway {
     fn arm_wait_notify(&self) -> Option<std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>> {
         self.routes.wait_notify().map(|notify| {
@@ -432,11 +451,6 @@ impl Gateway {
                 is_user_data_request,
                 terminal_or_destroyed,
             ) {
-                WakeGateOutcome::ForwardToRunning => {
-                    if tokio::time::Instant::now() >= wake_deadline {
-                        return Err(service_unavailable_retry_after());
-                    }
-                }
                 WakeGateOutcome::StartLeader(guard) => {
                     return self
                         .run_wake_leader(
@@ -453,7 +467,9 @@ impl Gateway {
                 WakeGateOutcome::JoinFollower(rx) => {
                     self.wait_for_follower(rx, wake_deadline).await?;
                 }
-                WakeGateOutcome::WaitStateChange | WakeGateOutcome::WaitUnloading => {
+                WakeGateOutcome::ForwardToRunning
+                | WakeGateOutcome::WaitStateChange
+                | WakeGateOutcome::WaitUnloading => {
                     if !self.wait_wake_step(notified, wake_deadline).await {
                         return Err(service_unavailable_retry_after());
                     }
@@ -609,7 +625,7 @@ impl Gateway {
             RequestClass::Ordinary
         };
         let Some(_request_lease) = self.admission.try_acquire(class) else {
-            return response(StatusCode::TOO_MANY_REQUESTS);
+            return admission_limit_429("request admission limit reached");
         };
         let is_user_data_request = !is_health_probe_path(request.uri().path());
         let ResolvedReady {
@@ -632,6 +648,9 @@ impl Gateway {
         );
         let lease = match self.transfers.acquire(instance, control) {
             Ok(lease) => lease,
+            Err(StatusCode::TOO_MANY_REQUESTS) => {
+                return admission_limit_429("transfer concurrency limit reached");
+            }
             Err(status) => return response(status),
         };
         // Backend credentials authorize only the center. Neither the host nor
@@ -666,30 +685,41 @@ impl Gateway {
                     .await
             }
         };
-        match response_result {
-            Ok(mut response) => {
-                if let Ok(version_value) =
-                    HeaderValue::from_str(&identity.accepted_version.to_string())
-                {
-                    response.headers_mut().insert(
-                        HeaderName::from_static(LIFECYCLE_VERSION_HEADER),
-                        version_value,
-                    );
-                }
-                if let Some(token_value) = refreshed_token
-                    .as_deref()
-                    .and_then(|value| HeaderValue::from_str(value).ok())
-                {
-                    response
-                        .headers_mut()
-                        .insert(HeaderName::from_static(ACCESS_TOKEN_HEADER), token_value);
-                }
-                response
+        finalize_dispatch_response(
+            response_result,
+            identity.accepted_version,
+            refreshed_token.as_deref(),
+        )
+    }
+}
+
+fn finalize_dispatch_response(
+    response_result: Result<Response<Body>, TransportError>,
+    accepted_version: u64,
+    refreshed_token: Option<&str>,
+) -> Response<Body> {
+    match response_result {
+        Ok(mut response) => {
+            if let Ok(version_value) = HeaderValue::from_str(&accepted_version.to_string()) {
+                response.headers_mut().insert(
+                    HeaderName::from_static(LIFECYCLE_VERSION_HEADER),
+                    version_value,
+                );
             }
-            Err(TransportError::Overloaded) => response(StatusCode::TOO_MANY_REQUESTS),
-            Err(TransportError::Rejected) => response(StatusCode::UNAUTHORIZED),
-            Err(_) => response(StatusCode::BAD_GATEWAY),
+            if let Some(token_value) =
+                refreshed_token.and_then(|value| HeaderValue::from_str(value).ok())
+            {
+                response
+                    .headers_mut()
+                    .insert(HeaderName::from_static(ACCESS_TOKEN_HEADER), token_value);
+            }
+            response
         }
+        Err(TransportError::Overloaded) => {
+            admission_limit_429("host transport admission limit reached")
+        }
+        Err(TransportError::Rejected) => response(StatusCode::UNAUTHORIZED),
+        Err(_) => response(StatusCode::BAD_GATEWAY),
     }
 }
 
@@ -1339,5 +1369,118 @@ mod auto_resume_tests {
                 .and_then(|v| v.to_str().ok()),
             Some("1")
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gateway_renewing_phase_sleeps_instead_of_hot_spinning() {
+        struct RenewingRoutes {
+            phase: AsyncMutex<SessionPhase>,
+            notify: Arc<tokio::sync::Notify>,
+            resolve_calls: AtomicUsize,
+        }
+
+        impl DataRouteAuthorizer for RenewingRoutes {
+            fn resolve(&self, _: &HeaderMap, _: &str) -> Result<DataRoute, PortError> {
+                Err(PortError::NotFound)
+            }
+
+            fn resolve_or_wake(
+                &self,
+                _: &HeaderMap,
+                _: &str,
+            ) -> Result<DataRouteResolution, PortError> {
+                self.resolve_calls.fetch_add(1, Ordering::SeqCst);
+                let phase = *self.phase.blocking_lock();
+                match phase {
+                    SessionPhase::Running => Ok(DataRouteResolution::Ready {
+                        route: Box::new(MockRoutes::route_with_version(2)),
+                        refreshed_token: None,
+                    }),
+                    other => Ok(DataRouteResolution::NeedsGate {
+                        owner: "1".try_into().unwrap(),
+                        session: "sandbox-renew-1".try_into().unwrap(),
+                        phase: other,
+                        auto_resume_enabled: true,
+                        terminal_or_destroyed: false,
+                        current_version: 2,
+                    }),
+                }
+            }
+
+            fn wait_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
+                Some(Arc::clone(&self.notify))
+            }
+        }
+
+        let routes = Arc::new(RenewingRoutes {
+            phase: AsyncMutex::new(SessionPhase::Renewing),
+            notify: Arc::new(tokio::sync::Notify::new()),
+            resolve_calls: AtomicUsize::new(0),
+        });
+        let gateway = Arc::new(Gateway {
+            routes: Arc::clone(&routes) as Arc<dyn DataRouteAuthorizer>,
+            hosts: dummy_hosts(),
+            admission: test_admission(),
+            transfers: TransferBudget::new(test_limits()).unwrap(),
+            limits: test_limits(),
+            wake_map: Arc::new(SingleflightWakeMap::new()),
+            wake_timeout: Duration::from_secs(2),
+        });
+
+        let flipper = {
+            let routes = Arc::clone(&routes);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                *routes.phase.lock().await = SessionPhase::Running;
+                routes.notify.notify_waiters();
+            })
+        };
+
+        let ready = gateway
+            .resolve_authorized(&HeaderMap::new(), "valid-token", true)
+            .await
+            .expect("should resolve once Renewing transitions to Running");
+        flipper.await.unwrap();
+        assert_eq!(ready.route.identity.accepted_version, 2);
+        let calls = routes.resolve_calls.load(Ordering::SeqCst);
+        assert!(
+            calls <= 6,
+            "expected bounded resolve_step calls while Renewing (~50ms sleep step), got {calls}"
+        );
+    }
+
+    #[tokio::test]
+    async fn gateway_admission_limit_returns_structured_json_429() {
+        let admission = RequestAdmission::new(RequestAdmissionLimits {
+            max_pending_requests: 2,
+            control_reserve: 1,
+        })
+        .unwrap();
+        let held = admission.try_acquire(RequestClass::Ordinary).unwrap();
+
+        let authorizer = Arc::new(MockRoutes::new(MockState::Running { version: 2 }, true));
+        let router = gateway_router_with_wake_timeout(
+            authorizer,
+            dummy_hosts(),
+            Arc::clone(&admission),
+            test_limits(),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+        let resp = router.oneshot(data_request("valid-token")).await.unwrap();
+        drop(held);
+
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], 429);
+        assert_eq!(body["reason"], "request_admission_limit");
+        assert!(body["message"].as_str().is_some_and(|m| !m.is_empty()));
     }
 }

@@ -71,8 +71,16 @@ fn public_key(seq: u64) -> OperationKey {
 }
 
 fn running_sandbox(operations_per_sandbox: u16) -> (CenterState, AcceptedLifecycleIntent) {
+    running_sandbox_with_compaction(operations_per_sandbox, false)
+}
+
+fn running_sandbox_with_compaction(
+    operations_per_sandbox: u16,
+    host_supports_compaction: bool,
+) -> (CenterState, AcceptedLifecycleIntent) {
     let owner: TenantId = "1".try_into().unwrap();
-    let initial = base_state(operations_per_sandbox);
+    let initial =
+        base_state(operations_per_sandbox).with_host_cycle_compaction(host_supports_compaction);
     let (creating, original) = initial
         .accept_lifecycle(
             &owner,
@@ -248,7 +256,7 @@ fn run_unload_resume_rounds(
     rounds: u64,
 ) -> (CenterState, AcceptedLifecycleIntent) {
     let owner: TenantId = "1".try_into().unwrap();
-    let (mut state, original) = running_sandbox(operations_per_sandbox);
+    let (mut state, original) = running_sandbox_with_compaction(operations_per_sandbox, true);
     let session = original.request.binding.session.clone();
     let mut cursor = RoundCursor {
         owner: owner.clone(),
@@ -338,7 +346,7 @@ fn setup_renew_and_continued_cycle(
         prev_capture: 0,
         now_ms: 200,
     };
-    let (state, _) = running_sandbox(operations_per_sandbox);
+    let (state, _) = running_sandbox_with_compaction(operations_per_sandbox, true);
     let unloaded = step_unload(&state, &mut cursor, 1);
     let s = step_resume(&unloaded, &mut cursor, 1);
     let r1 = s.sandboxes()[0]
@@ -814,7 +822,7 @@ fn accept_sdk_renewal_at(
 fn two_disjoint_compacted_cycles_across_pinned_confirmed_renewal() {
     // Exact CR-M3-a trace with operations_per_sandbox = 8 and a pinned confirmed_renewal.
     let owner: TenantId = "1".try_into().unwrap();
-    let (mut state, original) = running_sandbox(8);
+    let (mut state, original) = running_sandbox_with_compaction(8, true);
     let session = original.request.binding.session;
     let mut cursor = RoundCursor {
         owner: owner.clone(),
@@ -898,7 +906,7 @@ fn two_disjoint_compacted_cycles_across_pinned_confirmed_renewal() {
 #[test]
 fn two_disjoint_compacted_cycles_across_unconfirmed_sdk_renewal() {
     let owner: TenantId = "1".try_into().unwrap();
-    let (mut state, original) = running_sandbox(8);
+    let (mut state, original) = running_sandbox_with_compaction(8, true);
     let session = original.request.binding.session;
     let mut cursor = RoundCursor {
         owner: owner.clone(),
@@ -934,4 +942,67 @@ fn two_disjoint_compacted_cycles_across_unconfirmed_sdk_renewal() {
         assert!(state.is_valid(), "unconfirmed invalid after round {round}");
     }
     assert_eq!(state.sandboxes()[0].compacted_cycle_spans.len(), 2);
+}
+
+#[test]
+fn default_gate_rejects_round_four_unload_at_ops_eight_while_allowing_destroy() {
+    let owner: TenantId = "1".try_into().unwrap();
+    let (mut state, original) = running_sandbox(8);
+    assert!(!state.host_supports_cycle_compaction());
+    let serialized: serde_json::Value = serde_json::to_value(&state).unwrap();
+    assert!(serialized.get("host_supports_cycle_compaction").is_none());
+
+    let session = original.request.binding.session;
+    let mut cursor = RoundCursor {
+        owner: owner.clone(),
+        session: session.clone(),
+        operations_per_sandbox: 8,
+        seq: 2,
+        prev_version: 1,
+        prev_incarnation: 1,
+        prev_capture: 0,
+        now_ms: 200,
+    };
+    for round in 1..=3 {
+        let unloaded = step_unload(&state, &mut cursor, round);
+        state = step_resume(&unloaded, &mut cursor, round);
+        cursor.now_ms += 20;
+    }
+    assert_eq!(state.sandboxes()[0].operations().len(), 7);
+    assert_eq!(state.sandboxes()[0].current_version(), Some(7));
+    assert_eq!(
+        state.accept_lifecycle(
+            &owner,
+            &LifecycleSubmission::Unload {
+                key: public_key(cursor.seq),
+                session: session.clone(),
+                expected_version: 7,
+            },
+            cursor.now_ms,
+        ),
+        Err(DecisionError::Capacity)
+    );
+    let (terminating, destroy_intent) = state
+        .accept_lifecycle(
+            &owner,
+            &LifecycleSubmission::Destroy {
+                key: public_key(cursor.seq),
+                session,
+                expected_version: 7,
+            },
+            cursor.now_ms,
+        )
+        .unwrap();
+    assert!(terminating.is_valid());
+    let cleaned = terminating
+        .accept_lifecycle_terminal_observation(
+            &TerminalLifecycleObservation {
+                request: destroy_intent,
+                status: TerminalStatus::Cleaned,
+            },
+            cursor.now_ms + 5,
+        )
+        .unwrap();
+    assert!(cleaned.is_valid());
+    assert!(cleaned.sandboxes()[0].released());
 }

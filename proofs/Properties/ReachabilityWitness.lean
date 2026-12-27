@@ -116,8 +116,8 @@ private instance instWitnessMode2Btrfs :
 
 private abbrev WStep :=
   ConcreteTcbStep
-    (S := Nat) (W := CoreWorld) (B := Nat → Nat)
-    (decodeSql := id) (readRedis := id) (readBranch := witnessReadBranch)
+    (S := Nat) (W := CoreWorld)
+    (decodeSql := id) (readRedis := id)
     (captureSnapshot := witnessCaptureSnapshot) (sealedDigestRel := witnessSealedDigest)
     (loadedExecuting := witnessLoadedExec) (stopReceipt := witnessStopReceipt)
     (deleteMaterial := witnessDeleteMaterial) (activated := witnessActivated)
@@ -127,8 +127,8 @@ private abbrev WStep :=
 
 private abbrev WStar :=
   ConcreteTcbStar
-    (S := Nat) (W := CoreWorld) (B := Nat → Nat)
-    (decodeSql := id) (readRedis := id) (readBranch := witnessReadBranch)
+    (S := Nat) (W := CoreWorld)
+    (decodeSql := id) (readRedis := id)
     (captureSnapshot := witnessCaptureSnapshot) (sealedDigestRel := witnessSealedDigest)
     (loadedExecuting := witnessLoadedExec) (stopReceipt := witnessStopReceipt)
     (deleteMaterial := witnessDeleteMaterial) (activated := witnessActivated)
@@ -8407,8 +8407,8 @@ private theorem w_trace_part1 :
       read_discriminant, bind_tc_ok]
   have hs11 : WStep tw10 tw11 := by
     have hStep := ConcreteTcbStep.publishPaused
-      (S := Nat) (W := CoreWorld) (B := Nat → Nat)
-      (decodeSql := id) (readRedis := id) (readBranch := witnessReadBranch)
+      (S := Nat) (W := CoreWorld)
+      (decodeSql := id) (readRedis := id)
       (captureSnapshot := witnessCaptureSnapshot) (sealedDigestRel := witnessSealedDigest)
       (loadedExecuting := witnessLoadedExec) (stopReceipt := witnessStopReceipt)
       (deleteMaterial := witnessDeleteMaterial) (activated := witnessActivated)
@@ -8804,10 +8804,8 @@ private theorem w_trace_part3
       twFinal.unreapedPhysicalVms = [] ∧
       twFinal.core.crashed = false ∧
       twFinal.core.centerFenced = false := by
-  rcases mode2_witness_trace with
-    ⟨_, sMode2End, _, _, _, _, _, _, hBranch1Dig, _, hM2NoUnauth, hM2NoEsc⟩
   -- M21 (steady state `Phase.Running`): Promote (Idle → WinnerPinned → Mode1Applying → Mode1Committed → Settled;
-  -- Redis CAS 2 → 3, SQLite commits `tw20.core.coreWorld`, `PromoteDiff` entry admitted, `dataDigest = 42` = branch 1)
+  -- Redis CAS 2 → 3, SQLite commits `tw20.core.coreWorld`, `dataDigest = 42`).
   let promPin : CorePromoteRecord :=
     { state := .WinnerPinned, winner_branch_id := 1#u64, winner_snapshot_id := 101#u64,
       mode1_commit_version := 0#u64, winner_pinned_mode2 := true, mode1_durable := false }
@@ -8832,15 +8830,10 @@ private theorem w_trace_part3
     (by change tw20.core.record.phase ≠ .Revoking; rw [hRec]; intro h; cases h)
     (by change tw20.core.record.phase ≠ .Destroyed; rw [hRec]; intro h; cases h) rfl
     (by dsimp only [tw20a]; simp [Extracted.SandboxControllerCore.promote.begin_promote_mode1_apply, promPin, promApp])
-  have hDiffAdmit : Extracted.SandproofProtocol.lifecycle.promote_diff.decide_promote_diff_entry
-      false false false false false 10#u64 0#u64 100#u64 0#u64 10#u64 =
-      ok Extracted.SandproofProtocol.lifecycle.promote_diff.PromoteDiffEntryDecision.ApplyRegularOrDir :=
-    ((promote_diff_entry_exhaustive_ok false false false false false 10#u64 0#u64 100#u64 0#u64 10#u64).2.2.2.2).mpr
-      ⟨rfl, rfl, rfl, rfl, rfl, by scalar_tac, by scalar_tac, by decide, by decide⟩
   have hs20c : WStep tw20b tw20c := by
     have hStep := ConcreteTcbStep.promoteCommitMode1
-      (S := Nat) (W := CoreWorld) (B := Nat → Nat)
-      (decodeSql := id) (readRedis := id) (readBranch := witnessReadBranch)
+      (S := Nat) (W := CoreWorld)
+      (decodeSql := id) (readRedis := id)
       (captureSnapshot := witnessCaptureSnapshot) (sealedDigestRel := witnessSealedDigest)
       (loadedExecuting := witnessLoadedExec) (stopReceipt := witnessStopReceipt)
       (deleteMaterial := witnessDeleteMaterial) (activated := witnessActivated)
@@ -8848,7 +8841,6 @@ private theorem w_trace_part3
       (holdsLease := witnessHoldsLease) (sqliteCommit := witnessSqliteCommit)
       (sqlitePersisted := witnessSqlitePersisted)
       tw20b 3#u64 promCom 3 3 7 tw20.core.coreWorld
-      sMode2End false false false false false 10#u64 0#u64 100#u64 0#u64 10#u64
       hCr (by change tw20.core.record.phase ≠ .Pausing; rw [hRec]; intro h; cases h)
       (by change tw20.core.record.phase ≠ .Revoking; rw [hRec]; intro h; cases h)
       (by change tw20.core.record.phase ≠ .Destroyed; rw [hRec]; intro h; cases h) rfl
@@ -8859,9 +8851,6 @@ private theorem w_trace_part3
           rw [hRs, hCv]; rfl)
       rfl (by change 3 > 0; decide)
       (by change (7 : Nat) = 7; rfl) hM20.up rfl
-      ⟨hM2NoUnauth, hM2NoEsc⟩ hDiffAdmit
-      (by change witnessReadBranch sMode2End.fsState 1 = tw20.core.dataDigest
-          rw [hBranch1Dig, hDd])
     have hIf : (if (7 : Nat) = tw20b.authorizedWriter then 3 else 0) = 3 := by
       change (if (7 : Nat) = tw20.authorizedWriter then 3 else 0) = 3; rw [hAw]; rfl
     rwa [hIf] at hStep

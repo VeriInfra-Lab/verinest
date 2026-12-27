@@ -468,21 +468,22 @@ SQLite可恢复到提交前/后不等于外部效果未发生。同步承诺受�
 
 额外运维入口只作防漏观察，不新增 V0 或业务模块的证明前置；哪些行为需要证明仍以 V0–V9 详细计划及实际生产调用为准。编译清单中的死代码、模板代码和辅助入口不能自动变成新的证明目标，也不能反过来借“辅助”标签排除真正被服务调用的函数。
 
-[采集工具](../../tools/v0_use_inventory.py)仅给原生产编译器增加 MIR 输出，不改生产 Rust、Charon/Aeneas 或翻译规则，也不把 MIR 送进新的解释器；本批产物只作来源审计，不用于发布。完整原文、实际 Cargo 产物/参数、签名、局部类型和终结语句保存在本轮忽略的证据目录；[登记结果](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/use-inventory/catalogue.json)及[输入摘要](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/use-inventory-inputs.sha256)绑定本轮来源。用 Cargo 实际产物逐项查漏，不能用几个函数计数代替完整输出。`query` 按原文定位调用/类型，搜索没有命中不证明路径不存在。
+[采集工具](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/tools/v0_use_inventory.py)仅给原生产编译器增加 MIR 输出，不改生产 Rust、Charon/Aeneas 或翻译规则，也不把 MIR 送进新的解释器；本批产物只作来源审计，不用于发布。完整原文、实际 Cargo 产物/参数、签名、局部类型和终结语句保存在本轮忽略的证据目录；[登记结果](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/use-inventory/catalogue.json)及[输入摘要](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/use-inventory-inputs.sha256)绑定本轮来源。用 Cargo 实际产物逐项查漏，不能用几个函数计数代替完整输出。`query` 按原文定位调用/类型，搜索没有命中不证明路径不存在。
 
 [责任清单](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/use-inventory/responsibilities.json)给每个自有包和本轮观察到的自定义 Drop 指定复核归属，**不是新增可信白名单**。归还计数、锁下修改、标记 Unknown、选择取消、转交子进程和是否释放仍是自有业务；只有具体登记的 A/B 原语及机械接线可以作为条件。清单中“尝试解锁/发送/终止”不能改读为这些动作必定成功，也不能推出工作已经退出。
 
 这份清单是源码与编译来源审计，**没有证明调用图闭合或新的 Rust 语义**。稳定 MIR 文本不能单独补齐动态回调实际实例、结构体全部字段/运行时合法域、future 在每个挂起点被取消时的生成清理、嵌套库析构及外部可执行脚本的完整使用绑定；这些缺口在责任清单继续归 T1–T8 和业务模块，不能因为有 MIR 就勾选整个 T0。正常 Drop、实际发生的 unwind、Drop 自身 panic、abort 和进程崩溃仍分开，后两者不保证执行 Drop。
 
-可复现入口（固定 Linux 证明环境；完整日志不提交）：
+历史采集入口（已归档至 [`archive/legacy-pre-qedup-20261227`](https://github.com/VeriInfra-Lab/verinest/tree/archive/legacy-pre-qedup-20261227)，当前默认工作树已移除旧版 `v0_use_inventory.py` 与 `verify-use-inventory.sh`；现役证明统一走 `qedup`）：
 
 ```sh
+# 仅在 archive/legacy-pre-qedup-20261227 归档标签下回放：
 bash scripts/python-entry.sh tools/v0_use_inventory.py capture artifacts/use-census
 bash scripts/python-entry.sh tools/v0_use_inventory.py check artifacts/use-census
 bash scripts/python-entry.sh tools/v0_use_inventory.py query artifacts/use-census --contains OwnedSemaphorePermit
 ```
 
-`publish` 在完成来源/责任复核后生成登记结果和摘要，属于审查更新，不能用它接受未经核对的变更。`verify-use-inventory.sh` 只做已登记来源的快速准入，不冒充重新编译或 Lean 证明。已有真实核心仍执行原抽取和完整保留证明验收；来源清单不扩大任何已证明范围。
+`publish` 在完成来源/责任复核后生成登记结果和摘要，属于审查更新，不能用它接受未经核对的变更。原 `verify-use-inventory.sh`（已归档至 `archive/legacy-pre-qedup-20261227`）只做已登记来源的快速准入，不冒充重新编译或 Lean 证明。已有真实核心仍执行原抽取和完整保留证明验收；来源清单不扩大任何已证明范围。
 
 ### A6 公共基础库模型使用登记
 

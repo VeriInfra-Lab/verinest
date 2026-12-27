@@ -707,6 +707,7 @@ async fn ten_way_singleflight_auto_resume_forwards_and_followup_unload_succeeds(
 fn verify_sixteen_idle_resume_rounds_and_destroy(operations_per_sandbox: u16) {
     let owner: TenantId = "1".try_into().unwrap();
     let (mut state, create_intent, facts) = create_running_sandbox(operations_per_sandbox, true);
+    state = state.with_host_cycle_compaction(true);
     let session = create_intent.request.binding.session;
     let mut prev_version = create_intent.accepted_version;
     let mut now_ms = 200u64;

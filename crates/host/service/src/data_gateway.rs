@@ -239,6 +239,9 @@ async fn handle_prepared_for_session<P: DataAuthorization>(
     let is_user_activity = request.uri().path().trim_end_matches('/') != "/health";
     let request_lease = match admit_request(gateway.as_deref(), control) {
         Ok(lease) => lease,
+        Err(StatusCode::TOO_MANY_REQUESTS) => {
+            return admission_limit_429("host request admission limit reached");
+        }
         Err(status) => return response(status),
     };
     let limits = gateway.as_ref().map(|gateway| &gateway.limits);
@@ -254,6 +257,9 @@ async fn handle_prepared_for_session<P: DataAuthorization>(
     .await
     {
         Ok(grant) => grant,
+        Err(StatusCode::TOO_MANY_REQUESTS) => {
+            return admission_limit_429("host data authorization limit reached");
+        }
         Err(status) => return response(status),
     };
     if let Some(secret) = &guest_credential
@@ -266,6 +272,9 @@ async fn handle_prepared_for_session<P: DataAuthorization>(
         Some(gateway) => match gateway.acquire((destination.vm.0, destination.generation), control)
         {
             Ok(lease) => Some(lease),
+            Err(StatusCode::TOO_MANY_REQUESTS) => {
+                return admission_limit_429("host transfer concurrency limit reached");
+            }
             Err(status) => return response(status),
         },
         None => None,
@@ -306,6 +315,9 @@ async fn handle_prepared_for_session<P: DataAuthorization>(
     .await
     {
         Ok(value) => value,
+        Err(StatusCode::TOO_MANY_REQUESTS) => {
+            return admission_limit_429("host relay quota limit reached");
+        }
         Err(status) => return response(status),
     };
     forward_via_relay_with_activity(permit, child, request, limits, lease, activity_lease).await
@@ -393,6 +405,24 @@ fn replace_guest_credential(request: &mut Request<Body>, secret: &str) -> Result
     Ok(())
 }
 
+fn admission_limit_429(message: &str) -> Response<Body> {
+    let body = serde_json::json!({
+        "code": 429,
+        "reason": "request_admission_limit",
+        "message": message,
+    });
+    let bytes = serde_json::to_vec(&body).unwrap_or_else(|_| {
+        br#"{"code":429,"reason":"request_admission_limit","message":"host request admission limit reached"}"#.to_vec()
+    });
+    let mut resp = Response::new(Body::from(bytes));
+    *resp.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+    resp.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/json"),
+    );
+    resp
+}
+
 fn admit_request(
     gateway: Option<&Gateway>,
     control: bool,
@@ -451,6 +481,75 @@ async fn relay_to(address: SocketAddrV4) -> Result<(), Box<dyn Error>> {
     let (reader, writer) = stream.into_split();
     tunnel::relay(input, output, reader, writer).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod admission_429_tests {
+    use super::*;
+    use sandproof_api::admission::RequestAdmissionLimits;
+
+    struct UnusedPort;
+
+    impl DataAuthorization for UnusedPort {
+        fn target(&self) -> sandproof_controller_service::application::DataTarget {
+            unreachable!()
+        }
+        fn revocation(&mut self) -> &mut tokio::sync::watch::Receiver<bool> {
+            unreachable!()
+        }
+        fn drain(&self) -> &sandproof_controller_service::application::DataLease {
+            unreachable!()
+        }
+    }
+
+    impl DataAccessPort for UnusedPort {
+        type Permit = UnusedPort;
+        fn data_permit(&self, _: &str, _: DataKind) -> Result<Self::Permit, PortError> {
+            unreachable!()
+        }
+        fn spawn_data_relay(
+            &self,
+            _: &Self::Permit,
+            _: bool,
+        ) -> Result<TrackedRelayChild, PortError> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn host_data_gateway_429_returns_structured_json() {
+        let requests = RequestAdmission::new(RequestAdmissionLimits {
+            max_pending_requests: 2,
+            control_reserve: 1,
+        })
+        .unwrap();
+        let held = requests.try_acquire(RequestClass::Ordinary).unwrap();
+        let gateway = Arc::new(Gateway::with_admission(fixture_limits(), requests).unwrap());
+        let request = Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/process.Process/Start")
+            .header("x-access-token", "test-token")
+            .body(Body::empty())
+            .unwrap();
+        let resp = handle(Arc::new(UnusedPort), Some(gateway), request).await;
+        drop(held);
+
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        let bytes = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], 429);
+        assert_eq!(body["reason"], "request_admission_limit");
+        assert!(body["message"].as_str().is_some_and(|m| !m.is_empty()));
+    }
 }
 
 #[cfg(test)]

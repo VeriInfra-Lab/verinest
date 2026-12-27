@@ -4,10 +4,16 @@
 Scans `proofs/Units/**/Contract.lean` for `@[qedup.spec ... root := "..."]`, strips
 Rust line/nested-block comments, string/char literals, `#[cfg(test)]` /
 `#[cfg(all(test, ...))]` items and blocks (braced and `;`-terminated), test files
-(`tests/`, `tests_support/`, `test_support/`, `*_tests.rs`, `tests.rs`), `use`
-imports, and `fn <name>` definition headers, then requires each verified root's
-function name to have at least one production call (`name(` / `name::<...`) or
-function-value reference (e.g., `.all(name)`, `.map(name)`, `, name)`).
+(`tests/`, `tests_support/`, `test_support/`, `*_tests.rs`, `tests.rs`,
+`tests_support.rs`, `test_support.rs`), `use` imports, and `fn <name>` definition
+headers, then requires each verified root's function name to have at least one
+production call (`name(` / `name::<...`) or function-value reference (e.g.,
+`.all(name)`, `.map(name)`, `, name)`).
+
+In addition, if a verified root's only production reference(s) sit inside enum
+`match` arm(s) `Enum::Variant(...) => fn(...)` (including single-caller wrapper
+chains), verifies that at least one matched `Enum::Variant` is constructed in
+non-test production Rust code.
 """
 
 from __future__ import annotations
@@ -36,6 +42,13 @@ CALL_RE = re.compile(r"(?<![A-Za-z0-9_#])\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:::<|\()
 FN_REF_RE = re.compile(
     r"(?<=[(,])\s*(?:&\s*)?(?:(?:[A-Za-z_][A-Za-z0-9_]*)\s*::\s*)*"
     r"([A-Za-z_][A-Za-z0-9_]*)(?=\s*[,)])"
+)
+ENUM_VARIANT_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]*)\s*::\s*([A-Z][A-Za-z0-9_]*)\b")
+MATCH_KW_RE = re.compile(r"(?<![A-Za-z0-9_#])\bmatch\b")
+LET_KW_RE = re.compile(r"(?<![A-Za-z0-9_#])\blet\b")
+MATCHES_MACRO_RE = re.compile(r"(?<![A-Za-z0-9_#])\bmatches\s*!\s*\(")
+ARM_DIRECT_CALL_PREFIX_RE = re.compile(
+    r"^(?:(?:[A-Za-z_][A-Za-z0-9_]*)\s*::\s*)*([A-Za-z_][A-Za-z0-9_]*)\s*(?:::<[^>]*>)?\s*\("
 )
 IDENT_CHAR_RE = re.compile(r"[A-Za-z0-9_]")
 
@@ -121,7 +134,10 @@ def is_test_rust_path(rel_path: Path) -> bool:
     if any(part in TEST_DIR_NAMES for part in rel_path.parts):
         return True
     name = rel_path.name
-    return name == "tests.rs" or name.endswith("_tests.rs")
+    return (
+        name in ("tests.rs", "tests_support.rs", "test_support.rs")
+        or name.endswith("_tests.rs")
+    )
 
 
 def strip_comments_and_strings(src: str) -> str:
@@ -541,36 +557,355 @@ def preprocess_rust_source(src: str) -> str:
     return cleaned
 
 
+def _find_fn_spans(src_with_fn_names: str) -> list[tuple[str, int, int]]:
+    """Return `(fn_name, body_start, body_end)` spans for `fn` definitions."""
+    spans: list[tuple[str, int, int]] = []
+    n = len(src_with_fn_names)
+    for match in FN_DEF_RE.finditer(src_with_fn_names):
+        fn_name = match.group(1)
+        pos = match.end()
+        pd = bd = 0
+        brace = -1
+        while pos < n:
+            ch = src_with_fn_names[pos]
+            if ch == "(":
+                pd += 1
+            elif ch == ")" and pd > 0:
+                pd -= 1
+            elif ch == "[":
+                bd += 1
+            elif ch == "]" and bd > 0:
+                bd -= 1
+            elif ch == "{" and pd == 0 and bd == 0:
+                brace = pos
+                break
+            elif ch == ";" and pd == 0 and bd == 0:
+                break
+            pos += 1
+        if brace != -1:
+            end_brace = _find_matching(src_with_fn_names, brace, "{", "}")
+            if end_brace != -1:
+                spans.append((fn_name, brace, end_brace + 1))
+    return spans
+
+
+def _find_match_arms(src: str) -> list[tuple[int, int, int, int]]:
+    """Return `(pat_start, pat_end, body_start, body_end)` for `match` arms."""
+    arms: list[tuple[int, int, int, int]] = []
+    n = len(src)
+    for match in MATCH_KW_RE.finditer(src):
+        pos = match.end()
+        pd = bd = 0
+        brace = -1
+        while pos < n:
+            ch = src[pos]
+            if ch == "(":
+                pd += 1
+            elif ch == ")" and pd > 0:
+                pd -= 1
+            elif ch == "[":
+                bd += 1
+            elif ch == "]" and bd > 0:
+                bd -= 1
+            elif ch == "{" and pd == 0 and bd == 0:
+                brace = pos
+                break
+            elif ch == ";" and pd == 0 and bd == 0:
+                break
+            pos += 1
+        if brace == -1:
+            continue
+        end_brace = _find_matching(src, brace, "{", "}")
+        if end_brace == -1:
+            continue
+        pos = brace + 1
+        while pos < end_brace:
+            while pos < end_brace and src[pos].isspace():
+                pos += 1
+            if pos >= end_brace:
+                break
+            pat_start = pos
+            pd = bd = brd = 0
+            arrow = -1
+            while pos < end_brace:
+                ch = src[pos]
+                if ch == "(":
+                    pd += 1
+                elif ch == ")" and pd > 0:
+                    pd -= 1
+                elif ch == "[":
+                    bd += 1
+                elif ch == "]" and bd > 0:
+                    bd -= 1
+                elif ch == "{":
+                    brd += 1
+                elif ch == "}" and brd > 0:
+                    brd -= 1
+                elif pd == 0 and bd == 0 and brd == 0 and src.startswith("=>", pos):
+                    arrow = pos
+                    break
+                pos += 1
+            if arrow == -1:
+                break
+            pat_end = arrow
+            body_start = arrow + 2
+            pos = body_start
+            while pos < end_brace and src[pos].isspace():
+                pos += 1
+            if pos < end_brace and src[pos] == "{":
+                end_body = _find_matching(src, pos, "{", "}")
+                if end_body == -1:
+                    break
+                body_end = end_body + 1
+                pos = end_body + 1
+                while pos < end_brace and src[pos].isspace():
+                    pos += 1
+                if pos < end_brace and src[pos] == ",":
+                    pos += 1
+            else:
+                pd = bd = brd = 0
+                while pos < end_brace:
+                    ch = src[pos]
+                    if ch == "(":
+                        pd += 1
+                    elif ch == ")" and pd > 0:
+                        pd -= 1
+                    elif ch == "[":
+                        bd += 1
+                    elif ch == "]" and bd > 0:
+                        bd -= 1
+                    elif ch == "{":
+                        brd += 1
+                    elif ch == "}" and brd > 0:
+                        brd -= 1
+                    elif pd == 0 and bd == 0 and brd == 0 and ch == ",":
+                        break
+                    pos += 1
+                body_end = pos
+                if pos < end_brace and src[pos] == ",":
+                    pos += 1
+            arms.append((pat_start, pat_end, body_start, body_end))
+    return arms
+
+
+def _collect_pattern_ranges(
+    src: str, arms: list[tuple[int, int, int, int]]
+) -> list[tuple[int, int]]:
+    """Return index ranges in `src` that represent patterns (not value constructions)."""
+    ranges = [(ps, pe) for ps, pe, _, _ in arms]
+    n = len(src)
+    for match in MATCHES_MACRO_RE.finditer(src):
+        open_p = match.end() - 1
+        end_p = _find_matching(src, open_p, "(", ")")
+        if end_p == -1:
+            continue
+        pd = bd = brd = 0
+        pos = open_p + 1
+        while pos < end_p:
+            ch = src[pos]
+            if ch == "(":
+                pd += 1
+            elif ch == ")" and pd > 0:
+                pd -= 1
+            elif ch == "[":
+                bd += 1
+            elif ch == "]" and bd > 0:
+                bd -= 1
+            elif ch == "{":
+                brd += 1
+            elif ch == "}" and brd > 0:
+                brd -= 1
+            elif pd == 0 and bd == 0 and brd == 0 and ch == ",":
+                ranges.append((pos + 1, end_p))
+                break
+            pos += 1
+    for match in LET_KW_RE.finditer(src):
+        pos = match.end()
+        pd = bd = brd = 0
+        while pos < n:
+            ch = src[pos]
+            if ch == "(":
+                pd += 1
+            elif ch == ")" and pd > 0:
+                pd -= 1
+            elif ch == "[":
+                bd += 1
+            elif ch == "]" and bd > 0:
+                bd -= 1
+            elif ch == "{":
+                brd += 1
+            elif ch == "}" and brd > 0:
+                brd -= 1
+            elif pd == 0 and bd == 0 and brd == 0:
+                if (
+                    ch == "="
+                    and not src.startswith("=>", pos)
+                    and (pos + 1 >= n or src[pos + 1] != "=")
+                ):
+                    ranges.append((match.end(), pos))
+                    break
+                if ch == ";":
+                    break
+            pos += 1
+    return ranges
+
+
+def _extract_direct_arm_callee(body: str) -> str | None:
+    """If `body` is a single call `[path::]fn(...)` (optionally braced), return `fn`."""
+    s = body.strip()
+    if s.startswith("{") and s.endswith("}"):
+        if _find_matching(s, 0, "{", "}") == len(s) - 1:
+            s = s[1:-1].strip()
+    match = ARM_DIRECT_CALL_PREFIX_RE.match(s)
+    if not match:
+        return None
+    open_p = match.end() - 1
+    end_p = _find_matching(s, open_p, "(", ")")
+    if end_p == -1:
+        return None
+    if s[end_p + 1 :].strip():
+        return None
+    return match.group(1)
+
+
+def _strip_match_guard(pat: str) -> str:
+    """Strip a trailing top-level `if <guard>` from a `match` arm pattern."""
+    pd = bd = brd = 0
+    for idx in range(len(pat)):
+        ch = pat[idx]
+        if ch == "(":
+            pd += 1
+        elif ch == ")" and pd > 0:
+            pd -= 1
+        elif ch == "[":
+            bd += 1
+        elif ch == "]" and bd > 0:
+            bd -= 1
+        elif ch == "{":
+            brd += 1
+        elif ch == "}" and brd > 0:
+            brd -= 1
+        elif pd == 0 and bd == 0 and brd == 0 and pat.startswith("if", idx):
+            prev = pat[idx - 1] if idx > 0 else " "
+            nxt = pat[idx + 2] if idx + 2 < len(pat) else " "
+            if not _is_ident_char(prev) and not _is_ident_char(nxt):
+                return pat[:idx]
+    return pat
+
+
 def collect_production_refs(crates_dir: Path) -> dict[str, list[tuple[str, int, str]]]:
     """Return mapping `short_name -> [(rel_path, line, kind), ...]` for non-test `crates/`."""
+    refs, _, _ = _analyze_production_crates(crates_dir)
+    return refs
+
+
+def _analyze_production_crates(
+    crates_dir: Path,
+) -> tuple[
+    dict[str, list[tuple[str, int, str]]],
+    set[tuple[str, str]],
+    dict[str, list[tuple[str, str] | None]],
+]:
+    """Analyze non-test `crates/` for refs, constructed enum variants, and match-arm dispatch."""
     refs: dict[str, list[tuple[str, int, str]]] = defaultdict(list)
+    constructed_variants: set[tuple[str, str]] = set()
+    direct_arm_occs: dict[str, list[tuple[tuple[str, str], ...] | None]] = defaultdict(list)
+    enclosing_fns: dict[str, set[str | None]] = defaultdict(set)
+
     for path in sorted(crates_dir.rglob("*.rs")):
         rel = path.relative_to(crates_dir)
         if is_test_rust_path(rel):
             continue
-        cleaned = preprocess_rust_source(path.read_text(encoding="utf-8"))
-        if not cleaned:
+        cleaned_with_fn = strip_use_items(
+            strip_cfg_test_items(strip_comments_and_strings(path.read_text(encoding="utf-8")))
+        )
+        if not cleaned_with_fn:
             continue
+        fn_spans = _find_fn_spans(cleaned_with_fn)
+        cleaned = strip_fn_defs(cleaned_with_fn)
+        arms = _find_match_arms(cleaned)
+        pat_ranges = _collect_pattern_ranges(cleaned, arms)
+
+        def _in_pattern(idx: int) -> bool:
+            return any(start <= idx < end for start, end in pat_ranges)
+
+        for match in ENUM_VARIANT_RE.finditer(cleaned):
+            if not _in_pattern(match.start()):
+                constructed_variants.add((match.group(1), match.group(2)))
+
         rel_str = str(Path("crates") / rel)
-        # Track first hit per (name, file) to keep output concise.
         seen_in_file: set[str] = set()
+        seen_positions: set[tuple[str, int]] = set()
         for kind, regex in (("call", CALL_RE), ("fn_ref", FN_REF_RE)):
             for match in regex.finditer(cleaned):
                 name = match.group(1)
-                if name in seen_in_file:
+                pos = match.start(1)
+                if (name, pos) in seen_positions:
                     continue
-                seen_in_file.add(name)
-                line_no = cleaned.count("\n", 0, match.start(1)) + 1
-                refs[name].append((rel_str, line_no, kind))
-    return refs
+                seen_positions.add((name, pos))
+                if name not in seen_in_file:
+                    seen_in_file.add(name)
+                    line_no = cleaned.count("\n", 0, pos) + 1
+                    refs[name].append((rel_str, line_no, kind))
+
+                containing = [arm for arm in arms if arm[2] <= pos < arm[3]]
+                if containing:
+                    inner = min(containing, key=lambda arm: arm[3] - arm[2])
+                    callee = _extract_direct_arm_callee(cleaned[inner[2] : inner[3]])
+                    if callee == name:
+                        pat = _strip_match_guard(cleaned[inner[0] : inner[1]])
+                        variants = tuple(ENUM_VARIANT_RE.findall(pat))
+                        direct_arm_occs[name].append(variants if variants else None)
+                    else:
+                        direct_arm_occs[name].append(None)
+                else:
+                    direct_arm_occs[name].append(None)
+
+                enc = [fn_name for fn_name, start, end in fn_spans if start <= pos < end]
+                enclosing_fns[name].add(enc[-1] if enc else None)
+
+    def _arm_only_variants(
+        fn_name: str, seen: set[str] | None = None
+    ) -> list[tuple[str, str]] | None:
+        if seen is None:
+            seen = set()
+        if fn_name in seen:
+            return None
+        seen.add(fn_name)
+        occs = direct_arm_occs.get(fn_name, [])
+        if not occs:
+            return None
+        if all(variants is not None for variants in occs):
+            return [pair for variants in occs if variants is not None for pair in variants]
+        callers = enclosing_fns.get(fn_name, set())
+        if len(callers) == 1 and None not in callers:
+            caller = next(iter(callers))
+            if caller is not None and caller != fn_name:
+                return _arm_only_variants(caller, seen)
+        return None
+
+    arm_only_by_name: dict[str, list[tuple[str, str]]] = {}
+    for name in refs:
+        variants = _arm_only_variants(name)
+        if variants:
+            arm_only_by_name[name] = variants
+
+    return refs, constructed_variants, arm_only_by_name
 
 
 def find_unwired_roots(
     proofs_units_dir: Path, crates_dir: Path
 ) -> tuple[list[SpecRoot], list[SpecRoot], dict[str, list[tuple[str, int, str]]]]:
     roots = collect_verified_roots(proofs_units_dir)
-    refs = collect_production_refs(crates_dir)
-    unwired = [spec for spec in roots if not refs.get(spec.short_name)]
+    refs, constructed_variants, arm_only_by_name = _analyze_production_crates(crates_dir)
+    unwired: list[SpecRoot] = []
+    for spec in roots:
+        if not refs.get(spec.short_name):
+            unwired.append(spec)
+            continue
+        variants = arm_only_by_name.get(spec.short_name)
+        if variants and not any(pair in constructed_variants for pair in variants):
+            unwired.append(spec)
     return roots, unwired, refs
 
 
@@ -612,8 +947,10 @@ class VerifiedRootsWiredSelfTest(unittest.TestCase):
                 "demo/tests/integration.rs": "fn t() { assert_eq!(demo::foo(1), 1); }\n",
                 "demo/src/tests/helper.rs": "pub fn h() { crate::foo(2); }\n",
                 "demo/src/tests_support/mock.rs": "pub fn m() { crate::foo(3); }\n",
-                "demo/src/foo_tests.rs": "fn ft() { crate::foo(4); }\n",
-                "demo/src/tests.rs": "fn tt() { crate::foo(5); }\n",
+                "demo/src/tests_support.rs": "pub fn ms() { crate::foo(4); }\n",
+                "demo/src/test_support.rs": "pub fn mt() { crate::foo(5); }\n",
+                "demo/src/foo_tests.rs": "fn ft() { crate::foo(6); }\n",
+                "demo/src/tests.rs": "fn tt() { crate::foo(7); }\n",
             },
         )
         self.assertEqual([r.root for r in unwired], ["demo::foo"])
@@ -733,6 +1070,63 @@ class VerifiedRootsWiredSelfTest(unittest.TestCase):
             },
         )
         self.assertEqual([r.root for r in unwired], ["demo::field_only"])
+
+    def test_rejects_unconstructed_enum_dispatch_variant(self) -> None:
+        base_lib = (
+            "pub enum AccessInput { Exec(u32), Egress(u32) }\n"
+            "pub fn handle_exec(x: u32) -> u32 { x }\n"
+            "pub fn handle_egress(x: u32) -> u32 { x + 1 }\n"
+            "pub fn handle_access(inp: AccessInput) -> u32 {\n"
+            "    match inp {\n"
+            "        AccessInput::Exec(x) => handle_exec(x),\n"
+            "        AccessInput::Egress(x) => {\n"
+            "            handle_egress(x)\n"
+            "        }\n"
+            "    }\n"
+            "}\n"
+            "pub fn prod_exec() -> u32 { handle_access(AccessInput::Exec(1)) }\n"
+        )
+        unwired = self._run_case(
+            "demo::handle_egress",
+            {
+                "demo/src/lib.rs": base_lib,
+                "demo/src/tests_support.rs": "pub fn t1() { let _ = crate::AccessInput::Egress(2); }\n",
+                "demo/src/test_support.rs": "pub fn t2() { let _ = crate::AccessInput::Egress(3); }\n",
+            },
+        )
+        self.assertEqual([r.root for r in unwired], ["demo::handle_egress"])
+
+        unwired_with_prod = self._run_case(
+            "demo::handle_egress",
+            {
+                "demo/src/lib.rs": base_lib,
+                "demo/src/service.rs": "pub fn wire() -> crate::AccessInput { crate::AccessInput::Egress(4) }\n",
+            },
+        )
+        self.assertEqual(unwired_with_prod, [])
+
+    def test_rejects_indirect_unconstructed_enum_dispatch_variant(self) -> None:
+        lib = (
+            "pub enum AccessInput { Egress(u32) }\n"
+            "pub fn egress_core(x: u32) -> u32 { x + 1 }\n"
+            "pub fn handle_egress(x: u32) -> u32 { egress_core(x) }\n"
+            "pub fn handle_access(inp: AccessInput) -> u32 {\n"
+            "    match inp {\n"
+            "        AccessInput::Egress(x) => handle_egress(x),\n"
+            "    }\n"
+            "}\n"
+        )
+        unwired = self._run_case("demo::egress_core", {"demo/src/lib.rs": lib})
+        self.assertEqual([r.root for r in unwired], ["demo::egress_core"])
+
+        wired = self._run_case(
+            "demo::egress_core",
+            {
+                "demo/src/lib.rs": lib,
+                "demo/src/service.rs": "pub fn wire() -> crate::AccessInput { crate::AccessInput::Egress(9) }\n",
+            },
+        )
+        self.assertEqual(wired, [])
 
 
 def run_self_test() -> int:

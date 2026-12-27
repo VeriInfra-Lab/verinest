@@ -13,15 +13,15 @@
   - `HostExecution/Mode2Contracts.lean`：Mode 2 Linux namespace 与 Btrfs COW 子卷隔离原语边界（2 条）；
   - `CenterStore/RedisBoundary.lean`、`ControllerService/SqliteBoundary.lean`：Redis CAS/AOF/`flock`（3 条）与 SQLite WAL ACID（1 条）。
 - `Units/`（`rust_lean`）：真实 Rust → Charon → Aeneas → Lean 4 抽取证明，强制 `Contract.lean` 与 `Proof/` 分离，覆盖 11 个生产 crate：
-  - V1 `CenterCore`、`CenterService/LifecycleDispatch`；
+  - V1 `CenterCore`（含 `Leaf`/`Transitions`/`ValidityProof`/`LifecycleState`）、`CenterService/LifecycleDispatch`、`CenterService/AutoResume`（5 条）；
   - V2 `CenterStore`；
   - V3 `Protocol/Lifecycle`（含 M1 `Promote` 与 `PromoteDiff`）；
   - V4 `ControllerCore`（含 `CoreSteps` 21 条 / 7 个顶层调度器、`StateMachine` 15 条/`Promote` 7 条/`WorkflowEffects` 20 条/`AccessGate` 14 条唯一规约/`NetworkPolicy` 10 条等）；
   - V5/V8 `ControllerService`（含 `StartupInventory`/`CrashDispatch`/`DataDrain`/`LifecycleInbox`/`CoordinatorFlow` 等）；
   - V6 `SandboxRuntime`（含 `BundleIntegrity`/`RestoreLineage`/`StopIdentity`/`RetirementPlan` 含 `base_template_never_retired`/`TemplateRestore`/`EgressFirewall` 11 条/`JailerPolicy` 6 条）；
-  - V9/宿主：`HostNode/Inventory`、`HostNode/PrewarmPool`（7 条，M2+B2 新增）、`HostService/Scheduler`（10 条）；
+  - V9/宿主：`HostNode/Inventory`、`HostNode/PrewarmPool`（7 条，M2+B2 新增）、`HostService/Scheduler`（10 条）、`HostService/IdlePolicy`（5 条）；
   - Mode 2 `GuestService/BranchdAuth` 与 `GuestRuntime/BranchPath`。
-- `Properties/`：跨模块系统总装与精化（`PauseContinueSafety`、`ResumeLineageSafety`、`MaterialRetentionSafety`、`HostRuntimeSafety`、`Mode2BranchdIsolationSafety`、`CrossServiceLiveness`、`SystemRefinement`（零瞬移 35 构造器）、`SystemCompositionV9`（无重复重组为 `V9CrashSafeLifecyclePersistence ∧ V9IsolationAndAccessContainment` 两大安全类）与无幽灵字段 12/12 反证 `EndToEndTcbEnvelope`）。
+- `Properties/`：跨模块系统总装与精化（`PauseContinueSafety`、`ResumeLineageSafety`、`MaterialRetentionSafety`、`HostRuntimeSafety`、`Mode2BranchdIsolationSafety`、`Properties/Mode2Operational.lean`、`Properties/ExternalBridgeEquiv.lean`、`CrossServiceLiveness`、`SystemRefinement`（零瞬移 35 构造器）、`SystemCompositionV9`（无重复重组为 `V9CrashSafeLifecyclePersistence ∧ V9IsolationAndAccessContainment` 两大安全类）、无幽灵字段 12/12 反证 `EndToEndTcbEnvelope` 与闭环见证 `Properties/ReachabilityWitness.lean`）。
 
 ## 在证明机（`ning`）上运行验证
 

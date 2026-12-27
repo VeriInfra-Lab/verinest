@@ -48,6 +48,16 @@ MAX_PREWARM_POOL_SIZE = 32
 DEFAULT_OPERATIONS_PER_SANDBOX = 8
 MIN_OPERATIONS_PER_SANDBOX = 8
 MAX_OPERATIONS_PER_SANDBOX = 128
+DEFAULT_MAX_TRANSFERS_PER_VM = 16
+DEFAULT_RETRY_LIMIT = 3
+SCALAR_BYTES = 4096
+OPTIONS_BYTES = 65536
+RESULT_CONFIRMATION_BODY_BYTES = 8192
+RENEWAL_CONFIRMATION_BODY_BYTES = 8192
+TERMINAL_RESULT_BODY_BYTES = 8192
+RETENTION_LANE_BYTES = RESULT_CONFIRMATION_BODY_BYTES + 1024
+HOST_METADATA_BYTES = 768 * 1024 * 1024
+LIFECYCLE_16MIB_LIMIT = 16 * 1024 * 1024
 MIB = 1024 * 1024
 GIB = 1024 * 1024 * 1024
 
@@ -1260,6 +1270,313 @@ def _validate_operations_per_sandbox(value: Any) -> int:
     return int(value)
 
 
+def _validate_max_transfers_per_vm(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"max_transfers_per_vm must be a positive integer, got {value!r}")
+    return int(value)
+
+
+def _ceil_mib(value: int) -> int:
+    return ((value + MIB - 1) // MIB) * MIB
+
+
+def single_pause_graph() -> dict[str, int]:
+    """Mirror ``capacity::single_pause_graph()`` in ``crates/host/controller/service``."""
+    logical_base = 10
+    attempts_base = logical_base * (DEFAULT_RETRY_LIMIT + 1)
+    receipts_base = attempts_base * 2
+    records_base = 11 + logical_base + attempts_base
+    references_base = 2 * attempts_base + 4 + 2
+    policy_copies_base = 3 + 1 + 1 + 1 + 3 * (DEFAULT_RETRY_LIMIT + 1)
+    inputs_base = (
+        4 * attempts_base
+        + logical_base * DEFAULT_RETRY_LIMIT
+        + logical_base
+        + (DEFAULT_RETRY_LIMIT + 1)
+        + 6
+        + 3
+        + 3
+        + 5
+        + 2
+        + 2
+    )
+    sql_rows_base = 1 + 2 + attempts_base + receipts_base + logical_base + 7
+
+    logical = logical_base + 6
+    attempts = logical * (DEFAULT_RETRY_LIMIT + 1)
+    receipts = attempts * 2
+    return {
+        "logical": logical,
+        "attempts": attempts,
+        "receipts": receipts,
+        "records": records_base + (logical - logical_base) + (attempts - attempts_base) + 3,
+        "references": references_base + 2 * (attempts - attempts_base) + 8,
+        "policy_copies": policy_copies_base,
+        "inputs": (
+            inputs_base
+            + 4 * (attempts - attempts_base)
+            + (logical - logical_base) * (DEFAULT_RETRY_LIMIT + 1)
+            + 16
+            + (DEFAULT_RETRY_LIMIT + 1)
+            + 2
+        ),
+        "sql_rows": (
+            sql_rows_base
+            + (attempts - attempts_base)
+            + (receipts - receipts_base)
+            + (logical - logical_base)
+            + 1
+        ),
+        "operations": 3,
+    }
+
+
+def graph(n: int) -> dict[str, int]:
+    """Mirror ``capacity::graph()`` for ``3 <= n <= 128``."""
+    if isinstance(n, bool) or not isinstance(n, int) or n < 3 or n > MAX_OPERATIONS_PER_SANDBOX:
+        raise ValueError(
+            f"operations_per_sandbox for graph() must be in 3..={MAX_OPERATIONS_PER_SANDBOX}, got {n!r}"
+        )
+    base = single_pause_graph()
+    factor = n - 2
+    plan_refs = 0 if n == 3 else 2 * n * n
+    return {
+        "logical": base["logical"] * factor,
+        "attempts": base["attempts"] * factor,
+        "receipts": base["receipts"] * factor,
+        "records": base["records"] * factor,
+        "references": base["references"] * factor + plan_refs,
+        "policy_copies": base["policy_copies"] * factor,
+        "inputs": base["inputs"] * factor,
+        "sql_rows": base["sql_rows"] * factor,
+        "operations": n,
+    }
+
+
+def sql_lease(
+    g: dict[str, int],
+    *,
+    max_input_bytes: int = 8192,
+    max_receipt_bytes: int = 16384,
+) -> int:
+    """Mirror ``capacity::sql_lease()`` in ``crates/host/controller/service``."""
+    actions = g["attempts"] * (max_input_bytes + SCALAR_BYTES)
+    receipts = (g["attempts"] + g["receipts"]) * max_receipt_bytes
+    keys = g["logical"] * (max_input_bytes + SCALAR_BYTES)
+    return (
+        actions
+        + receipts
+        + keys
+        + 4 * max_input_bytes
+        + 3 * OPTIONS_BYTES
+        + g["sql_rows"] * SCALAR_BYTES
+    )
+
+
+def compute_host_capacity_budget(
+    operations_per_sandbox: int,
+    max_active: int,
+    effective_retention: int,
+    *,
+    max_input_bytes: int = 8192,
+    max_receipt_bytes: int = 16384,
+    max_tail_inputs: int = 1000,
+    max_tail_bytes: int = 4 * MIB,
+) -> dict[str, int]:
+    """Compute coupled controller maintenance, SQLite, WAL, SHM, and cleanup budgets."""
+    g = graph(operations_per_sandbox)
+    lease = sql_lease(g, max_input_bytes=max_input_bytes, max_receipt_bytes=max_receipt_bytes)
+    live_budget = max(max_active, effective_retention)
+    base = 1 + max_active + 2
+    max_retained_results = max(128, effective_retention * max(8, g["operations"] * 2))
+    max_records = max(10000, base + live_budget * g["records"] + max_retained_results + 1024)
+    max_references = max(
+        4194304,
+        live_budget * (g["references"] + g["policy_copies"] * 16) + 1024,
+    )
+    min_single_checkpoint = (
+        base + 6 + g["records"] + g["references"] + 2
+    ) * SCALAR_BYTES + g["policy_copies"] * 9
+    per_sb_checkpoint = (g["records"] + g["references"] + 2) * SCALAR_BYTES + g["policy_copies"] * 256
+    needed_checkpoint = max(
+        min_single_checkpoint,
+        (base + 6) * SCALAR_BYTES
+        + live_budget * per_sb_checkpoint
+        + max_retained_results * SCALAR_BYTES,
+    )
+    max_checkpoint_bytes = max(32 * MIB, _ceil_mib(needed_checkpoint))
+    checkpoint_scratch_bytes = max(64 * MIB, 2 * max_checkpoint_bytes)
+    max_sql_rows = max(8192, live_budget * g["sql_rows"] + 10 + max_active + 1024)
+    fixed_sql_upper = 211 + 256 * 1024 + max_active * SCALAR_BYTES
+    max_sql_bytes = max(256 * MIB, _ceil_mib(fixed_sql_upper + live_budget * lease))
+
+    page = 4096
+    logical_db = max_sql_bytes + 2 * max_checkpoint_bytes + 2 * max_tail_bytes
+    rows_db = max_sql_rows + 2 * max_tail_inputs + 2
+    minimum_database = 8 * logical_db + (8 * rows_db + 64) * page
+    max_database_bytes = max(4 * GIB, _ceil_mib(minimum_database))
+    db_pages = max_database_bytes // page
+    frame = page + 24
+    raw_wal = 32 + db_pages * frame + 65536 + frame
+    max_wal_bytes = _ceil_mib(raw_wal)
+    frames = (max_wal_bytes + frame - 1) // frame
+    regions = max(1, (frames + 4061) // 4062)
+    max_shm_bytes = _ceil_mib(regions * 32768)
+    max_online_storage_bytes = (
+        max_database_bytes + max_wal_bytes + max_shm_bytes + checkpoint_scratch_bytes
+    )
+    cleanup_reserve_bytes = max_online_storage_bytes + HOST_METADATA_BYTES
+    return {
+        "max_retained_results": max_retained_results,
+        "max_records": max_records,
+        "max_references": max_references,
+        "max_checkpoint_bytes": max_checkpoint_bytes,
+        "checkpoint_scratch_bytes": checkpoint_scratch_bytes,
+        "max_sql_rows": max_sql_rows,
+        "max_sql_bytes": max_sql_bytes,
+        "max_database_bytes": max_database_bytes,
+        "max_wal_bytes": max_wal_bytes,
+        "max_shm_bytes": max_shm_bytes,
+        "max_online_storage_bytes": max_online_storage_bytes,
+        "cleanup_reserve_bytes": cleanup_reserve_bytes,
+        "sql_lease_bytes": lease,
+        "min_single_checkpoint_bytes": min_single_checkpoint,
+    }
+
+
+def center_required_bytes(
+    *,
+    max_sandboxes: int,
+    operations_per_sandbox: int,
+    max_options_bytes: int = 4096,
+    max_nodes: int = 1,
+    max_templates_per_node: int = 2,
+    tenants_count: int = 1,
+) -> int:
+    """Mirror ``Bounds::required_block_bytes + CenterState::lifecycle_required_bytes``."""
+    per_op_block = max_options_bytes * 4 + 8192 + 128
+    per_sandbox_block = (
+        operations_per_sandbox * per_op_block
+        + 8192
+        + RESULT_CONFIRMATION_BODY_BYTES
+        + RENEWAL_CONFIRMATION_BODY_BYTES
+        + TERMINAL_RESULT_BODY_BYTES
+        + 256
+    )
+    per_node_block = 4096 + max_templates_per_node * 512 + max_sandboxes * RETENTION_LANE_BYTES
+    required_block_bytes = max_sandboxes * per_sandbox_block + max_nodes * per_node_block + 8192
+
+    per_op_lifecycle = max_options_bytes * 8 + 32768
+    lifecycle_required_bytes = (
+        max_sandboxes * (operations_per_sandbox * per_op_lifecycle + 8192)
+        + tenants_count * (2 * 512)
+        + 8192
+    )
+    return required_block_bytes + lifecycle_required_bytes
+
+
+def host_inbox_required_bytes(
+    *,
+    max_sessions: int,
+    max_operations_per_session: int,
+    max_options_bytes: int = 4096,
+    max_profile_bytes: int = 4096,
+    max_manifest_bytes: int = 32768,
+) -> int:
+    """Mirror ``config_required_bytes`` in ``lifecycle_inbox/model.rs``."""
+    return (
+        max_sessions
+        * (
+            4 * max_options_bytes
+            + max_operations_per_session * 8192
+            + 2 * max_manifest_bytes
+            + max_profile_bytes
+            + 4 * 8192
+        )
+        + 8192
+    )
+
+
+def max_supported_operations_per_sandbox(
+    *,
+    inbox_sessions: int,
+    max_options_bytes: int = 4096,
+    max_nodes: int = 1,
+    max_templates_per_node: int = 2,
+    tenants_count: int = 1,
+    max_profile_bytes: int = 4096,
+    max_manifest_bytes: int = 32768,
+    limit_bytes: int = LIFECYCLE_16MIB_LIMIT,
+) -> int:
+    """Return the largest ``operations_per_sandbox`` fitting within ``16 MiB`` for ``inbox_sessions``."""
+    best = 0
+    for ops in range(MIN_OPERATIONS_PER_SANDBOX, MAX_OPERATIONS_PER_SANDBOX + 1):
+        c_bytes = center_required_bytes(
+            max_sandboxes=inbox_sessions,
+            operations_per_sandbox=ops,
+            max_options_bytes=max_options_bytes,
+            max_nodes=max_nodes,
+            max_templates_per_node=max_templates_per_node,
+            tenants_count=tenants_count,
+        )
+        h_bytes = host_inbox_required_bytes(
+            max_sessions=inbox_sessions,
+            max_operations_per_session=ops,
+            max_options_bytes=max_options_bytes,
+            max_profile_bytes=max_profile_bytes,
+            max_manifest_bytes=max_manifest_bytes,
+        )
+        if c_bytes <= limit_bytes and h_bytes <= limit_bytes:
+            best = ops
+        else:
+            break
+    return best
+
+
+def _enforce_lifecycle_16mib_budget(
+    *,
+    inbox_sessions: int,
+    operations_per_sandbox: int,
+    max_options_bytes: int = 4096,
+    max_nodes: int = 1,
+    max_templates_per_node: int = 2,
+    tenants_count: int = 1,
+    max_profile_bytes: int = 4096,
+    max_manifest_bytes: int = 32768,
+) -> None:
+    c_bytes = center_required_bytes(
+        max_sandboxes=inbox_sessions,
+        operations_per_sandbox=operations_per_sandbox,
+        max_options_bytes=max_options_bytes,
+        max_nodes=max_nodes,
+        max_templates_per_node=max_templates_per_node,
+        tenants_count=tenants_count,
+    )
+    h_bytes = host_inbox_required_bytes(
+        max_sessions=inbox_sessions,
+        max_operations_per_session=operations_per_sandbox,
+        max_options_bytes=max_options_bytes,
+        max_profile_bytes=max_profile_bytes,
+        max_manifest_bytes=max_manifest_bytes,
+    )
+    if c_bytes > LIFECYCLE_16MIB_LIMIT or h_bytes > LIFECYCLE_16MIB_LIMIT:
+        max_ops = max_supported_operations_per_sandbox(
+            inbox_sessions=inbox_sessions,
+            max_options_bytes=max_options_bytes,
+            max_nodes=max_nodes,
+            max_templates_per_node=max_templates_per_node,
+            tenants_count=tenants_count,
+            max_profile_bytes=max_profile_bytes,
+            max_manifest_bytes=max_manifest_bytes,
+        )
+        raise OpsError(
+            f"operations_per_sandbox={operations_per_sandbox} with inbox_sessions={inbox_sessions} "
+            f"exceeds the 16 MiB ({LIFECYCLE_16MIB_LIMIT} bytes) authority/inbox budget: "
+            f"center_required_bytes={c_bytes}, host_inbox_required_bytes={h_bytes}; "
+            f"maximum supported operations_per_sandbox for inbox_sessions={inbox_sessions} is {max_ops}"
+        )
+
+
 def build_host_config(
     *,
     state_dir: Path,
@@ -1292,9 +1609,11 @@ def build_host_config(
     prewarm_pool_size: int | None = None,
     enable_memory_diff: bool | None = None,
     operations_per_sandbox: int = DEFAULT_OPERATIONS_PER_SANDBOX,
+    max_transfers_per_vm: int = DEFAULT_MAX_TRANSFERS_PER_VM,
 ) -> dict[str, Any]:
     """Generate a complete ``host.json`` matching ``crates/host/server/src/linux/host_entry/configuration.rs``."""
     effective_ops_per_sandbox = _validate_operations_per_sandbox(operations_per_sandbox)
+    effective_max_transfers_per_vm = _validate_max_transfers_per_vm(max_transfers_per_vm)
     if max_active <= 0:
         raise ValueError(f"max_active (--slots) must be positive, got {max_active}")
     effective_retention = max(max_active, 4) if retention_slots is None else int(retention_slots)
@@ -1302,6 +1621,10 @@ def build_host_config(
         raise ValueError(
             f"retention_slots ({effective_retention}) must be >= max_active ({max_active})"
         )
+    _enforce_lifecycle_16mib_budget(
+        inbox_sessions=effective_retention,
+        operations_per_sandbox=effective_ops_per_sandbox,
+    )
     if vcpu_count <= 0:
         raise ValueError(f"vcpu_count must be positive, got {vcpu_count}")
     if memory_mib < 128:
@@ -1359,10 +1682,15 @@ def build_host_config(
 
     kernel_copy_bytes = max(kernel_bytes, 64 * MIB)
     runtime_copy_bytes = max(fc_size, 16 * MIB)
+    cap_budget = compute_host_capacity_budget(
+        effective_ops_per_sandbox,
+        max_active,
+        effective_retention,
+    )
     rootfs_budget_bytes = max(rootfs_bytes * max_active, 2 * GIB)
     host_mem_per_vm = memory_mib * MIB + 256 * MIB
     max_memory_total = host_mem_per_vm * max_active
-    cleanup_reserve = 9498001408  # covers full 8.69 GiB online SQLite/WAL/SHM + 768 MiB metadata
+    cleanup_reserve = cap_budget["cleanup_reserve_bytes"]
     max_disk_global = rootfs_budget_bytes + cleanup_reserve
     memory_copy_bytes = max(4 * GIB, (memory_mib + 512) * MIB)
     disk_copy_bytes = max(rootfs_bytes, 1 * GIB)
@@ -1377,7 +1705,7 @@ def build_host_config(
         per_session_capture_reserve * effective_retention + 2 * GIB,
     )
     material_hard_inodes = 4096
-    max_transfers = max(8, max_active * 4)
+    max_transfers = max(32, max_active * effective_max_transfers_per_vm)
 
     max_entry_bytes = max(rootfs_bytes + kernel_bytes, 2 * GIB)
     center_peak_bytes = max(12 * GIB, (rootfs_bytes + kernel_bytes) * 3 + 4 * GIB)
@@ -1426,7 +1754,7 @@ def build_host_config(
         "rpc_request_bytes": 65536,
         "rpc_response_bytes": 1 * MIB,
         "max_transfers": max_transfers,
-        "max_transfers_per_vm": 4,
+        "max_transfers_per_vm": effective_max_transfers_per_vm,
         "control_reserve": 1,
         "request_idle_seconds": 30,
         "file_idle_seconds": 30,
@@ -1528,7 +1856,7 @@ def build_host_config(
                 },
                 "console_policy": "discard",
                 "maintenance": {
-                    "max_retained_results": max(128, effective_retention * 8),
+                    "max_retained_results": cap_budget["max_retained_results"],
                     "max_host_slots": max_active,
                     "windows": {
                         "max_open_windows": 2,
@@ -1541,23 +1869,23 @@ def build_host_config(
             "maintenance": {
                 "capacity": {
                     "max_live_sandboxes": max(64, effective_retention * 2),
-                    "max_sql_rows": 8192,
-                    "max_sql_bytes": 256 * MIB,
+                    "max_sql_rows": cap_budget["max_sql_rows"],
+                    "max_sql_bytes": cap_budget["max_sql_bytes"],
                     "max_sql_value_bytes": 16 * MIB,
                     "max_receipt_bytes": 16384,
                     "max_transaction_inputs": 4,
                     "max_transaction_bytes": 32768,
-                    "max_database_bytes": 4 * GIB,
-                    "max_wal_bytes": 4321181696,
-                    "max_shm_bytes": 9 * MIB,
-                    "checkpoint_scratch_bytes": 64 * MIB,
-                    "max_online_storage_bytes": 8692695040,
+                    "max_database_bytes": cap_budget["max_database_bytes"],
+                    "max_wal_bytes": cap_budget["max_wal_bytes"],
+                    "max_shm_bytes": cap_budget["max_shm_bytes"],
+                    "checkpoint_scratch_bytes": cap_budget["checkpoint_scratch_bytes"],
+                    "max_online_storage_bytes": cap_budget["max_online_storage_bytes"],
                 },
                 "retention_ms": 60000,
                 "max_operations_per_sandbox": effective_ops_per_sandbox,
-                "max_checkpoint_bytes": 32 * MIB,
-                "max_records": 10000,
-                "max_references": 4194304,
+                "max_checkpoint_bytes": cap_budget["max_checkpoint_bytes"],
+                "max_records": cap_budget["max_records"],
+                "max_references": cap_budget["max_references"],
                 "max_tail_inputs": 1000,
                 "max_tail_bytes": 4 * MIB,
                 "max_input_bytes": 8192,
@@ -1621,7 +1949,7 @@ def build_host_config(
         },
         "internal": {
             "bind": host_bind,
-            "max_connections": max_transfers + 4,
+            "max_connections": max_transfers + 8,
             "handshake_timeout_ms": 2000,
             "request_timeout_ms": 10000,
             "tls": {
@@ -1706,6 +2034,16 @@ def build_center_config(
     deployment_id = node_identity["deployment_id"]
     center_id = inbox["center"]["center"]
     retention_slots = inbox["max_sessions"]
+    _enforce_lifecycle_16mib_budget(
+        inbox_sessions=retention_slots,
+        operations_per_sandbox=inbox["max_operations_per_session"],
+        max_options_bytes=inbox["max_options_bytes"],
+        max_nodes=1,
+        max_templates_per_node=host_config["template_cache"]["max_entries"],
+        tenants_count=1,
+        max_profile_bytes=inbox["max_profile_bytes"],
+        max_manifest_bytes=inbox["max_manifest_bytes"],
+    )
     data_transfer = dict(native["data_transfer"])
     max_transfers = int(data_transfer["max_transfers"])
 
@@ -1769,7 +2107,7 @@ def build_center_config(
         },
         "public_ipv4_enabled": native["public_ipv4_enabled"],
         "request_admission": {
-            "max_pending_requests": max_transfers + 4,
+            "max_pending_requests": max_transfers + 8,
             "control_reserve": 4,
         },
         "data_transfer": data_transfer,
@@ -1784,7 +2122,7 @@ def build_center_config(
         },
         "tls": {
             **common_tls,
-            "max_connections": max_transfers + 4,
+            "max_connections": max_transfers + 8,
             "handshake_timeout_ms": 2000,
             "request_timeout_ms": 10000,
         },
@@ -1867,6 +2205,12 @@ def validate_center_config(config: dict[str, Any]) -> None:
     dt = config["data_transfer"]
     if set(dt.keys()) != DATA_TRANSFER_KEYS:
         raise OpsError(f"center.json data_transfer key mismatch: {sorted(dt.keys())}")
+    if (
+        isinstance(dt["max_transfers_per_vm"], bool)
+        or not isinstance(dt["max_transfers_per_vm"], int)
+        or dt["max_transfers_per_vm"] <= 0
+    ):
+        raise OpsError("center.json data_transfer.max_transfers_per_vm must be a positive integer")
     if config["tls"]["max_connections"] <= dt["max_transfers"]:
         raise OpsError("center.json tls.max_connections must exceed data_transfer.max_transfers")
     if config["max_timeout_secs"] < 300:
@@ -1882,6 +2226,15 @@ def validate_center_config(config: dict[str, Any]) -> None:
             "center.json bounds.operations_per_sandbox must be an integer in "
             f"{MIN_OPERATIONS_PER_SANDBOX}..={MAX_OPERATIONS_PER_SANDBOX}"
         )
+    bounds = config["bounds"]
+    _enforce_lifecycle_16mib_budget(
+        inbox_sessions=int(bounds["max_sandboxes"]),
+        operations_per_sandbox=ops_per_sandbox,
+        max_options_bytes=int(bounds["max_options_bytes"]),
+        max_nodes=int(bounds["max_nodes"]),
+        max_templates_per_node=int(bounds["max_templates_per_node"]),
+        tenants_count=max(1, len(config["tenants"])),
+    )
 
     bind = config["bind"]
     artifact_bind = config["artifact_service"]["bind"]
@@ -1963,8 +2316,61 @@ def validate_host_config(config: dict[str, Any]) -> None:
     dt = native["data_transfer"]
     if set(dt.keys()) != DATA_TRANSFER_KEYS:
         raise OpsError(f"host.json data_transfer key mismatch: {sorted(dt.keys())}")
+    if (
+        isinstance(dt["max_transfers_per_vm"], bool)
+        or not isinstance(dt["max_transfers_per_vm"], int)
+        or dt["max_transfers_per_vm"] <= 0
+    ):
+        raise OpsError("host.json data_transfer.max_transfers_per_vm must be a positive integer")
     if config["internal"]["max_connections"] <= dt["max_transfers"]:
         raise OpsError("host.json internal.max_connections must exceed data_transfer.max_transfers")
+
+    inbox = config["inbox"]
+    _enforce_lifecycle_16mib_budget(
+        inbox_sessions=int(inbox["max_sessions"]),
+        operations_per_sandbox=max_ops_session,
+        max_options_bytes=int(inbox["max_options_bytes"]),
+        max_nodes=1,
+        max_templates_per_node=int(config["template_cache"]["max_entries"]),
+        tenants_count=1,
+        max_profile_bytes=int(inbox["max_profile_bytes"]),
+        max_manifest_bytes=int(inbox["max_manifest_bytes"]),
+    )
+
+    maint = native["maintenance"]
+    cap = maint["capacity"]
+    g = graph(max_ops_sandbox)
+    base = 1 + int(native["bounded_host"]["maintenance"]["max_host_slots"]) + int(
+        native["bounded_host"]["maintenance"]["windows"]["max_open_windows"]
+    )
+    min_ckpt = (base + 6 + g["records"] + g["references"] + 2) * SCALAR_BYTES + g[
+        "policy_copies"
+    ] * 9
+    if int(maint["max_checkpoint_bytes"]) < min_ckpt:
+        raise OpsError(
+            f"host.json native.maintenance.max_checkpoint_bytes ({maint['max_checkpoint_bytes']}) "
+            f"must be >= {min_ckpt} for max_operations_per_sandbox={max_ops_sandbox}"
+        )
+    if int(cap["checkpoint_scratch_bytes"]) < 2 * int(maint["max_checkpoint_bytes"]):
+        raise OpsError(
+            "host.json checkpoint_scratch_bytes must be >= 2 * max_checkpoint_bytes"
+        )
+    min_sql_rows = g["sql_rows"] + 10 + int(native["bounded_host"]["maintenance"]["max_host_slots"])
+    if int(cap["max_sql_rows"]) < min_sql_rows:
+        raise OpsError(
+            f"host.json max_sql_rows ({cap['max_sql_rows']}) must be >= {min_sql_rows}"
+        )
+    min_online = (
+        int(cap["max_database_bytes"])
+        + int(cap["max_wal_bytes"])
+        + int(cap["max_shm_bytes"])
+        + int(cap["checkpoint_scratch_bytes"])
+    )
+    if int(cap["max_online_storage_bytes"]) < min_online:
+        raise OpsError(
+            f"host.json max_online_storage_bytes ({cap['max_online_storage_bytes']}) "
+            f"must be >= db+wal+shm+scratch ({min_online})"
+        )
 
     layout_parent = Path(config["capture"]["layout_parent"])
     if layout_parent / "v" != Path(native["chroot_base"]):
@@ -2299,9 +2705,22 @@ def init_deployment(
     enable_memory_diff: bool | None = None,
     prewarm_template: bool | None = None,
     operations_per_sandbox: int = DEFAULT_OPERATIONS_PER_SANDBOX,
+    max_transfers_per_vm: int = DEFAULT_MAX_TRANSFERS_PER_VM,
 ) -> dict[str, Any]:
     """Initialize a private VeriNest local deployment directory, mTLS certs, staged assets, and configs."""
-    _validate_operations_per_sandbox(operations_per_sandbox)
+    effective_ops = _validate_operations_per_sandbox(operations_per_sandbox)
+    _validate_max_transfers_per_vm(max_transfers_per_vm)
+    if max_active <= 0:
+        raise ValueError(f"max_active (--slots) must be positive, got {max_active}")
+    effective_retention = max(max_active, 4) if retention_slots is None else int(retention_slots)
+    if effective_retention < max_active:
+        raise ValueError(
+            f"retention_slots ({effective_retention}) must be >= max_active ({max_active})"
+        )
+    _enforce_lifecycle_16mib_budget(
+        inbox_sessions=effective_retention,
+        operations_per_sandbox=effective_ops,
+    )
     root = Path(state_dir).resolve(strict=False)
     is_root = os.geteuid() == 0
     ids = resolve_service_identities(
@@ -2495,6 +2914,7 @@ def init_deployment(
         prewarm_pool_size=prewarm_pool_size,
         enable_memory_diff=enable_memory_diff,
         operations_per_sandbox=operations_per_sandbox,
+        max_transfers_per_vm=max_transfers_per_vm,
     )
     center_cfg = build_center_config(
         state_dir=root,

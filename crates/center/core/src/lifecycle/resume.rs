@@ -263,6 +263,22 @@ pub(crate) fn decide_resume_observation(
 }
 
 impl CenterState {
+    fn resume_node_snapshot(
+        &self,
+        identity: &sandproof_protocol::internal::NodeIdentity,
+    ) -> Option<ResumeNodeSnapshot> {
+        self.nodes
+            .iter()
+            .find(|node| &node.identity == identity)
+            .map(|node| ResumeNodeSnapshot {
+                mode: node.mode,
+                healthy_until_ms: node.healthy_until_ms,
+                protocol_version: node.protocol_version,
+                free: node.free,
+                free_execution_slots: node.effective_free_execution_slots(),
+            })
+    }
+
     pub(super) fn accept_lifecycle_resume(
         &self,
         index: usize,
@@ -285,17 +301,7 @@ impl CenterState {
         let sampled_at_ms = sampled_at_ms_opt.unwrap_or(0);
         let end_at_ms = source.map_or(0, |s| s.end_at_ms);
         let max_end_at_ms = source.map_or(0, |s| s.max_end_at_ms);
-        let snapshot = self
-            .nodes
-            .iter()
-            .find(|node| node.identity == prior.intent.request.binding.node)
-            .map(|node| ResumeNodeSnapshot {
-                mode: node.mode,
-                healthy_until_ms: node.healthy_until_ms,
-                protocol_version: node.protocol_version,
-                free: node.free,
-                free_execution_slots: node.effective_free_execution_slots(),
-            });
+        let snapshot = self.resume_node_snapshot(&prior.intent.request.binding.node);
         let node_reachable = self.node_is_reachable(&prior.intent.request.binding.node, now_ms)
             && resume_node_reachable(
                 snapshot,
@@ -306,6 +312,7 @@ impl CenterState {
             self.bounds.operations_per_sandbox,
             false,
             false,
+            self.host_supports_cycle_compaction(),
         )?;
         permits_resume_admission(
             working.phase(),

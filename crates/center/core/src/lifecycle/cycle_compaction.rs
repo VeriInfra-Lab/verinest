@@ -385,12 +385,15 @@ impl Sandbox {
         operations_per_sandbox: u16,
         is_destroy: bool,
         reject_capacity_directly: bool,
+        host_supports_compaction: bool,
     ) -> Result<Self, DecisionError> {
         let mut working = self.clone();
+        let has_compactable_settled_cycle =
+            host_supports_compaction && working.find_oldest_compactable_cycle().is_some();
         match decide_settled_cycle_compaction(
             working.operations.len(),
             operations_per_sandbox,
-            working.find_oldest_compactable_cycle().is_some(),
+            has_compactable_settled_cycle,
             is_destroy,
         ) {
             CycleCompactionDecision::NoCompactionNeeded => {}
