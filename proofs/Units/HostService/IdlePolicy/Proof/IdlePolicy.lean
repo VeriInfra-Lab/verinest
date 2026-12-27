@@ -28,7 +28,8 @@ theorem decide_idle_action_exhaustive_ok : DecideIdleActionExhaustive := by
       exact ⟨diff, hDiff, by scalar_tac⟩
     refine ⟨?_, ?_, ?_, ?_⟩
     · simp only [ok.injEq, reduceCtorEq, false_iff]
-      cases phase_is_running <;> try simp
+      cases phase_is_running
+      · simp; scalar_tac
       · by_cases hL : active_user_leases > 0#u64
         · simp [hL]; scalar_tac
         · by_cases hP : has_pending_intent
@@ -51,9 +52,9 @@ theorem decide_idle_action_exhaustive_ok : DecideIdleActionExhaustive := by
         · have hL0 : active_user_leases.val = 0 := by scalar_tac
           cases has_pending_intent
           · by_cases hT : idle_timeout_ms = 0#u64
-            · simp [hL, hT, hGe, show idle_timeout_ms.val = 0 by scalar_tac]
+            · simp [hL, hT, hGe]
             · by_cases hA : last_activity_ms = 0#u64
-              · simp [hL, hT, hA, hGe, show last_activity_ms.val = 0 by scalar_tac]
+              · simp [hL, hT, hA]
               · rcases hSub with ⟨diff, hDiff, hDiffVal⟩
                 simp only [↓reduceIte, hL, hT, hA, Bool.false_eq_true, hDiff, bind_tc_ok]
                 by_cases hLt : diff < idle_timeout_ms
@@ -78,9 +79,9 @@ theorem decide_idle_action_exhaustive_ok : DecideIdleActionExhaustive := by
         · have hL0 : active_user_leases.val = 0 := by scalar_tac
           cases has_pending_intent
           · by_cases hT : idle_timeout_ms = 0#u64
-            · simp [hL, hT, show ¬(0 < idle_timeout_ms.val) by scalar_tac]
+            · simp [hL, hT]
             · by_cases hA : last_activity_ms = 0#u64
-              · simp [hL, hT, hA, show ¬(0 < last_activity_ms.val) by scalar_tac]
+              · simp [hL, hT, hA]
               · have hTPos : 0 < idle_timeout_ms.val := by scalar_tac
                 have hAPos : 0 < last_activity_ms.val := by scalar_tac
                 rcases hSub with ⟨diff, hDiff, hDiffVal⟩
@@ -104,9 +105,9 @@ theorem decide_idle_action_exhaustive_ok : DecideIdleActionExhaustive := by
         · have hL0 : active_user_leases.val = 0 := by scalar_tac
           cases has_pending_intent
           · by_cases hT : idle_timeout_ms = 0#u64
-            · simp [hL, hT, show ¬(0 < idle_timeout_ms.val) by scalar_tac]
+            · simp [hL, hT]
             · by_cases hA : last_activity_ms = 0#u64
-              · simp [hL, hT, hA, show ¬(0 < last_activity_ms.val) by scalar_tac]
+              · simp [hL, hT, hA]
               · have hTPos : 0 < idle_timeout_ms.val := by scalar_tac
                 have hAPos : 0 < last_activity_ms.val := by scalar_tac
                 rcases hSub with ⟨diff, hDiff, hDiffVal⟩
