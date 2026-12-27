@@ -454,117 +454,148 @@ async fn actual_public_http_port_commits_only_authenticated_full_input_and_repla
     assert_public_views(&router, port, &accepted).await;
 }
 
-#[test]
-fn idle_auto_pause_and_auto_resume_end_to_end_on_shared_business_authority() {
-    use sandproof_center_service::{
-        AuthorityPort, CenterApplication, HostPort, NodeObservationPolicy,
-    };
-    use sandproof_internal::status::HostIdleCandidate;
-    use sandproof_protocol::lifecycle::{
-        AcceptedLifecycleIntent, CenterIdentity, ClosedLifecycleWindow, ConfirmedLifecycleResult,
-        ConfirmedRenewal, ContentDigest, CreateObservation, CurrentCreateReadiness,
-        CurrentReadyFacts, CurrentResumeReadiness, IdlePolicy, LifecycleOperation,
-        LifecycleWindowClose, RecordedLifecycleIntent, RenewalConfirmation, ResumeObservation,
-        TerminalLifecycleObservation, TimeoutAction, UnloadObservation, UnloadOutcome,
-        UnloadedFacts,
-    };
-    use std::sync::{Arc, Mutex};
+#[derive(Clone, Default)]
+struct IdleMockHost {
+    create_obs_calls: Arc<AtomicUsize>,
+    resume_obs_calls: Arc<AtomicUsize>,
+    records: Arc<std::sync::Mutex<Vec<sandproof_protocol::lifecycle::AcceptedLifecycleIntent>>>,
+    next_create_obs:
+        Arc<std::sync::Mutex<Option<sandproof_protocol::lifecycle::CreateObservation>>>,
+    next_resume_obs:
+        Arc<std::sync::Mutex<Option<sandproof_protocol::lifecycle::ResumeObservation>>>,
+}
+
+impl sandproof_center_service::HostPort for IdleMockHost {
+    fn record_lifecycle(
+        &self,
+        intent: &sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        _: std::time::Duration,
+    ) -> Result<sandproof_protocol::lifecycle::RecordedLifecycleIntent, PortError> {
+        self.records.lock().unwrap().push(intent.clone());
+        Ok(sandproof_protocol::lifecycle::RecordedLifecycleIntent {
+            intent: intent.clone(),
+            current_session_version: intent.accepted_version,
+            current: true,
+            terminal: false,
+        })
+    }
+    fn observe_lifecycle_create(
+        &self,
+        _: &sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        _: std::time::Duration,
+    ) -> Result<sandproof_protocol::lifecycle::CreateObservation, PortError> {
+        self.create_obs_calls.fetch_add(1, Ordering::SeqCst);
+        self.next_create_obs
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or(PortError::NotFound)
+    }
+    fn observe_lifecycle_resume(
+        &self,
+        _: &sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        _: std::time::Duration,
+    ) -> Result<sandproof_protocol::lifecycle::ResumeObservation, PortError> {
+        self.resume_obs_calls.fetch_add(1, Ordering::SeqCst);
+        self.next_resume_obs
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or(PortError::NotFound)
+    }
+    fn observe_lifecycle_terminal(
+        &self,
+        _: &sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        _: std::time::Duration,
+    ) -> Result<sandproof_protocol::lifecycle::TerminalLifecycleObservation, PortError> {
+        Err(PortError::NotFound)
+    }
+    fn confirm_lifecycle_terminal(
+        &self,
+        _: &sandproof_protocol::lifecycle::TerminalLifecycleObservation,
+        _: std::time::Duration,
+    ) -> Result<sandproof_protocol::lifecycle::ConfirmedLifecycleResult, PortError> {
+        Err(PortError::NotFound)
+    }
+    fn confirm_lifecycle_renewal(
+        &self,
+        _: &sandproof_protocol::lifecycle::RenewalConfirmation,
+        _: std::time::Duration,
+    ) -> Result<sandproof_protocol::lifecycle::ConfirmedRenewal, PortError> {
+        Err(PortError::NotFound)
+    }
+    fn close_lifecycle_window(
+        &self,
+        _: &sandproof_protocol::lifecycle::LifecycleWindowClose,
+        _: std::time::Duration,
+    ) -> Result<sandproof_protocol::lifecycle::ClosedLifecycleWindow, PortError> {
+        Err(PortError::NotFound)
+    }
+}
+
+struct FixedTestClock(std::sync::Arc<std::sync::atomic::AtomicU64>);
+impl sandproof_controller_service::application::Clock for FixedTestClock {
+    fn now_ms(&self) -> Result<i64, PortError> {
+        i64::try_from(self.0.load(Ordering::SeqCst)).map_err(|_| PortError::Busy)
+    }
+}
+
+fn setup_idle_test_app(
+    business: &SharedBusinessAuthority,
+    host: IdleMockHost,
+    clock_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
+) -> sandproof_center_service::CenterApplication<
+    SharedBusinessAuthority,
+    IdleMockHost,
+    impl sandproof_center_service::TemplateProvider,
+> {
+    use sandproof_center_service::{CenterApplication, NodeObservationPolicy};
     use std::time::Duration;
 
-    #[derive(Clone, Default)]
-    struct IdleMockHost {
-        create_obs_calls: Arc<AtomicUsize>,
-        resume_obs_calls: Arc<AtomicUsize>,
-        records: Arc<Mutex<Vec<AcceptedLifecycleIntent>>>,
-        next_create_obs: Arc<Mutex<Option<CreateObservation>>>,
-        next_resume_obs: Arc<Mutex<Option<ResumeObservation>>>,
-    }
-    impl HostPort for IdleMockHost {
-        fn record_lifecycle(
-            &self,
-            intent: &AcceptedLifecycleIntent,
-            _: Duration,
-        ) -> Result<RecordedLifecycleIntent, PortError> {
-            self.records.lock().unwrap().push(intent.clone());
-            Ok(RecordedLifecycleIntent {
-                intent: intent.clone(),
-                current_session_version: intent.accepted_version,
-                current: true,
-                terminal: false,
-            })
-        }
-        fn observe_lifecycle_create(
-            &self,
-            _: &AcceptedLifecycleIntent,
-            _: Duration,
-        ) -> Result<CreateObservation, PortError> {
-            self.create_obs_calls.fetch_add(1, Ordering::SeqCst);
-            self.next_create_obs
-                .lock()
-                .unwrap()
-                .clone()
-                .ok_or(PortError::NotFound)
-        }
-        fn observe_lifecycle_resume(
-            &self,
-            _: &AcceptedLifecycleIntent,
-            _: Duration,
-        ) -> Result<ResumeObservation, PortError> {
-            self.resume_obs_calls.fetch_add(1, Ordering::SeqCst);
-            self.next_resume_obs
-                .lock()
-                .unwrap()
-                .clone()
-                .ok_or(PortError::NotFound)
-        }
-        fn observe_lifecycle_terminal(
-            &self,
-            _: &AcceptedLifecycleIntent,
-            _: Duration,
-        ) -> Result<TerminalLifecycleObservation, PortError> {
-            Err(PortError::NotFound)
-        }
-        fn confirm_lifecycle_terminal(
-            &self,
-            _: &TerminalLifecycleObservation,
-            _: Duration,
-        ) -> Result<ConfirmedLifecycleResult, PortError> {
-            Err(PortError::NotFound)
-        }
-        fn confirm_lifecycle_renewal(
-            &self,
-            _: &RenewalConfirmation,
-            _: Duration,
-        ) -> Result<ConfirmedRenewal, PortError> {
-            Err(PortError::NotFound)
-        }
-        fn close_lifecycle_window(
-            &self,
-            _: &LifecycleWindowClose,
-            _: Duration,
-        ) -> Result<ClosedLifecycleWindow, PortError> {
-            Err(PortError::NotFound)
-        }
-    }
+    CenterApplication::new(
+        business.clone(),
+        host,
+        templates::template_provider(business),
+        sandproof_center_service::CenterConfig {
+            domain: "example.invalid".into(),
+            max_timeout_secs: 5,
+            max_lifetime_secs: 5,
+            startup_timeout_secs: 1,
+            reply_timeout: Duration::from_secs(1),
+            poll_interval: Duration::from_millis(10),
+            public_ipv4_enabled: false,
+        },
+        &[19; 32],
+    )
+    .unwrap()
+    .with_clock(std::sync::Arc::new(FixedTestClock(clock_ms)))
+    .with_lifecycle_observation_policy(NodeObservationPolicy {
+        health_window_ms: 5_000,
+        max_clock_skew_ms: 100,
+    })
+    .unwrap()
+}
 
-    let fixture = Engine::new();
-    let proxy = reply_loss::ReplyLoss::new(fixture.address);
-    let business = setup(&fixture, &proxy);
-    let owner: TenantId = "8".try_into().unwrap();
-    let node = business.snapshot().unwrap().center.nodes()[0]
-        .identity
-        .clone();
+fn create_idle_running_session(
+    business: &SharedBusinessAuthority,
+    owner: &sandproof_protocol::TenantId,
+) -> (
+    sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+    sandproof_protocol::lifecycle::CurrentReadyFacts,
+) {
+    use sandproof_protocol::lifecycle::{
+        CreateObservation, CurrentCreateReadiness, CurrentReadyFacts, IdlePolicy, TimeoutAction,
+    };
+
     let mut create_req = request();
-    let idle_policy = IdlePolicy {
+    create_req.idle_policy = Some(IdlePolicy {
         idle_timeout_ms: 1_000,
         on_timeout: TimeoutAction::Pause,
         auto_resume: true,
-    };
-    create_req.idle_policy = Some(idle_policy);
+    });
     let create_intent = business
-        .accept_public_create(&owner, &create_req, policy(), || Ok(100))
+        .accept_public_create(owner, &create_req, policy(), || Ok(100))
         .unwrap();
-    let session = create_intent.request.binding.session.clone();
     let facts = CurrentReadyFacts {
         started_at_ms: 100,
         end_at_ms: 5_100,
@@ -582,8 +613,91 @@ fn idle_auto_pause_and_auto_resume_end_to_end_on_shared_business_authority() {
         },
     })
     .unwrap();
+    (create_intent, facts)
+}
 
-    // Policy/action mismatch & stale max_end_at_ms rejected by accept_internal_idle_action.
+fn complete_unload_and_auto_resume(
+    business: &SharedBusinessAuthority,
+    owner: &sandproof_protocol::TenantId,
+    session: &sandproof_protocol::lifecycle::SessionId,
+    stale_version: u64,
+    unload_intent: &sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+    facts: &sandproof_protocol::lifecycle::CurrentReadyFacts,
+) -> sandproof_protocol::lifecycle::AcceptedLifecycleIntent {
+    use sandproof_protocol::lifecycle::{
+        ContentDigest, CurrentReadyFacts, CurrentResumeReadiness, LifecycleOperation,
+        ResumeObservation, UnloadObservation, UnloadOutcome, UnloadedFacts,
+    };
+
+    let LifecycleOperation::Unload {
+        source_incarnation,
+        capture,
+    } = unload_intent.request.operation
+    else {
+        panic!("expected Unload");
+    };
+    let mut auth = business.clone();
+    auth.accept_lifecycle_unload_observation(
+        &UnloadObservation {
+            request: unload_intent.clone(),
+            outcome: UnloadOutcome::Unloaded {
+                facts: UnloadedFacts {
+                    source_incarnation,
+                    capture,
+                    manifest_digest: ContentDigest::from_sha256([3; 32]),
+                    material_bytes: 256,
+                    started_at_ms: facts.started_at_ms,
+                    end_at_ms: facts.end_at_ms,
+                    max_end_at_ms: facts.max_end_at_ms,
+                    startup_deadline_ms: facts.startup_deadline_ms,
+                },
+            },
+        },
+        160,
+    )
+    .unwrap();
+    assert!(
+        business
+            .accept_internal_auto_resume(owner, session, stale_version, 170)
+            .is_err()
+    );
+    let resume_intent = business
+        .accept_internal_auto_resume(owner, session, unload_intent.accepted_version, 170)
+        .unwrap();
+    auth.accept_lifecycle_resume_observation(&ResumeObservation {
+        request: resume_intent.clone(),
+        current_request: resume_intent.clone(),
+        readiness: CurrentResumeReadiness::Observed {
+            facts: CurrentReadyFacts {
+                observed_at_ms: 170,
+                ..facts.clone()
+            },
+        },
+    })
+    .unwrap();
+    resume_intent
+}
+
+#[test]
+fn idle_auto_pause_and_auto_resume_end_to_end_on_shared_business_authority() {
+    use sandproof_internal::status::HostIdleCandidate;
+    use sandproof_protocol::TenantId;
+    use sandproof_protocol::lifecycle::{
+        CreateObservation, CurrentCreateReadiness, CurrentReadyFacts, CurrentResumeReadiness,
+        LifecycleOperation, ResumeObservation, TimeoutAction,
+    };
+    use std::sync::{Arc, atomic::AtomicU64};
+
+    let fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let business = setup(&fixture, &proxy);
+    let owner: TenantId = "8".try_into().unwrap();
+    let node = business.snapshot().unwrap().center.nodes()[0]
+        .identity
+        .clone();
+    let (create_intent, facts) = create_idle_running_session(&business, &owner);
+    let session = create_intent.request.binding.session.clone();
+
     assert_eq!(
         business.accept_internal_idle_action(
             &owner,
@@ -617,61 +731,30 @@ fn idle_auto_pause_and_auto_resume_end_to_end_on_shared_business_authority() {
             )
             .is_err()
     );
-    // accept_internal_auto_resume rejects Running phase.
     assert_eq!(
         business.accept_internal_auto_resume(&owner, &session, create_intent.accepted_version, 200),
         Err(PortError::Conflict)
     );
 
-    // Renew so last.intent() != current_execution_origin().
+    let mut auth = business.clone();
     let ren_intent = auth
         .renew_current(&owner, session.as_protocol_id(), 5, true, 150)
         .unwrap();
-    let ren_obs = CreateObservation {
+    let host = IdleMockHost::default();
+    *host.next_create_obs.lock().unwrap() = Some(CreateObservation {
         request: create_intent.clone(),
-        current_request: ren_intent.clone(),
+        current_request: ren_intent,
         historical_create_succeeded: true,
         readiness: CurrentCreateReadiness::Observed {
             facts: CurrentReadyFacts {
-                end_at_ms: 5_100,
                 observed_at_ms: 150,
                 ..facts.clone()
             },
         },
-    };
-    struct TestClock(Arc<std::sync::atomic::AtomicU64>);
-    impl sandproof_controller_service::application::Clock for TestClock {
-        fn now_ms(&self) -> Result<i64, PortError> {
-            i64::try_from(self.0.load(Ordering::SeqCst)).map_err(|_| PortError::Busy)
-        }
-    }
-    let clock_ms = Arc::new(std::sync::atomic::AtomicU64::new(150));
-    let host = IdleMockHost::default();
-    *host.next_create_obs.lock().unwrap() = Some(ren_obs);
-    let app = CenterApplication::new(
-        business.clone(),
-        host.clone(),
-        templates::template_provider(&business),
-        sandproof_center_service::CenterConfig {
-            domain: "example.invalid".into(),
-            max_timeout_secs: 5,
-            max_lifetime_secs: 5,
-            startup_timeout_secs: 1,
-            reply_timeout: Duration::from_secs(1),
-            poll_interval: Duration::from_millis(10),
-            public_ipv4_enabled: false,
-        },
-        &[19; 32],
-    )
-    .unwrap()
-    .with_clock(Arc::new(TestClock(Arc::clone(&clock_ms))))
-    .with_lifecycle_observation_policy(NodeObservationPolicy {
-        health_window_ms: 5_000,
-        max_clock_skew_ms: 100,
-    })
-    .unwrap();
+    });
+    let clock_ms = Arc::new(AtomicU64::new(150));
+    let app = setup_idle_test_app(&business, host.clone(), Arc::clone(&clock_ms));
 
-    // Zero-activity candidate is ignored without calling host observe RPC.
     app.process_idle_candidates(
         &node,
         &[HostIdleCandidate {
@@ -683,7 +766,6 @@ fn idle_auto_pause_and_auto_resume_end_to_end_on_shared_business_authority() {
     );
     assert_eq!(host.create_obs_calls.load(Ordering::SeqCst), 0);
 
-    // Duplicate candidates trigger only ONE host observe RPC and succeed after Renew!
     let cand = HostIdleCandidate {
         session: session.clone(),
         action: TimeoutAction::Pause,
@@ -703,67 +785,15 @@ fn idle_auto_pause_and_auto_resume_end_to_end_on_shared_business_authority() {
         .unwrap()
         .intent()
         .clone();
-    assert!(matches!(
-        unload_intent.request.operation,
-        LifecycleOperation::Unload { .. }
-    ));
-
-    // Complete Unload -> Unloaded, verify stale CAS fails on auto-resume, then valid auto-resume succeeds.
-    let LifecycleOperation::Unload {
-        source_incarnation,
-        capture,
-    } = unload_intent.request.operation
-    else {
-        unreachable!();
-    };
-    auth.accept_lifecycle_unload_observation(
-        &UnloadObservation {
-            request: unload_intent.clone(),
-            outcome: UnloadOutcome::Unloaded {
-                facts: UnloadedFacts {
-                    source_incarnation,
-                    capture,
-                    manifest_digest: ContentDigest::from_sha256([3; 32]),
-                    material_bytes: 256,
-                    started_at_ms: facts.started_at_ms,
-                    end_at_ms: facts.end_at_ms,
-                    max_end_at_ms: facts.max_end_at_ms,
-                    startup_deadline_ms: facts.startup_deadline_ms,
-                },
-            },
-        },
-        160,
-    )
-    .unwrap();
-    assert!(
-        business
-            .accept_internal_auto_resume(&owner, &session, create_intent.accepted_version, 170)
-            .is_err()
+    let resume_intent = complete_unload_and_auto_resume(
+        &business,
+        &owner,
+        &session,
+        create_intent.accepted_version,
+        &unload_intent,
+        &facts,
     );
-    let resume_intent = business
-        .accept_internal_auto_resume(&owner, &session, unload_intent.accepted_version, 170)
-        .unwrap();
-    assert!(matches!(
-        resume_intent.request.operation,
-        LifecycleOperation::Resume { .. }
-    ));
-    auth.accept_lifecycle_resume_observation(&ResumeObservation {
-        request: resume_intent.clone(),
-        current_request: resume_intent.clone(),
-        readiness: CurrentResumeReadiness::Observed {
-            facts: CurrentReadyFacts {
-                observed_at_ms: 170,
-                ..facts
-            },
-        },
-    })
-    .unwrap();
 
-    // After Resume, process_idle_candidates calls observe_lifecycle_resume and accepts Unload.
-    let _ = CenterIdentity {
-        deployment: engine::deployment(),
-        center: "primary".try_into().unwrap(),
-    };
     clock_ms.store(175, Ordering::SeqCst);
     *host.next_resume_obs.lock().unwrap() = Some(ResumeObservation {
         request: resume_intent.clone(),
@@ -771,10 +801,7 @@ fn idle_auto_pause_and_auto_resume_end_to_end_on_shared_business_authority() {
         readiness: CurrentResumeReadiness::Observed {
             facts: CurrentReadyFacts {
                 observed_at_ms: 175,
-                started_at_ms: 100,
-                end_at_ms: 5_100,
-                max_end_at_ms: 5_100,
-                startup_deadline_ms: 1_100,
+                ..facts
             },
         },
     });
