@@ -115,6 +115,41 @@ def CompiledGuestRulesDenyAllDropsAll : Prop :=
       ok (core.result.Result.Ok rules) →
     eval_guest_firewall_rules (rulesToSlice rules) pkt = ok FirewallVerdict.Drop
 
+/-- Exact slice view of an Aeneas `alloc.vec.Vec RootForwardRule`. -/
+def rootRulesToSlice (v : alloc.vec.Vec RootForwardRule) : Slice RootForwardRule :=
+  Slice.from v.val v.len_ineq
+
+/-- Empty compiled root-namespace rule slice fails closed (`Drop`). -/
+@[qedup.spec id := "eval_root_forward_rules_empty_drops", root := "sandbox_runtime::uplink::eval_root_forward_rules"]
+def EvalRootForwardRulesEmptyDrops : Prop :=
+  ∀ (is_ipv6 : Bool) (saddr : Std.U32) (is_fib_local : Bool) (daddr : Std.U32),
+    eval_root_forward_rules (Slice.new RootForwardRule) is_ipv6 saddr is_fib_local daddr =
+      ok FirewallVerdict.Drop
+
+/-- Any rule list compiled by `compile_root_forward_rules` unconditionally drops IPv6,
+source-address spoofing, fib-local destinations, and every `PLATFORM_DENY_IPV4` destination. -/
+@[qedup.spec id := "compiled_root_rules_always_drop_ipv6_spoof_local_and_platform", root := "sandbox_runtime::uplink::eval_root_forward_rules"]
+def CompiledRootRulesAlwaysDropIpv6SpoofLocalAndPlatform : Prop :=
+  ∀ (expected_ns_addr : Std.U32) (rules : alloc.vec.Vec RootForwardRule)
+    (is_ipv6 : Bool) (saddr : Std.U32) (is_fib_local : Bool) (daddr : Std.U32),
+    compile_root_forward_rules expected_ns_addr = ok rules →
+    (is_ipv6 = true ∨ saddr ≠ expected_ns_addr ∨ is_fib_local = true ∨
+      Extracted.SandboxControllerCore.network.platform_protected_ipv4 daddr = ok true) →
+    eval_root_forward_rules (rootRulesToSlice rules) is_ipv6 saddr is_fib_local daddr =
+      ok FirewallVerdict.Drop
+
+/-- Exact first-match refinement: compiled root FORWARD rules accept iff IPv4, exact matching
+namespace source, non-fib-local, and destination is not in `PLATFORM_DENY_IPV4`. -/
+@[qedup.spec id := "compiled_root_rules_refines_guard", root := "sandbox_runtime::uplink::eval_root_forward_rules"]
+def CompiledRootRulesRefinesGuard : Prop :=
+  ∀ (expected_ns_addr : Std.U32) (rules : alloc.vec.Vec RootForwardRule)
+    (is_ipv6 : Bool) (saddr : Std.U32) (is_fib_local : Bool) (daddr : Std.U32),
+    compile_root_forward_rules expected_ns_addr = ok rules →
+    (eval_root_forward_rules (rootRulesToSlice rules) is_ipv6 saddr is_fib_local daddr =
+        ok FirewallVerdict.Accept ↔
+      (is_ipv6 = false ∧ saddr = expected_ns_addr ∧ is_fib_local = false ∧
+       Extracted.SandboxControllerCore.network.platform_protected_ipv4 daddr = ok false))
+
 /-- Exact root-namespace FORWARD hook characterization: drops IPv6, spoofed source IPv4,
 fib-local destinations, and all `PLATFORM_DENY_IPV4` destinations; accepts iff none hold. -/
 @[qedup.spec id := "eval_root_forward_guard_blocks_ipv6_spoof_local_and_platform", root := "sandbox_runtime::uplink::eval_root_forward_guard"]

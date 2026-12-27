@@ -29,7 +29,7 @@ use std::{
     fs::File,
     io::{Read as _, Write as _},
     os::unix::fs::{DirBuilderExt as _, MetadataExt, PermissionsExt},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
@@ -142,8 +142,9 @@ pub fn open_and_inspect_template_snapshot_bundle(
     expected_kernel_sha256: &str,
     expected_rootfs_sha256: &str,
 ) -> Result<VerifiedTemplateBundle, RuntimeError> {
-    super::super::check_trusted_path_for_owner(template_dir, expected_owner)?;
-    open_and_inspect_template_snapshot_bundle_open(
+    let dir = open_verified_template_dir_trusted(template_dir, expected_owner)?;
+    open_and_inspect_template_snapshot_bundle_with_dir(
+        dir,
         template_dir,
         expected_owner,
         expected_vcpus,
@@ -153,6 +154,7 @@ pub fn open_and_inspect_template_snapshot_bundle(
     )
 }
 
+#[cfg(test)]
 fn open_and_inspect_template_snapshot_bundle_open(
     template_dir_path: &Path,
     expected_owner: u32,
@@ -162,6 +164,26 @@ fn open_and_inspect_template_snapshot_bundle_open(
     expected_rootfs_sha256: &str,
 ) -> Result<VerifiedTemplateBundle, RuntimeError> {
     let dir = open_verified_template_dir(template_dir_path, expected_owner)?;
+    open_and_inspect_template_snapshot_bundle_with_dir(
+        dir,
+        template_dir_path,
+        expected_owner,
+        expected_vcpus,
+        expected_memory_mib,
+        expected_kernel_sha256,
+        expected_rootfs_sha256,
+    )
+}
+
+fn open_and_inspect_template_snapshot_bundle_with_dir(
+    dir: File,
+    template_dir_path: &Path,
+    expected_owner: u32,
+    expected_vcpus: u8,
+    expected_memory_mib: u32,
+    expected_kernel_sha256: &str,
+    expected_rootfs_sha256: &str,
+) -> Result<VerifiedTemplateBundle, RuntimeError> {
     let manifest = open_and_verify_manifest(&dir, expected_owner)?;
 
     let (base_state, base_state_stamp, _state_len) = open_and_verify_sealed_artifact(
@@ -470,6 +492,76 @@ fn is_valid_sha256_hex(digest: &str) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+fn open_verified_template_dir_trusted(
+    template_dir: &Path,
+    expected_owner: u32,
+) -> Result<File, RuntimeError> {
+    if !template_dir.is_absolute() || template_dir.as_os_str().len() > 4096 {
+        return Err(RuntimeError::InvalidConfiguration("paths must be absolute"));
+    }
+    let names: Vec<_> = template_dir
+        .components()
+        .skip(1)
+        .map(|part| match part {
+            Component::Normal(name) => Ok(name),
+            _ => Err(RuntimeError::InvalidConfiguration(
+                "template directory path has non-normal component",
+            )),
+        })
+        .collect::<Result<_, _>>()?;
+    if names.is_empty() || names.len() > 128 {
+        return Err(RuntimeError::InvalidConfiguration(
+            "template directory path depth out of bounds",
+        ));
+    }
+    let ancestor_flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut current =
+        File::from(fs::open("/", ancestor_flags, Mode::empty()).map_err(std::io::Error::from)?);
+    let root_meta = current.metadata()?;
+    if !root_meta.is_dir()
+        || ![0, expected_owner].contains(&root_meta.uid())
+        || root_meta.mode() & 0o022 != 0
+    {
+        return Err(RuntimeError::InvalidConfiguration(
+            "runtime path has a symlink or writable/non-root-owned component",
+        ));
+    }
+    for (index, name) in names.iter().enumerate() {
+        let last = index + 1 == names.len();
+        let access = if last {
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+        } else {
+            ancestor_flags
+        };
+        current = File::from(
+            fs::openat(&current, *name, access, Mode::empty()).map_err(std::io::Error::from)?,
+        );
+        let meta = current.metadata()?;
+        if !last {
+            if !meta.is_dir()
+                || ![0, expected_owner].contains(&meta.uid())
+                || meta.mode() & 0o022 != 0
+            {
+                return Err(RuntimeError::InvalidConfiguration(
+                    "runtime path has a symlink or writable/non-root-owned component",
+                ));
+            }
+        } else if !meta.is_dir()
+            || !crate::snapshot_policy::accepts_sealed_bundle_dir(
+                meta.uid(),
+                meta.mode(),
+                expected_owner,
+            )
+        {
+            return Err(invalid(
+                "base template directory must be sealed 0500 and owned by trusted owner",
+            ));
+        }
+    }
+    Ok(current)
+}
+
+#[cfg(test)]
 fn open_verified_template_dir(
     template_dir: &Path,
     expected_owner: u32,
@@ -2964,5 +3056,66 @@ mod tests {
             ),
             "valid sentinel config must not fail sentinel guard, got {valid_err:?}"
         );
+    }
+
+    #[test]
+    fn b6_open_and_inspect_rejects_symlink_parent_and_dotdot_and_writable_ancestor() {
+        let root_tmp = tempfile::tempdir().unwrap();
+        let uid = rustix::process::geteuid().as_raw();
+        let real_parent = root_tmp.path().join("real-parent");
+        std::fs::create_dir(&real_parent).unwrap();
+        let bundle_dir = real_parent.join("bundle");
+        let mem_mib = 1_u32;
+        let manifest = TemplateSnapshotManifest {
+            version: 1,
+            vcpu_count: 2,
+            memory_mib: mem_mib,
+            kernel_sha256: "a".repeat(64),
+            rootfs_sha256: "b".repeat(64),
+            state_bytes: 4096,
+            memory_bytes: u64::from(mem_mib) * 1_048_576,
+            disk_bytes: 8192,
+            tenant_free_sealed: true,
+            state_sha256: Some(String::new()),
+            memory_sha256: Some(String::new()),
+            disk_sha256: Some(String::new()),
+        };
+        build_sealed_test_bundle(&bundle_dir, &manifest);
+
+        let symlink_parent = root_tmp.path().join("symlink-parent");
+        std::os::unix::fs::symlink(&real_parent, &symlink_parent).unwrap();
+        let via_symlink = symlink_parent.join("bundle");
+        assert!(
+            open_verified_template_dir_trusted(&via_symlink, uid).is_err(),
+            "B6: component-by-component openat(O_NOFOLLOW) must reject symlink parent"
+        );
+        assert!(
+            open_and_inspect_template_snapshot_bundle(
+                &via_symlink,
+                uid,
+                2,
+                mem_mib,
+                &"a".repeat(64),
+                &"b".repeat(64),
+            )
+            .is_err()
+        );
+        // Reject parent-dir traversal (`..`) and relative paths before touching disk.
+        let dotdot = real_parent.join("..").join("real-parent").join("bundle");
+        assert!(matches!(
+            open_verified_template_dir_trusted(&dotdot, uid),
+            Err(RuntimeError::InvalidConfiguration(_))
+        ));
+        assert!(matches!(
+            open_verified_template_dir_trusted(Path::new("relative/bundle"), uid),
+            Err(RuntimeError::InvalidConfiguration(_))
+        ));
+        // Reject group/world-writable ancestor directory.
+        let writable_parent = root_tmp.path().join("writable-parent");
+        std::fs::create_dir(&writable_parent).unwrap();
+        std::fs::set_permissions(&writable_parent, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let writable_bundle = writable_parent.join("bundle");
+        build_sealed_test_bundle(&writable_bundle, &manifest);
+        assert!(open_verified_template_dir_trusted(&writable_bundle, uid).is_err());
     }
 }

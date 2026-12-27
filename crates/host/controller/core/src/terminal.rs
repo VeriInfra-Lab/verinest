@@ -687,12 +687,12 @@ pub fn activation_stop(effect: &EffectId) -> Option<Command> {
 /// the activation's Create. This derives identity only, not proof of stopping.
 #[must_use]
 pub fn activation_stop_current(world: &World, effect: &EffectId) -> Option<Command> {
-    let Command::ActivateVm {
+    let Command::StopVm {
         sandbox,
         epoch,
         generation,
         vm,
-    } = *effect.command()
+    } = activation_stop(effect)?
     else {
         return None;
     };
@@ -712,12 +712,12 @@ pub fn activation_stop_current(world: &World, effect: &EffectId) -> Option<Comma
 /// cleanup; an older Create origin remains distinct from a newer Kill origin.
 #[must_use]
 pub fn activation_stop_covered(effect: &EffectId, coverage: StopCoverage) -> Option<Command> {
-    let Command::ActivateVm {
+    let Command::StopVm {
         sandbox,
         epoch,
         generation,
         vm,
-    } = *effect.command()
+    } = activation_stop(effect)?
     else {
         return None;
     };

@@ -310,7 +310,6 @@ theorem incarnation_id_checked_next_spec_ok : IncarnationIdCheckedNextSpec := by
   constructor
   · intro id hMax
     unfold lifecycle.identity.checked_next_incarnation
-      lifecycle.identity.IncarnationId.checked_next
       lifecycle.identity.checked_next_counter
       internal.PositiveCounter.get
     have hNone : U64.checked_add id 1#u64 = none :=
@@ -318,7 +317,6 @@ theorem incarnation_id_checked_next_spec_ok : IncarnationIdCheckedNextSpec := by
     simp [lift, hNone, bind_tc_ok]
   · intro id hLt
     unfold lifecycle.identity.checked_next_incarnation
-      lifecycle.identity.IncarnationId.checked_next
       lifecycle.identity.checked_next_counter
       internal.PositiveCounter.get
       internal.PositiveCounter.Insts.CoreConvertTryFromU64InternalError.try_from
@@ -894,7 +892,9 @@ theorem unload_matches_request_spec_ok : UnloadMatchesRequestSpec := by
                         simp [hMb, hNotMb]
                     | OriginalContinued facts =>
                       simp only [lifecycle.unload.UnloadOutcome.OriginalContinued.injEq, reduceCtorEq,
-                        false_and, exists_false, false_or, or_false, exists_eq_left']
+                        false_and, exists_false, false_or, or_false, exists_eq_left',
+                        lifecycle.unload.UnloadOutcome.continued, core.option.Option.is_some,
+                        Option.isSome_some, bind_tc_ok, ↓reduceIte]
                       by_cases h1 : facts.started_at_ms ≤ facts.startup_deadline_ms
                       · by_cases h2 : facts.started_at_ms ≤ facts.observed_at_ms
                         · by_cases h3 : facts.observed_at_ms < facts.end_at_ms

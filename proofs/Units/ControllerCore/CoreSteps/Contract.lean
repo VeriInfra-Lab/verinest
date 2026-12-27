@@ -38,6 +38,51 @@ open Extracted.SandboxControllerCore.model
 
 /-! ## 1. `sandbox_controller_core::request::handle` -/
 
+/-- `request::handle` on `Request.Create` (delegating to `request::handle_create`) rejects when
+`controller_up = false`, and on acceptance verifies the sandbox and workspace keys are absent,
+leaves `vms` unchanged, keeps `controller_up = true`, writes a fresh `Starting` record with
+`terminal = false`, `epoch = 1`, `generation = 1`, `current_vm = none`, `net_slot = none`,
+`durable_snapshot = none`, `restore_from = none`, closed authorities, `current_capture = none`,
+and emits `Event.AcceptCreate`. -/
+@[qedup.spec id := "handle_request_create_contract", root := "sandbox_controller_core::request::handle_create"]
+def HandleRequestCreateContract : Prop :=
+  (∀ (world : World) (req : request.CreateRequest),
+    world.controller_up = false →
+    request.handle world (request.Request.Create req) =
+      ok (core.result.Result.Err request.Reject.ControllerDown)) ∧
+  (∀ (world : World) (req : request.CreateRequest) (dec : request.Decision),
+    request.handle world (request.Request.Create req) =
+      ok (core.result.Result.Ok dec) →
+    ∃ next1 created np,
+      world.controller_up = true ∧
+      store.Store.contains_key SandboxId.Insts.CoreCmpPartialEqSandboxId
+        world.sandboxes req.sandbox = ok false ∧
+      store.Store.contains_key FsId.Insts.CoreCmpPartialEqFsId
+        world.filesystems req.workspace = ok false ∧
+      maintenance.record_identity world req.sandbox req.workspace = ok next1 ∧
+      model.NetworkPolicy.Insts.CoreCloneClone.clone req.policy = ok np ∧
+      dec.next.vms = world.vms ∧
+      dec.next.controller_up = true ∧
+      store.Store.put SandboxId.Insts.CoreCmpPartialEqSandboxId next1.sandboxes
+        req.sandbox created = ok dec.next.sandboxes ∧
+      created.owner = req.owner ∧
+      created.phase = Phase.Starting ∧
+      created.terminal = false ∧
+      created.epoch = 1#u64 ∧
+      created.generation = 1#u64 ∧
+      created.current_vm = none ∧
+      created.workspace = req.workspace ∧
+      created.file_policy = req.file_policy ∧
+      created.durable_snapshot = none ∧
+      created.restore_from = none ∧
+      created.net_slot = none ∧
+      created.policy = np ∧
+      created.desired = Authority.Closed ∧
+      created.effective = Authority.Closed ∧
+      transition.current_capture dec.next req.sandbox created = ok none ∧
+      dec.event = Event.AcceptCreate req.actor req.owner req.sandbox req.workspace
+        req.file_policy np req.operation)
+
 /-- `request::handle` on `Request.Pause` rejects when `controller_up = false`, and on
 acceptance leaves `vms` unchanged, keeps `controller_up = true`, writes an updated `Pausing`
 record preserving `terminal = false`, `current_vm`, and `durable_snapshot`, and installs a

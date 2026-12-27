@@ -38,6 +38,24 @@ impl<H: ControllerHost> ControllerApplication<H> {
         permit.lifecycle = Some((identity.clone(), context.clone()));
         Ok((permit, secret))
     }
+    /// Resolve the current running `VmId` for a host-local external sandbox ID
+    /// (`sb-<namespace>-<id>`) so host-side cleaners can locate its jail socket.
+    ///
+    /// # Errors
+    /// Rejects unknown, non-running, terminal, or locked-out sandboxes.
+    pub fn session_current_vm(&self, external: &str) -> Result<core::VmId, ApplicationError> {
+        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let sandbox = super::sandbox_id(&inner.journal, external)?;
+        let world = inner.journal.world().map_err(map_journal)?;
+        let record = world
+            .sandbox_record(sandbox)
+            .ok_or(ApplicationError::NotFound)?;
+        if record.phase != core::Phase::Running || record.terminal {
+            return Err(ApplicationError::NotFound);
+        }
+        record.current_vm.ok_or(ApplicationError::NotFound)
+    }
+
     /// # Errors
     /// Rejects expired, revoked, unknown or non-running credentials.
     pub fn authorize_data(
@@ -270,16 +288,31 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .live_lifetime(&actor, permit.sandbox, self.clock.now_ms()?)
             .map_err(map_admission)?;
         let access = match permit.kind {
-            DataKind::Exec => core::AccessInput::Exec(actor, permit.sandbox, permit.target.vm),
+            DataKind::Exec => {
+                core::AccessInput::Exec(actor.clone(), permit.sandbox, permit.target.vm)
+            }
             DataKind::FileRead => {
-                core::AccessInput::FileRead(actor, permit.sandbox, permit.target.generation)
+                core::AccessInput::FileRead(actor.clone(), permit.sandbox, permit.target.generation)
             }
-            DataKind::FileWrite => {
-                core::AccessInput::FileWrite(actor, permit.sandbox, permit.target.generation)
-            }
+            DataKind::FileWrite => core::AccessInput::FileWrite(
+                actor.clone(),
+                permit.sandbox,
+                permit.target.generation,
+            ),
         };
         core::handle_controller(&world, core::ControllerInput::Access(access))
             .map_err(|_| ApplicationError::NotFound)?;
+        let slot = record.net_slot.ok_or(ApplicationError::NotFound)?;
+        core::handle_controller(
+            &world,
+            core::ControllerInput::Access(core::AccessInput::Ingress(
+                actor,
+                permit.sandbox,
+                permit.target.vm,
+                slot,
+            )),
+        )
+        .map_err(|_| ApplicationError::NotFound)?;
         let reaper = RelayReaper::new()?;
         inner
             .host

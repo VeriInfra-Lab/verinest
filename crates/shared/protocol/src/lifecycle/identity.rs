@@ -38,6 +38,20 @@ pub(crate) fn checked_next_counter(
 
 macro_rules! counter_role {
     ($name:ident) => {
+        counter_role!(@base $name);
+
+        impl $name {
+            /// # Errors
+            /// Exhaustion is refused; a role is never wrapped back to zero.
+            pub fn checked_next(self) -> Result<Self, InternalError> {
+                match checked_next_counter(self.0) {
+                    Ok(value) => Ok(Self(value)),
+                    Err(error) => Err(error),
+                }
+            }
+        }
+    };
+    (@base $name:ident) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
         #[serde(transparent)]
         pub struct $name(PositiveCounter);
@@ -46,15 +60,6 @@ macro_rules! counter_role {
             #[must_use]
             pub const fn get(self) -> u64 {
                 self.0.get()
-            }
-
-            /// # Errors
-            /// Exhaustion is refused; a role is never wrapped back to zero.
-            pub fn checked_next(self) -> Result<Self, InternalError> {
-                match checked_next_counter(self.0) {
-                    Ok(value) => Ok(Self(value)),
-                    Err(error) => Err(error),
-                }
             }
         }
 
@@ -72,17 +77,27 @@ macro_rules! counter_role {
 }
 
 // Logical roles are distinct from the original local core IDs.
-counter_role!(IncarnationId);
+counter_role!(@base IncarnationId);
 counter_role!(CaptureId);
 counter_role!(RequestWindowId);
 counter_role!(RequestSequence);
 counter_role!(RetentionWindowId);
 
-#[allow(dead_code)]
 pub(crate) fn checked_next_incarnation(
     current: IncarnationId,
 ) -> Result<IncarnationId, InternalError> {
-    current.checked_next()
+    match checked_next_counter(current.0) {
+        Ok(value) => Ok(IncarnationId(value)),
+        Err(error) => Err(error),
+    }
+}
+
+impl IncarnationId {
+    /// # Errors
+    /// Exhaustion is refused; a role is never wrapped back to zero.
+    pub fn checked_next(self) -> Result<Self, InternalError> {
+        checked_next_incarnation(self)
+    }
 }
 
 pub(crate) const fn retention_binding_valid_for(binding: RetentionBinding, max_slots: u16) -> bool {

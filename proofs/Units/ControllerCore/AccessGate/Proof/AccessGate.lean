@@ -531,9 +531,9 @@ private theorem allows_network_tot (rec : SandboxRecord) (sid : ids.SandboxId)
       · exact ⟨false, by simp [hsb, hgen]⟩
     · exact ⟨false, by simp [hsb]⟩
 
-@[qedup.proof of := AuthorizedIff]
-theorem authorized_iff_ok : AuthorizedIff := by
-  intro actor owner
+private theorem authorized_eq_true_iff (actor : Actor) (owner : ids.TenantId) :
+    transition.authorized actor owner = ok true ↔
+      (actor = Actor.Tenant owner ∨ actor = Actor.SystemController) := by
   unfold transition.authorized
   cases actor with
   | Tenant t =>
@@ -614,7 +614,7 @@ theorem handle_exec_capability_iff_ok :
   dsimp only
   rw [phase_running_non_term_gate rec hRunning hNonTerm]
   have hAuthOk : transition.authorized actor rec.owner = ok true :=
-    (authorized_iff_ok actor rec.owner).mpr hAuth
+    (authorized_eq_true_iff actor rec.owner).mpr hAuth
   rw [hAuthOk, bind_tc_ok]
   rw [← allows_exec_eq_true_iff]
   rcases allows_exec_tot rec sid vm with ⟨b, hb⟩
@@ -632,7 +632,7 @@ theorem handle_ingress_capability_iff_ok :
   dsimp only
   rw [phase_running_non_term_gate rec hRunning hNonTerm]
   have hAuthOk : transition.authorized actor rec.owner = ok true :=
-    (authorized_iff_ok actor rec.owner).mpr hAuth
+    (authorized_eq_true_iff actor rec.owner).mpr hAuth
   rw [hAuthOk, bind_tc_ok]
   rw [← allows_network_eq_true_iff]
   rcases allows_network_tot rec sid vm slot with ⟨b, hb⟩

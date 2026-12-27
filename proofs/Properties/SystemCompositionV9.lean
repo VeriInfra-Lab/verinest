@@ -37,22 +37,27 @@ import Proofs.Units.SandboxRuntime.TemplateRestore.Proof.TemplateRestore
 
 Assembles the pure control-plane, lifecycle protocol, center dispatch/reconcile routing, main
 host-controller state machine, host-runtime decision & retirement verification, concurrent
-write-drain, DeltaBox kernel-mode guard, V4 terminal cleanup, Mode 2 `sandproof-branchd`
-isolation, and state-machine stuttering refinement verification kernel (`L3:KernelProved`,
-0 unresolved internal boundaries) across 11 verified Rust crates:
-- **Mode 1 crash-resilient pause/unload/restore**: `LC_G1_StateContinuity ∧ LC_G2_UniqueExecution ∧
-  LC_G3_SafeMaterialRetention`, genuine stuttering refinement & multi-step trace safety
-  (`SystemRefinement`), `LC-G4` historical unload non-interference, formal rejection of
-  Counterexamples M1/M2/M3, V1 lifecycle version monotonicity & full validity/quota guards
-  (`V9CenterValiditySafety`), V3 `sandproof-protocol` wire/intent/observation/manifest invariants
-  (`V9ProtocolLifecycleSafety`), center orchestration/reconcile/wait dispatch routing
-  (`V9CenterServiceDispatchSafety`), V4 main state-machine transitions/publication/scheduler guards
-  (`V9ControllerStateMachineSafety`), V4 terminal cleanup & V5 DeltaBox kernel-mode no-op /
-  active-guard non-bypass (`V9DeltaBoxAndCleanupSafety`), V6 `sandbox-runtime` bundle/lineage/
-  anti-PID-reuse & physical retirement manifest/birth-identity guards (`HostRuntimeSafety`,
-  `V9RuntimeRetirementSafety`), and V8 concurrent write-drain & `Unload` pre-freeze gate;
-- **Mode 2 `sandproof-branchd` multi-branch isolation**: released-branch `401 Unauthorized` gate,
-  constant-time token/header/registration/PID-signal guards, and `root_fd` path/symlink containment.
+write-drain, DeltaBox kernel-mode guard, V4 terminal cleanup, multi-tenant access/anti-SSRF/
+dual-layer egress/non-root jailer, Mode 2 `sandproof-branchd` isolation, and state-machine
+stuttering refinement verification kernel (`L3:KernelProved`, 0 unresolved internal boundaries)
+across 11 verified Rust crates, partitioned cleanly into **two disjoint SOSP safety classes**
+(each verified property conjoined once):
+1. **`V9CrashSafeLifecyclePersistence`**: `LC-G1..G4`, `LC_BoundedConvergence`,
+   `SystemRefinement`, `CrossServiceLiveness`, `V9CenterValiditySafety`,
+   `V9CenterLifecycleStateSafety`, `V9CenterServiceDispatchSafety`,
+   `V9ProtocolLifecycleSafety`, `V9ControllerStateMachineSafety`,
+   `V9ControllerCoreStepsSafety`, `V9ControllerWorkflowEffectsSafety`,
+   `V9ControllerCoordinatorFlowSafety`, `V9ControllerLifecycleInboxSafety`,
+   `V9StartupInventoryCompletenessSafety`, `V9CrashDispatchRoutingSafety`,
+   `V9DeltaBoxAndCleanupSafety`, `V9PromoteSafety`, `V9RuntimeTemplateRestoreSafety`,
+   `V9RuntimeRetirementSafety`, `V9HostSchedulerSafety`, and `V9HostPrewarmPoolSafety`;
+2. **`V9IsolationAndAccessContainment`**: multi-tenant `AccessGate` (14 unique specs) +
+   canonical `StateMachine.AuthorizedIff`, anti-SSRF `NetworkPolicy` (10), dual-layer
+   `EgressFirewall` (11), non-root `JailerPolicy` (6), anti-SyncJack `PromoteDiff` (3),
+   `V9HostRuntimeSafety`, and `Mode2BranchdIsolationSafety`.
+
+`V9SystemCompositionMaster` is defined as
+`V9CrashSafeLifecyclePersistence ∧ V9IsolationAndAccessContainment`.
 
 For the explicit TCB-parameterized end-to-end refinement envelope (linking `ConcreteTcbStar` and
 Mode 2 isolation to ONLY the 12 pure external OS/VMM/DB/crypto contracts: 10 Mode 1 + 2 Mode 2,
@@ -221,8 +226,9 @@ theorem v9_deltabox_and_cleanup_safety_ok : V9DeltaBoxAndCleanupSafety :=
    decide_bounded_save_exit_kernel_mode_noop_ok,
    decide_bounded_save_exit_active_backing_no_bypass_ok⟩
 
-/-- V3 `sandproof-protocol` lifecycle wire/authority/observation/manifest/promote invariants
-(`L3:KernelProved`, 0 external axioms). -/
+/-- V3 `sandproof-protocol` lifecycle wire/authority/observation/manifest/promote-request
+invariants (`L3:KernelProved`, 0 external axioms; anti-SyncJack `PromoteDiff*` guards live in
+`V9EgressAndJailerSafety` under `V9IsolationAndAccessContainment`). -/
 @[qedup.property id := "v9_protocol_lifecycle_safety",
   uses := [
     "unit:protocol::lifecycle#incarnation_id_checked_next_spec",
@@ -239,10 +245,7 @@ theorem v9_deltabox_and_cleanup_safety_ok : V9DeltaBoxAndCleanupSafety :=
     "unit:protocol::lifecycle#is_sdk_renewal_guards",
     "unit:protocol::lifecycle#create_observation_guards",
     "unit:protocol::lifecycle#manifest_file_and_drive_bounds_spec",
-    "unit:protocol::lifecycle#validate_public_promote_request_exhaustive",
-    "unit:protocol::lifecycle#promote_diff_entry_exhaustive",
-    "unit:protocol::lifecycle#promote_diff_forbids_symlink_escape",
-    "unit:protocol::lifecycle#promote_diff_quota_monotone"
+    "unit:protocol::lifecycle#validate_public_promote_request_exhaustive"
   ],
   stack := "pure_lean"]
 def V9ProtocolLifecycleSafety : Prop :=
@@ -260,10 +263,7 @@ def V9ProtocolLifecycleSafety : Prop :=
   IsSdkRenewalGuards ∧
   CreateObservationGuards ∧
   ManifestFileAndDriveBoundsSpec ∧
-  ValidatePublicPromoteRequestExhaustive ∧
-  PromoteDiffEntryExhaustive ∧
-  PromoteDiffForbidsSymlinkEscape ∧
-  PromoteDiffQuotaMonotone
+  ValidatePublicPromoteRequestExhaustive
 
 @[qedup.proof of := V9ProtocolLifecycleSafety]
 theorem v9_protocol_lifecycle_safety_ok : V9ProtocolLifecycleSafety :=
@@ -281,10 +281,7 @@ theorem v9_protocol_lifecycle_safety_ok : V9ProtocolLifecycleSafety :=
    is_sdk_renewal_guards_ok,
    create_observation_guards_ok,
    manifest_file_and_drive_bounds_spec_ok,
-   validate_public_promote_request_exhaustive_ok,
-   promote_diff_entry_exhaustive_ok,
-   promote_diff_forbids_symlink_escape_ok,
-   promote_diff_quota_monotone_ok⟩
+   validate_public_promote_request_exhaustive_ok⟩
 
 /-- Center orchestration (`sandproof-center-service`) lifecycle dispatch, retry, reconcile,
 and wait-loop routing invariants (`L3:KernelProved`, 0 external axioms). -/
@@ -340,10 +337,11 @@ theorem v9_center_service_dispatch_safety_ok : V9CenterServiceDispatchSafety :=
    decide_wait_terminal_present_iff_ok⟩
 
 /-- V4 `sandbox-controller-core` main state-machine transitions, publication gates, and
-scheduler abort-dispatch guards (`L3:KernelProved`, 0 external axioms). -/
+scheduler abort-dispatch guards (`L3:KernelProved`, 0 external axioms; canonical
+`StateMachine.AuthorizedIff` lives in `V9AccessGateAndNetworkPolicySafety` under
+`V9IsolationAndAccessContainment`). -/
 @[qedup.property id := "v9_controller_state_machine_safety",
   uses := [
-    "unit:controller_core::state_machine#authorized_iff",
     "unit:controller_core::state_machine#inferred_effect_origin_spec",
     "unit:controller_core::state_machine#supersede_ready_check_iff",
     "unit:controller_core::state_machine#begin_pause_transitions_to_pausing",
@@ -361,7 +359,6 @@ scheduler abort-dispatch guards (`L3:KernelProved`, 0 external axioms). -/
   ],
   stack := "pure_lean"]
 def V9ControllerStateMachineSafety : Prop :=
-  Proofs.Units.ControllerCore.StateMachine.AuthorizedIff ∧
   InferredEffectOriginSpec ∧
   SupersedeReadyCheckIff ∧
   BeginPauseTransitionsToPausing ∧
@@ -379,8 +376,7 @@ def V9ControllerStateMachineSafety : Prop :=
 
 @[qedup.proof of := V9ControllerStateMachineSafety]
 theorem v9_controller_state_machine_safety_ok : V9ControllerStateMachineSafety :=
-  ⟨Proofs.Units.ControllerCore.StateMachine.authorized_iff_ok,
-   inferred_effect_origin_spec_ok,
+  ⟨inferred_effect_origin_spec_ok,
    supersede_ready_check_iff_ok,
    begin_pause_transitions_to_pausing_ok,
    begin_kill_sets_revoking_and_closes_authority_ok,
@@ -938,13 +934,14 @@ theorem v9_host_prewarm_pool_safety_ok : V9HostPrewarmPoolSafety :=
    prewarm_and_durable_inventory_disjoint_ok,
    template_fast_create_eligibility_iff_ok⟩
 
-/-- Top-level `sandbox_controller_core` dispatcher contracts (all 20 verified specs covering
+/-- Top-level `sandbox_controller_core` dispatcher contracts (all 21 verified specs covering
 `request::handle`, `scheduler::handle_scheduler`, `effect::handle_effect`,
 `worker::handle_worker`, `publication::handle_publication`,
 `capture::continuation::{prepare_original_continue, publish_original_continued}`, and
 `recovery_monitor::handle_runtime`) (`L3:KernelProved`, 0 external axioms). -/
 @[qedup.property id := "v9_controller_core_steps_safety",
   uses := [
+    "unit:controller_core::core_steps#handle_request_create_contract",
     "unit:controller_core::core_steps#handle_request_pause_contract",
     "unit:controller_core::core_steps#handle_request_resume_contract",
     "unit:controller_core::core_steps#handle_request_kill_contract",
@@ -968,6 +965,7 @@ theorem v9_host_prewarm_pool_safety_ok : V9HostPrewarmPoolSafety :=
   ],
   stack := "pure_lean"]
 def V9ControllerCoreStepsSafety : Prop :=
+  HandleRequestCreateContract ∧
   HandleRequestPauseContract ∧
   HandleRequestResumeContract ∧
   HandleRequestKillContract ∧
@@ -991,7 +989,8 @@ def V9ControllerCoreStepsSafety : Prop :=
 
 @[qedup.proof of := V9ControllerCoreStepsSafety]
 theorem v9_controller_core_steps_safety_ok : V9ControllerCoreStepsSafety :=
-  ⟨handle_request_pause_contract_proof,
+  ⟨handle_request_create_contract_proof,
+   handle_request_pause_contract_proof,
    handle_request_resume_contract_proof,
    handle_request_kill_contract_proof,
    handle_request_compensate_contract_proof,
@@ -1013,7 +1012,8 @@ theorem v9_controller_core_steps_safety_ok : V9ControllerCoreStepsSafety :=
    handle_runtime_contract_proof⟩
 
 /-- M4 (#1351 S1+S2): Multi-tenant access & phase/capability non-interference (`AccessGate`,
-15 theorems) plus unbypassable `PLATFORM_DENY_IPV4` anti-SSRF floor (`NetworkPolicy`, 10). -/
+14 unique theorems + canonical `StateMachine.AuthorizedIff`) plus unbypassable
+`PLATFORM_DENY_IPV4` anti-SSRF floor (`NetworkPolicy`, 10 theorems). -/
 @[qedup.property id := "v9_access_gate_and_network_policy_safety",
   uses := [
     "unit:controller_core::access_gate#handle_file_write_rejects_non_running",
@@ -1023,7 +1023,7 @@ theorem v9_controller_core_steps_safety_ok : V9ControllerCoreStepsSafety :=
     "unit:controller_core::access_gate#handle_exec_rejects_non_running_or_terminal",
     "unit:controller_core::access_gate#handle_ingress_rejects_non_running_or_terminal",
     "unit:controller_core::access_gate#handle_egress_rejects_non_running_or_terminal",
-    "unit:controller_core::access_gate#authorized_iff",
+    "unit:controller_core::state_machine#authorized_iff",
     "unit:controller_core::access_gate#handle_exec_rejects_foreign_tenant",
     "unit:controller_core::access_gate#handle_file_read_guards",
     "unit:controller_core::access_gate#handle_file_write_rejects_foreign_tenant",
@@ -1052,7 +1052,7 @@ def V9AccessGateAndNetworkPolicySafety : Prop :=
    HandleExecRejectsNonRunningOrTerminal ∧
    HandleIngressRejectsNonRunningOrTerminal ∧
    HandleEgressRejectsNonRunningOrTerminal ∧
-   Proofs.Units.ControllerCore.AccessGate.AuthorizedIff ∧
+   Proofs.Units.ControllerCore.StateMachine.AuthorizedIff ∧
    HandleExecRejectsForeignTenant ∧
    HandleFileReadGuards ∧
    HandleFileWriteRejectsForeignTenant ∧
@@ -1081,7 +1081,7 @@ theorem v9_access_gate_and_network_policy_safety_ok : V9AccessGateAndNetworkPoli
     handle_exec_rejects_non_running_or_terminal_ok,
     handle_ingress_rejects_non_running_or_terminal_ok,
     handle_egress_rejects_non_running_or_terminal_ok,
-    Proofs.Units.ControllerCore.AccessGate.authorized_iff_ok,
+    Proofs.Units.ControllerCore.StateMachine.authorized_iff_ok,
     handle_exec_rejects_foreign_tenant_ok,
     handle_file_read_guards_ok,
     handle_file_write_rejects_foreign_tenant_ok,
@@ -1101,7 +1101,7 @@ theorem v9_access_gate_and_network_policy_safety_ok : V9AccessGateAndNetworkPoli
     network_policy_deny_all_always_false_ok⟩⟩
 
 /-- M4 (#1351 S3+S4): Dual-layer firewall IR compiler soundness / anti-IPv6-bypass / root forward
-anti-spoof / disjoint CGNAT `/30` subnets (`EgressFirewall`, 8 theorems), non-root `jailer` launch &
+anti-spoof / disjoint CGNAT `/30` subnets (`EgressFirewall`, 11 theorems), non-root `jailer` launch &
 MMDS SHA-512 auth & jail witness guards (`JailerPolicy`, 6 theorems), M1 anti-SyncJack
 `PromoteDiff` guards, V6 `BundleIntegrity` + `StopIdentity`, and Mode 2 `sandproof-branchd`. -/
 @[qedup.property id := "v9_egress_and_jailer_safety",
@@ -1112,6 +1112,9 @@ MMDS SHA-512 auth & jail witness guards (`JailerPolicy`, 6 theorems), M1 anti-Sy
     "unit:sandbox_runtime::egress_firewall#compiled_guest_rules_always_drop_host_local",
     "unit:sandbox_runtime::egress_firewall#compiled_guest_rules_refines_network_policy",
     "unit:sandbox_runtime::egress_firewall#compiled_guest_rules_deny_all_drops_all",
+    "unit:sandbox_runtime::egress_firewall#eval_root_forward_rules_empty_drops",
+    "unit:sandbox_runtime::egress_firewall#compiled_root_rules_always_drop_ipv6_spoof_local_and_platform",
+    "unit:sandbox_runtime::egress_firewall#compiled_root_rules_refines_guard",
     "unit:sandbox_runtime::egress_firewall#eval_root_forward_guard_blocks_ipv6_spoof_local_and_platform",
     "unit:sandbox_runtime::egress_firewall#uplink_subnet_disjoint_and_in_cgnat_pool",
     "unit:sandbox_runtime::jailer_policy#decide_jailer_launch_forbids_root_uid_or_gid",
@@ -1135,6 +1138,9 @@ def V9EgressAndJailerSafety : Prop :=
    CompiledGuestRulesAlwaysDropHostLocal ∧
    CompiledGuestRulesRefinesNetworkPolicy ∧
    CompiledGuestRulesDenyAllDropsAll ∧
+   EvalRootForwardRulesEmptyDrops ∧
+   CompiledRootRulesAlwaysDropIpv6SpoofLocalAndPlatform ∧
+   CompiledRootRulesRefinesGuard ∧
    EvalRootForwardGuardBlocksIpv6SpoofLocalAndPlatform ∧
    UplinkSubnetDisjointAndInCgnatPool) ∧
   -- S4: Non-root jailer launch limits, MMDS SHA-512 auth & jail witness
@@ -1159,6 +1165,9 @@ theorem v9_egress_and_jailer_safety_ok : V9EgressAndJailerSafety :=
     compiled_guest_rules_always_drop_host_local_ok,
     compiled_guest_rules_refines_network_policy_ok,
     compiled_guest_rules_deny_all_drops_all_ok,
+    eval_root_forward_rules_empty_drops_ok,
+    compiled_root_rules_always_drop_ipv6_spoof_local_and_platform_ok,
+    compiled_root_rules_refines_guard_ok,
     eval_root_forward_guard_blocks_ipv6_spoof_local_and_platform_ok,
     uplink_subnet_disjoint_and_in_cgnat_pool_ok⟩,
    ⟨decide_jailer_launch_forbids_root_uid_or_gid_ok,
@@ -1173,50 +1182,12 @@ theorem v9_egress_and_jailer_safety_ok : V9EgressAndJailerSafety :=
     v9_host_runtime_safety_ok,
     mode2_branchd_isolation_safety_ok⟩⟩
 
-/-- M4 (#1351) top-level Security & Egress Safety composition (`L3:KernelProved`). -/
-@[qedup.property id := "v9_security_and_egress_safety",
-  uses := [
-    "prop:system_composition_v9#v9_access_gate_and_network_policy_safety",
-    "prop:system_composition_v9#v9_egress_and_jailer_safety"
-  ],
-  stack := "pure_lean"]
-def V9SecurityAndEgressSafety : Prop :=
-  V9AccessGateAndNetworkPolicySafety ∧
-  V9EgressAndJailerSafety
-
-@[qedup.proof of := V9SecurityAndEgressSafety]
-theorem v9_security_and_egress_safety_ok : V9SecurityAndEgressSafety :=
-  ⟨v9_access_gate_and_network_policy_safety_ok,
-   v9_egress_and_jailer_safety_ok⟩
-
-/-- Combined host scheduler, prewarm pool, and M4 security/egress composition (keeps
-`V9SystemCompositionMaster`'s `uses` list within Lean 4.31's 32-element literal limit). -/
-@[qedup.property id := "v9_host_and_security_safety",
-  uses := [
-    "prop:system_composition_v9#v9_host_scheduler_safety",
-    "prop:system_composition_v9#v9_host_prewarm_pool_safety",
-    "prop:system_composition_v9#v9_security_and_egress_safety"
-  ],
-  stack := "pure_lean"]
-def V9HostAndSecuritySafety : Prop :=
-  V9HostSchedulerSafety ∧
-  V9HostPrewarmPoolSafety ∧
-  V9SecurityAndEgressSafety
-
-@[qedup.proof of := V9HostAndSecuritySafety]
-theorem v9_host_and_security_safety_ok : V9HostAndSecuritySafety :=
-  ⟨v9_host_scheduler_safety_ok,
-   v9_host_prewarm_pool_safety_ok,
-   v9_security_and_egress_safety_ok⟩
-
-/-- Top-level pure `L3:KernelProved` master theorem covering Mode 1 crash-resilient
-pause/unload/restore (`LC-G1..G4`, bounded transition-state liveness & convergence, M1–M3,
-V1/V2/V3/V4/V5/V6/V8, center dispatch routing, protocol invariants, main controller state machine,
-all 7 top-level `sandbox_controller_core` dispatchers, cross-layer `Promote`, DeltaBox
-kernel-mode guards, V4/V6 terminal cleanup & physical retirement, and genuine stuttering
-refinement trace safety) and Mode 2 `sandproof-branchd` multi-branch token/path/process
-isolation across 11 verified crates. -/
-@[qedup.property id := "v9_system_composition_master",
+/-- Safety Class 1: Crash-Safe Lifecycle Persistence (`L3:KernelProved`, 0 external axioms).
+Assembles `LifecycleKernel` (`LC-G1..G4`, bounded transition-state liveness & convergence),
+M1–M3 counterexample rejections, `SystemRefinement`, `CrossServiceLiveness`, and all
+verified center/protocol/controller/runtime/host lifecycle persistence modules (30 `uses`
+entries, within Lean 4.31's 32-element literal limit; each property conjoined once). -/
+@[qedup.property id := "v9_crash_safe_lifecycle_persistence",
   uses := [
     "model:lifecycle_kernel#lc_bounded_convergence_step",
     "model:lifecycle_kernel#lc_bounded_convergence",
@@ -1227,31 +1198,30 @@ isolation across 11 verified crates. -/
     "prop:material_retention_safety#v9_material_retention_safety",
     "prop:material_retention_safety#v9_counterexample_m3_rejected",
     "prop:material_retention_safety#v9_lc_g4_historical_unload_preserves_active_connection",
-    "prop:host_runtime_safety#v9_host_runtime_safety",
-    "prop:mode2_branchd_isolation_safety#mode2_branchd_isolation_safety",
     "prop:system_refinement#v9_refinement_abstraction_sound",
     "prop:system_refinement#v9_refinement_core_step_simulates_kernel",
     "prop:system_refinement#v9_refinement_core_trace_safety",
+    "prop:cross_service_liveness::cross_service_liveness#cross_service_liveness_master",
     "prop:system_composition_v9#v9_center_validity_safety",
-    "prop:system_composition_v9#v9_deltabox_and_cleanup_safety",
-    "prop:system_composition_v9#v9_protocol_lifecycle_safety",
+    "prop:system_composition_v9#v9_center_lifecycle_state_safety",
     "prop:system_composition_v9#v9_center_service_dispatch_safety",
+    "prop:system_composition_v9#v9_protocol_lifecycle_safety",
     "prop:system_composition_v9#v9_controller_state_machine_safety",
     "prop:system_composition_v9#v9_controller_core_steps_safety",
-    "prop:system_composition_v9#v9_runtime_retirement_safety",
-    "prop:system_composition_v9#v9_promote_safety",
     "prop:system_composition_v9#v9_controller_workflow_effects_safety",
-    "prop:system_composition_v9#v9_center_lifecycle_state_safety",
-    "prop:system_composition_v9#v9_controller_lifecycle_inbox_safety",
-    "prop:system_composition_v9#v9_runtime_template_restore_safety",
     "prop:system_composition_v9#v9_controller_coordinator_flow_safety",
+    "prop:system_composition_v9#v9_controller_lifecycle_inbox_safety",
     "prop:system_composition_v9#v9_startup_inventory_completeness_safety",
     "prop:system_composition_v9#v9_crash_dispatch_routing_safety",
-    "prop:cross_service_liveness::cross_service_liveness#cross_service_liveness_master",
-    "prop:system_composition_v9#v9_host_and_security_safety"
+    "prop:system_composition_v9#v9_deltabox_and_cleanup_safety",
+    "prop:system_composition_v9#v9_promote_safety",
+    "prop:system_composition_v9#v9_runtime_template_restore_safety",
+    "prop:system_composition_v9#v9_runtime_retirement_safety",
+    "prop:system_composition_v9#v9_host_scheduler_safety",
+    "prop:system_composition_v9#v9_host_prewarm_pool_safety"
   ],
   stack := "pure_lean"]
-def V9SystemCompositionMaster : Prop :=
+def V9CrashSafeLifecyclePersistence : Prop :=
   (LC_G1_StateContinuity ∧ LC_G2_UniqueExecution ∧ LC_G3_SafeMaterialRetention ∧
    LC_G4_DestroyAbsorbingAndMonotone ∧
    LC_Liveness_PausingExitsInOneStep ∧ LC_Liveness_PausedCanResume ∧
@@ -1263,31 +1233,30 @@ def V9SystemCompositionMaster : Prop :=
   V9MaterialRetentionSafety ∧
   V9CounterexampleM3Rejected ∧
   V9LcG4HistoricalUnloadPreservesActiveConnection ∧
-  V9HostRuntimeSafety ∧
-  Mode2BranchdIsolationSafety ∧
   V9RefinementAbstractionSound ∧
   V9RefinementCoreStepSimulatesKernel ∧
   V9RefinementCoreTraceSafety ∧
+  CrossServiceLivenessMaster ∧
   V9CenterValiditySafety ∧
-  V9DeltaBoxAndCleanupSafety ∧
-  V9ProtocolLifecycleSafety ∧
+  V9CenterLifecycleStateSafety ∧
   V9CenterServiceDispatchSafety ∧
+  V9ProtocolLifecycleSafety ∧
   V9ControllerStateMachineSafety ∧
   V9ControllerCoreStepsSafety ∧
-  V9RuntimeRetirementSafety ∧
-  V9PromoteSafety ∧
   V9ControllerWorkflowEffectsSafety ∧
-  V9CenterLifecycleStateSafety ∧
-  V9ControllerLifecycleInboxSafety ∧
-  V9RuntimeTemplateRestoreSafety ∧
   V9ControllerCoordinatorFlowSafety ∧
+  V9ControllerLifecycleInboxSafety ∧
   V9StartupInventoryCompletenessSafety ∧
   V9CrashDispatchRoutingSafety ∧
-  CrossServiceLivenessMaster ∧
-  V9HostAndSecuritySafety
+  V9DeltaBoxAndCleanupSafety ∧
+  V9PromoteSafety ∧
+  V9RuntimeTemplateRestoreSafety ∧
+  V9RuntimeRetirementSafety ∧
+  V9HostSchedulerSafety ∧
+  V9HostPrewarmPoolSafety
 
-@[qedup.proof of := V9SystemCompositionMaster]
-theorem v9_system_composition_master_ok : V9SystemCompositionMaster :=
+@[qedup.proof of := V9CrashSafeLifecyclePersistence]
+theorem v9_crash_safe_lifecycle_persistence_ok : V9CrashSafeLifecyclePersistence :=
   ⟨⟨lc_g1_state_continuity_ok, lc_g2_unique_execution_ok, lc_g3_safe_material_retention_ok,
     lc_g4_destroy_absorbing_and_monotone_ok,
     lc_liveness_pausing_exits_in_one_step_ok, lc_liveness_paused_can_resume_ok,
@@ -1299,27 +1268,64 @@ theorem v9_system_composition_master_ok : V9SystemCompositionMaster :=
    v9_material_retention_safety_ok,
    v9_counterexample_m3_rejected_ok,
    v9_lc_g4_historical_unload_preserves_active_connection_ok,
-   v9_host_runtime_safety_ok,
-   mode2_branchd_isolation_safety_ok,
    v9_refinement_abstraction_sound_ok,
    v9_refinement_core_step_simulates_kernel_ok,
    v9_refinement_core_trace_safety_ok,
+   cross_service_liveness_master_ok,
    v9_center_validity_safety_ok,
-   v9_deltabox_and_cleanup_safety_ok,
-   v9_protocol_lifecycle_safety_ok,
+   v9_center_lifecycle_state_safety_ok,
    v9_center_service_dispatch_safety_ok,
+   v9_protocol_lifecycle_safety_ok,
    v9_controller_state_machine_safety_ok,
    v9_controller_core_steps_safety_ok,
-   v9_runtime_retirement_safety_ok,
-   v9_promote_safety_ok,
    v9_controller_workflow_effects_safety_ok,
-   v9_center_lifecycle_state_safety_ok,
-   v9_controller_lifecycle_inbox_safety_ok,
-   v9_runtime_template_restore_safety_ok,
    v9_controller_coordinator_flow_safety_ok,
+   v9_controller_lifecycle_inbox_safety_ok,
    v9_startup_inventory_completeness_safety_ok,
    v9_crash_dispatch_routing_safety_ok,
-   cross_service_liveness_master_ok,
-   v9_host_and_security_safety_ok⟩
+   v9_deltabox_and_cleanup_safety_ok,
+   v9_promote_safety_ok,
+   v9_runtime_template_restore_safety_ok,
+   v9_runtime_retirement_safety_ok,
+   v9_host_scheduler_safety_ok,
+   v9_host_prewarm_pool_safety_ok⟩
+
+/-- Safety Class 2: Isolation and Access Containment (`L3:KernelProved`, 0 external axioms).
+Assembles multi-tenant `AccessGate` (14 unique specs) + canonical `StateMachine.AuthorizedIff`,
+anti-SSRF `NetworkPolicy` (10), dual-layer `EgressFirewall` (11), non-root `JailerPolicy` (6),
+anti-SyncJack `PromoteDiff` (3), `V9HostRuntimeSafety`, and `Mode2BranchdIsolationSafety`
+(each property conjoined once). -/
+@[qedup.property id := "v9_isolation_and_access_containment",
+  uses := [
+    "prop:system_composition_v9#v9_access_gate_and_network_policy_safety",
+    "prop:system_composition_v9#v9_egress_and_jailer_safety"
+  ],
+  stack := "pure_lean"]
+def V9IsolationAndAccessContainment : Prop :=
+  V9AccessGateAndNetworkPolicySafety ∧
+  V9EgressAndJailerSafety
+
+@[qedup.proof of := V9IsolationAndAccessContainment]
+theorem v9_isolation_and_access_containment_ok : V9IsolationAndAccessContainment :=
+  ⟨v9_access_gate_and_network_policy_safety_ok,
+   v9_egress_and_jailer_safety_ok⟩
+
+/-- Top-level pure `L3:KernelProved` master theorem partitioning all verified properties across
+11 crates into two disjoint SOSP safety classes (`V9CrashSafeLifecyclePersistence ∧
+V9IsolationAndAccessContainment`) with zero duplicate conjuncts. -/
+@[qedup.property id := "v9_system_composition_master",
+  uses := [
+    "prop:system_composition_v9#v9_crash_safe_lifecycle_persistence",
+    "prop:system_composition_v9#v9_isolation_and_access_containment"
+  ],
+  stack := "pure_lean"]
+def V9SystemCompositionMaster : Prop :=
+  V9CrashSafeLifecyclePersistence ∧
+  V9IsolationAndAccessContainment
+
+@[qedup.proof of := V9SystemCompositionMaster]
+theorem v9_system_composition_master_ok : V9SystemCompositionMaster :=
+  ⟨v9_crash_safe_lifecycle_persistence_ok,
+   v9_isolation_and_access_containment_ok⟩
 
 end Proofs.Properties.SystemCompositionV9

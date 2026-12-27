@@ -84,7 +84,7 @@ impl CaptureHandoff {
         self.eligibility == RestoreEligibility::Capturing
             && self.capture_work
             && !self.unload_source
-            && self.commit != CaptureCommit::Registered
+            && self.commit() != CaptureCommit::Registered
     }
 
     /// Persist the conservative uncertainty before dispatching the commit.

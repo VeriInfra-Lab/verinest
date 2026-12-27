@@ -238,34 +238,25 @@ pub fn validate_diff_manifest(
         return Err(PromoteDiffError::DigestMismatch);
     }
 
-    let mut cumulative_bytes: u64 = 0;
-    let mut entry_count: u64 = 0;
+    let mut quota = QuotaState::new(max_total_bytes, max_entries);
 
     for op in &manifest.ops {
         let (path, entry_bytes) = extract_and_check_op_payload(op)?;
         let flags = inspect_promote_diff_path(path);
-        if flags.is_absolute || flags.has_parent_dir {
-            return Err(PromoteDiffError::PathEscape);
-        }
-        if flags.is_malformed {
+        if !flags.is_absolute && !flags.has_parent_dir && flags.is_malformed {
             return Err(PromoteDiffError::InvalidPath);
         }
-        let next_bytes = cumulative_bytes
-            .checked_add(entry_bytes)
-            .ok_or(PromoteDiffError::QuotaExceeded)?;
-        let next_entries = entry_count
-            .checked_add(1)
-            .ok_or(PromoteDiffError::QuotaExceeded)?;
-        if next_bytes > max_total_bytes || next_entries > max_entries {
-            return Err(PromoteDiffError::QuotaExceeded);
-        }
-        cumulative_bytes = next_bytes;
-        entry_count = next_entries;
+        quota = admit_live_stat(
+            flags,
+            LiveInodeFlags::from_optional_stat(None),
+            entry_bytes,
+            quota,
+        )?;
     }
 
     Ok(PromoteDiffSummary {
-        entry_count,
-        total_bytes: cumulative_bytes,
+        entry_count: quota.entry_count,
+        total_bytes: quota.cumulative_bytes,
         digest,
     })
 }

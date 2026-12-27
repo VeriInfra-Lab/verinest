@@ -312,6 +312,29 @@ impl EgressPolicy {
         }
     }
 
+    /// Evaluate the compiled guest firewall rules for a packet leaving `tap0`.
+    ///
+    /// # Errors
+    /// Permissive policies require a nonempty host-boundary snapshot.
+    pub fn evaluate_guest_packet(
+        &self,
+        packet: GuestPacket,
+        host_addresses: &[Ipv4Addr],
+    ) -> Result<FirewallVerdict, PolicyError> {
+        let hosts = sorted_host_addresses(host_addresses);
+        let rules = match self {
+            Self::DenyAll => compile_guest_firewall_rules(false, false, &[], &[], &hosts)?,
+            Self::Ipv4(rules) => compile_guest_firewall_rules(
+                true,
+                rules.internet_access,
+                &rules.allow_out,
+                &rules.deny_out,
+                &hosts,
+            )?,
+        };
+        Ok(eval_guest_firewall_rules(&rules, packet))
+    }
+
     /// Render one nft transaction for the VM's TAP ingress: platform deny,
     /// user allow, user deny, then default. IPv6 always reaches the final
     /// drop. Installation of permissive policy also requires a host uplink.
@@ -330,6 +353,11 @@ impl EgressPolicy {
                 &hosts,
             )?,
         };
+        if eval_guest_firewall_rules(&rules, GuestPacket::Ipv6) != FirewallVerdict::Drop
+            || eval_guest_firewall_rules(&rules, GuestPacket::OtherL3) != FirewallVerdict::Drop
+        {
+            return Err(PolicyError::UnsupportedAddressKind);
+        }
         let mut script = String::from(CHAIN_PREFIX);
         format_guest_firewall_rules(&mut script, "guest_out", &rules);
         Ok(script)
@@ -485,7 +513,7 @@ mod tests {
     }
 
     #[test]
-    fn compiled_rules_and_eval_match_policy_and_drop_non_ipv4_and_protected() {
+    fn compiled_rules_drop_non_ipv4_and_protected() {
         let host_u32 = [u32::from(Ipv4Addr::new(8, 8, 4, 4))];
         let all = Ipv4Cidr::from_sdk("0.0.0.0/0").unwrap();
         let deny_one = Ipv4Cidr::from_sdk("9.9.9.9").unwrap();
@@ -550,7 +578,11 @@ mod tests {
             ),
             FirewallVerdict::Accept
         );
+    }
 
+    #[test]
+    fn compiled_rules_eval_and_render_match_policy() {
+        let host_u32 = [u32::from(Ipv4Addr::new(8, 8, 4, 4))];
         // Eval matches allows_ipv4 across representative destinations and policy scripts.
         let egress = policy(Some(false), &["1.1.1.1", "0.0.0.0/0"], &["9.9.9.9"]);
         let EgressPolicy::Ipv4(ref inner) = egress else {
@@ -577,7 +609,26 @@ mod tests {
             let allowed = egress.allows_ipv4(ip, &host()).unwrap();
             let verdict = eval_guest_firewall_rules(&compiled, GuestPacket::Ipv4(u32::from(ip)));
             assert_eq!(verdict == FirewallVerdict::Accept, allowed, "{ip}");
+            assert_eq!(
+                egress
+                    .evaluate_guest_packet(GuestPacket::Ipv4(u32::from(ip)), &host())
+                    .unwrap(),
+                verdict,
+                "{ip}"
+            );
         }
+        assert_eq!(
+            egress
+                .evaluate_guest_packet(GuestPacket::Ipv6, &host())
+                .unwrap(),
+            FirewallVerdict::Drop
+        );
+        assert_eq!(
+            EgressPolicy::DenyAll
+                .evaluate_guest_packet(GuestPacket::Ipv4(u32::from(Ipv4Addr::new(1, 1, 1, 1))), &[])
+                .unwrap(),
+            FirewallVerdict::Drop
+        );
 
         // Script rendering matches compiled rules verbatim for both guest_out and guest_policy.
         let mut expected_guard = String::from(CHAIN_PREFIX);

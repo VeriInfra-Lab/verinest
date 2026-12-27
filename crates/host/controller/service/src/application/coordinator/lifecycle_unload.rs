@@ -202,7 +202,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         let known_drained = inner
             .data_drains
             .get(&sandbox.0)
-            .is_none_or(crate::application::DataLease::drained);
+            .is_some_and(crate::application::DataLease::drained);
         Ok((phase, routes_and_pins_drained, lease_unknown, known_drained))
     }
 
@@ -898,4 +898,54 @@ pub(crate) fn matches_cleanup_identity(
         && plan.key.sandbox.0 == key.sandbox.0
         && plan.key.operation.0 == key.operation.0
         && plan.generation == generation
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::controller::tests_support::lifecycle_application as fixture;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn b9_branch_freeze_drain_inputs_forces_host_check_after_crash_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("controller.db");
+        let state = Arc::new(Mutex::new(fixture::fixture::State {
+            epoch: fixture::fixture::TestEpoch::Matching,
+            source: Some(crate::capture::SourceProcessIdentity {
+                pid: 1234,
+                start_time_ticks: 5678,
+                boot_id: "fixture-boot".into(),
+            }),
+            ..fixture::fixture::State::default()
+        }));
+        let app = fixture::application(&db, state, true);
+        let create = fixture::request();
+        let context = fixture::context();
+        app.record_lifecycle_intent(&create, &context).unwrap();
+        app.establish_lifecycle_host_epoch().unwrap();
+        fixture::advance(&app).unwrap();
+        let sandbox = app
+            .lifecycle_work_state(&create, &context)
+            .unwrap()
+            .local
+            .unwrap()
+            .sandbox;
+
+        // Simulate crash restart: in-memory data_drains has no entry for this sandbox.
+        let mut inner = app.inner.lock().unwrap();
+        inner.data_drains.remove(&sandbox.0);
+        let (phase, routes_and_pins_drained, lease_unknown, known_drained) =
+            ControllerApplication::<fixture::fixture::TestHost>::branch_freeze_drain_inputs(
+                &mut inner, sandbox,
+            )
+            .unwrap();
+        assert_eq!(phase, core::Phase::Running);
+        assert!(routes_and_pins_drained);
+        assert!(!lease_unknown);
+        assert!(
+            !known_drained,
+            "B9: missing data_drains entry after crash restart must yield known_drained = false"
+        );
+    }
 }

@@ -880,37 +880,381 @@ theorem compiled_guest_rules_deny_all_drops_all_ok :
     simp [hrules, evalGuestRuleList]
   · cases habs
 
+/-! ### Exact specifications for `compile_root_forward_rules` / `eval_root_forward_rules` -/
+
+private theorem rootRulesToSlice_val (v : alloc.vec.Vec RootForwardRule) :
+    (rootRulesToSlice v).val = v.val :=
+  slice_from_val v.val v.len_ineq
+
+private theorem push_root_drop_cidrs_loop_eq_ok
+    (cidrs : Slice SrIpv4Cidr) (compiled res : alloc.vec.Vec RootForwardRule)
+    (i : Std.Usize) (hle : i.val ≤ cidrs.val.length)
+    (hok : push_root_drop_cidrs_loop compiled cidrs i = ok res) :
+    res.val = compiled.val ++ (cidrs.val.drop i.val).map RootForwardRule.DropIpv4Cidr := by
+  unfold push_root_drop_cidrs_loop at hok
+  refine loop_eq_ok_inv
+    (measure := fun p : alloc.vec.Vec RootForwardRule × Std.Usize => cidrs.val.length - p.2.val)
+    (inv := fun p => p.2.val ≤ cidrs.val.length ∧
+      p.1.val ++ (cidrs.val.drop p.2.val).map RootForwardRule.DropIpv4Cidr =
+        compiled.val ++ (cidrs.val.drop i.val).map RootForwardRule.DropIpv4Cidr)
+    (post := fun r => r.val =
+      compiled.val ++ (cidrs.val.drop i.val).map RootForwardRule.DropIpv4Cidr)
+    (fun (c, j) => push_root_drop_cidrs_loop.body cidrs c j)
+    ?_ (compiled, i) res ⟨hle, rfl⟩ hok
+  intro ⟨c, j⟩ r ⟨hj, hinv⟩ hbody
+  dsimp only at hj hinv
+  unfold push_root_drop_cidrs_loop.body at hbody
+  dsimp only at hbody
+  by_cases hlt : j < Slice.len cidrs
+  · have hltVal : j.val < cidrs.val.length := by
+      simp only [Slice.len] at hlt
+      scalar_tac
+    have hidx := slice_index_usize_eq cidrs j hltVal
+    simp only [hlt, ↓reduceIte, hidx, bind_tc_ok] at hbody
+    rcases bind_eq_ok hbody with ⟨c1, hc1, hbody⟩
+    rcases bind_eq_ok hbody with ⟨j2, hj2, hbody⟩
+    have hdone := Result.ok_injective hbody
+    rw [← hdone]
+    have hc1Val := vec_push_val_of_eq_ok c c1 _ hc1
+    rcases usize_add_one_eq j (by have hc := cidrs.property; omega) with ⟨j2', hj2', hj2'Val⟩
+    rw [hj2'] at hj2
+    have hj2Eq : j2 = j2' := (Result.ok_injective hj2).symm
+    subst hj2Eq
+    dsimp only
+    refine ⟨⟨by omega, ?_⟩, by omega⟩
+    rw [hc1Val, hj2'Val, ← hinv, List.append_assoc]
+    have hdrop : cidrs.val.drop j.val = cidrs.val[j.val] :: cidrs.val.drop (j.val + 1) :=
+      List.drop_eq_getElem_cons hltVal
+    simp only [List.singleton_append, ← List.map_cons, ← hdrop]
+  · have heq : j.val = cidrs.val.length := by
+      simp only [Slice.len] at hlt
+      scalar_tac
+    simp only [hlt, ↓reduceIte] at hbody
+    have hdone := Result.ok_injective hbody
+    rw [← hdone]
+    dsimp only
+    have hnil : cidrs.val.drop j.val = [] := List.drop_eq_nil_of_le (by omega)
+    rw [hnil, List.map_nil, List.append_nil] at hinv
+    exact hinv
+
+private theorem push_root_drop_cidrs_eq_ok
+    (cidrs : Slice SrIpv4Cidr) (compiled res : alloc.vec.Vec RootForwardRule)
+    (hok : push_root_drop_cidrs compiled cidrs = ok res) :
+    res.val = compiled.val ++ cidrs.val.map RootForwardRule.DropIpv4Cidr := by
+  have h := push_root_drop_cidrs_loop_eq_ok cidrs compiled res 0#usize (Nat.zero_le _) hok
+  simpa using h
+
+private theorem compile_root_forward_rules_val
+    (expected_ns_addr : Std.U32) (rules : alloc.vec.Vec RootForwardRule)
+    (hcomp : compile_root_forward_rules expected_ns_addr = ok rules) :
+    ∃ pdeny : Slice SrIpv4Cidr,
+      sandbox_controller_core.network.PLATFORM_DENY_IPV4 = ok pdeny ∧
+      pdeny.val.map toCoreCidr =
+        Extracted.SandboxControllerCore.network.PLATFORM_DENY_IPV4.val ∧
+      rules.val =
+        [RootForwardRule.DropIpv6,
+         RootForwardRule.DropSourceMismatch expected_ns_addr,
+         RootForwardRule.DropFibLocal] ++
+        pdeny.val.map RootForwardRule.DropIpv4Cidr ++
+        [RootForwardRule.AcceptAll] := by
+  unfold compile_root_forward_rules at hcomp
+  rcases bind_eq_ok hcomp with ⟨v1, hv1, hcomp⟩
+  rcases bind_eq_ok hcomp with ⟨v2, hv2, hcomp⟩
+  rcases bind_eq_ok hcomp with ⟨v3, hv3, hcomp⟩
+  rcases bind_eq_ok hcomp with ⟨pdeny, hpdeny, hcomp⟩
+  rcases bind_eq_ok hcomp with ⟨v4, hv4, hcomp⟩
+  have hv5 := vec_push_val_of_eq_ok v4 rules _ hcomp
+  have hv4Val := push_root_drop_cidrs_eq_ok pdeny v3 v4 hv4
+  have hv3Val := vec_push_val_of_eq_ok v2 v3 _ hv3
+  have hv2Val := vec_push_val_of_eq_ok v1 v2 _ hv2
+  have hv1Val := vec_push_val_of_eq_ok (alloc.vec.Vec.new RootForwardRule) v1 _ hv1
+  rcases sr_platform_deny_val with ⟨pdeny', hpdeny', hmap⟩
+  rw [hpdeny] at hpdeny'
+  have hpEq : pdeny = pdeny' := Result.ok_injective hpdeny'
+  subst hpEq
+  refine ⟨pdeny, hpdeny, hmap, ?_⟩
+  simp [hv5, hv4Val, hv3Val, hv2Val, hv1Val, alloc.vec.Vec.new, List.append_assoc]
+
+private def evalRootRuleList (rs : List RootForwardRule)
+    (is_ipv6 : Bool) (saddr : Std.U32) (is_fib_local : Bool) (daddr : Std.U32) :
+    Result FirewallVerdict :=
+  match rs with
+  | [] => ok FirewallVerdict.Drop
+  | RootForwardRule.DropIpv6 :: rest =>
+    if is_ipv6 then ok FirewallVerdict.Drop
+    else evalRootRuleList rest is_ipv6 saddr is_fib_local daddr
+  | RootForwardRule.DropSourceMismatch expected :: rest =>
+    if saddr != expected then ok FirewallVerdict.Drop
+    else evalRootRuleList rest is_ipv6 saddr is_fib_local daddr
+  | RootForwardRule.DropFibLocal :: rest =>
+    if is_fib_local then ok FirewallVerdict.Drop
+    else evalRootRuleList rest is_ipv6 saddr is_fib_local daddr
+  | RootForwardRule.DropIpv4Cidr cidr :: rest => do
+    let b ← Extracted.SandboxControllerCore.model.Ipv4Cidr.contains (toCoreCidr cidr) daddr
+    if b then ok FirewallVerdict.Drop
+    else evalRootRuleList rest is_ipv6 saddr is_fib_local daddr
+  | RootForwardRule.AcceptAll :: _ => ok FirewallVerdict.Accept
+
+private theorem eval_root_forward_rules_loop_eq
+    (rules : Slice RootForwardRule) (is_ipv6 : Bool) (saddr : Std.U32)
+    (is_fib_local : Bool) (daddr : Std.U32) (i : Std.Usize) (hle : i.val ≤ rules.val.length) :
+    eval_root_forward_rules_loop rules is_ipv6 saddr is_fib_local daddr i =
+      evalRootRuleList (rules.val.drop i.val) is_ipv6 saddr is_fib_local daddr := by
+  have h : ∀ n (i : Std.Usize),
+      rules.val.length - i.val = n →
+      i.val ≤ rules.val.length →
+      eval_root_forward_rules_loop rules is_ipv6 saddr is_fib_local daddr i =
+        evalRootRuleList (rules.val.drop i.val) is_ipv6 saddr is_fib_local daddr := by
+    intro n
+    induction n with
+    | zero =>
+      intro i hdiff hcur
+      have heq : i.val = rules.val.length := by omega
+      have hnotlt : ¬ (i < Slice.len rules) := by simp only [Slice.len]; scalar_tac
+      unfold eval_root_forward_rules_loop
+      rw [loop_unfold]
+      unfold eval_root_forward_rules_loop.body
+      simp [hnotlt, heq, evalRootRuleList]
+    | succ k ih =>
+      intro i hdiff hcur
+      have hltVal : i.val < rules.val.length := by omega
+      have hlt : i < Slice.len rules := by simp only [Slice.len]; scalar_tac
+      have hidx := slice_index_usize_eq rules i hltVal
+      have hdrop : rules.val.drop i.val = rules.val[i.val] :: rules.val.drop (i.val + 1) :=
+        List.drop_eq_getElem_cons hltVal
+      rcases usize_add_one_eq i (by have hr := rules.property; omega) with
+        ⟨next, hnext, hnextVal⟩
+      have hrec :
+          eval_root_forward_rules_loop rules is_ipv6 saddr is_fib_local daddr next =
+            evalRootRuleList (rules.val.drop (i.val + 1)) is_ipv6 saddr is_fib_local daddr := by
+        have := ih next (by omega) (by omega)
+        rw [hnextVal] at this
+        exact this
+      unfold eval_root_forward_rules_loop
+      rw [loop_unfold]
+      conv_lhs =>
+        arg 1
+        simp only [eval_root_forward_rules_loop.body, hlt, ↓reduceIte, hidx, bind_tc_ok]
+      rw [hdrop]
+      cases hrule : rules.val[i.val] with
+      | DropIpv6 =>
+        cases is_ipv6
+        · simp [evalRootRuleList, hnext, std_bind_ok, ← hrec, eval_root_forward_rules_loop]
+        · simp [evalRootRuleList, std_bind_ok]
+      | DropSourceMismatch expected =>
+        by_cases hne : saddr != expected
+        · simp [evalRootRuleList, hne, std_bind_ok]
+        · simp [evalRootRuleList, hne, hnext, std_bind_ok, ← hrec, eval_root_forward_rules_loop]
+      | DropFibLocal =>
+        cases is_fib_local
+        · simp [evalRootRuleList, hnext, std_bind_ok, ← hrec, eval_root_forward_rules_loop]
+        · simp [evalRootRuleList, std_bind_ok]
+      | DropIpv4Cidr cidr =>
+        rcases core_cidr_contains_total (toCoreCidr cidr) daddr with ⟨bc, hbc⟩
+        simp only [evalRootRuleList, sr_contains_eq, hbc, bind_tc_ok]
+        cases bc
+        · simp [hnext, std_bind_ok, ← hrec, eval_root_forward_rules_loop]
+        · simp [std_bind_ok]
+      | AcceptAll =>
+        simp [evalRootRuleList, std_bind_ok]
+  exact h (rules.val.length - i.val) i rfl hle
+
+private theorem eval_root_forward_rules_eq
+    (rules : Slice RootForwardRule) (is_ipv6 : Bool) (saddr : Std.U32)
+    (is_fib_local : Bool) (daddr : Std.U32) :
+    eval_root_forward_rules rules is_ipv6 saddr is_fib_local daddr =
+      evalRootRuleList rules.val is_ipv6 saddr is_fib_local daddr := by
+  unfold eval_root_forward_rules
+  rw [slice_is_empty_eq]
+  cases h : rules.val with
+  | nil => simp [evalRootRuleList]
+  | cons hd tl =>
+    simp only [List.isEmpty_cons, Bool.false_eq_true, ↓reduceIte, bind_tc_ok]
+    have hl := eval_root_forward_rules_loop_eq rules is_ipv6 saddr is_fib_local daddr
+      0#usize (Nat.zero_le _)
+    simpa [h] using hl
+
+private theorem eval_root_drop_cidrs_accept_eq
+    (cs : List SrIpv4Cidr) (is_ipv6 : Bool) (saddr : Std.U32)
+    (is_fib_local : Bool) (daddr : Std.U32) :
+    evalRootRuleList (cs.map RootForwardRule.DropIpv4Cidr ++ [RootForwardRule.AcceptAll])
+      is_ipv6 saddr is_fib_local daddr =
+    (do
+      let hit ← listContainsCore (cs.map toCoreCidr) daddr
+      if hit then ok FirewallVerdict.Drop else ok FirewallVerdict.Accept) := by
+  induction cs with
+  | nil => simp [evalRootRuleList, listContainsCore, bind_tc_ok]
+  | cons c rest ih =>
+    rcases core_cidr_contains_total (toCoreCidr c) daddr with ⟨bc, hbc⟩
+    simp only [List.map_cons, List.cons_append, evalRootRuleList, listContainsCore, hbc, bind_tc_ok]
+    cases bc
+    · exact ih
+    · simp
+
+private theorem eval_compiled_root_eq
+    (expected_ns_addr : Std.U32) (rules : alloc.vec.Vec RootForwardRule)
+    (is_ipv6 : Bool) (saddr : Std.U32) (is_fib_local : Bool) (daddr : Std.U32)
+    (hcomp : compile_root_forward_rules expected_ns_addr = ok rules) :
+    eval_root_forward_rules (rootRulesToSlice rules) is_ipv6 saddr is_fib_local daddr =
+      if is_ipv6 then ok FirewallVerdict.Drop
+      else if saddr != expected_ns_addr then ok FirewallVerdict.Drop
+      else if is_fib_local then ok FirewallVerdict.Drop
+      else (do
+        let bp ← Extracted.SandboxControllerCore.network.platform_protected_ipv4 daddr
+        if bp then ok FirewallVerdict.Drop else ok FirewallVerdict.Accept) := by
+  rcases compile_root_forward_rules_val expected_ns_addr rules hcomp with ⟨pdeny, _, hmap, hval⟩
+  rw [eval_root_forward_rules_eq, rootRulesToSlice_val, hval]
+  cases is_ipv6
+  · by_cases hs : saddr = expected_ns_addr
+    · cases is_fib_local
+      · simp only [Bool.false_eq_true, ↓reduceIte, hs, bne_self_eq_false, evalRootRuleList,
+          List.cons_append, List.nil_append]
+        rw [eval_root_drop_cidrs_accept_eq, hmap, ← platform_protected_ipv4_eq]
+      · simp [hs, evalRootRuleList]
+    · simp [hs, evalRootRuleList]
+  · simp [evalRootRuleList]
+
+@[qedup.proof of := EvalRootForwardRulesEmptyDrops]
+theorem eval_root_forward_rules_empty_drops_ok : EvalRootForwardRulesEmptyDrops := by
+  intro is_ipv6 saddr is_fib_local daddr
+  rw [eval_root_forward_rules_eq, slice_new_val]
+  rfl
+
+@[qedup.proof of := CompiledRootRulesAlwaysDropIpv6SpoofLocalAndPlatform]
+theorem compiled_root_rules_always_drop_ipv6_spoof_local_and_platform_ok :
+    CompiledRootRulesAlwaysDropIpv6SpoofLocalAndPlatform := by
+  intro expected_ns_addr rules is_ipv6 saddr is_fib_local daddr hcomp hdrop
+  rw [eval_compiled_root_eq expected_ns_addr rules is_ipv6 saddr is_fib_local daddr hcomp]
+  rcases platform_protected_ipv4_total daddr with ⟨bp, hbp⟩
+  cases is_ipv6
+  · by_cases hs : saddr = expected_ns_addr
+    · cases is_fib_local
+      · simp only [Bool.false_eq_true, ↓reduceIte, hs, bne_self_eq_false, hbp, bind_tc_ok]
+        rcases hdrop with h6 | hne | hfl | hp
+        · cases h6
+        · exact absurd hs hne
+        · cases hfl
+        · rw [hbp] at hp
+          have htrue : bp = true := Result.ok_injective hp
+          simp [htrue]
+      · simp [hs]
+    · simp [hs]
+  · simp
+
+@[qedup.proof of := CompiledRootRulesRefinesGuard]
+theorem compiled_root_rules_refines_guard_ok : CompiledRootRulesRefinesGuard := by
+  intro expected_ns_addr rules is_ipv6 saddr is_fib_local daddr hcomp
+  rw [eval_compiled_root_eq expected_ns_addr rules is_ipv6 saddr is_fib_local daddr hcomp]
+  rcases platform_protected_ipv4_total daddr with ⟨bp, hbp⟩
+  cases is_ipv6
+  · by_cases hs : saddr = expected_ns_addr
+    · cases is_fib_local
+      · simp only [Bool.false_eq_true, ↓reduceIte, hs, bne_self_eq_false, hbp, bind_tc_ok]
+        cases bp <;> simp
+      · simp [hs]
+    · simp [hs]
+  · simp
+
+private theorem vec_push_ok_of_lt {T : Type}
+    (v : alloc.vec.Vec T) (x : T) (hlt : v.val.length < Std.Usize.max) :
+    ∃ v' : alloc.vec.Vec T, alloc.vec.Vec.push v x = ok v' ∧ v'.val = v.val ++ [x] := by
+  unfold alloc.vec.Vec.push
+  dsimp only
+  split
+  · refine ⟨_, rfl, ?_⟩
+    change (Data.ListN.ListN.fromList (List.concat v.val x)).toList = v.val ++ [x]
+    rw [Data.ListN.ListN.from_to_inverse, List.concat_eq_append]
+  · rename_i hge
+    exfalso
+    apply hge
+    simp only [Bool.or_eq_true, decide_eq_true_eq]
+    right
+    omega
+
+private theorem push_root_drop_cidrs_loop_total
+    (cidrs : Slice SrIpv4Cidr) (compiled : alloc.vec.Vec RootForwardRule)
+    (i : Std.Usize) (hle : i.val ≤ cidrs.val.length)
+    (hcap : compiled.val.length + (cidrs.val.length - i.val) ≤ Std.Usize.max) :
+    ∃ res : alloc.vec.Vec RootForwardRule,
+      push_root_drop_cidrs_loop compiled cidrs i = ok res := by
+  have h : ∀ n (compiled : alloc.vec.Vec RootForwardRule) (i : Std.Usize),
+      cidrs.val.length - i.val = n →
+      i.val ≤ cidrs.val.length →
+      compiled.val.length + (cidrs.val.length - i.val) ≤ Std.Usize.max →
+      ∃ res, push_root_drop_cidrs_loop compiled cidrs i = ok res := by
+    intro n
+    induction n with
+    | zero =>
+      intro compiled i hdiff hcur _
+      have hnotlt : ¬ (i < Slice.len cidrs) := by simp only [Slice.len]; scalar_tac
+      refine ⟨compiled, ?_⟩
+      unfold push_root_drop_cidrs_loop
+      rw [loop_unfold]
+      unfold push_root_drop_cidrs_loop.body
+      simp [hnotlt, std_bind_ok]
+    | succ k ih =>
+      intro compiled i hdiff hcur hcap
+      have hltVal : i.val < cidrs.val.length := by omega
+      have hlt : i < Slice.len cidrs := by simp only [Slice.len]; scalar_tac
+      have hidx := slice_index_usize_eq cidrs i hltVal
+      rcases vec_push_ok_of_lt compiled (RootForwardRule.DropIpv4Cidr cidrs.val[i.val])
+        (by omega) with ⟨c1, hc1, hc1Val⟩
+      rcases usize_add_one_eq i (by have hc := cidrs.property; omega) with
+        ⟨i2, hi2, hi2Val⟩
+      rcases ih c1 i2 (by omega) (by omega)
+        (by rw [hc1Val, List.length_append, List.length_singleton]; omega) with
+        ⟨res, hres⟩
+      refine ⟨res, ?_⟩
+      unfold push_root_drop_cidrs_loop
+      rw [loop_unfold]
+      unfold push_root_drop_cidrs_loop.body
+      dsimp only
+      simp only [hlt, ↓reduceIte, hidx, bind_tc_ok]
+      erw [hc1]
+      simp only [bind_tc_ok, hi2, std_bind_ok]
+      exact hres
+  exact h (cidrs.val.length - i.val) compiled i rfl hle hcap
+
+private theorem compile_root_forward_rules_total (expected_ns_addr : Std.U32) :
+    ∃ rules : alloc.vec.Vec RootForwardRule,
+      compile_root_forward_rules expected_ns_addr = ok rules := by
+  rcases sr_platform_deny_val with ⟨pdeny, hpdeny, hmap⟩
+  have hlen : pdeny.val.length = 15 := by
+    have hmapLen : (pdeny.val.map toCoreCidr).length = 15 := by
+      rw [hmap]
+      unfold Extracted.SandboxControllerCore.network.PLATFORM_DENY_IPV4
+      decide
+    simpa using hmapLen
+  have hmax : 19 ≤ Std.Usize.max := by
+    have hnb := System.Platform.numBits_eq
+    rcases hnb with h | h <;> simp [Std.Usize.max, Usize.numBits, h]
+  unfold compile_root_forward_rules
+  rcases vec_push_ok_of_lt (alloc.vec.Vec.new RootForwardRule) RootForwardRule.DropIpv6
+    (by simp [alloc.vec.Vec.new]; omega) with ⟨v1, hv1, hv1Val⟩
+  rcases vec_push_ok_of_lt v1 (RootForwardRule.DropSourceMismatch expected_ns_addr)
+    (by simp [hv1Val, alloc.vec.Vec.new]; omega) with ⟨v2, hv2, hv2Val⟩
+  rcases vec_push_ok_of_lt v2 RootForwardRule.DropFibLocal
+    (by simp [hv2Val, hv1Val, alloc.vec.Vec.new]; omega) with ⟨v3, hv3, hv3Val⟩
+  rcases push_root_drop_cidrs_loop_total pdeny v3 0#usize (Nat.zero_le _)
+    (by simp [hv3Val, hv2Val, hv1Val, alloc.vec.Vec.new, hlen]; omega) with ⟨v4, hv4⟩
+  have hv4Len : v4.val.length = 18 := by
+    have hv4Val := push_root_drop_cidrs_eq_ok pdeny v3 v4 hv4
+    simp [hv4Val, hv3Val, hv2Val, hv1Val, alloc.vec.Vec.new, hlen]
+  rcases vec_push_ok_of_lt v4 RootForwardRule.AcceptAll (by omega) with ⟨v5, hv5, _⟩
+  exact ⟨v5, by simp [hv1, hv2, hv3, hpdeny, hv4, hv5, bind_tc_ok]⟩
+
 @[qedup.proof of := EvalRootForwardGuardBlocksIpv6SpoofLocalAndPlatform]
 theorem eval_root_forward_guard_blocks_ipv6_spoof_local_and_platform_ok :
     EvalRootForwardGuardBlocksIpv6SpoofLocalAndPlatform := by
   intro is_ipv6 saddr expected_ns_addr is_fib_local daddr
   unfold eval_root_forward_guard
-  rw [sr_platform_protected_eq]
-  rcases platform_protected_ipv4_total daddr with ⟨bp, hbp⟩
-  constructor
-  · intro hdrop
-    cases is_ipv6
-    · by_cases hs : saddr = expected_ns_addr
-      · cases is_fib_local
-        · simp only [Bool.false_eq_true, ↓reduceIte, hs, bne_self_eq_false, hbp, bind_tc_ok]
-          rcases hdrop with h6 | hne | hfl | hp
-          · cases h6
-          · exact absurd hs hne
-          · cases hfl
-          · rw [hbp] at hp
-            have htrue : bp = true := Result.ok_injective hp
-            simp [htrue]
-        · simp [hs]
-      · simp [hs]
-    · simp
-  · cases is_ipv6
-    · by_cases hs : saddr = expected_ns_addr
-      · cases is_fib_local
-        · simp only [Bool.false_eq_true, ↓reduceIte, hs, bne_self_eq_false, hbp, bind_tc_ok]
-          cases bp <;> simp
-        · simp [hs]
-      · simp [hs]
-    · simp
+  rcases compile_root_forward_rules_total expected_ns_addr with ⟨rules, hcomp⟩
+  simp only [hcomp, bind_tc_ok]
+  exact ⟨
+    compiled_root_rules_always_drop_ipv6_spoof_local_and_platform_ok
+      expected_ns_addr rules is_ipv6 saddr is_fib_local daddr hcomp,
+    compiled_root_rules_refines_guard_ok
+      expected_ns_addr rules is_ipv6 saddr is_fib_local daddr hcomp⟩
 
 private theorem uplink_subnet_base_eq_some
     (n : Std.U64) (hn : n.val ≤ 1048575) :

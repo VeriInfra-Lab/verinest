@@ -86,13 +86,8 @@ def HandleEgressRejectsNonRunningOrTerminal : Prop :=
 
 /-! ## M4 (#1351 S1): Multi-Tenant Access Non-Interference & Capability Guards -/
 
-/-- Exact bidirectional authorization predicate: only the sandbox's owning tenant or
-`SystemController` is authorized; every foreign tenant `t ≠ owner` is strictly rejected. -/
-@[qedup.spec id := "authorized_iff", root := "sandbox_controller_core::transition::authorized"]
-def AuthorizedIff : Prop :=
-  ∀ (actor : Actor) (owner : ids.TenantId),
-    transition.authorized actor owner = ok true ↔
-      (actor = Actor.Tenant owner ∨ actor = Actor.SystemController)
+-- Canonical `authorized_iff` spec lives in `Proofs.Units.ControllerCore.StateMachine.AuthorizedIff`
+-- to avoid duplicating the same `sandbox_controller_core::transition::authorized` obligation.
 
 /-- Multi-tenant non-interference for `handle_exec`: a `Running`, non-terminal sandbox strictly
 rejects any foreign tenant `t ≠ rec.owner` with `AuxiliaryReject.Unauthorized`. -/

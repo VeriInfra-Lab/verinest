@@ -69,6 +69,11 @@ pub trait Mode2WinnerCleaner: Send + Sync + 'static {
         &self,
         target: &Mode2WinnerTarget,
     ) -> Result<(), Mode2WinnerCleanupError>;
+
+    /// Record the verified running `vm_id` resolved for `(session, promote_key)`
+    /// during `PinAndApply` so dynamic cleaners can resolve that VM's protected
+    /// `fanout.vsock` control socket during `CommitAndSettle`.
+    fn observe_target_vm(&self, _session: &SessionId, _promote_key: &str, _vm_id: u64) {}
 }
 
 /// Default fail-closed cleaner used when no `branchd` control socket is configured.
@@ -527,6 +532,7 @@ enum PinRecoverPlan {
 
 async fn pin_and_begin_mode1_apply<H: ControllerHost + Send + 'static>(
     app: &Arc<sandproof_controller_service::application::ControllerApplication<H>>,
+    mode2_winner_cleaner: &Arc<dyn Mode2WinnerCleaner>,
     context: &AuthenticatedCenterContext,
     input: &PinAndApplyInputs,
     fault_hook: &impl Fn(&str),
@@ -539,14 +545,15 @@ async fn pin_and_begin_mode1_apply<H: ControllerHost + Send + 'static>(
     let app_auth = Arc::clone(app);
     let access_auth = input.access.clone();
     let ctx_auth = context.clone();
-    tokio::task::spawn_blocking(move || {
+    let vm_id = tokio::task::spawn_blocking(move || {
         app_auth
             .lifecycle_data_authorization(&access_auth, &ctx_auth, DataKind::FileWrite)
-            .map(|_| ())
+            .map(|(permit, _)| permit.target.vm.0)
             .map_err(map_app_error)
     })
     .await
     .map_err(|_| ReceiveError::Unavailable)??;
+    mode2_winner_cleaner.observe_target_vm(&input.session, &input.promote_key, vm_id);
 
     let digest_bytes = *input.diff_digest.as_bytes();
     let app_pin = Arc::clone(app);
@@ -655,13 +662,15 @@ async fn mark_diff_applied_and_reply<H: ControllerHost + Send + 'static>(
 
 async fn drive_pin_and_apply<H: ControllerHost + Send + 'static>(
     app: Arc<sandproof_controller_service::application::ControllerApplication<H>>,
+    mode2_winner_cleaner: Arc<dyn Mode2WinnerCleaner>,
     gateway: Arc<Gateway>,
     context: AuthenticatedCenterContext,
     input: PinAndApplyInputs,
     fault_hook: impl Fn(&str) + Send + 'static,
 ) -> Result<HostPromoteReply, ReceiveError> {
     let (digest_bytes, diff_applied) =
-        pin_and_begin_mode1_apply(&app, &context, &input, &fault_hook).await?;
+        pin_and_begin_mode1_apply(&app, &mode2_winner_cleaner, &context, &input, &fault_hook)
+            .await?;
 
     if !diff_applied
         && let Some(manifest) = input.diff_manifest.as_ref()
@@ -875,6 +884,7 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
             } => {
                 drive_pin_and_apply(
                     app,
+                    Arc::clone(&self.mode2_winner_cleaner),
                     gateway,
                     context,
                     PinAndApplyInputs {
