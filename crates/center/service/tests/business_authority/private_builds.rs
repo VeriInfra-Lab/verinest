@@ -695,6 +695,7 @@ fn actual_builder_policy_does_not_widen_runtime_network_or_lifetime_limits() {
         metadata: None,
         allow_internet_access: Some(true),
         network: None,
+        idle_policy: None,
     };
     assert!(matches!(
         app.create("8", public.clone()),

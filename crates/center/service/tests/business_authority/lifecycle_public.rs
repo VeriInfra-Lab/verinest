@@ -42,6 +42,7 @@ pub(super) fn request() -> PublicCreateRequest {
             timeout_ms: 5000,
             max_lifetime_ms: 5000,
         },
+        idle_policy: None,
     }
 }
 pub(super) fn setup(fixture: &Engine, proxy: &reply_loss::ReplyLoss) -> SharedBusinessAuthority {

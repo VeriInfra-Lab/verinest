@@ -4,7 +4,9 @@ use ring::hmac;
 use sandproof_api::PortError;
 use sandproof_controller_service::application::branching::BranchAccessSelector;
 use sandproof_protocol::checkpoint::restore::RestoreRouteIdentity;
-use sandproof_protocol::lifecycle::LifecycleAccessIdentity;
+use sandproof_protocol::lifecycle::{
+    AcceptedLifecycleIntent, IncarnationId, LifecycleAccessIdentity, PROTOCOL_VERSION,
+};
 
 pub(crate) struct Tokens(hmac::Key);
 impl Tokens {
@@ -55,6 +57,26 @@ impl Tokens {
     }
     pub(crate) fn verify(&self, identity: &LifecycleAccessIdentity, token: &str) -> bool {
         self.verify_message(|| Self::message(identity), token)
+    }
+
+    pub(crate) fn verify_initial(
+        &self,
+        original_create: &AcceptedLifecycleIntent,
+        token: &str,
+    ) -> bool {
+        let Ok(incarnation) = IncarnationId::try_from(1) else {
+            return false;
+        };
+        let initial_identity = LifecycleAccessIdentity {
+            protocol_version: PROTOCOL_VERSION,
+            center: original_create.center.clone(),
+            node: original_create.request.binding.node.clone(),
+            session: original_create.request.binding.session.clone(),
+            operation: original_create.request.binding.key.clone(),
+            accepted_version: original_create.accepted_version,
+            incarnation,
+        };
+        self.verify(&initial_identity, token)
     }
 
     pub(crate) fn verify_branch(&self, selector: &BranchAccessSelector, token: &str) -> bool {

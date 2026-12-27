@@ -789,6 +789,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             env_vars: None,
             allow_internet_access: network.and_then(|value| value.allow_internet_access),
             network: network.and_then(|value| value.network.clone()),
+            idle_policy: options.idle_policy,
         })?;
         if policy != sandbox_controller_core::NetworkPolicy::DenyAll {
             if !self.config.public_ipv4_enabled {

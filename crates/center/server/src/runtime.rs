@@ -380,6 +380,7 @@ async fn coordinate(
                     if check_pending {
                         app.lifecycle_background_round_has_pending(|| {
                             observation::refresh(
+                                &app,
                                 &observation.authority,
                                 &observation.hosts,
                                 observation.policy,
@@ -389,6 +390,7 @@ async fn coordinate(
                     } else {
                         app.lifecycle_background_round(|| {
                             observation::refresh(
+                                &app,
                                 &observation.authority,
                                 &observation.hosts,
                                 observation.policy,

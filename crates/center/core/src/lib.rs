@@ -9,8 +9,10 @@ mod model;
 mod validation;
 mod window;
 pub use lifecycle::{
-    AcceptanceTime, CreateParameters, LIFECYCLE_PROFILE_VERSION, LifecycleOperationRecord,
-    LifecycleProfile, LifecycleSubmission, LifecycleWindow, SessionPhase, next_lifecycle_version,
+    AcceptanceTime, CreateParameters, CycleCompactionDecision, LIFECYCLE_PROFILE_VERSION,
+    LifecycleOperationRecord, LifecycleProfile, LifecycleSubmission, LifecycleWindow, SessionPhase,
+    decide_settled_cycle_compaction, next_capture_with_highwater, next_lifecycle_version,
+    valid_compacted_version_link,
 };
 pub use model::*;
 /// Pure syntax/frontier check used by recovery; it grants no authority.

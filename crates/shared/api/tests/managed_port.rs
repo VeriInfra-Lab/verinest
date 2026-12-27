@@ -2474,6 +2474,7 @@ fn request() -> CreateRequest {
         network: None,
         metadata: None,
         env_vars: None,
+        idle_policy: None,
     }
 }
 

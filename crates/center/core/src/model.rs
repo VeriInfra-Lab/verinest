@@ -147,6 +147,15 @@ pub struct Sandbox {
     /// Preserve every removed Sampled time, including Some(0) and clock rollback.
     #[serde(deserialize_with = "crate::lifecycle::required_option")]
     pub compacted_sampled_acceptance_max_ms: Option<u64>,
+    /// Greatest accepted version removed by settled-cycle rolling compaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compacted_cycle_through: Option<u64>,
+    /// Greatest capture id removed by settled-cycle rolling compaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compacted_capture_highwater: Option<u64>,
+    /// Greatest sampled acceptance timestamp removed by settled-cycle rolling compaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compacted_cycle_sampled_max_ms: Option<u64>,
 }
 impl Sandbox {
     /// The latest execution-producing operation. Historical first Create is

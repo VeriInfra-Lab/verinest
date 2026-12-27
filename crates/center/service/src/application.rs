@@ -245,6 +245,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                 allow_internet_access: command.allow_internet_access,
                 network: command.network,
             }),
+            idle_policy: command.idle_policy,
             // The host alone installs its trusted LOCAL descriptor.
             template: None,
         };

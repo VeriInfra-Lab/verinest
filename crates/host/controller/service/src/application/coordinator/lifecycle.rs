@@ -422,6 +422,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 allow_internet_access: request.allow_internet_access,
                 network: request.network,
             }),
+            idle_policy: request.idle_policy,
             template: self.resolve_template(&inner, tenant, &request.template_id)?,
         };
         self.create_locked(&mut inner, tenant, &options, policy, timeout, None)

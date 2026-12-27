@@ -91,6 +91,8 @@ pub struct CreateRequest {
     pub metadata: Option<std::collections::BTreeMap<String, String>>,
     #[serde(default, rename = "envVars")]
     pub env_vars: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_policy: Option<sandproof_protocol::lifecycle::IdlePolicy>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Default)]
@@ -403,6 +405,7 @@ async fn create<P: ControllerPort>(
                 network: request.network.clone(),
             }),
             template: None,
+            idle_policy: request.idle_policy,
         })
         .validate()
         .is_err()

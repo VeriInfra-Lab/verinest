@@ -8,6 +8,7 @@ mod authority;
 mod confirmation;
 mod digest;
 mod identity;
+mod idle;
 mod manifest;
 mod observation;
 mod promote;
@@ -30,6 +31,7 @@ pub use identity::{
     CaptureId, ExpectedSession, IncarnationId, OperationBinding, OperationKey, RequestSequence,
     RequestWindowId, RetentionBinding, RetentionWindowId, SessionId,
 };
+pub use idle::{IdlePolicy, TimeoutAction};
 pub use manifest::{
     CaptureBinding, MANIFEST_FORMAT_VERSION, MAX_WRITABLE_DRIVES, ManifestError, SnapshotFile,
     SnapshotFileKind, SnapshotManifest, VmCompatibility, WritableDrive, disk_bundle_path,

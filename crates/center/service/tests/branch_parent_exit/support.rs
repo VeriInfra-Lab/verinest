@@ -144,6 +144,7 @@ pub(super) fn authority_at_with_limit(
             timeout_ms: 5000,
             max_lifetime_ms: 5000,
         },
+        idle_policy: None,
     };
     (authority, request, limit)
 }

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 pub const STATUS_PATH: &str = "/internal/node-status";
 pub const STATUS_REQUEST_BYTES: usize = 1024;
-pub const STATUS_RESPONSE_BYTES: usize = 2048;
+pub const STATUS_RESPONSE_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,6 +25,15 @@ impl StatusRequest {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct HostIdleCandidate {
+    pub session: sandproof_protocol::lifecycle::SessionId,
+    pub action: sandproof_protocol::lifecycle::TimeoutAction,
+    pub last_activity_ms: u64,
+    pub active_user_leases: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HostStatus {
     pub node: NodeIdentity,
     /// Protected inbox capacity, not inferred from native IDs or physical slots.
@@ -39,6 +48,9 @@ pub struct HostStatus {
     /// legacy payloads, callers fall back to `free.instances`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub free_execution_slots: Option<u64>,
+    /// Running sandboxes whose configured idle timeout has elapsed with zero active user leases.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub idle_candidates: Vec<HostIdleCandidate>,
 }
 impl HostStatus {
     /// Physical execution slots available for resuming existing sessions.
@@ -56,6 +68,10 @@ impl HostStatus {
             || self
                 .free_execution_slots
                 .is_some_and(|slots| slots < self.free.instances)
+            || self.idle_candidates.len() > usize::from(self.retention_slots)
+            || self.idle_candidates.iter().any(|candidate| {
+                candidate.active_user_leases != 0 || candidate.last_activity_ms == 0
+            })
         {
             return Err(TransportError::InvalidResponse);
         }
@@ -68,4 +84,94 @@ pub trait StatusReceiver: Send + Sync + 'static {
         &self,
         request: StatusRequest,
     ) -> impl std::future::Future<Output = Result<HostStatus, ReceiveError>> + Send;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sandproof_protocol::lifecycle::{SessionId, TimeoutAction};
+
+    fn test_node() -> NodeIdentity {
+        NodeIdentity {
+            deployment_id: "deployment".try_into().unwrap(),
+            node_id: "host-1".try_into().unwrap(),
+            node_generation: 1.try_into().unwrap(),
+        }
+    }
+
+    fn base_status(node: NodeIdentity) -> HostStatus {
+        HostStatus {
+            node,
+            retention_slots: 2,
+            observed_at_ms: 5_000,
+            free: Resources::ZERO,
+            free_execution_slots: Some(1),
+            idle_candidates: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn status_response_limit_is_64_kib_and_idle_candidates_roundtrip() {
+        assert_eq!(STATUS_RESPONSE_BYTES, 64 * 1024);
+        let node = test_node();
+        let request = StatusRequest { node: node.clone() };
+        let empty = base_status(node.clone());
+        let json = serde_json::to_value(&empty).unwrap();
+        assert!(json.get("idle_candidates").is_none());
+        assert!(empty.validate_for(&request).is_ok());
+
+        let mut with_candidate = empty;
+        with_candidate.idle_candidates.push(HostIdleCandidate {
+            session: SessionId::try_from("sb-1").unwrap(),
+            action: TimeoutAction::Pause,
+            last_activity_ms: 1_000,
+            active_user_leases: 0,
+        });
+        assert!(with_candidate.validate_for(&request).is_ok());
+        let roundtrip: HostStatus =
+            serde_json::from_slice(&serde_json::to_vec(&with_candidate).unwrap()).unwrap();
+        assert_eq!(roundtrip, with_candidate);
+    }
+
+    #[test]
+    fn status_validation_rejects_invalid_idle_candidates() {
+        let node = test_node();
+        let request = StatusRequest { node: node.clone() };
+
+        let mut active_lease = base_status(node.clone());
+        active_lease.idle_candidates.push(HostIdleCandidate {
+            session: SessionId::try_from("sb-1").unwrap(),
+            action: TimeoutAction::Destroy,
+            last_activity_ms: 1_000,
+            active_user_leases: 1,
+        });
+        assert!(active_lease.validate_for(&request).is_err());
+
+        let mut zero_activity = base_status(node.clone());
+        zero_activity.idle_candidates.push(HostIdleCandidate {
+            session: SessionId::try_from("sb-1").unwrap(),
+            action: TimeoutAction::Pause,
+            last_activity_ms: 0,
+            active_user_leases: 0,
+        });
+        assert!(zero_activity.validate_for(&request).is_err());
+
+        let mut too_many = base_status(node);
+        too_many.retention_slots = 1;
+        too_many.idle_candidates = vec![
+            HostIdleCandidate {
+                session: SessionId::try_from("sb-1").unwrap(),
+                action: TimeoutAction::Pause,
+                last_activity_ms: 1_000,
+                active_user_leases: 0,
+            },
+            HostIdleCandidate {
+                session: SessionId::try_from("sb-2").unwrap(),
+                action: TimeoutAction::Destroy,
+                last_activity_ms: 1_000,
+                active_user_leases: 0,
+            },
+        ];
+        assert!(too_many.validate_for(&request).is_err());
+    }
 }

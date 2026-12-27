@@ -24,12 +24,14 @@ pub(crate) fn next_capture_value(maximum: u64) -> Result<u64, DecisionError> {
 
 pub(super) fn next_capture(
     history: &[LifecycleOperationRecord],
+    compacted_capture_highwater: u64,
 ) -> Result<CaptureId, DecisionError> {
     let mut maximum = 0u64;
     for operation in history {
         maximum = next_capture_step(maximum, &operation.intent.request.operation);
     }
-    let value = next_capture_value(maximum)?;
+    let value =
+        super::cycle_compaction::next_capture_with_highwater(compacted_capture_highwater, maximum)?;
     CaptureId::try_from(value).map_err(|_| DecisionError::Exhausted)
 }
 
@@ -300,16 +302,21 @@ impl CenterState {
                 now_ms,
                 sandproof_protocol::internal::INTERNAL_PROTOCOL_VERSION,
             );
+        let mut working = previous.compact_for_followup_if_needed(
+            self.bounds.operations_per_sandbox,
+            false,
+            false,
+        )?;
         permits_resume_admission(
-            previous.phase(),
-            previous.terminating(),
+            working.phase(),
+            working.terminating(),
             has_unloaded_source,
             sampled_at_ms,
             end_at_ms,
             max_end_at_ms,
             now_ms,
             node_reachable,
-            previous.operations.len(),
+            working.operations.len(),
             usize::from(self.bounds.operations_per_sandbox) - 1,
         )?;
         let source = source.ok_or(DecisionError::Conflict)?;
@@ -351,15 +358,14 @@ impl CenterState {
         intent.accepted_version = version;
         let mut next = self.clone();
         next.operation_highwater = number;
-        next.sandboxes[index]
-            .operations
-            .push(LifecycleOperationRecord::followup(
-                submission,
-                prior,
-                intent.clone(),
-                number,
-                now_ms,
-            ));
+        working.operations.push(LifecycleOperationRecord::followup(
+            submission,
+            prior,
+            intent.clone(),
+            number,
+            now_ms,
+        ));
+        next.sandboxes[index] = working;
         // Includes newly reacquired CPU/RAM/slot responsibility; historical
         // Unloaded must not suppress the current candidate's reservation.
         if !next.is_valid() {

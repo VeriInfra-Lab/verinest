@@ -8,12 +8,17 @@ use sandproof_protocol::lifecycle::{
 };
 use sandproof_protocol::{SandboxId, TenantId, internal::NodeIdentity};
 use serde::{Deserialize, Serialize};
+mod cycle_compaction;
 mod key;
 mod ready;
 mod renewal;
 mod resume;
 mod unloaded;
 mod validation;
+pub use cycle_compaction::{
+    CycleCompactionDecision, decide_settled_cycle_compaction, next_capture_with_highwater,
+    valid_compacted_version_link,
+};
 pub use sandproof_protocol::lifecycle::CreateParameters;
 
 /// One supported current format. Missing registration is not a legacy profile.
@@ -350,6 +355,9 @@ impl Sandbox {
         if self
             .compacted_sampled_acceptance_max_ms
             .is_some_and(|maximum| maximum > now_ms)
+            || self
+                .compacted_cycle_sampled_max_ms
+                .is_some_and(|maximum| maximum > now_ms)
         {
             return false;
         }
@@ -800,6 +808,9 @@ impl CenterState {
             confirmed_renewal: None,
             compacted_sdk_through: None,
             compacted_sampled_acceptance_max_ms: None,
+            compacted_cycle_through: None,
+            compacted_capture_highwater: None,
+            compacted_cycle_sampled_max_ms: None,
         });
         if !next.is_valid() {
             return Err(DecisionError::Invalid);
@@ -822,18 +833,16 @@ impl CenterState {
             return self.accept_lifecycle_resume(index, submission, version, now_ms);
         }
         let destroy = matches!(submission, LifecycleSubmission::Destroy { .. });
-        if !permits_followup_operation_slot(
-            previous.operations.len(),
+        let mut working = previous.compact_for_followup_if_needed(
             self.bounds.operations_per_sandbox,
             destroy,
-        ) {
-            return Err(DecisionError::Capacity);
-        }
-        if previous.terminating() || (!destroy && previous.phase() != SessionPhase::Running) {
+            true,
+        )?;
+        if working.terminating() || (!destroy && working.phase() != SessionPhase::Running) {
             return Err(DecisionError::Conflict);
         }
         if matches!(submission, LifecycleSubmission::Renew { key, .. } if key.window.get() == 2)
-            && previous.unconfirmed_sdk_renewal().is_some()
+            && working.unconfirmed_sdk_renewal().is_some()
         {
             return Err(DecisionError::Unavailable);
         }
@@ -862,7 +871,10 @@ impl CenterState {
             LifecycleSubmission::Destroy { .. } => LifecycleOperation::Destroy {},
             LifecycleSubmission::Unload { .. } => LifecycleOperation::Unload {
                 source_incarnation: incarnation,
-                capture: resume::next_capture(previous.operations())?,
+                capture: resume::next_capture(
+                    working.operations(),
+                    working.compacted_capture_highwater.unwrap_or(0),
+                )?,
             },
             LifecycleSubmission::Renew {
                 timeout_secs,
@@ -896,15 +908,14 @@ impl CenterState {
         };
         let mut next = self.clone();
         next.operation_highwater = number;
-        next.sandboxes[index]
-            .operations
-            .push(LifecycleOperationRecord::followup(
-                submission,
-                prior,
-                intent.clone(),
-                number,
-                now_ms,
-            ));
+        working.operations.push(LifecycleOperationRecord::followup(
+            submission,
+            prior,
+            intent.clone(),
+            number,
+            now_ms,
+        ));
+        next.sandboxes[index] = working;
         if !next.is_valid() {
             return Err(DecisionError::Invalid);
         }

@@ -15,6 +15,7 @@ impl From<CreateRequest> for app::CreateCommand {
             network: value.network,
             metadata: value.metadata,
             env_vars: value.env_vars,
+            idle_policy: value.idle_policy,
         }
     }
 }

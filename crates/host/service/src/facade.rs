@@ -65,6 +65,36 @@ impl<H: ControllerHost + Send + 'static> HostFacade<H> {
         self.lifecycle.clone()
     }
 
+    /// Shared native data gateway.
+    #[must_use]
+    pub fn gateway(&self) -> &Arc<Gateway> {
+        &self.gateway
+    }
+
+    /// Shared per-sandbox user-activity tracker owned by the data gateway.
+    #[must_use]
+    pub fn activity(&self) -> &Arc<data_gateway::SandboxActivityTracker> {
+        self.gateway.activity()
+    }
+
+    /// Read-only list of running sessions carrying an active `IdlePolicy`.
+    /// # Errors
+    /// Fails closed when the durable authority cannot be inspected.
+    pub fn running_idle_policies(
+        &self,
+        node: &sandproof_protocol::internal::NodeIdentity,
+    ) -> Result<
+        Vec<(
+            sandproof_protocol::lifecycle::SessionId,
+            sandproof_protocol::lifecycle::IdlePolicy,
+            bool,
+            u64,
+        )>,
+        sandproof_controller_service::application::ApplicationError,
+    > {
+        self.application.lifecycle_running_idle_policies(node)
+    }
+
     /// Drive one Mode 2 -> Mode 1 promote phase using the shared gateway and work gate.
     /// # Errors
     /// Rejects invalid signatures, conflicting states, invalid manifests, or unavailable guest/WAL.

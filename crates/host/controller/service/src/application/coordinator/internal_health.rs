@@ -179,6 +179,30 @@ impl<H: ControllerHost> ControllerApplication<H> {
             free_execution_slots,
         ))
     }
+
+    /// Read-only list of running sessions carrying an active `IdlePolicy`
+    /// (`idle_timeout_ms > 0`) paired with whether an intent is pending.
+    /// # Errors
+    /// Unknown host state or shared corruption cannot produce candidates.
+    pub fn lifecycle_running_idle_policies(
+        &self,
+        node: &NodeIdentity,
+    ) -> Result<
+        Vec<(
+            sandproof_protocol::lifecycle::SessionId,
+            sandproof_protocol::lifecycle::IdlePolicy,
+            bool,
+            u64,
+        )>,
+        ApplicationError,
+    > {
+        self.inner
+            .lock()
+            .map_err(|_| ApplicationError::Busy)?
+            .journal
+            .lifecycle_running_idle_policies(node)
+            .map_err(map_journal)
+    }
     /// Inspect the ORIGINAL authority under its application lock. This is not
     /// physical health or a check of every guest credential, and grants no
     /// permission. Unlike public error mapping it retains shared failure class.

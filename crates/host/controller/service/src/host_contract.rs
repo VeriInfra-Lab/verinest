@@ -8,7 +8,7 @@ use sandbox_controller_core::{
         slots::{HostBinding, HostSlotId},
     },
 };
-use sandproof_protocol::ResourceEvidence;
+use sandproof_protocol::{ResourceEvidence, lifecycle::IdlePolicy};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -29,6 +29,8 @@ pub struct CreateOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     /// Trusted resolved descriptor, never copied from a client's host-path input.
     pub template: Option<TemplateBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_policy: Option<IdlePolicy>,
 }
 
 /// Original supported network fields, before canonicalizing the enforced policy.

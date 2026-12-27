@@ -409,6 +409,7 @@ fn input() -> PublicCreateRequest {
             timeout_ms: 1000,
             max_lifetime_ms: 1000,
         },
+        idle_policy: None,
     }
 }
 fn request(secret: &str, value: &serde_json::Value) -> Request<Body> {

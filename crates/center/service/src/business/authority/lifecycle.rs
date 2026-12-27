@@ -17,9 +17,10 @@ use sandproof_protocol::{
     TenantId,
     checkpoint::host::IsolatedSaveValidation,
     lifecycle::{
-        AcceptedLifecycleIntent, CreateObservation, CurrentCreateReadiness, LifecycleOperation,
-        OperationKey, PublicCreateRequest, PublicDestroyRequest, PublicResumeRequest,
-        PublicSessionPhase, PublicSessionView, PublicUnloadRequest, SessionId,
+        AcceptedLifecycleIntent, CreateObservation, CurrentCreateReadiness, CurrentResumeReadiness,
+        LifecycleOperation, OperationKey, PublicCreateRequest, PublicDestroyRequest,
+        PublicResumeRequest, PublicSessionPhase, PublicSessionView, PublicUnloadRequest,
+        ResumeObservation, SessionId, TimeoutAction,
     },
 };
 
@@ -257,9 +258,24 @@ impl SharedBusinessAuthority {
         now: impl FnOnce() -> Result<u64, PortError>,
     ) -> Result<AcceptedLifecycleIntent, PortError> {
         check_public_window(request.window)?;
+        let parameters = if let Some(idle_policy) = request.idle_policy {
+            let mut options: CreateOptions = serde_json::from_slice(&request.parameters.options)
+                .map_err(|_| PortError::Invalid)?;
+            if let Some(existing) = options.idle_policy
+                && existing != idle_policy
+            {
+                return Err(PortError::Conflict);
+            }
+            options.idle_policy = Some(idle_policy);
+            let mut updated = request.parameters.clone();
+            updated.options = serde_json::to_vec(&options).map_err(|_| PortError::Invalid)?;
+            updated
+        } else {
+            request.parameters.clone()
+        };
         self.accept_create_from(
             owner,
-            &request.parameters,
+            &parameters,
             policy,
             now,
             CreateKeySource::Explicit(request.window, request.sequence),
@@ -369,6 +385,7 @@ impl SharedBusinessAuthority {
                     network: networking.and_then(|n| n.network.clone()),
                     metadata: None,
                     env_vars: None,
+                    idle_policy: options.idle_policy,
                 };
                 if selected_policy(&command).map_err(to_authority)?
                     != sandbox_controller_core::NetworkPolicy::DenyAll
@@ -673,6 +690,200 @@ impl SharedBusinessAuthority {
                 } else {
                     Ok((next, intent))
                 }
+            })
+            .map_err(authority_error)
+    }
+
+    /// Internal idle-timeout enforcement triggered by an authenticated host
+    /// status candidate. Strict CAS (`expected_version`) prevents racing with a
+    /// concurrent user `Destroy`.
+    ///
+    /// # Errors
+    /// Rejects non-`Running`, stale versions, mismatched policy/action,
+    /// branch-blocked unloads, or stale host observations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn accept_internal_idle_action(
+        &self,
+        owner: &TenantId,
+        session: &SessionId,
+        expected_version: u64,
+        action: TimeoutAction,
+        observation: Option<&CreateObservation>,
+        resumed_obs: Option<&ResumeObservation>,
+        now_ms: u64,
+    ) -> Result<AcceptedLifecycleIntent, PortError> {
+        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        authority.snapshot_envelope().map_err(authority_error)?;
+        authority
+            .decide(|current| {
+                if current
+                    .metadata
+                    .private_sandboxes()
+                    .contains(session.as_protocol_id())
+                {
+                    return Err(DecisionError::NotFound.into());
+                }
+                let record = current
+                    .center
+                    .lifecycle_session(owner, session)
+                    .ok_or(DecisionError::NotFound)?;
+                if record.terminating() || record.phase() != SessionPhase::Running {
+                    return Err(DecisionError::Conflict.into());
+                }
+                let prior = record
+                    .operations()
+                    .last()
+                    .ok_or(DecisionError::Invalid)?
+                    .intent();
+                if prior.accepted_version != expected_version {
+                    return Err(DecisionError::Stale.into());
+                }
+                let first = record
+                    .operations()
+                    .first()
+                    .ok_or(DecisionError::Invalid)?
+                    .intent();
+                let LifecycleOperation::Create { create, .. } = &first.request.operation else {
+                    return Err(DecisionError::Invalid.into());
+                };
+                let options: CreateOptions =
+                    serde_json::from_slice(&create.options).map_err(|_| DecisionError::Invalid)?;
+                let Some(policy) = options.idle_policy else {
+                    return Err(DecisionError::Conflict.into());
+                };
+                if policy.idle_timeout_ms == 0 || policy.on_timeout != action {
+                    return Err(DecisionError::Conflict.into());
+                }
+
+                match action {
+                    TimeoutAction::Pause => {
+                        if blocks_public_unload(current, owner, session) {
+                            return Err(DecisionError::Conflict.into());
+                        }
+                        let observed = match (observation, resumed_obs) {
+                            (Some(_), Some(_)) => return Err(DecisionError::Invalid.into()),
+                            (Some(obs), None) => {
+                                let CurrentCreateReadiness::Observed { facts } = &obs.readiness
+                                else {
+                                    return Err(DecisionError::Unavailable.into());
+                                };
+                                if obs.request.request.binding.key.owner != *owner
+                                    || &obs.request.request.binding.session != session
+                                    || now_ms >= facts.end_at_ms
+                                {
+                                    return Err(DecisionError::Stale.into());
+                                }
+                                current.center.accept_lifecycle_create_observation(obs)?
+                            }
+                            (None, Some(obs)) => {
+                                let CurrentResumeReadiness::Observed { facts } = &obs.readiness
+                                else {
+                                    return Err(DecisionError::Unavailable.into());
+                                };
+                                if obs.request.request.binding.key.owner != *owner
+                                    || &obs.request.request.binding.session != session
+                                    || now_ms >= facts.end_at_ms
+                                {
+                                    return Err(DecisionError::Stale.into());
+                                }
+                                super::branch_restore::guard_resume_publication(current, obs)?;
+                                current.center.accept_lifecycle_resume_observation(obs)?
+                            }
+                            (None, None) => {
+                                let facts =
+                                    record.current_running().ok_or(DecisionError::Unavailable)?;
+                                if now_ms >= facts.end_at_ms || now_ms >= facts.max_end_at_ms {
+                                    return Err(DecisionError::Stale.into());
+                                }
+                                current.center.clone()
+                            }
+                        };
+                        let submission = LifecycleSubmission::Unload {
+                            key: observed.next_sdk_operation_key(owner)?,
+                            session: session.clone(),
+                            expected_version,
+                        };
+                        let (next, intent) =
+                            observed.accept_lifecycle(owner, &submission, now_ms)?;
+                        Ok((current.with_center(next), intent))
+                    }
+                    TimeoutAction::Destroy => {
+                        let submission = LifecycleSubmission::Destroy {
+                            key: current.center.next_sdk_operation_key(owner)?,
+                            session: session.clone(),
+                            expected_version,
+                        };
+                        let (next, intent) =
+                            current
+                                .center
+                                .accept_lifecycle(owner, &submission, now_ms)?;
+                        Ok((current.with_center(next), intent))
+                    }
+                }
+            })
+            .map_err(authority_error)
+    }
+
+    /// Internal auto-resume triggered by an authenticated data-plane request.
+    ///
+    /// # Errors
+    /// Requires `Unloaded` phase, non-terminating record, matching CAS version,
+    /// `idle_policy.auto_resume == true`, and sufficient node execution headroom.
+    pub fn accept_internal_auto_resume(
+        &self,
+        owner: &TenantId,
+        session: &SessionId,
+        expected_version: u64,
+        now_ms: u64,
+    ) -> Result<AcceptedLifecycleIntent, PortError> {
+        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        authority.snapshot_envelope().map_err(authority_error)?;
+        authority
+            .decide(|current| {
+                if current
+                    .metadata
+                    .private_sandboxes()
+                    .contains(session.as_protocol_id())
+                {
+                    return Err(DecisionError::NotFound.into());
+                }
+                let record = current
+                    .center
+                    .lifecycle_session(owner, session)
+                    .ok_or(DecisionError::NotFound)?;
+                if record.terminating() || record.phase() != SessionPhase::Unloaded {
+                    return Err(DecisionError::Conflict.into());
+                }
+                let prior = record
+                    .operations()
+                    .last()
+                    .ok_or(DecisionError::Invalid)?
+                    .intent();
+                if prior.accepted_version != expected_version {
+                    return Err(DecisionError::Stale.into());
+                }
+                let first = record
+                    .operations()
+                    .first()
+                    .ok_or(DecisionError::Invalid)?
+                    .intent();
+                let LifecycleOperation::Create { create, .. } = &first.request.operation else {
+                    return Err(DecisionError::Invalid.into());
+                };
+                let options: CreateOptions =
+                    serde_json::from_slice(&create.options).map_err(|_| DecisionError::Invalid)?;
+                if !options.idle_policy.is_some_and(|policy| policy.auto_resume) {
+                    return Err(DecisionError::Conflict.into());
+                }
+                let submission = LifecycleSubmission::Resume {
+                    key: current.center.next_sdk_operation_key(owner)?,
+                    session: session.clone(),
+                    expected_version,
+                };
+                let (next, intent) = current
+                    .center
+                    .accept_lifecycle(owner, &submission, now_ms)?;
+                Ok((current.with_center(next), intent))
             })
             .map_err(authority_error)
     }

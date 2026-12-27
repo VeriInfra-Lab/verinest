@@ -11,7 +11,8 @@ use sandproof_controller_service::{
 use sandproof_protocol::checkpoint::{TargetId, restore::RestoreRouteIdentity};
 use sandproof_protocol::internal::lifecycle::CreateBinding;
 use sandproof_protocol::lifecycle::{
-    AcceptedLifecycleIntent, LifecycleAccessIdentity, LifecycleOperation,
+    AcceptedLifecycleIntent, IncarnationId, LifecycleAccessIdentity, LifecycleOperation,
+    PROTOCOL_VERSION, SessionId,
 };
 use sandproof_protocol::numeric::bytes_to_mebibytes;
 use sandproof_protocol::{SandboxId, TenantId};
@@ -23,6 +24,19 @@ pub struct DataRoute {
     pub restored: Option<RestoreRouteIdentity>,
     pub authorized_at_ms: u64,
     pub max_end_at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DataRouteResolution {
+    Ready(DataRoute),
+    NeedsGate {
+        owner: TenantId,
+        session: SessionId,
+        phase: SessionPhase,
+        auto_resume_enabled: bool,
+        terminal_or_destroyed: bool,
+        current_version: u64,
+    },
 }
 pub(crate) fn live(record: &Sandbox, now: u64) -> bool {
     record.phase() == SessionPhase::Running
@@ -256,6 +270,136 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         result.ok_or(PortError::NotFound)
     }
 
+    /// Authenticate a data-plane token against live or wake-eligible visible
+    /// sandboxes without allocating singleflight state for unauthenticated callers.
+    ///
+    /// # Errors
+    /// Unauthenticated, replaced, or hidden tokens fail with `NotFound`.
+    /// Fenced or unreachable live nodes fail with `Busy`.
+    pub fn resolve_data_route_or_wake_target(
+        &self,
+        token: &str,
+    ) -> Result<DataRouteResolution, PortError> {
+        match self.resolve_data_route(token) {
+            Ok(route) => return Ok(DataRouteResolution::Ready(route)),
+            Err(PortError::NotFound) => {}
+            Err(error) => return Err(error),
+        }
+
+        let view = self.public_snapshot()?;
+        let now = self.now()?;
+        let mut resolution: Option<DataRouteResolution> = None;
+
+        for record in view.state.sandboxes() {
+            if !view.visible(record) {
+                continue;
+            }
+            let (original_intent, create) = original_create(record)?;
+            let options: CreateOptions =
+                serde_json::from_slice(&create.options).map_err(|_| PortError::Busy)?;
+            let auto_resume_enabled = options.idle_policy.is_some_and(|policy| policy.auto_resume);
+            let identity = identity_for_record(record)?;
+
+            let current_matches = self.tokens.verify(&identity, token);
+            let initial_matches =
+                auto_resume_enabled && self.tokens.verify_initial(original_intent, token);
+            let source_matches = auto_resume_enabled
+                && match record
+                    .operations()
+                    .last()
+                    .map(|op| &op.intent().request.operation)
+                {
+                    Some(LifecycleOperation::Resume {
+                        source_incarnation, ..
+                    }) => {
+                        let source_identity = LifecycleAccessIdentity {
+                            incarnation: *source_incarnation,
+                            ..identity.clone()
+                        };
+                        self.tokens.verify(&source_identity, token)
+                    }
+                    _ => false,
+                };
+            if !current_matches && !initial_matches && !source_matches {
+                continue;
+            }
+
+            if view.restored_routes.iter().any(|replacement| {
+                matches!(&replacement.execution.target, TargetId::Original { .. })
+                    && replacement.matches_parent(&identity)
+            }) {
+                return Err(PortError::NotFound);
+            }
+            if view.checkpoint_fenced(&identity, None) {
+                return Err(PortError::Busy);
+            }
+            if resolution.is_some() {
+                return Err(PortError::Busy);
+            }
+
+            let phase = record.phase();
+            if phase == SessionPhase::Running && live(record, now) {
+                if !view.state.node_is_reachable(&identity.node, now) {
+                    sandproof_controller_service::application::fault::FaultRecord::application(
+                        sandproof_controller_service::application::fault::FaultStage::CenterNodeFreshness,
+                        &PortError::Busy,
+                        sandproof_controller_service::application::fault::FaultContext::default(),
+                    )
+                    .emit();
+                    return Err(PortError::Busy);
+                }
+                let route = route_for_record(&view.state, record, now)?;
+                resolution = Some(DataRouteResolution::Ready(route));
+            } else {
+                let terminal_or_destroyed = matches!(
+                    phase,
+                    SessionPhase::StateLost | SessionPhase::Terminating | SessionPhase::Cleaned
+                ) || max_end_reached(record, now);
+                resolution = Some(DataRouteResolution::NeedsGate {
+                    owner: identity.operation.owner,
+                    session: identity.session,
+                    phase,
+                    auto_resume_enabled,
+                    terminal_or_destroyed,
+                    current_version: identity.accepted_version,
+                });
+            }
+        }
+
+        resolution.ok_or(PortError::NotFound)
+    }
+
+    pub(crate) fn auto_resume_enabled_for_route(&self, route: &DataRoute) -> bool {
+        if route.branch.is_some() || route.restored.is_some() {
+            return false;
+        }
+        let Ok(snapshot) = self.snapshot() else {
+            return false;
+        };
+        let Some(record) =
+            snapshot.lifecycle_session(&route.identity.operation.owner, &route.identity.session)
+        else {
+            return false;
+        };
+        let Ok((_, create)) = original_create(record) else {
+            return false;
+        };
+        let Ok(options) = serde_json::from_slice::<CreateOptions>(&create.options) else {
+            return false;
+        };
+        options.idle_policy.is_some_and(|policy| policy.auto_resume)
+    }
+
+    pub(crate) fn issue_token_for_route(&self, route: &DataRoute) -> Option<String> {
+        if let Some(restored) = &route.restored {
+            self.tokens.issue_restored(restored).ok()
+        } else if let Some(branch) = &route.branch {
+            self.tokens.issue_branch(branch).ok()
+        } else {
+            self.tokens.issue(&route.identity).ok()
+        }
+    }
+
     pub(crate) fn branch_session_attempt(
         &self,
         tenant: &TenantId,
@@ -361,6 +505,65 @@ fn replaces_branch(route: &RestoreRouteIdentity, selector: &BranchAccessSelector
         && route.execution.session == selector.batch.parent
         && route.execution.incarnation == selector.batch.incarnation
         && matches!(&route.execution.target, TargetId::Branch { branch } if *branch == selector.branch)
+}
+
+fn max_end_reached(record: &Sandbox, now: u64) -> bool {
+    if let Some(facts) = record.last_running() {
+        return now >= facts.max_end_at_ms || now >= facts.end_at_ms;
+    }
+    if let Some(unloaded) = record
+        .operations()
+        .last()
+        .and_then(|op| op.unloaded())
+        .and_then(|obs| obs.outcome.unloaded())
+    {
+        return now >= unloaded.max_end_at_ms || now >= unloaded.end_at_ms;
+    }
+    record.termination_due(now)
+}
+
+fn identity_for_record(record: &Sandbox) -> Result<LifecycleAccessIdentity, PortError> {
+    let current = record.operations().last().ok_or(PortError::Busy)?.intent();
+    let fallback_incarnation = IncarnationId::try_from(1).map_err(|_| PortError::Busy)?;
+    let incarnation = match &current.request.operation {
+        LifecycleOperation::Create {
+            target_incarnation, ..
+        }
+        | LifecycleOperation::Resume {
+            target_incarnation, ..
+        } => *target_incarnation,
+        LifecycleOperation::Renew { incarnation, .. } => *incarnation,
+        LifecycleOperation::Unload {
+            source_incarnation, ..
+        } => *source_incarnation,
+        LifecycleOperation::Destroy {} => record
+            .operations()
+            .iter()
+            .rev()
+            .find_map(|op| match &op.intent().request.operation {
+                LifecycleOperation::Create {
+                    target_incarnation, ..
+                }
+                | LifecycleOperation::Resume {
+                    target_incarnation, ..
+                } => Some(*target_incarnation),
+                LifecycleOperation::Renew { incarnation, .. } => Some(*incarnation),
+                LifecycleOperation::Unload {
+                    source_incarnation, ..
+                } => Some(*source_incarnation),
+                LifecycleOperation::Destroy {} => None,
+            })
+            .unwrap_or(fallback_incarnation),
+    };
+    Ok(LifecycleAccessIdentity {
+        protocol_version: PROTOCOL_VERSION,
+        center: current.center.clone(),
+        node: current.request.binding.node.clone(),
+        session: current.request.binding.session.clone(),
+        operation: current.request.binding.key.clone(),
+        accepted_version: current.accepted_version,
+        incarnation,
+    })
 }
 
 pub(crate) fn route_for_record(

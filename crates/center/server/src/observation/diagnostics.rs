@@ -143,6 +143,7 @@ mod tests {
             observed_at_ms: 150,
             free: Resources::ZERO,
             free_execution_slots: None,
+            idle_candidates: Vec::new(),
         };
         assert!(
             Record::from_observation(0, &node, Some(&status), policy, 100, 200, true).is_none()

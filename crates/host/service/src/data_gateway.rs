@@ -30,6 +30,7 @@ use tokio::{
     process::{ChildStdin, ChildStdout},
 };
 
+mod activity;
 mod admission;
 mod drain;
 mod gate_wait;
@@ -38,6 +39,10 @@ mod pre_dispatch;
 pub(crate) use drain::test_unload_busy;
 #[cfg(target_os = "linux")]
 mod relay_stdio;
+pub use activity::{
+    ActivityLeaseGuard, IdleTransitionDecision, SandboxActivityTracker, current_unix_ms,
+    decide_idle_action,
+};
 pub use admission::Gateway;
 #[cfg(test)]
 use gate_wait::launch_data_route;
@@ -155,14 +160,16 @@ pub async fn handle_internal<H: ControllerHost + Send + 'static>(
         Ok(kind) => kind,
         Err(status) => return response(status),
     };
+    let session_id = identity.session.as_protocol_id().as_str().to_owned();
     let port = NativeDataPort {
         application: Arc::clone(&application),
         identity,
         context,
     };
-    handle_prepared(
+    handle_prepared_for_session(
         move |permit, control| application.spawn_data_relay(permit, control),
         Some(gateway),
+        Some(session_id),
         request,
         selection,
         move |kind, _| port.data_permit(kind).map_err(Into::into),
@@ -183,12 +190,14 @@ pub(crate) async fn handle_internal_branch<H: ControllerHost + Send + 'static>(
         Ok(kind) => kind,
         Err(status) => return response(status),
     };
+    let session_id = identity.parent.session.as_protocol_id().as_str().to_owned();
     let authorization = Arc::clone(&application);
-    handle_prepared(
+    handle_prepared_for_session(
         move |permit: &HostBranchPermit, control| {
             application.spawn_host_branch_data_relay(permit, control)
         },
         Some(gateway),
+        Some(session_id),
         request,
         selection,
         move |kind, original| {
@@ -205,6 +214,20 @@ pub(crate) async fn handle_internal_branch<H: ControllerHost + Send + 'static>(
 async fn handle_prepared<P: DataAuthorization>(
     launch: impl Fn(&P, bool) -> Result<TrackedRelayChild, PortError> + Send + Sync + 'static,
     gateway: Option<Arc<Gateway>>,
+    request: Request<Body>,
+    selection: (DataKind, bool),
+    authorize: impl Fn(DataKind, Option<&Arc<HostBranchObservation>>) -> Authorization<P>
+    + Send
+    + Sync
+    + 'static,
+) -> Response<Body> {
+    handle_prepared_for_session(launch, gateway, None, request, selection, authorize).await
+}
+
+async fn handle_prepared_for_session<P: DataAuthorization>(
+    launch: impl Fn(&P, bool) -> Result<TrackedRelayChild, PortError> + Send + Sync + 'static,
+    gateway: Option<Arc<Gateway>>,
+    session_id: Option<String>,
     mut request: Request<Body>,
     (kind, file_request): (DataKind, bool),
     authorize: impl Fn(DataKind, Option<&Arc<HostBranchObservation>>) -> Authorization<P>
@@ -213,6 +236,7 @@ async fn handle_prepared<P: DataAuthorization>(
     + 'static,
 ) -> Response<Body> {
     let control = control_request(&request);
+    let is_user_activity = request.uri().path() != "/health";
     let request_lease = match admit_request(gateway.as_deref(), control) {
         Ok(lease) => lease,
         Err(status) => return response(status),
@@ -246,9 +270,19 @@ async fn handle_prepared<P: DataAuthorization>(
         },
         None => None,
     };
-    request
-        .extensions_mut()
-        .insert(BodyWorkOwner::new((lease.clone(), request_lease.clone())));
+    let activity_lease = match (&gateway, session_id.as_deref()) {
+        (Some(gateway), Some(session_id)) if is_user_activity => Some(Arc::new(
+            gateway
+                .activity()
+                .begin_user_lease(session_id, activity::current_unix_ms()),
+        )),
+        _ => None,
+    };
+    request.extensions_mut().insert(BodyWorkOwner::new((
+        lease.clone(),
+        activity_lease.clone(),
+        request_lease.clone(),
+    )));
     let request = match until_revoked(
         permit.revocation(),
         prepare_body(request, file_request, limits),
@@ -272,15 +306,27 @@ async fn handle_prepared<P: DataAuthorization>(
         Ok(value) => value,
         Err(status) => return response(status),
     };
-    forward_via_relay(permit, child, request, limits, lease).await
+    forward_via_relay_with_activity(permit, child, request, limits, lease, activity_lease).await
 }
 
+#[cfg(test)]
 async fn forward_via_relay(
+    permit: impl DataAuthorization,
+    child: drain::RelayProcess,
+    request: Request<Body>,
+    limits: Option<&TransferLimits>,
+    lease: Option<Arc<admission::Lease>>,
+) -> Response<Body> {
+    forward_via_relay_with_activity(permit, child, request, limits, lease, None).await
+}
+
+async fn forward_via_relay_with_activity(
     mut permit: impl DataAuthorization,
     mut child: drain::RelayProcess,
     request: Request<Body>,
     limits: Option<&TransferLimits>,
     lease: Option<Arc<admission::Lease>>,
+    activity_lease: Option<Arc<ActivityLeaseGuard>>,
 ) -> Response<Body> {
     let mut relay_exit = drain::RelayExit::new(permit.drain().clone());
     let Ok((read, write)) = child.take_pipes() else {
@@ -306,6 +352,7 @@ async fn forward_via_relay(
         });
     };
     let connection_lease = lease.clone();
+    let connection_activity_lease = activity_lease.clone();
     let mut connection_revocation = permit.revocation().clone();
     tokio::spawn(async move {
         let revoked = until_revoked(&mut connection_revocation, connection)
@@ -319,6 +366,7 @@ async fn forward_via_relay(
         let _ = revoked;
         relay_exit.stop(&mut child).await;
         drop(connection_lease);
+        drop(connection_activity_lease);
     });
     let response = until_revoked(
         permit.revocation(),
@@ -327,9 +375,13 @@ async fn forward_via_relay(
     .await
     .unwrap_or_else(|| response(StatusCode::UNAUTHORIZED));
     let response = drain::DrainBody::wrap(response, permit.drain().clone());
-    match lease {
-        Some(lease) => hold_response(response, lease),
-        None => response,
+    match (lease, activity_lease) {
+        (Some(lease), Some(activity_lease)) => {
+            hold_response(response, Arc::new((lease, activity_lease)))
+        }
+        (Some(lease), None) => hold_response(response, lease),
+        (None, Some(activity_lease)) => hold_response(response, activity_lease),
+        (None, None) => response,
     }
 }
 
@@ -448,10 +500,12 @@ pub(crate) async fn handle_internal_restored<H: ControllerHost + Send + 'static>
         Ok(kind) => kind,
         Err(status) => return response(status),
     };
+    let session_id = identity.session.as_protocol_id().as_str().to_owned();
     let authorization = Arc::clone(&application);
-    handle_prepared(
+    handle_prepared_for_session(
         move |permit, control| application.spawn_restored_data_relay(permit, control, verify),
         Some(gateway),
+        Some(session_id),
         request,
         selection,
         move |kind, _| {

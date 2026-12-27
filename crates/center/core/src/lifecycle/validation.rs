@@ -275,6 +275,7 @@ impl CenterState {
         };
         if !origin.retention.valid_for(self.bounds.max_sandboxes)
             || !session.valid_renewal_checkpoint()
+            || !session.valid_cycle_compaction_fields(last.intent.accepted_version)
             || session.operations.len() > usize::from(self.bounds.operations_per_sandbox)
             || (!session.terminating()
                 && session.operations.len() >= usize::from(self.bounds.operations_per_sandbox))
@@ -403,10 +404,26 @@ impl CenterState {
         let Some(previous) = previous else {
             return self.valid_lifecycle_create_record(op, position);
         };
-        if !session.valid_version_link(previous, op) {
+        if !session.valid_version_link(previous, op)
+            && !super::cycle_compaction::valid_compacted_version_link(
+                previous.intent.accepted_version,
+                op.intent.request.binding.expected,
+                session.compacted_sdk_through,
+                session
+                    .confirmed_renewal
+                    .as_ref()
+                    .map(|checkpoint| checkpoint.request.accepted_version),
+                session.compacted_cycle_through,
+                session
+                    .operations
+                    .last()
+                    .map_or(0, |last| last.intent.accepted_version),
+            )
+        {
             return false;
         }
         Self::valid_lifecycle_followup(
+            session,
             op,
             origin,
             previous,
@@ -416,6 +433,7 @@ impl CenterState {
     }
 
     fn valid_lifecycle_followup(
+        session: &Sandbox,
         op: &LifecycleOperationRecord,
         origin: &LifecycleOperationRecord,
         previous: &LifecycleOperationRecord,
@@ -432,7 +450,7 @@ impl CenterState {
             ..
         } = &op.submission
         else {
-            return Self::valid_lifecycle_nonrenewal(op, previous, is_last, history);
+            return Self::valid_lifecycle_nonrenewal(session, op, previous, is_last, history);
         };
         let LifecycleOperation::Renew {
             incarnation,
@@ -474,6 +492,7 @@ impl CenterState {
     }
 
     fn valid_lifecycle_nonrenewal(
+        session: &Sandbox,
         op: &LifecycleOperationRecord,
         previous: &LifecycleOperationRecord,
         is_last: bool,
@@ -485,9 +504,14 @@ impl CenterState {
                 session: named,
                 expected_version,
                 ..
-            } => {
-                Self::valid_lifecycle_unload_record(op, previous, named, *expected_version, history)
-            }
+            } => Self::valid_lifecycle_unload_record(
+                session,
+                op,
+                previous,
+                named,
+                *expected_version,
+                history,
+            ),
             LifecycleSubmission::Resume {
                 session: named,
                 expected_version,
@@ -557,6 +581,7 @@ impl CenterState {
     }
 
     fn valid_lifecycle_unload_record(
+        session: &Sandbox,
         op: &LifecycleOperationRecord,
         previous: &LifecycleOperationRecord,
         named: &sandproof_protocol::lifecycle::SessionId,
@@ -577,6 +602,32 @@ impl CenterState {
         let Some(previous_end) = op.previous_effective_end_at_ms else {
             return false;
         };
+        let incarnation_ok = match expected_version.cmp(&previous.intent.accepted_version) {
+            std::cmp::Ordering::Equal => {
+                Some(*source_incarnation) == previous.running_incarnation()
+            }
+            std::cmp::Ordering::Greater => {
+                let cycle_bridged = session.compacted_cycle_through.is_some_and(|through| {
+                    previous.intent.accepted_version < through && expected_version <= through
+                });
+                if cycle_bridged {
+                    previous
+                        .running_incarnation()
+                        .is_some_and(|prev| source_incarnation.get() > prev.get())
+                } else {
+                    Some(*source_incarnation) == previous.running_incarnation()
+                }
+            }
+            std::cmp::Ordering::Less => false,
+        };
+        let capture_highwater = if session
+            .compacted_cycle_through
+            .is_some_and(|through| op.intent.accepted_version > through)
+        {
+            session.compacted_capture_highwater.unwrap_or(0)
+        } else {
+            0
+        };
         request.binding.expected == ExpectedSession::Version(expected_version)
             && named == &request.binding.session
             && valid_predecessor_effective_end(
@@ -587,8 +638,8 @@ impl CenterState {
                 expected_version,
                 previous.intent.accepted_version,
             )
-            && Some(*source_incarnation) == previous.running_incarnation()
-            && super::resume::next_capture(history) == Ok(*capture)
+            && incarnation_ok
+            && super::resume::next_capture(history, capture_highwater) == Ok(*capture)
             && op.acceptance_time.sampled_at_ms().is_some()
             && op.running.is_none()
             && op.terminal.is_none()

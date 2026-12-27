@@ -970,6 +970,7 @@ fn command() -> CreateCommand {
             "VALUE".into(),
             "x".into(),
         )])),
+        idle_policy: None,
     }
 }
 
@@ -1409,7 +1410,8 @@ fn public_adapter_rejects_invalid_list_before_authority_access() {
                 allow_internet_access: Some(false),
                 network: None,
                 metadata: None,
-                env_vars: None
+                env_vars: None,
+                idle_policy: None,
             }
         ),
         Err(PortError::Invalid)
@@ -1540,5 +1542,67 @@ fn poll_pause_wakes_immediately_on_notify_lifecycle_state_changed() {
         started.elapsed() < Duration::from_millis(500),
         "poll_pause did not wake on notify_lifecycle_state_changed (elapsed={:?})",
         started.elapsed()
+    );
+}
+
+#[test]
+fn idle_target_uses_execution_origin_after_renew_and_cas_rejects_after_destroy() {
+    use sandproof_center_core::LifecycleSubmission;
+    use sandproof_protocol::lifecycle::SessionId;
+
+    let f = fixture();
+    let session = f.app.create("1", command()).unwrap();
+    let owner: TenantId = "1".try_into().unwrap();
+    let session_id: SessionId = session.sandbox_id.as_str().try_into().unwrap();
+
+    // Issue a Renew so last.intent() != current_execution_origin().
+    f.app
+        .connect("1", &session.sandbox_id, ConnectCommand::default())
+        .unwrap();
+    let state = f.app.snapshot().unwrap();
+    let record = state.lifecycle_session(&owner, &session_id).unwrap();
+    let last = record.operations().last().unwrap().intent();
+    assert!(matches!(
+        last.request.operation,
+        LifecycleOperation::Renew { .. }
+    ));
+
+    let (target_owner, origin, expected_version, is_resumed) =
+        crate::lifecycle::idle_candidate_target(record).unwrap();
+    assert_eq!(target_owner, owner);
+    assert!(matches!(
+        origin.request.operation,
+        LifecycleOperation::Create { .. }
+    ));
+    assert_eq!(expected_version, last.accepted_version);
+    assert!(expected_version > origin.accepted_version);
+    assert!(!is_resumed);
+
+    // Concurrent Destroy advances accepted_version; stale idle Unload CAS must fail.
+    let destroy_key = state.next_sdk_operation_key(&owner).unwrap();
+    let (after_destroy, _destroy_intent) = state
+        .accept_lifecycle(
+            &owner,
+            &LifecycleSubmission::Destroy {
+                key: destroy_key,
+                session: session_id.clone(),
+                expected_version,
+            },
+            f.clock.0.load(Ordering::SeqCst),
+        )
+        .unwrap();
+    let stale_unload_key = after_destroy.next_sdk_operation_key(&owner).unwrap();
+    assert!(
+        after_destroy
+            .accept_lifecycle(
+                &owner,
+                &LifecycleSubmission::Unload {
+                    key: stale_unload_key,
+                    session: session_id,
+                    expected_version,
+                },
+                f.clock.0.load(Ordering::SeqCst),
+            )
+            .is_err()
     );
 }

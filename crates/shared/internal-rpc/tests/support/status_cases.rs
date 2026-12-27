@@ -19,6 +19,7 @@ fn status_requires_explicit_bounded_protected_retention_capacity() {
         observed_at_ms: 1234,
         free: Resources::ZERO,
         free_execution_slots: Some(1),
+        idle_candidates: Vec::new(),
     };
     assert!(valid.validate_for(&request).is_ok());
     assert_eq!(valid.effective_free_execution_slots(), 1);
@@ -44,6 +45,7 @@ impl StatusReceiver for Observed {
             observed_at_ms: 1234,
             free: Resources::ZERO,
             free_execution_slots: None,
+            idle_candidates: Vec::new(),
         })
     }
 }

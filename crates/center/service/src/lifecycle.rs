@@ -11,16 +11,20 @@ use crate::lifecycle_policy::{
     decide_unload_retry,
 };
 use crate::{
-    CenterApplication, CenterPort, HostPort, TemplateProvider,
+    AuthorityPort, CenterApplication, CenterPort, HostPort, TemplateProvider,
     business::{LifecycleQuery, SharedBusinessAuthority},
 };
 use sandproof_api::{PortError, lifecycle::LifecyclePort};
 use sandproof_center_core::SessionPhase;
-use sandproof_protocol::TenantId;
-use sandproof_protocol::lifecycle::{
-    AcceptedLifecycleIntent, CreateObservation, CurrentCreateReadiness, LifecycleOperation,
-    PublicAcceptance, PublicCreateRequest, PublicDestroyRequest, PublicResumeRequest,
-    PublicSessionPhase, PublicSessionView, PublicUnloadRequest, SessionId,
+use sandproof_internal::status::HostIdleCandidate;
+use sandproof_protocol::{
+    TenantId,
+    internal::NodeIdentity,
+    lifecycle::{
+        AcceptedLifecycleIntent, CreateObservation, CurrentCreateReadiness, LifecycleOperation,
+        PublicAcceptance, PublicCreateRequest, PublicDestroyRequest, PublicResumeRequest,
+        PublicSessionPhase, PublicSessionView, PublicUnloadRequest, SessionId, TimeoutAction,
+    },
 };
 use std::time::Instant;
 
@@ -533,6 +537,125 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
             create_refusal: None,
         }))
     }
+
+    /// Process authenticated idle candidates reported by `node`, enforcing strict
+    /// node/tenant isolation and per-candidate CAS versioning so one candidate
+    /// failure never aborts remaining candidates.
+    pub fn process_idle_candidates(&self, node: &NodeIdentity, candidates: &[HostIdleCandidate]) {
+        if candidates.is_empty() {
+            return;
+        }
+        let Ok(snapshot) = self.snapshot() else {
+            return;
+        };
+        let mut any_accepted = false;
+        for candidate in candidates {
+            if candidate.active_user_leases > 0 {
+                continue;
+            }
+            let Some(record) = snapshot.sandboxes().iter().find(|record| {
+                record.phase() == SessionPhase::Running
+                    && !record.terminating()
+                    && record.operations().last().is_some_and(|op| {
+                        let binding = &op.intent().request.binding;
+                        binding.node == *node && binding.session == candidate.session
+                    })
+            }) else {
+                continue;
+            };
+            let Some((owner, origin_intent, expected_version, is_resumed)) =
+                idle_candidate_target(record)
+            else {
+                continue;
+            };
+
+            let Ok(deadline) = self.reply_deadline() else {
+                continue;
+            };
+            let (create_obs, resume_obs) = match candidate.action {
+                TimeoutAction::Pause => {
+                    if is_resumed {
+                        match self.current_resume_observation_before(&origin_intent, deadline) {
+                            Ok(obs) => (None, Some(obs)),
+                            Err(error) => {
+                                diagnostics::emit(
+                                    DiagnosticStage::BackgroundReconcile,
+                                    DiagnosticFailure::Port(error.into_port()),
+                                );
+                                continue;
+                            }
+                        }
+                    } else {
+                        match self.current_create_observation_before(&origin_intent, deadline) {
+                            Ok(obs) => (Some(obs), None),
+                            Err(error) => {
+                                diagnostics::emit(
+                                    DiagnosticStage::BackgroundReconcile,
+                                    DiagnosticFailure::Port(error.into_port()),
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                }
+                TimeoutAction::Destroy => (None, None),
+            };
+            let Ok(now_ms) = self.now() else {
+                continue;
+            };
+            let Ok(authority) = self.authority.lock().map(|guard| guard.clone()) else {
+                continue;
+            };
+            match authority.accept_internal_idle_action(
+                &owner,
+                &candidate.session,
+                expected_version,
+                candidate.action,
+                create_obs.as_ref(),
+                resume_obs.as_ref(),
+                now_ms,
+            ) {
+                Ok(_) => {
+                    any_accepted = true;
+                }
+                Err(error) => {
+                    diagnostics::emit(
+                        DiagnosticStage::BackgroundReconcile,
+                        DiagnosticFailure::Port(error),
+                    );
+                }
+            }
+        }
+        if any_accepted {
+            self.wake_lifecycle();
+        }
+    }
+}
+
+impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H, T> {
+    /// Trigger an internal auto-resume for an `Unloaded` sandbox and wake
+    /// lifecycle reconciliation.
+    ///
+    /// # Errors
+    /// Propagates authority/CAS rejection or `NotFound` when the authority port
+    /// does not expose shared business lifecycle admission.
+    pub fn trigger_auto_resume(
+        &self,
+        owner: &TenantId,
+        session: &SessionId,
+        expected_version: u64,
+    ) -> Result<(), PortError> {
+        let shared = self
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?
+            .frozen_lifecycle_authority()
+            .ok_or(PortError::NotFound)?;
+        let now_ms = self.now()?;
+        shared.accept_internal_auto_resume(owner, session, expected_version, now_ms)?;
+        self.wake_lifecycle();
+        Ok(())
+    }
 }
 
 impl<H: HostPort, T: TemplateProvider> LifecyclePort for CenterPort<SharedBusinessAuthority, H, T> {
@@ -640,4 +763,19 @@ const fn is_transitional_public_phase(phase: PublicSessionPhase) -> bool {
             | PublicSessionPhase::Resuming
             | PublicSessionPhase::Terminating
     )
+}
+
+pub(crate) fn idle_candidate_target(
+    record: &sandproof_center_core::Sandbox,
+) -> Option<(TenantId, AcceptedLifecycleIntent, u64, bool)> {
+    let first = record.operations().first()?;
+    let last = record.operations().last()?;
+    let origin_intent = record.current_execution_origin()?.clone();
+    let owner = first.intent().request.binding.key.owner.clone();
+    let expected_version = last.intent().accepted_version;
+    let is_resumed = matches!(
+        origin_intent.request.operation,
+        LifecycleOperation::Resume { .. }
+    );
+    Some((owner, origin_intent, expected_version, is_resumed))
 }

@@ -570,6 +570,75 @@ impl CacheReceiver for RegisteredHost {
         Arc::clone(&self.templates).receive(request).await
     }
 }
+impl RegisteredHost {
+    fn running_idle_policies(
+        &self,
+    ) -> Vec<(
+        sandproof_protocol::lifecycle::SessionId,
+        sandproof_protocol::lifecycle::IdlePolicy,
+        bool,
+        u64,
+    )> {
+        self.facade
+            .running_idle_policies(&self.node)
+            .unwrap_or_default()
+    }
+}
+
+fn collect_idle_candidates(
+    activity: &sandproof_host_service::SandboxActivityTracker,
+    running_policies: &[(
+        sandproof_protocol::lifecycle::SessionId,
+        sandproof_protocol::lifecycle::IdlePolicy,
+        bool,
+        u64,
+    )],
+    observed_at_ms: u64,
+) -> Vec<sandproof_internal::status::HostIdleCandidate> {
+    let active_ids: std::collections::HashSet<&str> = running_policies
+        .iter()
+        .map(|(session, _, _, _)| session.as_protocol_id().as_str())
+        .collect();
+    activity.prune_inactive(&active_ids);
+    let mut candidates = Vec::new();
+    for (session, idle_policy, has_pending_intent, generation) in running_policies {
+        if idle_policy.idle_timeout_ms == 0 {
+            continue;
+        }
+        let sandbox_id = session.as_protocol_id().as_str();
+        activity.sync_running_generation(sandbox_id, *generation, observed_at_ms);
+        let (decision, last_activity_ms, active_user_leases) = activity.evaluate_idle_action(
+            sandbox_id,
+            true,
+            *has_pending_intent,
+            observed_at_ms,
+            idle_policy.idle_timeout_ms,
+            idle_policy.on_timeout,
+        );
+        match decision {
+            sandproof_host_service::IdleTransitionDecision::KeepRunning
+            | sandproof_host_service::IdleTransitionDecision::RejectClockRegression => {}
+            sandproof_host_service::IdleTransitionDecision::TriggerSafeUnload => {
+                candidates.push(sandproof_internal::status::HostIdleCandidate {
+                    session: session.clone(),
+                    action: sandproof_protocol::lifecycle::TimeoutAction::Pause,
+                    last_activity_ms,
+                    active_user_leases,
+                });
+            }
+            sandproof_host_service::IdleTransitionDecision::TriggerDestroy => {
+                candidates.push(sandproof_internal::status::HostIdleCandidate {
+                    session: session.clone(),
+                    action: sandproof_protocol::lifecycle::TimeoutAction::Destroy,
+                    last_activity_ms,
+                    active_user_leases,
+                });
+            }
+        }
+    }
+    candidates
+}
+
 impl StatusReceiver for RegisteredHost {
     async fn status(&self, request: StatusRequest) -> Result<HostStatus, ReceiveError> {
         request
@@ -581,12 +650,16 @@ impl StatusReceiver for RegisteredHost {
             .free_capacity(self.node.clone(), self.compute)
             .await
             .map_err(|_| ReceiveError::Unavailable)?;
+        let running_policies = self.running_idle_policies();
+        let idle_candidates =
+            collect_idle_candidates(self.facade.activity(), &running_policies, observed_at_ms);
         Ok(HostStatus {
             node: self.node.clone(),
             retention_slots: self.retention_slots,
             observed_at_ms,
             free,
             free_execution_slots: Some(free_execution_slots),
+            idle_candidates,
         })
     }
 }
@@ -731,5 +804,150 @@ impl sandproof_host_service::HistoricalPrepareGuest for NativeSaveGuest {
             },
             |mut stream| Ok(stream.reply()?),
         )
+    }
+}
+
+#[cfg(test)]
+mod idle_candidate_tests {
+    use super::collect_idle_candidates;
+    use sandproof_host_service::SandboxActivityTracker;
+    use sandproof_internal::status::HostIdleCandidate;
+    use sandproof_protocol::lifecycle::{IdlePolicy, SessionId, TimeoutAction};
+
+    #[test]
+    fn collect_idle_candidates_seeds_and_evaluates_decisions() {
+        let tracker = SandboxActivityTracker::new();
+        let pause_session = SessionId::try_from("sb-pause").unwrap();
+        let destroy_session = SessionId::try_from("sb-destroy").unwrap();
+        let active_session = SessionId::try_from("sb-active").unwrap();
+        let pending_session = SessionId::try_from("sb-pending").unwrap();
+        let disabled_session = SessionId::try_from("sb-disabled").unwrap();
+
+        let _lease = tracker.begin_user_lease("sb-active", 1_000);
+        tracker.seed_if_absent("sb-pending", 1_000);
+
+        let policies = vec![
+            (
+                pause_session.clone(),
+                IdlePolicy {
+                    idle_timeout_ms: 1_000,
+                    on_timeout: TimeoutAction::Pause,
+                    auto_resume: true,
+                },
+                false,
+                1,
+            ),
+            (
+                destroy_session.clone(),
+                IdlePolicy {
+                    idle_timeout_ms: 500,
+                    on_timeout: TimeoutAction::Destroy,
+                    auto_resume: false,
+                },
+                false,
+                1,
+            ),
+            (
+                active_session,
+                IdlePolicy {
+                    idle_timeout_ms: 100,
+                    on_timeout: TimeoutAction::Destroy,
+                    auto_resume: false,
+                },
+                false,
+                1,
+            ),
+            (
+                pending_session,
+                IdlePolicy {
+                    idle_timeout_ms: 100,
+                    on_timeout: TimeoutAction::Destroy,
+                    auto_resume: false,
+                },
+                true,
+                1,
+            ),
+            (
+                disabled_session,
+                IdlePolicy {
+                    idle_timeout_ms: 0,
+                    on_timeout: TimeoutAction::Destroy,
+                    auto_resume: false,
+                },
+                false,
+                1,
+            ),
+        ];
+
+        // First status poll seeds sb-pause and sb-destroy at 10_000, so neither is idle yet.
+        assert!(collect_idle_candidates(&tracker, &policies, 10_000).is_empty());
+
+        // At 10_600, sb-destroy (timeout 500ms) triggers destroy while sb-pause (1000ms) stays running.
+        assert_eq!(
+            collect_idle_candidates(&tracker, &policies, 10_600),
+            vec![HostIdleCandidate {
+                session: destroy_session.clone(),
+                action: TimeoutAction::Destroy,
+                last_activity_ms: 10_000,
+                active_user_leases: 0,
+            }]
+        );
+
+        // At 11_000, both sb-pause and sb-destroy trigger their configured idle actions.
+        assert_eq!(
+            collect_idle_candidates(&tracker, &policies, 11_000),
+            vec![
+                HostIdleCandidate {
+                    session: pause_session,
+                    action: TimeoutAction::Pause,
+                    last_activity_ms: 10_000,
+                    active_user_leases: 0,
+                },
+                HostIdleCandidate {
+                    session: destroy_session.clone(),
+                    action: TimeoutAction::Destroy,
+                    last_activity_ms: 10_000,
+                    active_user_leases: 0,
+                },
+            ]
+        );
+
+        // Resuming sb-pause at generation 2 resets its idle grace window.
+        let resumed_policies = vec![(
+            pause_session.clone(),
+            IdlePolicy {
+                idle_timeout_ms: 1_000,
+                on_timeout: TimeoutAction::Pause,
+                auto_resume: true,
+            },
+            false,
+            2,
+        )];
+        assert!(collect_idle_candidates(&tracker, &resumed_policies, 11_500).is_empty());
+        assert_eq!(
+            collect_idle_candidates(&tracker, &resumed_policies, 12_500),
+            vec![HostIdleCandidate {
+                session: pause_session,
+                action: TimeoutAction::Pause,
+                last_activity_ms: 11_500,
+                active_user_leases: 0,
+            }]
+        );
+        // Dropped sb-destroy was pruned when no longer present in running_policies.
+        assert_eq!(
+            tracker.evaluate_idle_action(
+                destroy_session.as_protocol_id().as_str(),
+                true,
+                false,
+                20_000,
+                500,
+                TimeoutAction::Destroy
+            ),
+            (
+                sandproof_host_service::IdleTransitionDecision::KeepRunning,
+                0,
+                0
+            )
+        );
     }
 }

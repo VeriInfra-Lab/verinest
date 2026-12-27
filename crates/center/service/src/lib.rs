@@ -10,6 +10,7 @@ pub mod checkpoint;
 mod checkpoint_dispatch;
 pub use branch_batch::BranchBatchLimits;
 pub use checkpoint_dispatch::CheckpointSaveHost;
+pub mod auto_resume;
 pub mod business;
 mod contracts;
 mod create_binding;
@@ -39,13 +40,18 @@ pub mod deployment;
 pub mod router;
 
 pub use application::CenterApplication;
+pub use auto_resume::{
+    ACCESS_TOKEN_HEADER, AutoResumeGateDecision, AutoResumePhaseKind, DEFAULT_WAKE_TIMEOUT,
+    LIFECYCLE_VERSION_HEADER, SingleflightWakeMap, WakeGateOutcome, WakeLeaderGuard, WakeStatus,
+    decide_auto_resume_gate, session_phase_to_auto_resume_kind,
+};
 pub use contracts::{
     AuthorityPort, CenterConfig, CommittedDriver, HostPort, NodeObservationPolicy, PublicTemplate,
     TemplateProvider,
 };
 pub use create_binding::LifecyclePolicy;
 pub use private_gate::CenterBuildPort;
-pub use projection::DataRoute;
+pub use projection::{DataRoute, DataRouteResolution};
 pub use public_snapshot::{PublicSnapshot, RenewalCheckpointView};
 pub use sdk::{
     CenterCheckpointPort, CenterPort, CheckpointHistoricalForkPolicy, CheckpointSavePolicy,

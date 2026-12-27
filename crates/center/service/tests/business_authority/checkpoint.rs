@@ -877,6 +877,7 @@ fn close_public_window(
                 window,
                 sequence: 10.try_into().unwrap(),
                 parameters: cached_base_parameters(authority),
+                idle_policy: None,
             },
             validation_policy(),
             || Ok(0),

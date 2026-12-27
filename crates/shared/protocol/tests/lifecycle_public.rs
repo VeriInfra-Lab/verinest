@@ -35,6 +35,7 @@ fn relative_parameters_keep_exact_fields_and_arbitrary_bytes_before_business_val
         window: 1.try_into().unwrap(),
         sequence: 1.try_into().unwrap(),
         parameters: original,
+        idle_policy: None,
     };
     for field in ["owner", "deployment", "node", "session"] {
         let mut value = serde_json::to_value(&request).unwrap();

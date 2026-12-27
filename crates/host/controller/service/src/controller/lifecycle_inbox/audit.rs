@@ -197,4 +197,83 @@ impl ControllerJournal {
         self.lifecycle_capacity_slots(node)
             .map(|slots| slots.create_slots)
     }
+
+    /// Read-only view of `Phase::Running && !terminal` sessions carrying an
+    /// active `IdlePolicy` (`idle_timeout_ms > 0`), paired with whether a
+    /// lifecycle intent is currently pending on the session.
+    /// # Errors
+    /// Foreign node, missing registration or corrupt authority refuses.
+    pub fn lifecycle_running_idle_policies(
+        &self,
+        node: &NodeIdentity,
+    ) -> Result<
+        Vec<(
+            sandproof_protocol::lifecycle::SessionId,
+            sandproof_protocol::lifecycle::IdlePolicy,
+            bool,
+            u64,
+        )>,
+        JournalError,
+    > {
+        let world = self.world()?;
+        let tx = self.journal.connection.unchecked_transaction()?;
+        self.committed_world.check_identity(&tx)?;
+        let inbox = codec::load(&tx)?.ok_or(JournalError::UnsupportedStore)?;
+        if inbox.config.node != *node {
+            return Err(JournalError::Conflict);
+        }
+        let mut results = Vec::new();
+        for session in &inbox.sessions {
+            if session.terminal || session.refusal.is_some() {
+                continue;
+            }
+            let Some(local) = session.local else {
+                continue;
+            };
+            let Some(record) = world.sandbox_record(local.sandbox) else {
+                continue;
+            };
+            if record.phase != core::Phase::Running || record.terminal {
+                continue;
+            }
+            let Some(first) = session.entries.first() else {
+                continue;
+            };
+            let LifecycleOperation::Create { create, .. } = &first.intent.request.operation else {
+                continue;
+            };
+            let Ok(options) = serde_json::from_slice::<crate::CreateOptions>(&create.options)
+            else {
+                continue;
+            };
+            let Some(policy) = options.idle_policy else {
+                continue;
+            };
+            if policy.idle_timeout_ms == 0 {
+                continue;
+            }
+            let has_pending_intent = record.current_operation.is_some()
+                || session.entries.iter().any(|entry| {
+                    entry.intent.accepted_version == session.current_version
+                        && match entry.intent.request.operation {
+                            LifecycleOperation::Create { .. }
+                            | LifecycleOperation::Resume { .. } => entry.local_operation.is_none(),
+                            LifecycleOperation::Unload { .. } => entry
+                                .unload_resolution
+                                .as_ref()
+                                .is_none_or(|r| r.result().is_none()),
+                            LifecycleOperation::Destroy {} => true,
+                            LifecycleOperation::Renew { .. } => entry.applied_deadline.is_none(),
+                        }
+                });
+            results.push((
+                session.id.clone(),
+                policy,
+                has_pending_intent,
+                record.generation,
+            ));
+        }
+        tx.commit()?;
+        Ok(results)
+    }
 }

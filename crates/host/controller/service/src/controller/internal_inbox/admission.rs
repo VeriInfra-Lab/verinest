@@ -92,6 +92,7 @@ fn policy(options: &CreateOptions) -> Result<core::NetworkPolicy, AdmissionError
         network: network.and_then(|v| v.network.clone()),
         metadata: None,
         env_vars: None,
+        idle_policy: options.idle_policy,
     })
     .map_err(|_| AdmissionError::InvalidCreateOptions)
 }
