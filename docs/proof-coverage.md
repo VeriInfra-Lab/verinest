@@ -3,13 +3,13 @@
 [文档目录](README.md) · [验证设计](formal-verification-design.md) · [本地状态机](state-machine.md) · [证明流程](proof-workflow.md)
 
 <a id="current-status"></a>
-## 当前总览与最小验证内核基线（2026-12-27 · VeriNest · `main` `e9b221c5` → `integration` `fe8841eb` → PR A 候选）
+## 当前总览与最小验证内核基线（2026-12-27 · VeriNest · `main` `e9b221c5` → `integration` `f4bc48a2` → PR-3a `#1346` 候选）
 
 本节是 VeriNest 全仓证明适用状态与核心验证边界的**唯一当前总览**；下文所有历史章节（含原 `v1.0`/`v1.1`/`v1.2` 历史标签名与提交哈希）均绑定各自记录的源码提交与输入，不得外推至最新 `main`。
 
-PR #1342 已将 `integration` `41e87c4631ed0925232055a3abc1863209fe4edd`（等价树 `73ae5a7a`，含 PR #1333–#1341）以合并提交晋升至 `main`（`e9b221c5135349d9cdc6e5841019d5f2d0a8a698`，通过 5/5 必选门禁含 `msra` 真机 KVM `E2E / terminal-bench-ci` Check Run `160402704059`；钉住清单 `1e9e36e01a242d47c28713f35ab2437d6cf44a3fe9ad56e83b9c28b7ace33fd1`，`385/385 own_L3` / `383/385 eff_L3`）。推送后 `Rust CI`（Run `51886292768`）检出 3 项 `-p sandproof-api --test managed_port` 回归，已在 `integration` 后续提交中根治。当前 `integration` 基线 `fe8841eb`（合入 Route B Phase 3 M4 `#1351`）已达到 **471/471 `own_L3`**（**469/471 `eff_L3`**、**54/54** 单元、**11** 个被验 Rust crate、**12** 条纯外部原语 TCB 边界、0 `sorry`/0 `admit`/0 `native_decide`/0 未登记 `axiom`/0 死绑定 `have _h`/0 条 Rust 占位边界），钉住清单 **`d2edf4d90fee46d7686c48472554ba754f4ac6cf4c20ecaec28d9e2354203a11`**。PR A（分支 `codex/feat/1349-tcb-wiring-unified-kernel` / `9606bc50`，已合入 `integration` `caf385f1`）已完成 TCB 接线与统一内核收口，达到 **474/474 `own_L3`**（**472/474 `eff_L3`**、**54/54** 单元、**12** 条纯外部边界），钉住清单 **`246967052ce6f9451a00cc6925acc01295a5d1a3ec8632620c1cc14c0b25f47d`**（详见下方 **PR A** 小节）。历史冻结 `verification/*inputs.sha256`、`SandboxModel/` 与根 `lake-*.toml` 已永久归档至 Git 标签 `archive/legacy-pre-qedup-20261227`（PR B 已将其从默认目录树移除），可随时按原标签与原路径回放。
+PR #1342 已将 `integration` `41e87c4631ed0925232055a3abc1863209fe4edd`（等价树 `73ae5a7a`，含 PR #1333–#1341）以合并提交晋升至 `main`（`e9b221c5135349d9cdc6e5841019d5f2d0a8a698`，通过 5/5 必选门禁含 `msra` 真机 KVM `E2E / terminal-bench-ci` Check Run `160402704059`；钉住清单 `1e9e36e01a242d47c28713f35ab2437d6cf44a3fe9ad56e83b9c28b7ace33fd1`，`385/385 own_L3` / `383/385 eff_L3`）。推送后 `Rust CI`（Run `51886292768`）检出 3 项 `-p sandproof-api --test managed_port` 回归，已在 `integration` 后续提交中根治。当前 `integration` 基线 `fe8841eb`（合入 Route B Phase 3 M4 `#1351`）已达到 **471/471 `own_L3`**（**469/471 `eff_L3`**、**54/54** 单元、**11** 个被验 Rust crate、**12** 条纯外部原语 TCB 边界、0 `sorry`/0 `admit`/0 `native_decide`/0 未登记 `axiom`/0 死绑定 `have _h`/0 条 Rust 占位边界），钉住清单 **`d2edf4d90fee46d7686c48472554ba754f4ac6cf4c20ecaec28d9e2354203a11`**。PR A（分支 `codex/feat/1349-tcb-wiring-unified-kernel` / `9606bc50`，已合入 `integration` `caf385f1`）已完成 TCB 接线与统一内核收口，达到 **474/474 `own_L3`**（**472/474 `eff_L3`**、**54/54** 单元、**12** 条纯外部边界），钉住清单 **`246967052ce6f9451a00cc6925acc01295a5d1a3ec8632620c1cc14c0b25f47d`**（详见下方 **PR A** 小节）。**M3 PR-3a（`#1346`，分支 `codex/feat/1346-m3-idle-autopause-autoresume-core` / `6f837b4d`）** 在此基础上新增空闲自动暂停、单向 `center` 瘦代理 `singleflight` 透明自动唤醒与滚动周期压缩证明（**+17 条 `L3:KernelProved`**），达到 **491/491 `own_L3`**（**489/491 `eff_L3`**、**56/56** 单元、**12** 条纯外部边界），钉住清单 **`7d7b950044fc068d642da45de49b57746e7c04d6636a699f4b4f5687db2525de`**（详见下方 **M3 PR-3a** 小节）。历史冻结 `verification/*inputs.sha256`、`SandboxModel/` 与根 `lake-*.toml` 已永久归档至 Git 标签 `archive/legacy-pre-qedup-20261227`（PR B 已将其从默认目录树移除），可随时按原标签与原路径回放。
 
-### 1. 基线快照（`main` `e9b221c5` · `integration` `fe8841eb` 471/471 `own_L3` → PR A **474/474 `own_L3`**）
+### 1. 基线快照（`main` `e9b221c5` · PR A **474/474 `own_L3`** → M3 PR-3a **491/491 `own_L3`**）
 
 - **工程实测状态**：PR #1342（`main` `e9b221c5`）通过 **5/5 必选门禁**：`pr-title`、`pr-policy`、`harbor-inputs`、`sdk-contract` 以及 `msra` 受控真机 KVM `E2E / terminal-bench-ci`（Check Run `160402704059`，耗时 24m22s：强制真机故障注入组 `DK01–DK06` + 预打包 CI 变体 `terminal-bench@2.0` `polyglot-c-py` / `db-wal-recovery` **2/2 `passed`**，非原题全量/付费模型验收）。`main` 暂不晋升；`integration` 已在 `fe8841eb` 完成 M1（`Promote`）、M2+B2（`TemplateSnapshotCreate` + `PrewarmPool`）、Route B Phase 0–3（B1–B10、`ExternalBridgeEquiv`、零瞬移 `SystemRefinement`、`CoreSteps`、M4 `#1351`），本 PR A 聚焦 TCB 接线、已验证根函数防孤立 CI 门禁与 `SystemCompositionV9` 双安全类重组（不改动 `main` 或 `msra` 生产二进制）。上一里程碑为 `v1.2-verinest-verified`（`69c2b346`，PR #1332，9 crate / 322/322 `own_L3`）、`v1.2-certibox-verified`（`5c8a0770`，PR #1327）、`v1.1-certibox-verified`（`4fb8a537`，PR #1318）与 `v1.0-certibox-verified`（`1bf5aa9d`，PR #1300）。
 - **历史 Lean 资产洁净度**：全仓共有 816 份 `.lean` 与 964 份 `.lean.in`（6,422 条定理/引理），**0 `sorry`、0 `admit` 策略、0 活跃自定义 `axiom`**（仅 13 份未导入的 Aeneas `*_Template.lean` 保留原始模板占位）。历史 Open PR 的 18 个零 `sorry` 叶子证明分支（664 份唯一文件）已完整归档至远端分支 `archive/proof-vault-20261208`。
@@ -345,6 +345,25 @@ PR #1342 已将 `integration` `41e87c4631ed0925232055a3abc1863209fe4edd`（等�
   - 自动扫描 `proofs/Units/**/Contract.lean` 中全部 `@[qedup.spec ... root := "..."]`，剥离 Rust 行/嵌套块注释、字符串与字符字面量（保留生命周期 `'a`）、`#[cfg(test)]` / `#[cfg(all(test, ...))]` 块与项、测试文件（`tests/`、`tests_support/`、`test_support/`、`*_tests.rs`、`tests.rs`）、`use` 导入与 `fn <name>` 定义头，强制每个已验证根在 `crates/` 中存在 ≥ 1 处非测试生产调用或高阶函数值引用；
   - 已将 `python3 tools/check_verified_roots_wired.py --self-test`（9/9 红队自检）与 `python3 tools/check_verified_roots_wired.py` 接入 [scripts/check-v03-core.sh](../scripts/check-v03-core.sh) 及 [.github/workflows/function-ci.yml](../.github/workflows/function-ci.yml)（`sdk-contract` 全量检出作业，不依赖 `pr-policy` 的 `sparse-checkout`）；
   - 分片初始扫描（`fe8841eb` 代码态）精准检出 4 个待接线根：`activation_stop`、`eval_guest_firewall_rules`、`eval_root_forward_guard`、`checked_next_incarnation`（由同 PR 接线分片修复，合并后复跑应为 `0` 项未接线）。
+
+#### M3 PR-3a（`#1346`）：空闲 `$0` 安全自动暂停、单向 `center` 瘦代理 `singleflight` 透明自动唤醒与滚动周期压缩（**491/491 `own_L3` / 489/491 `eff_L3`**）
+
+本阶段仅面向 `integration`（`main` 仍保持 `e9b221c5`，不晋升、不打标）。`ning` `slot-1` 对代码候选 `6f837b4d810880631797cd7fcd15ba61bb76f54b` 执行冷态 `qedup verify --base origin/integration --accept-coverage 9685f8a0a0b9883e31f9bd5ba9cbc1c18cf7c2ea5d0e5669a4f180b783746da1 --full --pin --jobs 8 --json` 与 `qedup bounds --json` 结果：
+
+- **统一验证快照（已实测钉住）**：
+  - `qedup bounds --json`：**491/491 `own_L3`**、**489/491 `eff_L3`**（仅 `v9_end_to_end_with_tcb_boundaries` 与 `v9_end_to_end_reachability_witness` 显式继承 **12** 条纯外部原语边界：`8 L0:ReviewedBoundary + 4 L1:EmpiricallyTested`，0 条 Rust 占位边界）；
+  - `qedup verify --full --pin` 钉住清单：**`7d7b950044fc068d642da45de49b57746e7c04d6636a699f4b4f5687db2525de`**（**56/56** 单元全部 `checked`，`gaps: []`，`execution.gaps: []`；0 `sorry` / 0 `admit` / 0 `native_decide` / 0 未登记 `axiom` / 0 死绑定 `have _h`）。
+- **新增 17 条 `L3:KernelProved` 证明（+2 个新单元）**：
+  - `Units/HostService/IdlePolicy`（5 条）：`decide_idle_action` 完备分类（含 `last_activity_ms = 0 → KeepRunning` 防重启雪崩与时钟回退拒绝）；
+  - `Units/CenterService/AutoResume`（5 条）：`session_phase_to_auto_resume_kind` 与 `decide_auto_resume_gate` 完备分类（鉴权/终态/禁用/健康探针/单飞合并门禁）；
+  - `Units/CenterCore/LifecycleState`（+3 条）：`decide_settled_cycle_compaction_exhaustive`、`valid_compacted_version_link_exact`、`next_capture_with_highwater_monotone`（复用既有 `permits_followup_operation_slot_exact`）；
+  - `Properties/CrossServiceLiveness`（+3 条，接入 `CrossServiceLivenessMaster`，达 32/32 `uses` 上限）与 `SystemCompositionV9`（+1 条 `V9IdleAutoPauseAndAutoResumeSafety`，接入 `V9CrashSafeLifecyclePersistence`，达 31/32 `uses`）。
+- **对抗审查与真实缺陷修复（`CR-M3-a` Round 2 `VERDICT: PASS`）**：
+  - 修复 `process_idle_candidates` / `idle_candidate_target` 误传 `origin_intent` 导致 `Renew`/`Unload(OriginalContinued)` 后永久 `Superseded` 的问题；
+  - 新增 `Sandbox::compacted_cycle_spans`（`CompactedCycleSpan`）修复跨越固定 `confirmed_renewal` / 未确认 SDK renewal 的双不交滚动压缩破坏 `is_valid()` 的问题；
+  - 修复 `audit.rs:247` 将已完成的 `OperationStatus::Succeeded` 误判为 `has_pending_intent = true` 阻塞生产自动暂停的缺陷；
+  - 统一 `auto_resume = true` 稳定 incarnation-1 token 模型、`is_health_probe_path` 防 `/health` 误唤醒、`lifecycle_state_notify` 消除轮询、以及 `MAX_IDLE_CANDIDATES_PER_STATUS = 128` 载荷上限与去重。
+- **分层实测证据（`6f837b4d`）**：本地便携单测（`sandproof-protocol` 36/36、`sandproof-internal`、`sandproof-center-core` 37+64+2+7、`sandproof-center-service --lib` 128/128、`sandproof-host-service --lib` 43/43、`sandproof-controller-service --lib` 525/525、`sandproof-api` 29+13）全绿；`ning` `slot-1` `cargo fmt --check`、全工作区 `clippy -D warnings`、`scripts/check-v03-core.sh`、`sandproof-host`（58 passed, 13 ignored）、`sandproof-center`（25 非 Redis 通过，11 项依赖 `SANDPROOF_REDIS_SERVER` 交由 Function CI）、`check_verified_roots_wired.py`（277/277）、`check_external_tcb.py`（`rust_types=20, rust_funs=38, rust_consts=1, bridged=8, forbidden=0`）全绿。SDK/并发故障用例与 `msra` 隔离 KVM 验收在后续 PR-3b 与验收阶段执行。
 
 ---
 
