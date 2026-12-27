@@ -24,7 +24,7 @@ class CiRedisMaterialTests(unittest.TestCase):
         return receipt
 
     def test_pin_matches_the_existing_authoritative_input_lock(self):
-        baseline = json.loads((Path(__file__).resolve().parents[2] / 'references/v1-baseline.json').read_text())
+        baseline = json.loads((Path(__file__).resolve().parents[2] / 'crates/guest/v1-baseline.json').read_text())
         stored = baseline['code_baseline']['center_storage']
         self.assertEqual(redis.PIN, {'version': stored['redis_server'], 'archive_sha256': stored['archive_sha256']})
 

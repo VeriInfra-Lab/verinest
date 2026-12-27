@@ -206,7 +206,7 @@ VeriNest 不隐藏任何信任假设，所有剩余可信计算基（TCB）分�
 | [crates/shared/](crates/shared/) | `protocol`（V3 协议不变式）、`api`、`internal-rpc`、`data-transport`、`stream-codec` |
 | `scripts/`、`tools/`、`benchmarks/` | 本地/CI 校验、`qedup` 工作流、实机 KVM `DK01–DK06` 故障注入与 `benchmarks/sosp_eval/` 评测套件 |
 | [docs/](docs/README.md) | 系统架构、模块合同、验证设计、覆盖记录与系统验收清单 |
-| `SandboxModel/`、`verification/` | 历史 Lean 模型与旧版抽取工具归档（冻结参考） |
+| `archive/legacy-pre-qedup-20261227`（Git 标签） | 历史 `SandboxModel/`、`verification/`、`references/` 与根 `lake-*.toml` 永久归档（PR B 已从默认目录树移除） |
 
 ---
 

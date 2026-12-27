@@ -1,18 +1,19 @@
 //! Firecracker 1.16.1 `virtio-balloon` configuration, runtime resize/stats API,
 //! and pre-pause guest page reclaim hook.
 
-use super::super::{Runtime, RuntimeError, api_response, validate_socket_path};
+use super::super::{Runtime, RuntimeError};
+#[cfg(feature = "experimental-uffd-balloon")]
+use super::super::{api_response, validate_socket_path};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+#[cfg(feature = "experimental-uffd-balloon")]
+use std::{io::Write as _, os::unix::net::UnixStream, path::Path};
 use std::{
-    io::Write as _,
-    os::unix::net::UnixStream,
-    path::Path,
     thread,
     time::{Duration, Instant},
 };
 
-#[allow(dead_code)]
+#[cfg(feature = "experimental-uffd-balloon")]
 const DEFAULT_API_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const STABLE_POLL_LIMIT: u32 = 3;
@@ -143,7 +144,7 @@ pub struct BalloonReclaimResult {
 
 /// Host hook invoked immediately before pausing a running VM to inflate its
 /// `virtio-balloon` and release idle/page-cache guest memory.
-#[allow(dead_code)]
+#[cfg(feature = "experimental-uffd-balloon")]
 pub trait PrePauseBalloonHook {
     /// # Errors
     /// Returns an error if communicating with the VMM balloon endpoint fails.
@@ -156,10 +157,11 @@ pub trait PrePauseBalloonHook {
 
 /// Default pre-pause hook backed by Firecracker `/balloon` and
 /// `/balloon/statistics` over the VM API Unix socket.
+#[cfg(feature = "experimental-uffd-balloon")]
 #[derive(Clone, Copy, Debug, Default)]
-#[allow(dead_code)]
 pub struct SocketBalloonReclaimHook;
 
+#[cfg(feature = "experimental-uffd-balloon")]
 impl PrePauseBalloonHook for SocketBalloonReclaimHook {
     fn before_pause(
         &mut self,
@@ -170,7 +172,7 @@ impl PrePauseBalloonHook for SocketBalloonReclaimHook {
     }
 }
 
-#[allow(dead_code)]
+#[cfg(feature = "experimental-uffd-balloon")]
 fn socket_api(
     api_socket: &Path,
     method: &str,
@@ -203,8 +205,8 @@ fn socket_api(
 ///
 /// # Errors
 /// Returns API, socket, or serialization errors.
-#[allow(dead_code)]
-pub(crate) fn put_balloon(api_socket: &Path, config: &BalloonConfig) -> Result<(), RuntimeError> {
+#[cfg(feature = "experimental-uffd-balloon")]
+pub fn put_balloon(api_socket: &Path, config: &BalloonConfig) -> Result<(), RuntimeError> {
     let body = serde_json::to_vec(config)?;
     let _ = socket_api(
         api_socket,
@@ -220,8 +222,8 @@ pub(crate) fn put_balloon(api_socket: &Path, config: &BalloonConfig) -> Result<(
 ///
 /// # Errors
 /// Returns API, socket, or serialization errors.
-#[allow(dead_code)]
-pub(crate) fn patch_balloon(api_socket: &Path, amount_mib: u32) -> Result<(), RuntimeError> {
+#[cfg(feature = "experimental-uffd-balloon")]
+pub fn patch_balloon(api_socket: &Path, amount_mib: u32) -> Result<(), RuntimeError> {
     let body = serde_json::to_vec(&json!({ "amount_mib": amount_mib }))?;
     let _ = socket_api(
         api_socket,
@@ -237,8 +239,8 @@ pub(crate) fn patch_balloon(api_socket: &Path, amount_mib: u32) -> Result<(), Ru
 ///
 /// # Errors
 /// Returns API, socket, or JSON deserialization errors.
-#[allow(dead_code)]
-pub(crate) fn get_balloon_config(api_socket: &Path) -> Result<BalloonConfig, RuntimeError> {
+#[cfg(feature = "experimental-uffd-balloon")]
+pub fn get_balloon_config(api_socket: &Path) -> Result<BalloonConfig, RuntimeError> {
     let reply = socket_api(api_socket, "GET", "/balloon", None, DEFAULT_API_TIMEOUT)?;
     Ok(serde_json::from_slice(&reply)?)
 }
@@ -247,8 +249,8 @@ pub(crate) fn get_balloon_config(api_socket: &Path) -> Result<BalloonConfig, Run
 ///
 /// # Errors
 /// Returns API, socket, or JSON deserialization errors.
-#[allow(dead_code)]
-pub(crate) fn get_balloon_stats(api_socket: &Path) -> Result<BalloonStats, RuntimeError> {
+#[cfg(feature = "experimental-uffd-balloon")]
+pub fn get_balloon_stats(api_socket: &Path) -> Result<BalloonStats, RuntimeError> {
     let reply = socket_api(
         api_socket,
         "GET",
@@ -329,8 +331,8 @@ fn reclaim_with_ops(
 ///
 /// # Errors
 /// Returns configuration, API, or socket errors.
-#[allow(dead_code)]
-pub(crate) fn reclaim_before_pause(
+#[cfg(feature = "experimental-uffd-balloon")]
+pub fn reclaim_before_pause(
     api_socket: &Path,
     request: &BalloonReclaimRequest,
 ) -> Result<BalloonReclaimResult, RuntimeError> {
@@ -417,6 +419,7 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "experimental-uffd-balloon")]
     use std::{
         io::Read as _,
         os::unix::net::UnixListener,
@@ -426,6 +429,7 @@ mod tests {
         },
     };
 
+    #[cfg(feature = "experimental-uffd-balloon")]
     fn read_http_request(stream: &mut UnixStream) -> (String, String, String) {
         let mut buf = [0_u8; 4096];
         let mut data = Vec::new();
@@ -495,6 +499,7 @@ mod tests {
         assert_eq!(clamped.compute_target_mib(Some(&stats)).unwrap(), 1792);
     }
 
+    #[cfg(feature = "experimental-uffd-balloon")]
     #[test]
     fn socket_helpers_patch_balloon_and_reclaim_before_pause() {
         let dir = tempfile::tempdir().unwrap();

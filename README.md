@@ -207,7 +207,7 @@ Exact commit bindings, pinned `qedup` manifests, and real-machine evidence are m
 | [crates/shared/](crates/shared/) | `protocol` (V3 wire/lifecycle invariants), `api`, `internal-rpc`, `data-transport`, `stream-codec` |
 | `scripts/`, `tools/`, `benchmarks/` | Local/CI checks, `qedup` workflows, live KVM `DK01–DK06` fault harness, and `benchmarks/sosp_eval/` evaluation suite |
 | [docs/](docs/README.md) | Architecture, module contracts, verification design, proof coverage, and system acceptance plans |
-| `SandboxModel/`, `verification/` | Archived legacy Lean models and pre-`qedup` tooling (frozen reference) |
+| `archive/legacy-pre-qedup-20261227` (git tag) | Permanent archive of pre-`qedup` `SandboxModel/`, `verification/`, `references/`, and root `lake-*.toml` (removed from default tree in PR B) |
 
 ---
 

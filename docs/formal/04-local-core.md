@@ -52,7 +52,7 @@
 其它命令返回 `None`，继续原 worker 分派。机器对应目标是 `record`、`execute`、
 `commit_snapshot`、`stop_vm` 的真实生成体及其实际依赖；外层唯一转发和未改路径
 另经源码审查、原生连接回归核对，不宣称已机器证明整个 worker 的一般等价。
-组件规则与入口见[普通暂停登记与 Stop](../../verification/experiments/pause-stop/README.md)。
+组件规则与入口见[普通暂停登记与 Stop](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/pause-stop/README.md)。
 
 该切片需要分别检查以下合同，不以“能成功翻译”替代业务证明：
 
@@ -89,7 +89,7 @@ V5/V6 仍须连接同一持久事务、完整 bundle 和宿主结束事实，V9 
 
 ### 暂停成功发布的函数边界
 
-实际 `handle_publish_paused` 的后续有限切片使用[暂停发布组件](../../verification/experiments/pause-publication/README.md)。
+实际 `handle_publish_paused` 的后续有限切片使用[暂停发布组件](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/pause-publication/README.md)。
 需要分别证明拒绝条件、合法输入能成功、完整返回事件/状态和其它状态不变。
 资源索引中 VM/槽已关闭不能替代当前 Stop 命令的成功回执；命令身份包含 sandbox、
 epoch、generation 和原 VM，尝试号来自当前逻辑效果行，缺行则沿原实现使用 0。
@@ -109,6 +109,6 @@ V5 提供存储/回执的一致查询与提交连接，V6 提供原宿主效果�
 
 该值方法证明不覆盖已接通的完整产品卸载调用链，不把旧 `ManifestDigest(u64)` 当作内容校验证据，也不声称永久停留在 Pausing 满足进展。当前检查点及原 SQLite 接线见 [V5 检查点接口](05-local-service.md#5-显式卸载检查点)。真实 bundle 校验、同一 SQLite 提交、原工作失效/结束、撤销回执及重启枚举由 V5/V6 连接；主入口的同一性质及允许的真实效果不得换成外部假设。
 
-该切片把值方法与原调用方分开验收：[组件入口和接口责任](../../verification/experiments/capture-handoff/README.md)。公共 `CaptureHandoff/Conditions` 只定义参数化的材料责任保持与撤销后迟到成功安全性质，不依赖具体生成类型；正确 `Values` 与两个真实错误版各在独立导入闭包检查同一性质，正常可接受性另外给出见证。公共根只导入纯条件，组件仍必须检查正确生成体、错误证书、全部实际文件与审计，不能漏验。原 `handle_compensation` 抽取成功只说明工具能生成，不等于其 World/计划身份/持久化对应已经证明；普通 Pause 错走终止补偿的原入口反例也仍需与两个值方法的形式反例区分。
+该切片把值方法与原调用方分开验收：[组件入口和接口责任](https://github.com/VeriInfra-Lab/verinest/blob/archive/legacy-pre-qedup-20261227/verification/experiments/capture-handoff/README.md)。公共 `CaptureHandoff/Conditions` 只定义参数化的材料责任保持与撤销后迟到成功安全性质，不依赖具体生成类型；正确 `Values` 与两个真实错误版各在独立导入闭包检查同一性质，正常可接受性另外给出见证。公共根只导入纯条件，组件仍必须检查正确生成体、错误证书、全部实际文件与审计，不能漏验。原 `handle_compensation` 抽取成功只说明工具能生成，不等于其 World/计划身份/持久化对应已经证明；普通 Pause 错走终止补偿的原入口反例也仍需与两个值方法的形式反例区分。
 
 当前继续路径沿原 Pause 计划扩展 `PrepareOriginalContinue` / `PublishOriginalContinued` 输入，复用原 `ActivateVm` 效果；不增加独立 `ContinueOriginalVm` 命令或控制器。输入绑定原操作键、epoch、运行代、VM 与已持久保存的工作结束事实；摘要仅命名该事实，不证明 OS/API 已完成。捕获结束事实使用互斥的 `NeverReleased / NoRequest / Returned`，绑定原身份、具体 Seal 尝试和材料工作；未放行必须在原 SQL 事务中封住将来的放行，`NoRequest` 要求原工作器明确保存未发送事实并退出，`Returned` 要求真实 API 结束与 worker 退出事实，不能由超时或工作器缺席推定。只允许被该事实精确覆盖的旧 Seal `Dispatched / Unknown` 变为 `RetiredByCaptureEnd`；它不是 Host 成功回执，不表示快照成功，也不释放材料。所有 End、Freeze/Commit、资源和当前计划条件先验证，再沿原 Pause 补偿准备继续；不泛用绕过未知动作。原效果派发前的持久责任仍是可能执行标记。已冻结的分支要求捕获资格撤销、提交未知已对账、旧 Freeze/Seal/Commit 工作确定结束，之后只继续原 VM；未冻结的确定失败也必须确认没有可能迟到的冻结效果。未知时保留原责任与关闭访问。继续不改变原运行代、寿命、材料使用责任，也不发布 Pause 成功。正式中心与网关如何接收同一失败继续结果见[模块合同](../module-contracts.md#暂停从活状态交接到完整材料)；本地输入与效果实现、服务持久事实、完整授权接线及故障验收分别记录，不以设计代替实现或证明。

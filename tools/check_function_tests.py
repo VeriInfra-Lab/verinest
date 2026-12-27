@@ -21,15 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # directories. Tests using live services, sockets, shared builds and new modules
 # stay in the ordinary serial suite until reviewed.
 LIGHT_MODULES = frozenset('test_' + name for name in """
-    btree_set_binding callback_state_contract capture_caller_replay child_observation
-    condvar_contract data_drain_extraction first_chain_extraction foundations_extraction
-    guest_extraction joinset_contract json_counter_extraction json_identifiers_extraction
-    json_request_binding loop_callbacks_contract network_extraction notify_contract
-    owned_message_contract pause_dispatch_replay pause_dispatch_scope pause_publication_components
-    pause_publication_replay pause_receipt_replay pause_receipt_scope pause_stop_components
-    pause_stop_replay revocation_contract schema_domains schema_domains_binding
-    shared_field_bindings std_mutex_contract task_contract tls_certificate_binding
-    tls_pin_contract tokio_rwlock_contract
+    guest_extraction
 """.split())
 # These groups exercise original Linux production primitives, rather than a
 # substitute Mach-O helper, sendfile API or filesystem accounting algorithm.
@@ -65,42 +57,13 @@ PRIVILEGED_GROUPS = {
         ('mkfs.btrfs', 'btrfs', 'zstd', 'mksquashfs'),
     ),
 }
-# Exact historical test cases in the frozen pre-crates/ stage1-protocol harness
-# that assert Nov 2026 SHA-256 digests of Cargo.toml/Cargo.lock or removed
-# pre-refactor paths (controller-core/src/maintenance.rs,
-# sandbox-internal/src/server/lifecycle.rs). The five wrapper files stay
-# byte-identical because verification/*.sha256 and module_acceptance.py hash
-# them; active verification runs via `qedup` v1.0 (docs/proof-coverage.md).
+# Legacy pre-crates/ stage1-protocol harness tests were archived in Git tag
+# `archive/legacy-pre-qedup-20261227`; active verification runs via `qedup` v1.0
+# (docs/proof-coverage.md). Kept empty so selection tests retain the contract.
 FROZEN_STAGE1_PROTOCOL_REASON = (
     'frozen pre-crates/ stage1-protocol SHA-256 snapshot superseded by qedup v1.0'
 )
 FROZEN_STAGE1_PROTOCOL_TESTS = frozenset((
-    'registered_entry_regressions.CheckpointExecution.test_original_public_cli_forwards_environment_configuration_to_the_executor',
-    'registered_entry_regressions.CheckpointExecution.test_public_cli_refuses_rejected_sqlite_packet_before_executor',
-    'registered_entry_regressions.CheckpointExecution.test_public_final_write_failure_preserves_the_original_progress_index',
-    'registered_entry_regressions.CheckpointExecution.test_public_source_guard_rejects_mode_change_even_when_bytes_and_seal_are_unchanged',
-    'registered_entry_regressions.CreateDelivery.test_current_caller_requires_theorem_witnesses_and_original_inventories',
-    'registered_entry_regressions.CreateDelivery.test_fixed_profile_preserves_default_full_and_every_view',
-    'registered_entry_regressions.CreateDelivery.test_original_caller_requires_every_same_property_flag_and_physical_audit',
-    'registered_entry_regressions.Registration.test_convergence_has_a_fixed_separate_plan_and_retains_each_original_wrong_view',
-    'registered_entry_regressions.Registration.test_expanded_schedule_preserves_all_original_63_jobs',
-    'registered_entry_regressions.Registration.test_formal_refuses_missing_seal_or_native_case_before_driver',
-    'registered_entry_regressions.Registration.test_full_cpu_budget_preserves_required_four_cpu_drivers_and_exhausts_sixty_four_slots',
-    'registered_entry_regressions.Registration.test_full_dispatch_assigns_convergence_children_disjoint_four_cpu_slots',
-    'registered_entry_regressions.Registration.test_full_independent_positive_and_negative_schedule',
-    'registered_entry_regressions.Registration.test_full_unload_dispatch_uses_its_driver_and_passes_the_existing_lock',
-    'registered_entry_regressions.Registration.test_full_unload_driver_requires_all_four_original_packages',
-    'registered_entry_regressions.Registration.test_lost_native_or_variant_registration_is_refused',
-    'registered_entry_regressions.Registration.test_negative_template_audits_are_registered_without_claiming_success',
-    'registered_entry_regressions.Registration.test_old_v0_and_retained_component_are_not_replaced',
-    'registered_entry_regressions.Registration.test_total_only_subsumes_same_variant_append_formal',
-    'test_inbox_lookup_module_acceptance.InboxLookupModuleAcceptanceTests.test_business_rust_plan_retains_both_crate_checks_and_source_bindings',
-    'test_inbox_lookup_module_acceptance.InboxLookupModuleAcceptanceTests.test_local_positive_projection_keeps_the_original_pair_and_reports_pending_consumers',
-    'test_inbox_lookup_module_acceptance.InboxLookupModuleAcceptanceTests.test_positive_lean_selects_its_original_jobs_and_concrete_downstream_jobs',
-    'test_record_reply_source_migration.RecordReplySourceMigration.test_changed_reply_helper_is_rejected_even_when_the_file_has_the_expected_path',
-    'test_record_reply_source_migration.RecordReplySourceMigration.test_current_sources_still_use_the_historical_index_and_original_boundaries',
-    'test_source_live_capture_inventory.SourceLiveCaptureInventoryTests.test_capture_preflight_accepts_committed_native_inputs',
-    'test_source_live_scope.SourceLiveScopeTests.test_original_native_verifier_regressions',
 ))
 
 

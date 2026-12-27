@@ -14,7 +14,7 @@ from tools import check_function_tests as entry
 class SelectionTests(unittest.TestCase):
     def test_parallel_module_must_match_full_discovery(self):
         with self.assertRaisesRegex(ValueError, 'differs from discovered tests'):
-            entry.light_module(('test_task_contract', []))
+            entry.light_module(('test_guest_extraction', []))
 
     @unittest.skipUnless(sys.platform == 'linux', 'Linux parallel tool entry')
     def test_parallel_linux_includes_serial_skips_and_failures(self):
@@ -30,7 +30,7 @@ class SelectionTests(unittest.TestCase):
                 def test_failure(self):
                     self.fail('expected fixture failure')
 
-            suite = unittest.TestSuite([loader.loadTestsFromName('test_task_contract'),
+            suite = unittest.TestSuite([loader.loadTestsFromName('test_guest_extraction'),
                                        SerialCase(method)])
             with self.subTest(method=method), contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(entry.run_parallel_linux(suite, 2), int(method != 'test_success'))

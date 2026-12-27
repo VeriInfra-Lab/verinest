@@ -25,7 +25,7 @@ done
 
 mkdir -p "$TOOLS_DIR"
 rustup toolchain install "$RUST_NIGHTLY" --component rust-src
-elan toolchain install "$(tr -d '\n' < "$ROOT_DIR/lean-toolchain")"
+elan toolchain install "$(tr -d '\n' < "$ROOT_DIR/proofs/lean-toolchain")"
 
 if [ ! -d "$AENEAS_DIR/.git" ]; then
   git clone https://github.com/AeneasVerif/aeneas.git "$AENEAS_DIR"

@@ -7,7 +7,7 @@
 | 材料 | 一并保存的身份 |
 | --- | --- |
 | 来宾源码和构建入口 | 干净 checkout 的 commit、tree、原构建命令。相关源码在 `tools/hot_fanout/`，程序入口为 [`build_workspace_product_guest.py`](../tools/build_workspace_product_guest.py)。 |
-| CRIU seed 和原 envd 基础盘 | seed 的 `receipt.json`、`rootfs.ext4`，原只读 envd ext4；从原收据核对其长度和摘要。seed 制备使用 [`build_workspace_checkpoint_guest.py`](../tools/build_workspace_checkpoint_guest.py)、[原型锁](../references/checkpoint-guest.json)与 [CRIU 4.1.1 锁](../references/checkpoint-guest-lane8-criu411.json)。保留固定源归档、构建配方和 loader/库的原收据。 |
+| CRIU seed 和原 envd 基础盘 | seed 的 `receipt.json`、`rootfs.ext4`，原只读 envd ext4；从原收据核对其长度和摘要。seed 制备使用 [`build_workspace_checkpoint_guest.py`](../tools/build_workspace_checkpoint_guest.py)、[原型锁](../deploy/guest/checkpoint-guest.json)与 [CRIU 4.1.1 锁](../deploy/guest/checkpoint-guest-lane8-criu411.json)。保留固定源归档、构建配方和 loader/库的原收据。 |
 | MEMCG 内核和模块 | 同一次构建的 `kernel-receipt.json`、`kernel` 和 `modules/` 下的 `vsock.ko`、`vmw_vsock_virtio_transport_common.ko`、`vmw_vsock_virtio_transport.ko`。保留 Linux 源版本与归档摘要、原/有效配置和实际构建工具回执。 |
 | Noble 模板及离线包 | Canonical Noble Minimal 的已核验原件、根分区提取/注入收据及 `noble-root.ext4`；APT 包清单及四件原始 `.deb`（jq、libjq1、libonig5、tree）。保留签名索引快照与原始包的核验收据。 |
 | Linux amd64 构建工具 | Python 3.12/3.13 的实际版本和摘要，`debugfs`、`e2fsck` 及原构建使用的 e2fsprogs。留存 `E2FSPROGS_FAKE_TIME`、locale、时区及输入清单。 |

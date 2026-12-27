@@ -23,7 +23,7 @@ mod tests {
     #[test]
     fn worker_identifiers_match_registered_inputs() {
         let lock: serde_json::Value =
-            serde_json::from_str(include_str!("../../../../references/v1-baseline.json")).unwrap();
+            serde_json::from_str(include_str!("../../v1-baseline.json")).unwrap();
         let guest = &lock["code_baseline"]["rust_guest"];
         assert_eq!(worker()["package_version"], guest["worker_package_version"]);
         assert_eq!(

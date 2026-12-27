@@ -7,7 +7,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[2]
-BASELINE = ROOT / "references/v1-baseline.json"
+BASELINE = ROOT / "crates/guest/v1-baseline.json"
 
 
 class V1BaselineTests(unittest.TestCase):
