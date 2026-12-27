@@ -269,16 +269,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn refresh_returns_promptly_while_slow_idle_batch_runs_and_continues_capacity_refresh() {
+    fn idle_test_fixture() -> (
+        NodeRegistration,
+        NodeObservationPolicy,
+        Vec<HostIdleCandidate>,
+    ) {
         use sandproof_protocol::lifecycle::{SessionId, TimeoutAction};
-        use std::sync::{Condvar, Mutex, atomic::AtomicUsize};
-
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
         let identity = NodeIdentity {
             deployment_id: "fixture-deployment".try_into().unwrap(),
             node_id: "fixture-host".try_into().unwrap(),
@@ -291,7 +287,7 @@ mod tests {
             disk_bytes: 8192,
         };
         let node = NodeRegistration {
-            identity: identity.clone(),
+            identity,
             retention_slots: 4,
             role: NodeRole::Runtime,
             limit,
@@ -320,166 +316,127 @@ mod tests {
                 active_user_leases: 0,
             },
         ];
+        (node, policy, candidates)
+    }
 
+    fn status_for_node(
+        id: &NodeIdentity,
+        limit: Resources,
+        candidates: &[HostIdleCandidate],
+    ) -> HostStatus {
+        HostStatus {
+            node: id.clone(),
+            retention_slots: 4,
+            observed_at_ms: now().unwrap(),
+            free: limit,
+            free_execution_slots: Some(limit.instances),
+            idle_candidates: candidates.to_vec(),
+        }
+    }
+
+    fn wait_until_idle_released(inflight: &AtomicBool) {
+        let wait_start = Instant::now();
+        while inflight.load(Ordering::Acquire) {
+            assert!(wait_start.elapsed() < Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn refresh_once(
+        node: NodeRegistration,
+        policy: NodeObservationPolicy,
+        candidates: &[HostIdleCandidate],
+        on_dispatch: impl FnMut(Vec<(NodeIdentity, Vec<HostIdleCandidate>)>),
+    ) -> Vec<(NodeIdentity, u64)> {
+        let limit = node.limit;
+        let mut refreshed = Vec::new();
+        refresh_with(
+            vec![node],
+            policy,
+            |id| Ok(status_for_node(id, limit, candidates)),
+            |id, healthy_until, _, _| {
+                refreshed.push((id.clone(), healthy_until));
+                Ok(())
+            },
+            on_dispatch,
+        )
+        .unwrap();
+        refreshed
+    }
+
+    #[test]
+    fn refresh_returns_promptly_while_slow_idle_batch_runs_and_continues_capacity_refresh() {
+        use std::sync::{Condvar, Mutex, atomic::AtomicUsize};
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (node, policy, candidates) = idle_test_fixture();
         let inflight = Arc::new(AtomicBool::new(false));
         let worker_entered = Arc::new((Mutex::new(false), Condvar::new()));
         let worker_release = Arc::new((Mutex::new(false), Condvar::new()));
         let processed = Arc::new(AtomicUsize::new(0));
         let dispatch_count = Arc::new(AtomicUsize::new(0));
 
-        // Round 1: capacity refreshes promptly while first idle candidate blocks.
-        let mut refreshed_round1 = Vec::new();
         let t0 = Instant::now();
-        refresh_with(
-            vec![node.clone()],
-            policy,
-            |id| {
-                Ok(HostStatus {
-                    node: id.clone(),
-                    retention_slots: 4,
-                    observed_at_ms: now().unwrap(),
-                    free: limit,
-                    free_execution_slots: Some(limit.instances),
-                    idle_candidates: candidates.clone(),
-                })
-            },
-            |id, healthy_until, _, _| {
-                refreshed_round1.push((id.clone(), healthy_until));
-                Ok(())
-            },
-            |batches| {
-                let entered = Arc::clone(&worker_entered);
-                let release = Arc::clone(&worker_release);
-                let processed = Arc::clone(&processed);
-                let dispatch_count = Arc::clone(&dispatch_count);
-                if dispatch_idle_batches_with(
-                    batches,
-                    policy,
-                    rt.handle(),
-                    &inflight,
-                    move |_, _| {
-                        let count = processed.fetch_add(1, Ordering::SeqCst);
-                        if count == 0 {
-                            {
-                                let mut guard = entered.0.lock().unwrap();
-                                *guard = true;
-                                entered.1.notify_all();
-                            }
-                            let mut rel = release.0.lock().unwrap();
-                            while !*rel {
-                                rel = release.1.wait(rel).unwrap();
-                            }
-                        }
-                    },
-                ) {
-                    dispatch_count.fetch_add(1, Ordering::SeqCst);
+        let refreshed_round1 = refresh_once(node.clone(), policy, &candidates, |batches| {
+            let (entered, release) = (Arc::clone(&worker_entered), Arc::clone(&worker_release));
+            let processed = Arc::clone(&processed);
+            if dispatch_idle_batches_with(batches, policy, rt.handle(), &inflight, move |_, _| {
+                if processed.fetch_add(1, Ordering::SeqCst) == 0 {
+                    *entered.0.lock().unwrap() = true;
+                    entered.1.notify_all();
+                    let mut rel = release.0.lock().unwrap();
+                    while !*rel {
+                        rel = release.1.wait(rel).unwrap();
+                    }
                 }
-            },
-        )
-        .unwrap();
-        assert!(
-            t0.elapsed() < Duration::from_millis(100),
-            "refresh_with blocked on slow idle batch"
-        );
+            }) {
+                dispatch_count.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        assert!(t0.elapsed() < Duration::from_millis(100));
         assert_eq!(refreshed_round1.len(), 1);
         assert!(refreshed_round1[0].1 > 0);
         assert_eq!(dispatch_count.load(Ordering::SeqCst), 1);
 
-        // Wait until the background worker is actively blocked inside candidate 1.
-        {
-            let mut entered = worker_entered.0.lock().unwrap();
-            while !*entered {
-                entered = worker_entered.1.wait(entered).unwrap();
-            }
+        let mut entered = worker_entered.0.lock().unwrap();
+        while !*entered {
+            entered = worker_entered.1.wait(entered).unwrap();
         }
+        drop(entered);
 
-        // Round 2 while worker is still blocked: node health refreshes again and
-        // overlapping idle batch coalesces under the single-flight AtomicBool.
-        let mut refreshed_round2 = Vec::new();
         let t1 = Instant::now();
-        refresh_with(
-            vec![node.clone()],
-            policy,
-            |id| {
-                Ok(HostStatus {
-                    node: id.clone(),
-                    retention_slots: 4,
-                    observed_at_ms: now().unwrap(),
-                    free: limit,
-                    free_execution_slots: Some(limit.instances),
-                    idle_candidates: candidates.clone(),
-                })
-            },
-            |id, healthy_until, _, _| {
-                refreshed_round2.push((id.clone(), healthy_until));
-                Ok(())
-            },
-            |batches| {
-                if dispatch_idle_batches_with(batches, policy, rt.handle(), &inflight, |_, _| {
-                    unreachable!("coalesced round must not spawn a second worker")
-                }) {
-                    dispatch_count.fetch_add(1, Ordering::SeqCst);
-                }
-            },
-        )
-        .unwrap();
+        let refreshed_round2 = refresh_once(node.clone(), policy, &candidates, |batches| {
+            if dispatch_idle_batches_with(batches, policy, rt.handle(), &inflight, |_, _| {
+                unreachable!("coalesced round must not spawn a second worker")
+            }) {
+                dispatch_count.fetch_add(1, Ordering::SeqCst);
+            }
+        });
         assert!(t1.elapsed() < Duration::from_millis(100));
-        assert_eq!(refreshed_round2.len(), 1);
         assert!(refreshed_round2[0].1 >= refreshed_round1[0].1);
         assert_eq!(dispatch_count.load(Ordering::SeqCst), 1);
 
-        // Hold beyond the 200ms per-round wall-clock budget, then release worker:
-        // candidate 2 must be skipped by the budget check and inflight must clear.
         std::thread::sleep(Duration::from_millis(230));
-        {
-            let mut rel = worker_release.0.lock().unwrap();
-            *rel = true;
-            worker_release.1.notify_all();
-        }
-        let wait_start = Instant::now();
-        while inflight.load(Ordering::Acquire) {
-            assert!(wait_start.elapsed() < Duration::from_secs(2));
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        *worker_release.0.lock().unwrap() = true;
+        worker_release.1.notify_all();
+        wait_until_idle_released(&inflight);
         assert_eq!(processed.load(Ordering::SeqCst), 1);
 
-        // Round 3 after previous worker finished: new idle dispatch is admitted again.
         let processed_round3 = Arc::new(AtomicUsize::new(0));
-        refresh_with(
-            vec![node],
-            policy,
-            |id| {
-                Ok(HostStatus {
-                    node: id.clone(),
-                    retention_slots: 4,
-                    observed_at_ms: now().unwrap(),
-                    free: limit,
-                    free_execution_slots: Some(limit.instances),
-                    idle_candidates: vec![candidates[0].clone()],
-                })
-            },
-            |_, _, _, _| Ok(()),
-            |batches| {
-                let processed_round3 = Arc::clone(&processed_round3);
-                if dispatch_idle_batches_with(
-                    batches,
-                    policy,
-                    rt.handle(),
-                    &inflight,
-                    move |_, _| {
-                        processed_round3.fetch_add(1, Ordering::SeqCst);
-                    },
-                ) {
-                    dispatch_count.fetch_add(1, Ordering::SeqCst);
-                }
-            },
-        )
-        .unwrap();
-        let wait_start = Instant::now();
-        while inflight.load(Ordering::Acquire) || processed_round3.load(Ordering::SeqCst) == 0 {
-            assert!(wait_start.elapsed() < Duration::from_secs(2));
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        refresh_once(node, policy, &candidates[..1], |batches| {
+            let processed_round3 = Arc::clone(&processed_round3);
+            if dispatch_idle_batches_with(batches, policy, rt.handle(), &inflight, move |_, _| {
+                processed_round3.fetch_add(1, Ordering::SeqCst);
+            }) {
+                dispatch_count.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        wait_until_idle_released(&inflight);
+        assert_eq!(processed_round3.load(Ordering::SeqCst), 1);
         assert_eq!(dispatch_count.load(Ordering::SeqCst), 2);
     }
 }

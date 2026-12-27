@@ -1023,35 +1023,34 @@ mod mode2_cleaner_tests {
         server.join().unwrap();
     }
 
-    #[tokio::test]
-    async fn dynamic_cleaner_survives_simulated_crash_restart_via_durable_vm_binding_and_inbox_fallback()
-     {
+    fn seed_mode1_committed_promote(
+        app: &ControllerApplication<super::mode2_test_lifecycle::fixture::TestHost>,
+        create: &sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        vm_id: sandbox_controller_core::VmId,
+    ) -> (String, sandproof_protocol::lifecycle::ContentDigest) {
+        let empty_digest = test_empty_diff_digest();
+        let digest_bytes = *empty_digest.as_bytes();
+        let promote_key = sandproof_protocol::lifecycle::format_promote_key(
+            &create.request.binding.session,
+            &create.request.binding.key,
+        );
+        app.promote_pin_winner_with_digest(&promote_key, 7, 9, digest_bytes, 0)
+            .unwrap();
+        app.promote_begin_mode1_apply_checked(&promote_key, digest_bytes, 0)
+            .unwrap();
+        app.promote_mark_diff_applied(&promote_key, digest_bytes, 0)
+            .unwrap();
+        app.promote_commit_verified_mode1(&promote_key, 2, digest_bytes, 0)
+            .unwrap();
+        app.record_promote_target_vm(&promote_key, vm_id.0).unwrap();
+        (promote_key, empty_digest)
+    }
+
+    fn running_create_intent() -> sandproof_protocol::lifecycle::AcceptedLifecycleIntent {
         use super::mode2_test_lifecycle as test_lifecycle;
         use sandproof_protocol::lifecycle::{
             ExpectedSession, LifecycleOperation, OperationBinding, OperationKey, RetentionBinding,
         };
-
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("db");
-        let namespace = "0123456789abcdef".to_owned();
-        let chroot_base = dir.path().join("jails");
-        let fc_path = Path::new("/usr/bin/firecracker");
-
-        let state = Arc::new(Mutex::new(test_lifecycle::fixture::State {
-            epoch: test_lifecycle::fixture::TestEpoch::Matching,
-            source: Some(SourceProcessIdentity {
-                pid: 1234,
-                start_time_ticks: 5678,
-                boot_id: "fixture-boot".into(),
-            }),
-            ..test_lifecycle::fixture::State::default()
-        }));
-        let app = Arc::new(test_lifecycle::application(
-            &db_path,
-            Arc::clone(&state),
-            true,
-        ));
-        let context = test_lifecycle::context();
         let mut create = test_lifecycle::request();
         create.request.binding.session = "sandbox-1".try_into().unwrap();
         create.retention = RetentionBinding {
@@ -1074,6 +1073,26 @@ mod mode2_cleaner_tests {
             create: test_lifecycle::fixture::request().create,
             target_incarnation: 101.try_into().unwrap(),
         };
+        create
+    }
+
+    struct SeededPromoteFixture {
+        create: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+        vm_id: sandbox_controller_core::VmId,
+        promote_key: String,
+        empty_digest: sandproof_protocol::lifecycle::ContentDigest,
+    }
+
+    fn create_running_vm_and_seed_promote(
+        db_path: &Path,
+        state: Arc<Mutex<super::mode2_test_lifecycle::fixture::State>>,
+    ) -> SeededPromoteFixture {
+        use super::mode2_test_lifecycle as test_lifecycle;
+
+        let app = test_lifecycle::application(db_path, state, true);
+        let context = test_lifecycle::context();
+        let create = running_create_intent();
         app.record_lifecycle_intent(&create, &context).unwrap();
         app.establish_lifecycle_host_epoch().unwrap();
         app.advance_lifecycle_create_with_verification(
@@ -1084,7 +1103,6 @@ mod mode2_cleaner_tests {
             None,
         )
         .unwrap();
-
         let access = LifecycleAccessIdentity {
             protocol_version: PROTOCOL_VERSION,
             center: create.center.clone(),
@@ -1103,37 +1121,52 @@ mod mode2_cleaner_tests {
             .unwrap();
         let vm_id = permit.target.vm;
         drop(permit);
+        let (promote_key, empty_digest) = seed_mode1_committed_promote(&app, &create, vm_id);
+        SeededPromoteFixture {
+            create,
+            context,
+            vm_id,
+            promote_key,
+            empty_digest,
+        }
+    }
 
-        let empty_digest = test_empty_diff_digest();
-        let digest_bytes = *empty_digest.as_bytes();
-        let promote_key = sandproof_protocol::lifecycle::format_promote_key(
-            &create.request.binding.session,
-            &create.request.binding.key,
-        );
-        app.promote_pin_winner_with_digest(&promote_key, 7, 9, digest_bytes, 0)
-            .unwrap();
-        app.promote_begin_mode1_apply_checked(&promote_key, digest_bytes, 0)
-            .unwrap();
-        app.promote_mark_diff_applied(&promote_key, digest_bytes, 0)
-            .unwrap();
-        app.promote_commit_verified_mode1(&promote_key, 2, digest_bytes, 0)
-            .unwrap();
-        app.record_promote_target_vm(&promote_key, vm_id.0).unwrap();
-        drop(app);
+    #[tokio::test]
+    async fn dynamic_cleaner_survives_simulated_crash_restart_via_durable_vm_binding_and_inbox_fallback()
+     {
+        use super::mode2_test_lifecycle as test_lifecycle;
 
-        // Simulate host crash + restart: reopen SQLite WAL and construct a brand-new
-        // empty DynamicMode2WinnerCleaner (empty observed_vms).
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("db");
+        let namespace = "0123456789abcdef".to_owned();
+        let chroot_base = dir.path().join("jails");
+        let state = Arc::new(Mutex::new(test_lifecycle::fixture::State {
+            epoch: test_lifecycle::fixture::TestEpoch::Matching,
+            source: Some(SourceProcessIdentity {
+                pid: 1234,
+                start_time_ticks: 5678,
+                boot_id: "fixture-boot".into(),
+            }),
+            ..test_lifecycle::fixture::State::default()
+        }));
+        let SeededPromoteFixture {
+            create,
+            context,
+            vm_id,
+            promote_key,
+            empty_digest,
+        } = create_running_vm_and_seed_promote(&db_path, Arc::clone(&state));
+
         let reopened_app = Arc::new(test_lifecycle::application(&db_path, state, false));
         let restarted_cleaner = Arc::new(
             DynamicMode2WinnerCleaner::for_host(
                 Arc::clone(&reopened_app),
                 chroot_base.clone(),
-                fc_path,
+                Path::new("/usr/bin/firecracker"),
                 namespace.clone(),
             )
             .unwrap(),
         );
-
         let runtime_id = NodeHost::checkpoint_runtime_id(&namespace, vm_id);
         let expected_socket = chroot_base
             .join("firecracker")
@@ -1142,28 +1175,21 @@ mod mode2_cleaner_tests {
             .join(HOT_FANOUT_VSOCK_NAME);
         std::fs::create_dir_all(expected_socket.parent().unwrap()).unwrap();
 
-        // Tier 2: resolve via durable promote_vm_bindings with empty observed_vms.
+        let session = &create.request.binding.session;
         assert_eq!(
             restarted_cleaner
-                .resolve_socket_path(&create.request.binding.session, &promote_key)
+                .resolve_socket_path(session, &promote_key)
                 .unwrap(),
             expected_socket
         );
-
-        // Tier 3 fallback: for a key absent from promote_vm_bindings, resolve via lifecycle_inbox.
         assert_eq!(
             restarted_cleaner
-                .resolve_socket_path(&create.request.binding.session, "sandbox-1:99:1")
+                .resolve_socket_path(session, "sandbox-1:99:1")
                 .unwrap(),
             expected_socket
         );
-
-        // Verify forget_target_vm evicts observed_vms entries.
-        restarted_cleaner.observe_target_vm(&create.request.binding.session, &promote_key, vm_id.0);
-        let map_key = format!(
-            "{}:{promote_key}",
-            create.request.binding.session.as_protocol_id().as_str()
-        );
+        restarted_cleaner.observe_target_vm(session, &promote_key, vm_id.0);
+        let map_key = format!("{}:{promote_key}", session.as_protocol_id().as_str());
         assert!(
             restarted_cleaner
                 .observed_vms
@@ -1171,7 +1197,7 @@ mod mode2_cleaner_tests {
                 .unwrap()
                 .contains_key(&map_key)
         );
-        restarted_cleaner.forget_target_vm(&create.request.binding.session, &promote_key);
+        restarted_cleaner.forget_target_vm(session, &promote_key);
         assert!(
             !restarted_cleaner
                 .observed_vms
@@ -1180,12 +1206,11 @@ mod mode2_cleaner_tests {
                 .contains_key(&map_key)
         );
 
-        // Settle the Mode1Committed promotion across the simulated restart.
         let server = spawn_branchd_unregister_server(&expected_socket);
         let facade = test_promote_facade(reopened_app, restarted_cleaner);
         let commit_call = HostPromoteCall {
             node: create.request.binding.node.clone(),
-            session: create.request.binding.session.clone(),
+            session: session.clone(),
             key: create.request.binding.key.clone(),
             phase: HostPromotePhase::CommitAndSettle {
                 mode1_commit_version: 2,
