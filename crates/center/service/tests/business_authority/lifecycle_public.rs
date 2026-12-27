@@ -680,30 +680,19 @@ fn complete_unload_and_auto_resume(
     resume_intent
 }
 
-#[test]
-fn idle_auto_pause_and_auto_resume_end_to_end_on_shared_business_authority() {
-    use sandproof_internal::status::HostIdleCandidate;
-    use sandproof_protocol::TenantId;
-    use sandproof_protocol::lifecycle::{
-        CreateObservation, CurrentCreateReadiness, CurrentReadyFacts, CurrentResumeReadiness,
-        LifecycleOperation, ResumeObservation, TimeoutAction,
-    };
-    use std::sync::{Arc, atomic::AtomicU64};
-
-    let fixture = Engine::new();
-    let proxy = reply_loss::ReplyLoss::new(fixture.address);
-    let business = setup(&fixture, &proxy);
-    let owner: TenantId = "8".try_into().unwrap();
-    let node = business.snapshot().unwrap().center.nodes()[0]
-        .identity
-        .clone();
-    let (create_intent, facts) = create_idle_running_session(&business, &owner);
-    let session = create_intent.request.binding.session.clone();
+fn assert_idle_action_and_auto_resume_guards(
+    business: &SharedBusinessAuthority,
+    owner: &sandproof_protocol::TenantId,
+    session: &sandproof_protocol::lifecycle::SessionId,
+    create_intent: &sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+    facts: &sandproof_protocol::lifecycle::CurrentReadyFacts,
+) {
+    use sandproof_protocol::lifecycle::{CreateObservation, CurrentCreateReadiness, TimeoutAction};
 
     assert_eq!(
         business.accept_internal_idle_action(
-            &owner,
-            &session,
+            owner,
+            session,
             create_intent.accepted_version,
             TimeoutAction::Destroy,
             None,
@@ -723,8 +712,8 @@ fn idle_auto_pause_and_auto_resume_end_to_end_on_shared_business_authority() {
     assert!(
         business
             .accept_internal_idle_action(
-                &owner,
-                &session,
+                owner,
+                session,
                 create_intent.accepted_version,
                 TimeoutAction::Pause,
                 Some(&obs_at_create),
@@ -734,9 +723,90 @@ fn idle_auto_pause_and_auto_resume_end_to_end_on_shared_business_authority() {
             .is_err()
     );
     assert_eq!(
-        business.accept_internal_auto_resume(&owner, &session, create_intent.accepted_version, 200),
+        business.accept_internal_auto_resume(owner, session, create_intent.accepted_version, 200),
         Err(PortError::Conflict)
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assert_resumed_idle_candidate_triggers_unload(
+    app: &sandproof_center_service::CenterApplication<
+        SharedBusinessAuthority,
+        IdleMockHost,
+        impl sandproof_center_service::TemplateProvider,
+    >,
+    business: &SharedBusinessAuthority,
+    host: &IdleMockHost,
+    clock_ms: &std::sync::atomic::AtomicU64,
+    node: &sandproof_protocol::internal::NodeIdentity,
+    owner: &sandproof_protocol::TenantId,
+    session: &sandproof_protocol::lifecycle::SessionId,
+    resume_intent: &sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+    facts: &sandproof_protocol::lifecycle::CurrentReadyFacts,
+) {
+    use sandproof_internal::status::HostIdleCandidate;
+    use sandproof_protocol::lifecycle::{
+        CurrentReadyFacts, CurrentResumeReadiness, LifecycleOperation, ResumeObservation,
+        TimeoutAction,
+    };
+
+    clock_ms.store(175, Ordering::SeqCst);
+    *host.next_resume_obs.lock().unwrap() = Some(ResumeObservation {
+        request: resume_intent.clone(),
+        current_request: resume_intent.clone(),
+        readiness: CurrentResumeReadiness::Observed {
+            facts: CurrentReadyFacts {
+                observed_at_ms: 175,
+                ..facts.clone()
+            },
+        },
+    });
+    app.process_idle_candidates(
+        node,
+        &[HostIdleCandidate {
+            session: session.clone(),
+            action: TimeoutAction::Pause,
+            last_activity_ms: 100,
+            active_user_leases: 0,
+        }],
+    );
+    assert_eq!(host.resume_obs_calls.load(Ordering::SeqCst), 1);
+    let second_unload = business
+        .snapshot()
+        .unwrap()
+        .center
+        .lifecycle_session(owner, session)
+        .unwrap()
+        .operations()
+        .last()
+        .unwrap()
+        .intent()
+        .clone();
+    assert!(matches!(
+        second_unload.request.operation,
+        LifecycleOperation::Unload { .. }
+    ));
+}
+
+#[test]
+fn idle_auto_pause_and_auto_resume_end_to_end_on_shared_business_authority() {
+    use sandproof_internal::status::HostIdleCandidate;
+    use sandproof_protocol::TenantId;
+    use sandproof_protocol::lifecycle::{
+        CreateObservation, CurrentCreateReadiness, CurrentReadyFacts, TimeoutAction,
+    };
+    use std::sync::{Arc, atomic::AtomicU64};
+
+    let fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let business = setup(&fixture, &proxy);
+    let owner: TenantId = "8".try_into().unwrap();
+    let node = business.snapshot().unwrap().center.nodes()[0]
+        .identity
+        .clone();
+    let (create_intent, facts) = create_idle_running_session(&business, &owner);
+    let session = create_intent.request.binding.session.clone();
+    assert_idle_action_and_auto_resume_guards(&business, &owner, &session, &create_intent, &facts);
 
     let mut auth = business.clone();
     let ren_intent = auth
@@ -795,41 +865,15 @@ fn idle_auto_pause_and_auto_resume_end_to_end_on_shared_business_authority() {
         &unload_intent,
         &facts,
     );
-
-    clock_ms.store(175, Ordering::SeqCst);
-    *host.next_resume_obs.lock().unwrap() = Some(ResumeObservation {
-        request: resume_intent.clone(),
-        current_request: resume_intent,
-        readiness: CurrentResumeReadiness::Observed {
-            facts: CurrentReadyFacts {
-                observed_at_ms: 175,
-                ..facts
-            },
-        },
-    });
-    app.process_idle_candidates(
+    assert_resumed_idle_candidate_triggers_unload(
+        &app,
+        &business,
+        &host,
+        &clock_ms,
         &node,
-        &[HostIdleCandidate {
-            session: session.clone(),
-            action: TimeoutAction::Pause,
-            last_activity_ms: 100,
-            active_user_leases: 0,
-        }],
+        &owner,
+        &session,
+        &resume_intent,
+        &facts,
     );
-    assert_eq!(host.resume_obs_calls.load(Ordering::SeqCst), 1);
-    let second_unload = business
-        .snapshot()
-        .unwrap()
-        .center
-        .lifecycle_session(&owner, &session)
-        .unwrap()
-        .operations()
-        .last()
-        .unwrap()
-        .intent()
-        .clone();
-    assert!(matches!(
-        second_unload.request.operation,
-        LifecycleOperation::Unload { .. }
-    ));
 }
