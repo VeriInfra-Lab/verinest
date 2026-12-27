@@ -601,22 +601,6 @@ pub(crate) fn permits_host_slot_binding(
     matches!(command, core::Command::InstallFence { terminal: true, .. })
 }
 
-/// Pure startup host-inventory decision guard: decides whether a durable
-/// host-slot entry requires supplying its original controller launch options
-/// to `LinuxWorker::inventory_with_launch_options`.
-///
-/// Returns `true` iff `durable_phase` is `Occupied | Releasing` and the
-/// physical host slot is still `Some(HostSlotPhase::Occupied)`, covering the
-/// crash window between durable `BeginRelease` (`Releasing`) and physical
-/// host-slot release while excluding `Free` or already-retiring physical slots.
-#[must_use]
-pub fn host_slot_requires_launch_options(
-    durable_phase: core::maintenance::slots::HostSlotPhase,
-    observed_phase: Option<core::maintenance::slots::HostSlotPhase>,
-) -> bool {
-    crate::startup_inventory::host_slot_requires_launch_options(durable_phase, observed_phase)
-}
-
 /// Whether a committed physical position may acquire its missing host binding.
 ///
 /// Startup inventory and managed recovery must use the same rule: no host work

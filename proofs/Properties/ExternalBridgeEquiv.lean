@@ -26,18 +26,20 @@ declared in `proofs/External/Sandproof{CenterCore,ControllerService,Protocol}/`:
    `Extracted.SandproofProtocol.lifecycle.identity.IncarnationId.checked_next` (real Aeneas
    extraction of `crates/shared/protocol/src/lifecycle/identity.rs`), including overflow
    rejection (`InvalidCounter`) at `U64.max`.
-3. `capture_handoff_commit_bridge_spec`: exact 3-variant match of
-   `_root_.sandbox_controller_core.capture.CaptureHandoff.commit` against
-   `crates/host/controller/core/src/capture.rs` (`CaptureHandoff::commit`, pending Aeneas root
-   `sandbox_controller_core::capture::CaptureHandoff::commit` if extracted directly).
+3. `capture_handoff_commit_bridge_spec`: proves
+   `_root_.sandbox_controller_core.capture.CaptureHandoff.commit` equals
+   `Extracted.SandboxControllerCore.capture.CaptureHandoff.commit` (real Aeneas
+   extraction of `crates/host/controller/core/src/capture.rs` once `qedup sync` runs)
+   across all 3 `CaptureCommit` variants.
 4. `capture_handoff_may_stop_original_bridge_spec`: proves
    `_root_.sandbox_controller_core.capture.CaptureHandoff.may_stop_original` equals
    `Extracted.SandboxControllerCore.capture.CaptureHandoff.may_stop_original` (real Aeneas
    extraction of `crates/host/controller/core/src/capture.rs`) and characterizes all 18 cases.
-5. `unload_outcome_continued_bridge_spec`: exact 3-constructor match of
-   `_root_.sandproof_protocol.lifecycle.unload.UnloadOutcome.continued` against
-   `crates/shared/protocol/src/lifecycle/unload.rs` (`UnloadOutcome::continued`, pending Aeneas
-   root `sandproof_protocol::lifecycle::unload::UnloadOutcome::continued` if extracted directly).
+5. `unload_outcome_continued_bridge_spec`: proves
+   `_root_.sandproof_protocol.lifecycle.unload.UnloadOutcome.continued` equals
+   `Extracted.SandproofProtocol.lifecycle.unload.UnloadOutcome.continued` (real Aeneas
+   extraction of `crates/shared/protocol/src/lifecycle/unload.rs` once `qedup sync` runs)
+   under the field-preserving `CurrentReadyFacts` / `UnloadOutcome` projection.
 -/
 
 namespace Proofs.Properties.ExternalBridgeEquiv
@@ -285,13 +287,13 @@ def IncarnationIdCheckedNextBridgeEquiv : Prop :=
     (do
       let r ← _root_.sandproof_protocol.lifecycle.identity.IncarnationId.checked_next self
       ok (projectSvcIncarnationResult r)) =
-    Extracted.SandproofProtocol.lifecycle.identity.IncarnationId.checked_next self.val
+    Extracted.SandproofProtocol.lifecycle.identity.checked_next_incarnation self.val
 
 @[qedup.proof of := IncarnationIdCheckedNextBridgeEquiv]
 theorem incarnation_id_checked_next_bridge_equiv : IncarnationIdCheckedNextBridgeEquiv := by
   intro self
   unfold _root_.sandproof_protocol.lifecycle.identity.IncarnationId.checked_next
-    Extracted.SandproofProtocol.lifecycle.identity.IncarnationId.checked_next
+    Extracted.SandproofProtocol.lifecycle.identity.checked_next_incarnation
     Extracted.SandproofProtocol.lifecycle.identity.checked_next_counter
     Extracted.SandproofProtocol.internal.PositiveCounter.get
     Extracted.SandproofProtocol.internal.PositiveCounter.Insts.CoreConvertTryFromU64InternalError.try_from
@@ -340,7 +342,7 @@ def CaptureHandoffCommitBridgeSpec : Prop :=
     (do
       let c ← _root_.sandbox_controller_core.capture.CaptureHandoff.commit h
       ok (projectSvcCaptureCommit c)) =
-    ok (toCoreCaptureHandoff h).commit ∧
+    Extracted.SandboxControllerCore.capture.CaptureHandoff.impl.commit (toCoreCaptureHandoff h) ∧
     (_root_.sandbox_controller_core.capture.CaptureHandoff.commit h = ok .NotRegistered ↔
       h.commit_val = .notRegistered) ∧
     (_root_.sandbox_controller_core.capture.CaptureHandoff.commit h = ok .Unknown ↔
@@ -353,6 +355,7 @@ theorem capture_handoff_commit_bridge_spec : CaptureHandoffCommitBridgeSpec := b
   intro h
   cases hc : h.commit_val <;>
     simp [_root_.sandbox_controller_core.capture.CaptureHandoff.commit,
+      Extracted.SandboxControllerCore.capture.CaptureHandoff.impl.commit,
       projectSvcCaptureCommit, toCoreCaptureHandoff, toCoreCaptureCommit, hc, bind_tc_ok]
 
 @[qedup.property id := "capture_handoff_may_stop_original_bridge_spec", stack := "pure_lean"]
@@ -394,6 +397,11 @@ private abbrev CenterReadyFacts :=
 private abbrev ProtoReadyFacts :=
   Extracted.SandproofProtocol.lifecycle.observation.CurrentReadyFacts
 
+private abbrev ProtoUnloadOutcome :=
+  Extracted.SandproofProtocol.lifecycle.unload.UnloadOutcome
+private abbrev ProtoUnloadedFacts :=
+  Extracted.SandproofProtocol.lifecycle.unload.UnloadedFacts
+
 def toProtocolReadyFacts (f : CenterReadyFacts) : ProtoReadyFacts :=
   { started_at_ms := f.started_at_ms
     end_at_ms := f.end_at_ms
@@ -401,19 +409,29 @@ def toProtocolReadyFacts (f : CenterReadyFacts) : ProtoReadyFacts :=
     startup_deadline_ms := f.startup_deadline_ms
     observed_at_ms := f.observed_at_ms }
 
+def toProtocolUnloadedFacts (f : CenterUnloadedFacts) : ProtoUnloadedFacts :=
+  { source_incarnation := f.source_incarnation.val
+    capture := f.capture.val
+    manifest_digest := f.manifest_digest.val
+    material_bytes := f.material_bytes
+    started_at_ms := f.started_at_ms
+    end_at_ms := f.end_at_ms
+    max_end_at_ms := f.max_end_at_ms
+    startup_deadline_ms := f.startup_deadline_ms }
+
+def toProtocolUnloadOutcome : CenterUnloadOutcome → ProtoUnloadOutcome
+  | .Pending => .Pending
+  | .Unloaded f => .Unloaded (toProtocolUnloadedFacts f)
+  | .OriginalContinued f => .OriginalContinued (toProtocolReadyFacts f)
+
 @[qedup.property id := "unload_outcome_continued_bridge_spec", stack := "pure_lean"]
 def UnloadOutcomeContinuedBridgeSpec : Prop :=
-  (_root_.sandproof_protocol.lifecycle.unload.UnloadOutcome.continued .Pending = ok none) ∧
-  (∀ (facts : CenterUnloadedFacts),
-    _root_.sandproof_protocol.lifecycle.unload.UnloadOutcome.continued (.Unloaded facts) =
-      ok none) ∧
-  (∀ (facts : CenterReadyFacts),
-    _root_.sandproof_protocol.lifecycle.unload.UnloadOutcome.continued (.OriginalContinued facts) =
-      ok (some facts) ∧
+  (∀ (u : CenterUnloadOutcome),
     (do
-      let r ← _root_.sandproof_protocol.lifecycle.unload.UnloadOutcome.continued
-        (.OriginalContinued facts)
-      ok (r.map toProtocolReadyFacts)) = ok (some (toProtocolReadyFacts facts))) ∧
+      let r ← _root_.sandproof_protocol.lifecycle.unload.UnloadOutcome.continued u
+      ok (r.map toProtocolReadyFacts)) =
+    Extracted.SandproofProtocol.lifecycle.unload.UnloadOutcome.continued
+      (toProtocolUnloadOutcome u)) ∧
   (∀ (u : CenterUnloadOutcome) (facts : CenterReadyFacts),
     _root_.sandproof_protocol.lifecycle.unload.UnloadOutcome.continued u = ok (some facts) ↔
       u = .OriginalContinued facts) ∧
@@ -423,9 +441,12 @@ def UnloadOutcomeContinuedBridgeSpec : Prop :=
 
 @[qedup.proof of := UnloadOutcomeContinuedBridgeSpec]
 theorem unload_outcome_continued_bridge_spec : UnloadOutcomeContinuedBridgeSpec := by
-  refine ⟨rfl, fun _ => rfl, fun facts =>
-    ⟨rfl, by simp [_root_.sandproof_protocol.lifecycle.unload.UnloadOutcome.continued, bind_tc_ok]⟩,
-    ?_, ?_⟩
+  refine ⟨?_, ?_, ?_⟩
+  · intro u
+    cases u <;>
+      simp [_root_.sandproof_protocol.lifecycle.unload.UnloadOutcome.continued,
+        Extracted.SandproofProtocol.lifecycle.unload.UnloadOutcome.continued,
+        toProtocolUnloadOutcome, bind_tc_ok]
   · intro u facts
     cases u with
     | Pending => simp [_root_.sandproof_protocol.lifecycle.unload.UnloadOutcome.continued]

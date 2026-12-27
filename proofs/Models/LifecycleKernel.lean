@@ -214,6 +214,7 @@ inductive KernelStep : KernelState → KernelState → Prop where
   | promotePinWinner (s : KernelState) :
       s.crashed = false →
       s.phase ≠ .Terminated →
+      s.phase ≠ .Pausing →
       s.promotePhase = .Idle →
       KernelStep s
         { s with
@@ -223,12 +224,14 @@ inductive KernelStep : KernelState → KernelState → Prop where
   | promoteApplyMode1 (s : KernelState) :
       s.crashed = false →
       s.phase ≠ .Terminated →
+      s.phase ≠ .Pausing →
       s.promotePhase = .WinnerPinned →
       s.winnerPinnedMode2 = true →
       KernelStep s { s with promotePhase := .Mode1Applying }
   | promoteCommitMode1 (s : KernelState) :
       s.crashed = false →
       s.phase ≠ .Terminated →
+      s.phase ≠ .Pausing →
       s.promotePhase = .Mode1Applying →
       s.winnerPinnedMode2 = true →
       KernelStep s
@@ -360,7 +363,7 @@ def LC_G4_DestroyAbsorbingAndMonotone : Prop :=
 
 /-- **Bounded Liveness 1 (Pausing exits in 1 step)**: From any non-crashed safe `Pausing` state,
 all three resolutions — continuing to `Running`, committing to `Paused`, or cancelling to
-`Terminated` — are reachable in a single `KernelStep` (no deadlock in `Pausing`). -/
+`Terminated` — are reachable in a single `KernelStep`. -/
 @[qedup.spec id := "lc_liveness_pausing_exits_in_one_step", stack := "pure_lean"]
 def LC_Liveness_PausingExitsInOneStep : Prop :=
   ∀ (s : KernelState) (cap : Nat),
@@ -494,11 +497,11 @@ theorem lc_g1_state_continuity_ok : LC_G1_StateContinuity := by
     · intro hR; exact False.elim (hNotResuming hR)
   | crash _ => exact ⟨hRun, hFrozen, hPaused, hResuming, hProm⟩
   | recover _ => exact ⟨hRun, hFrozen, hPaused, hResuming, hProm⟩
-  | promotePinWinner _ _ _ =>
+  | promotePinWinner _ _ _ _ =>
     exact ⟨hRun, hFrozen, hPaused, hResuming, fun _ => Or.inl rfl⟩
-  | promoteApplyMode1 _ _ _ hPin =>
+  | promoteApplyMode1 _ _ _ _ hPin =>
     exact ⟨hRun, hFrozen, hPaused, hResuming, fun _ => Or.inl hPin⟩
-  | promoteCommitMode1 _ _ _ _ =>
+  | promoteCommitMode1 _ _ _ _ _ =>
     exact ⟨hRun, hFrozen, hPaused, hResuming, fun _ => Or.inr rfl⟩
   | promoteSettle _ _ hDur _ =>
     exact ⟨hRun, hFrozen, hPaused, hResuming, fun _ => Or.inr hDur⟩
@@ -588,9 +591,9 @@ theorem lc_g2_unique_execution_ok : LC_G2_UniqueExecution := by
   | settleMaterial _ _ _ _ _ => exact ⟨hLen, hPBar, hRBar, hTerm⟩
   | crash _ => exact ⟨hLen, hPBar, hRBar, hTerm⟩
   | recover _ => exact ⟨hLen, hPBar, hRBar, hTerm⟩
-  | promotePinWinner _ _ _ => exact ⟨hLen, hPBar, hRBar, hTerm⟩
-  | promoteApplyMode1 _ _ _ _ => exact ⟨hLen, hPBar, hRBar, hTerm⟩
-  | promoteCommitMode1 _ _ _ _ => exact ⟨hLen, hPBar, hRBar, hTerm⟩
+  | promotePinWinner _ _ _ _ => exact ⟨hLen, hPBar, hRBar, hTerm⟩
+  | promoteApplyMode1 _ _ _ _ _ => exact ⟨hLen, hPBar, hRBar, hTerm⟩
+  | promoteCommitMode1 _ _ _ _ _ => exact ⟨hLen, hPBar, hRBar, hTerm⟩
   | promoteSettle _ _ _ _ => exact ⟨hLen, hPBar, hRBar, hTerm⟩
   | cancelPausing _ _ =>
     exact ⟨Nat.zero_le 1, (by intro h; cases h), (by intro h; cases h), (by intro _; rfl)⟩
@@ -653,9 +656,9 @@ theorem lc_g3_safe_material_retention_ok : LC_G3_SafeMaterialRetention := by
     exact ⟨hPins, hNP, hNR, hReason⟩
   | crash _ => exact hMat
   | recover _ => exact hMat
-  | promotePinWinner _ _ _ => exact hMat
-  | promoteApplyMode1 _ _ _ _ => exact hMat
-  | promoteCommitMode1 _ _ _ _ => exact hMat
+  | promotePinWinner _ _ _ _ => exact hMat
+  | promoteApplyMode1 _ _ _ _ _ => exact hMat
+  | promoteCommitMode1 _ _ _ _ _ => exact hMat
   | promoteSettle _ _ _ _ => exact hMat
   | cancelPausing _ _ =>
     intro hSettled
@@ -731,19 +734,19 @@ theorem lc_g4_destroy_absorbing_and_monotone_ok : LC_G4_DestroyAbsorbingAndMonot
     exact ⟨⟨(by intro h; cases h), hPromDur, hPromPin, hPromUncom, hPromComPin⟩, id, Nat.le_refl _⟩
   | recover _ =>
     exact ⟨⟨fun _ => rfl, hPromDur, hPromPin, hPromUncom, hPromComPin⟩, id, Nat.le_refl _⟩
-  | promotePinWinner _ _ _ =>
+  | promotePinWinner _ _ _ _ =>
     refine ⟨⟨hVer, ?_, ?_, ?_, ?_⟩, id, Nat.le_refl _⟩
     · intro h; rcases h with h | h <;> cases h
     · intro _; rfl
     · intro _; rfl
     · intro h; cases h
-  | promoteApplyMode1 _ _ hPromEq hPin =>
+  | promoteApplyMode1 _ _ _ hPromEq hPin =>
     refine ⟨⟨hVer, ?_, ?_, ?_, ?_⟩, id, Nat.le_refl _⟩
     · intro h; rcases h with h | h <;> cases h
     · intro _; exact hPin
     · intro _; exact hPromUncom (Or.inl hPromEq)
     · intro h; cases h
-  | promoteCommitMode1 hNotCrash _ _ hPin =>
+  | promoteCommitMode1 hNotCrash _ _ _ hPin =>
     refine ⟨⟨?_, ?_, ?_, ?_, ?_⟩, id, Nat.le_succ _⟩
     · intro _; rw [hVer hNotCrash]
     · intro _; rfl
@@ -902,7 +905,7 @@ theorem lc_bounded_convergence_step_ok : LC_BoundedConvergenceStep := by
       | Settled => exact False.elim (hNotQ ⟨hCrash, Or.inl hPhase, Or.inr hProm⟩)
       | WinnerPinned =>
         exact ⟨{ s with promotePhase := .Mode1Applying },
-          KernelStep.promoteApplyMode1 s hCrash (by simp [hPhase]) hProm (hPromPin (Or.inl hProm)),
+          KernelStep.promoteApplyMode1 s hCrash (by simp [hPhase]) (by simp [hPhase]) hProm (hPromPin (Or.inl hProm)),
           by simp [convergenceRank, crashRank, phaseRank, promoteRank, hCrash, hPhase, hProm]⟩
       | Mode1Applying =>
         exact ⟨{ s with
@@ -910,7 +913,7 @@ theorem lc_bounded_convergence_step_ok : LC_BoundedConvergenceStep := by
             mode1PromoteDurable := true
             centerVersion := s.centerVersion + 1
             durableVersion := s.durableVersion + 1 },
-          KernelStep.promoteCommitMode1 s hCrash (by simp [hPhase]) hProm (hPromPin (Or.inr hProm)),
+          KernelStep.promoteCommitMode1 s hCrash (by simp [hPhase]) (by simp [hPhase]) hProm (hPromPin (Or.inr hProm)),
           by simp [convergenceRank, crashRank, phaseRank, promoteRank, hCrash, hPhase, hProm]⟩
       | Mode1Committed =>
         exact ⟨{ s with promotePhase := .Settled, winnerPinnedMode2 := false },
@@ -922,7 +925,7 @@ theorem lc_bounded_convergence_step_ok : LC_BoundedConvergenceStep := by
       | Settled => exact False.elim (hNotQ ⟨hCrash, Or.inr (Or.inl hPhase), Or.inr hProm⟩)
       | WinnerPinned =>
         exact ⟨{ s with promotePhase := .Mode1Applying },
-          KernelStep.promoteApplyMode1 s hCrash (by simp [hPhase]) hProm (hPromPin (Or.inl hProm)),
+          KernelStep.promoteApplyMode1 s hCrash (by simp [hPhase]) (by simp [hPhase]) hProm (hPromPin (Or.inl hProm)),
           by simp [convergenceRank, crashRank, phaseRank, promoteRank, hCrash, hPhase, hProm]⟩
       | Mode1Applying =>
         exact ⟨{ s with
@@ -930,7 +933,7 @@ theorem lc_bounded_convergence_step_ok : LC_BoundedConvergenceStep := by
             mode1PromoteDurable := true
             centerVersion := s.centerVersion + 1
             durableVersion := s.durableVersion + 1 },
-          KernelStep.promoteCommitMode1 s hCrash (by simp [hPhase]) hProm (hPromPin (Or.inr hProm)),
+          KernelStep.promoteCommitMode1 s hCrash (by simp [hPhase]) (by simp [hPhase]) hProm (hPromPin (Or.inr hProm)),
           by simp [convergenceRank, crashRank, phaseRank, promoteRank, hCrash, hPhase, hProm]⟩
       | Mode1Committed =>
         exact ⟨{ s with promotePhase := .Settled, winnerPinnedMode2 := false },

@@ -215,9 +215,6 @@ pub fn handle_file_write(
 
 /// Admit ingress through the exact VM/slot authority.
 ///
-/// Phase 3 M4 (#1351 S1/S2) wires this pure verified root into the live host
-/// network/ingress path; its verified signature is intentionally preserved intact.
-///
 /// # Errors
 /// Returns sandbox, authorization, then capability errors in model order.
 pub fn handle_ingress(
@@ -288,9 +285,6 @@ pub(crate) fn handle_egress_with_parsed_ipv4(
 }
 
 /// Admit egress only through the exact running authority and recorded policy.
-///
-/// Phase 3 M4 (#1351 S1/S2) wires this pure verified root into the live host
-/// network/egress path; its verified signature is intentionally preserved intact.
 ///
 /// # Errors
 /// Returns sandbox, capability, then destination errors in model order.

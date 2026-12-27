@@ -17,6 +17,7 @@
 | 工程 | [CI 运行环境](ci.md) | 普通隔离执行环境、通用宿主要求及私有运维配置 | CI 维护者 |
 | 工程 | [5 分钟快速上手](quickstart.md) | VeriNest Python SDK、统一 CLI、本地部署助手与 stdio MCP 服务器上手指南 | API/SDK 维护者 |
 | 工程 | [整根来宾离线构建](whole-root-guest-build.md) | 固定来宾镜像的输入、离线入口和封存读回 | 来宾构建维护者 |
+| 工程 | [统一 Firecracker 内核](unified-firecracker-kernel.md) | Mode 1 与 Mode 2 共用 Firecracker v1.16.1 与零补丁 Linux 6.1.176 (`CONFIG_BTRFS_FS=y`) 的配置、构建与冒烟验证 | 运行时维护者 |
 | 评测工具 | [Terminal-Bench 评测](../benchmarks/README.md) | 2.0/2.1 的独立版本锁与工具入口；验收判据和两题晋升范围链接至测试清单 | C |
 
 证明工具链的专门细节见 [verification 说明](../verification/README.zh-CN.md)；固定外部源码出处见[证据索引](../references/code-evidence.md)。它们是叶子资料，不是第二份项目计划。

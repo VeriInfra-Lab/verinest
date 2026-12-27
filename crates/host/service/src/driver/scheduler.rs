@@ -197,6 +197,11 @@ fn recorded_candidates<H: ControllerHost>(
             result.push(Candidate::Renew(intent));
         }
     }
+    let pending = app.pending_workflows()?;
+    let cleanup_sandboxes: BTreeSet<_> = pending
+        .iter()
+        .filter_map(|(sandbox, is_cleanup)| is_cleanup.then_some(*sandbox))
+        .collect();
     for intent in app
         .lifecycle_pending_unloads(node)
         .map_err(|_| ApplicationError::OutcomeUnknown)?
@@ -207,7 +212,12 @@ fn recorded_candidates<H: ControllerHost>(
             terminal: state.terminal,
             refused: state.refusal.is_some(),
         }) {
-            if let Some(local) = state.local {
+            // B8: a Paused, reclaimed sandbox with a host slot still pending release
+            // (is_cleanup == true) must NOT be masked by Candidate::Unload so its
+            // Candidate::Native(sandbox, true) enters TerminalCleanup / DrainReleasingSlot.
+            if let Some(local) = state.local
+                && !cleanup_sandboxes.contains(&local.sandbox)
+            {
                 covered.insert(local.sandbox);
             }
             result.push(Candidate::Unload(intent));
@@ -229,7 +239,7 @@ fn recorded_candidates<H: ControllerHost>(
             result.push(Candidate::Resume(intent));
         }
     }
-    for (sandbox, is_cleanup) in app.pending_workflows()? {
+    for (sandbox, is_cleanup) in pending {
         if sandbox_needs_scheduling(SandboxCandidateSource::NativeWorkflow {
             covered_by_intent: covered.contains(&sandbox),
         }) {
@@ -517,6 +527,15 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
 }
 
 #[cfg(test)]
+#[allow(
+    dead_code,
+    clippy::duplicate_mod,
+    reason = "shared original application fixture"
+)]
+#[path = "../../../controller/service/tests/support/lifecycle_application.rs"]
+mod scheduler_test_lifecycle;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -616,6 +635,721 @@ mod tests {
                     expected_false
                 );
             }
+        }
+    }
+
+    struct NoTemplates;
+    impl TemplateSource for NoTemplates {
+        fn bound(
+            &self,
+            _binding: &sandproof_protocol::internal::lifecycle::CreateBinding,
+        ) -> Result<sandproof_controller_service::InternalTemplate, ApplicationError> {
+            Err(ApplicationError::NotFound)
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    struct PausedReleaseEvidence {
+        resource: sandproof_protocol::ResourceRef,
+        command: sandbox_controller_core::Command,
+        source: Option<sandproof_controller_service::capture::SourceProcessIdentity>,
+    }
+
+    impl sandproof_protocol::ResourceEvidence for PausedReleaseEvidence {
+        fn resource(&self) -> &sandproof_protocol::ResourceRef {
+            &self.resource
+        }
+    }
+
+    impl sandproof_controller_service::HostEvidence for PausedReleaseEvidence {
+        fn validates(&self, command: &sandbox_controller_core::Command) -> bool {
+            &self.command == command
+        }
+
+        fn source_process_identity(
+            &self,
+            command: &sandbox_controller_core::Command,
+            resource: &sandproof_protocol::ResourceRef,
+        ) -> Option<sandproof_controller_service::capture::SourceProcessIdentity> {
+            (self.command == *command
+                && self.resource == *resource
+                && matches!(
+                    command,
+                    sandbox_controller_core::Command::PrepareVm { .. }
+                        | sandbox_controller_core::Command::ActivateVm { .. }
+                ))
+            .then(|| self.source.clone())
+            .flatten()
+        }
+
+        fn capture_manifest_digest(
+            &self,
+            command: &sandbox_controller_core::Command,
+        ) -> Option<sandproof_protocol::lifecycle::ContentDigest> {
+            (self.command == *command
+                && matches!(
+                    command,
+                    sandbox_controller_core::Command::SealSnapshot { .. }
+                        | sandbox_controller_core::Command::CommitSnapshot { .. }
+                ))
+            .then_some(sandproof_protocol::lifecycle::ContentDigest::from_sha256(
+                [88; 32],
+            ))
+        }
+
+        fn capture_material_bytes(
+            &self,
+            command: &sandbox_controller_core::Command,
+        ) -> Option<u64> {
+            self.capture_manifest_digest(command).map(|_| 12_288)
+        }
+    }
+
+    #[derive(Default)]
+    struct PausedReleaseFlags {
+        physical_sealed: bool,
+        physical_vm_stopped: bool,
+        fail_slot_release_once: bool,
+    }
+
+    struct PausedPreparedCapture {
+        action: sandproof_protocol::WorkAction<sandbox_controller_core::EffectId>,
+        binding: sandproof_controller_service::capture::CaptureWorkerBinding,
+        flags: Arc<std::sync::Mutex<PausedReleaseFlags>>,
+    }
+
+    impl sandproof_controller_service::capture::PreparedFullCapture<PausedReleaseEvidence>
+        for PausedPreparedCapture
+    {
+        fn binding(&self) -> sandproof_controller_service::capture::CaptureWorkerBinding {
+            self.binding.clone()
+        }
+
+        fn release(
+            self: Box<Self>,
+            _permit: sandproof_controller_service::capture::FullCaptureLaunchPermit,
+        ) -> sandproof_controller_service::capture::FullCaptureResult<PausedReleaseEvidence>
+        {
+            self.flags.lock().unwrap().physical_sealed = true;
+            sandproof_controller_service::capture::FullCaptureResult::Captured(
+                sandproof_protocol::WorkReceipt {
+                    identity: self.action.identity.clone(),
+                    outcome: sandproof_protocol::WorkOutcome::ObservedSuccess(
+                        PausedReleaseEvidence {
+                            resource: self.action.identity.resource.clone(),
+                            command: self.action.command.command().clone(),
+                            source: None,
+                        },
+                    ),
+                },
+            )
+        }
+    }
+
+    struct PausedReleaseHost {
+        base: super::scheduler_test_lifecycle::fixture::TestHost,
+        flags: Arc<std::sync::Mutex<PausedReleaseFlags>>,
+    }
+
+    impl PausedReleaseHost {
+        fn receipt(
+            action: &sandproof_protocol::WorkAction<sandbox_controller_core::EffectId>,
+            source: Option<sandproof_controller_service::capture::SourceProcessIdentity>,
+        ) -> sandproof_protocol::WorkReceipt<PausedReleaseEvidence> {
+            sandproof_protocol::WorkReceipt {
+                identity: action.identity.clone(),
+                outcome: sandproof_protocol::WorkOutcome::ObservedSuccess(PausedReleaseEvidence {
+                    resource: action.identity.resource.clone(),
+                    command: action.command.command().clone(),
+                    source,
+                }),
+            }
+        }
+    }
+
+    impl sandproof_controller_service::application::WorkEvidence for PausedReleaseHost {
+        type Evidence = PausedReleaseEvidence;
+    }
+
+    impl sandproof_controller_service::application::WorkExecution for PausedReleaseHost {
+        fn propose_lifecycle_full(
+            &self,
+            pause: &sandproof_controller_service::capture::PauseWorkRequest,
+            source: &sandproof_controller_service::capture::SourceObservationRequirement,
+            has_frozen_roster: bool,
+        ) -> Result<sandproof_controller_service::capture::FullCaptureWorkRequest, ApplicationError>
+        {
+            sandproof_controller_service::application::WorkExecution::propose_lifecycle_full(
+                &self.base,
+                pause,
+                source,
+                has_frozen_roster,
+            )
+        }
+
+        fn prepare_lifecycle_capture_worker(
+            &self,
+            action: &sandproof_protocol::WorkAction<sandbox_controller_core::EffectId>,
+            _full: &sandproof_controller_service::capture::FullCaptureWorkRequest,
+            _source: &sandproof_controller_service::capture::SourceObservationRequirement,
+        ) -> Result<
+            Box<dyn sandproof_controller_service::capture::PreparedFullCapture<Self::Evidence>>,
+            ApplicationError,
+        > {
+            let binding = sandproof_controller_service::capture::CaptureWorkerBinding::new(
+                sandproof_controller_service::capture::SourceProcessIdentity {
+                    pid: 2235,
+                    start_time_ticks: 6679,
+                    boot_id: "fixture-boot".into(),
+                },
+                sandproof_protocol::lifecycle::ContentDigest::from_sha256([5; 32]),
+            )
+            .map_err(|_| ApplicationError::Busy)?;
+            Ok(Box::new(PausedPreparedCapture {
+                action: action.clone(),
+                binding,
+                flags: Arc::clone(&self.flags),
+            }))
+        }
+
+        fn execute_lifecycle_capture_action(
+            &self,
+            action: &sandproof_protocol::WorkAction<sandbox_controller_core::EffectId>,
+            _full: &sandproof_controller_service::capture::FullCaptureWorkRequest,
+            _source: &sandproof_controller_service::capture::SourceObservationRequirement,
+            _worker: Option<&sandproof_controller_service::capture::CaptureWorkerBinding>,
+            committed: Option<&sandproof_controller_service::capture::CommittedCaptureExpectation>,
+        ) -> Result<
+            sandproof_protocol::WorkReceipt<Self::Evidence>,
+            sandproof_controller_service::WorkerTransportError,
+        > {
+            let mut flags = self.flags.lock().unwrap();
+            match action.command.command() {
+                sandbox_controller_core::Command::FreezeVm { .. }
+                | sandbox_controller_core::Command::CommitSnapshot { .. }
+                | sandbox_controller_core::Command::CleanupVm { .. }
+                | sandbox_controller_core::Command::CleanupSlot { .. } => {}
+                sandbox_controller_core::Command::StopVm { .. } => {
+                    if committed.is_none() {
+                        return Err(
+                            sandproof_controller_service::WorkerTransportError::ConnectionLost,
+                        );
+                    }
+                    flags.physical_vm_stopped = true;
+                }
+                _ => {
+                    return Err(sandproof_controller_service::WorkerTransportError::ConnectionLost);
+                }
+            }
+            Ok(Self::receipt(action, None))
+        }
+
+        fn execute(
+            &self,
+            action: &sandproof_protocol::WorkAction<sandbox_controller_core::EffectId>,
+        ) -> Result<
+            sandproof_protocol::WorkReceipt<Self::Evidence>,
+            sandproof_controller_service::WorkerTransportError,
+        > {
+            let source = self.base.0.lock().unwrap().source.clone();
+            Ok(Self::receipt(action, source))
+        }
+    }
+
+    impl sandproof_controller_service::application::WorkRecovery for PausedReleaseHost {
+        fn observe_lifecycle_capture_request_end(
+            &self,
+            action: &sandproof_protocol::WorkAction<sandbox_controller_core::EffectId>,
+            full: &sandproof_controller_service::capture::FullCaptureWorkRequest,
+            source: &sandproof_controller_service::capture::SourceObservationRequirement,
+            worker: &sandproof_controller_service::capture::CaptureWorkerBinding,
+        ) -> Option<sandproof_controller_service::capture::CaptureRequestEndObservation> {
+            if !self.flags.lock().unwrap().physical_sealed {
+                return None;
+            }
+            Some(
+                sandproof_controller_service::capture::CaptureRequestEndObservation {
+                    action: action.clone(),
+                    full_work_binding: full.binding_digest().ok()?,
+                    worker: worker.clone(),
+                    source: source.source.clone(),
+                    outcome:
+                        sandproof_controller_service::capture::CaptureRequestEndOutcome::Returned {
+                            http_status: 204,
+                        },
+                },
+            )
+        }
+
+        fn observe_lifecycle_capture_action(
+            &self,
+            _action: &sandproof_protocol::WorkAction<sandbox_controller_core::EffectId>,
+            _full: &sandproof_controller_service::capture::FullCaptureWorkRequest,
+            _source: &sandproof_controller_service::capture::SourceObservationRequirement,
+            _worker: Option<&sandproof_controller_service::capture::CaptureWorkerBinding>,
+            _committed: Option<&sandproof_controller_service::capture::CommittedCaptureExpectation>,
+        ) -> Option<sandproof_protocol::WorkReceipt<Self::Evidence>> {
+            None
+        }
+
+        fn observe(
+            &self,
+            _action: &sandproof_protocol::WorkAction<sandbox_controller_core::EffectId>,
+        ) -> Option<sandproof_protocol::WorkReceipt<Self::Evidence>> {
+            None
+        }
+
+        fn observe_lifecycle_original_continue_exit(
+            &self,
+            action: &sandproof_protocol::WorkAction<sandbox_controller_core::EffectId>,
+            work: &sandproof_controller_service::capture::OriginalContinueWorkRequest,
+        ) -> Option<sandproof_controller_service::capture::OriginalContinueExitObservation>
+        {
+            sandproof_controller_service::application::WorkRecovery::observe_lifecycle_original_continue_exit(
+                &self.base, action, work,
+            )
+        }
+
+        fn observe_lifecycle_restore_exit(
+            &self,
+            action: &sandproof_protocol::WorkAction<sandbox_controller_core::EffectId>,
+            work: &sandproof_controller_service::capture::RestoreWorkRequest,
+        ) -> Option<sandproof_controller_service::capture::RestoreCandidateExitObservation>
+        {
+            sandproof_controller_service::application::WorkRecovery::observe_lifecycle_restore_exit(
+                &self.base, action, work,
+            )
+        }
+
+        fn reclaim_incomplete_cleanup(
+            &self,
+            action: &sandproof_protocol::WorkAction<sandbox_controller_core::EffectId>,
+        ) -> Result<(), ApplicationError> {
+            sandproof_controller_service::application::WorkRecovery::reclaim_incomplete_cleanup(
+                &self.base, action,
+            )
+        }
+
+        fn reclaim_incomplete_prepare(
+            &self,
+            action: &sandproof_protocol::WorkAction<sandbox_controller_core::EffectId>,
+        ) -> Result<(), ApplicationError> {
+            sandproof_controller_service::application::WorkRecovery::reclaim_incomplete_prepare(
+                &self.base, action,
+            )
+        }
+    }
+
+    impl sandproof_controller_service::application::HostSlots for PausedReleaseHost {
+        fn bind_host_slot(
+            &self,
+            context: &sandproof_controller_service::HostSlotContext,
+            may_install: bool,
+        ) -> Result<(), ApplicationError> {
+            sandproof_controller_service::application::HostSlots::bind_host_slot(
+                &self.base,
+                context,
+                may_install,
+            )
+        }
+
+        fn release_host_slot(
+            &self,
+            context: &sandproof_controller_service::HostSlotContext,
+        ) -> Result<(), ApplicationError> {
+            sandproof_controller_service::application::HostSlots::release_host_slot(
+                &self.base, context,
+            )
+        }
+
+        fn release_lifecycle_host_slot(
+            &self,
+            context: &sandproof_controller_service::HostSlotContext,
+            _full: &sandproof_controller_service::capture::FullCaptureWorkRequest,
+            _source: &sandproof_controller_service::capture::SourceObservationRequirement,
+            _committed: &sandproof_controller_service::capture::CommittedCaptureExpectation,
+        ) -> Result<(), ApplicationError> {
+            let mut flags = self.flags.lock().unwrap();
+            if flags.fail_slot_release_once {
+                flags.fail_slot_release_once = false;
+                return Err(ApplicationError::Busy);
+            }
+            drop(flags);
+            sandproof_controller_service::application::HostSlots::release_host_slot(
+                &self.base, context,
+            )
+        }
+    }
+
+    impl sandproof_controller_service::application::DataRelay for PausedReleaseHost {
+        fn acquire_data_gate(
+            &self,
+            sandbox: sandbox_controller_core::SandboxId,
+            vm: sandbox_controller_core::VmId,
+            generation: sandbox_controller_core::Generation,
+        ) -> Result<Option<std::fs::File>, ApplicationError> {
+            sandproof_controller_service::application::DataRelay::acquire_data_gate(
+                &self.base, sandbox, vm, generation,
+            )
+        }
+
+        fn acquire_checkpoint_gate(
+            &self,
+            sandbox: sandbox_controller_core::SandboxId,
+            vm: sandbox_controller_core::VmId,
+            generation: sandbox_controller_core::Generation,
+        ) -> Result<Option<std::fs::File>, ApplicationError> {
+            sandproof_controller_service::application::DataRelay::acquire_checkpoint_gate(
+                &self.base, sandbox, vm, generation,
+            )
+        }
+
+        fn data_gate_drained(
+            &self,
+            context: &sandproof_controller_service::HostSlotContext,
+        ) -> Result<bool, ApplicationError> {
+            sandproof_controller_service::application::DataRelay::data_gate_drained(
+                &self.base, context,
+            )
+        }
+    }
+
+    impl sandproof_controller_service::application::HostCapacity for PausedReleaseHost {
+        fn observe_lifecycle_source(
+            &self,
+            requirement: &sandproof_controller_service::capture::SourceObservationRequirement,
+        ) -> Result<
+            sandproof_controller_service::capture::RawSourceObservation,
+            sandproof_controller_service::WorkerTransportError,
+        > {
+            sandproof_controller_service::application::HostCapacity::observe_lifecycle_source(
+                &self.base,
+                requirement,
+            )
+        }
+
+        fn observe_host_epoch(
+            &self,
+            requirement: &sandproof_controller_service::capture::HostEpochRequirement,
+        ) -> Result<
+            sandproof_controller_service::capture::HostEpochObservation,
+            sandproof_controller_service::WorkerTransportError,
+        > {
+            sandproof_controller_service::application::HostCapacity::observe_host_epoch(
+                &self.base,
+                requirement,
+            )
+        }
+
+        fn available_disk_bytes(&self) -> Result<u64, ApplicationError> {
+            sandproof_controller_service::application::HostCapacity::available_disk_bytes(
+                &self.base,
+            )
+        }
+
+        fn available_compute(&self) -> Result<(u64, u64), ApplicationError> {
+            sandproof_controller_service::application::HostCapacity::available_compute(&self.base)
+        }
+
+        fn validate_physical_storage(
+            &self,
+            profile: &sandproof_controller_service::physical_storage::PhysicalStorageProfile,
+            pool: &sandproof_controller_service::physical_storage::PhysicalPool,
+        ) -> Result<(), ApplicationError> {
+            sandproof_controller_service::application::HostCapacity::validate_physical_storage(
+                &self.base, profile, pool,
+            )
+        }
+    }
+
+    impl sandproof_controller_service::application::LaunchConfiguration for PausedReleaseHost {
+        fn put_secret(
+            &self,
+            sandbox: sandbox_controller_core::SandboxId,
+            generation: sandbox_controller_core::Generation,
+            secret: &str,
+        ) -> Result<(), ApplicationError> {
+            sandproof_controller_service::application::LaunchConfiguration::put_secret(
+                &self.base, sandbox, generation, secret,
+            )
+        }
+
+        fn has_secret(
+            &self,
+            sandbox: sandbox_controller_core::SandboxId,
+            generation: sandbox_controller_core::Generation,
+        ) -> Result<bool, ApplicationError> {
+            sandproof_controller_service::application::LaunchConfiguration::has_secret(
+                &self.base, sandbox, generation,
+            )
+        }
+
+        fn token_for(
+            &self,
+            sandbox: sandbox_controller_core::SandboxId,
+            generation: sandbox_controller_core::Generation,
+        ) -> Result<String, ApplicationError> {
+            sandproof_controller_service::application::LaunchConfiguration::token_for(
+                &self.base, sandbox, generation,
+            )
+        }
+
+        fn put_bound_launch_config(
+            &self,
+            sandbox: sandbox_controller_core::SandboxId,
+            generation: sandbox_controller_core::Generation,
+            secret: &str,
+            options: &sandproof_controller_service::CreateOptions,
+        ) -> Result<(), ApplicationError> {
+            sandproof_controller_service::application::LaunchConfiguration::put_bound_launch_config(
+                &self.base, sandbox, generation, secret, options,
+            )
+        }
+
+        fn has_bound_launch_config(
+            &self,
+            sandbox: sandbox_controller_core::SandboxId,
+            generation: sandbox_controller_core::Generation,
+            options: &sandproof_controller_service::CreateOptions,
+        ) -> Result<bool, ApplicationError> {
+            sandproof_controller_service::application::LaunchConfiguration::has_bound_launch_config(
+                &self.base, sandbox, generation, options,
+            )
+        }
+    }
+
+    impl sandproof_controller_service::application::TemplateArtifacts for PausedReleaseHost {
+        fn validate_template(
+            &self,
+            template: &sandproof_controller_service::templates::TemplateBinding,
+        ) -> Result<(), ApplicationError> {
+            sandproof_controller_service::application::TemplateArtifacts::validate_template(
+                &self.base, template,
+            )
+        }
+
+        fn cache_candidate_verification(
+            &self,
+            template: &sandproof_controller_service::templates::TemplateBinding,
+            verification: &sandproof_controller_service::template_registry::CandidateVerification,
+        ) {
+            sandproof_controller_service::application::TemplateArtifacts::cache_candidate_verification(
+                &self.base,
+                template,
+                verification,
+            );
+        }
+    }
+
+    fn open_paused_release_app(
+        db: &std::path::Path,
+        base_state: Arc<std::sync::Mutex<super::scheduler_test_lifecycle::fixture::State>>,
+    ) -> Arc<ControllerApplication<PausedReleaseHost>> {
+        use sandproof_controller_service::{
+            AdmissionLimits, ControllerJournal, NeverCrash, application::ApplicationConfig,
+        };
+        let ns = "0123456789abcdef";
+        let reserve = super::scheduler_test_lifecycle::CLEANUP_BYTES + 1000;
+        let host_cfg = super::scheduler_test_lifecycle::fixture::complete_fixture::host(
+            db,
+            ns,
+            64,
+            2 * 1024 * 1024,
+            reserve,
+        );
+        let mut journal = ControllerJournal::open_complete(
+            db,
+            ns,
+            host_cfg,
+            super::scheduler_test_lifecycle::maintenance(),
+            0,
+        )
+        .unwrap();
+        journal
+            .initialize_lifecycle_inbox(
+                super::scheduler_test_lifecycle::config(),
+                super::scheduler_test_lifecycle::source_limits(),
+                &mut NeverCrash,
+            )
+            .unwrap();
+        let flags = Arc::new(std::sync::Mutex::new(PausedReleaseFlags {
+            fail_slot_release_once: true,
+            ..PausedReleaseFlags::default()
+        }));
+        let app_config = ApplicationConfig {
+            public_ipv4_enabled: false,
+            limits: AdmissionLimits {
+                max_active_global: 64,
+                max_active_per_tenant: 64,
+                max_disk_bytes_global: reserve + 2 * 1024 * 1024,
+                max_disk_bytes_per_tenant: 2 * 1024 * 1024,
+                cleanup_reserve_bytes: reserve,
+                max_timeout_secs: 300,
+                max_lifetime_secs: 300,
+                startup_timeout_secs: 300,
+            },
+            disk_bytes: 4096,
+            file_policy_digest: sandbox_controller_core::PolicyDigest(1),
+            cpu_count: 1,
+            memory_mb: 128,
+            disk_size_mb: 1,
+            envd_version: "fixed-envd".into(),
+            domain: "example.invalid".into(),
+        };
+        Arc::new(
+            ControllerApplication::new(
+                journal,
+                PausedReleaseHost {
+                    base: super::scheduler_test_lifecycle::fixture::TestHost(base_state),
+                    flags,
+                },
+                app_config,
+            )
+            .with_clock(Arc::new(
+                super::scheduler_test_lifecycle::fixture::TestClock(
+                    std::sync::atomic::AtomicI64::new(10),
+                ),
+            )),
+        )
+    }
+
+    fn setup_paused_release_unload_fixture() -> (
+        tempfile::TempDir,
+        Arc<ControllerApplication<PausedReleaseHost>>,
+        sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        sandbox_controller_core::SandboxId,
+    ) {
+        use sandproof_controller_service::capture::{
+            FullCaptureWorkRequest, RawSourceObservation, SourceProcessIdentity,
+        };
+        use sandproof_protocol::lifecycle::{
+            ContentDigest, ExpectedSession, LifecycleOperation, VmCompatibility, WritableDrive,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let base_state = Arc::new(std::sync::Mutex::new(
+            super::scheduler_test_lifecycle::fixture::State {
+                epoch: super::scheduler_test_lifecycle::fixture::TestEpoch::Matching,
+                source: Some(SourceProcessIdentity {
+                    pid: 1234,
+                    start_time_ticks: 5678,
+                    boot_id: "fixture-boot".into(),
+                }),
+                ..super::scheduler_test_lifecycle::fixture::State::default()
+            },
+        ));
+        let app =
+            open_paused_release_app(&dir.path().join("controller.db"), Arc::clone(&base_state));
+        let create = super::scheduler_test_lifecycle::request();
+        let context = super::scheduler_test_lifecycle::context();
+        app.record_lifecycle_intent(&create, &context).unwrap();
+        app.establish_lifecycle_host_epoch().unwrap();
+        app.advance_lifecycle_create_with_verification(
+            &create,
+            &context,
+            Some(super::scheduler_test_lifecycle::fixture::template()),
+            super::scheduler_test_lifecycle::fixture::compute(),
+            None,
+        )
+        .unwrap();
+        let sandbox = app
+            .lifecycle_work_state(&create, &context)
+            .unwrap()
+            .local
+            .unwrap()
+            .sandbox;
+
+        // Prepare a full Unload intent matching regression_tests::prepare_crash_unload,
+        // failing slot release once so the sandbox stays Paused + reclaimed + Releasing.
+        let mut unload = create.clone();
+        unload.accepted_version = 2;
+        unload.request.binding.expected = ExpectedSession::Version(1);
+        unload.request.binding.key.sequence = 2.try_into().unwrap();
+        unload.request.operation = LifecycleOperation::Unload {
+            source_incarnation: 101.try_into().unwrap(),
+            capture: 1.try_into().unwrap(),
+        };
+        app.record_lifecycle_intent(&unload, &context).unwrap();
+        let question = app
+            .prepare_lifecycle_source_work(&unload, &context)
+            .unwrap();
+        base_state.lock().unwrap().source_probe = Some(Box::new(|r| {
+            Ok(RawSourceObservation {
+                work_binding: r.work_binding,
+                resource: r.resource.clone(),
+                source: r.source.clone(),
+                configuration: br#"{"vcpu_count":1}"#.to_vec(),
+                executable_sha256: [11; 32],
+                kernel_sha256: [12; 32],
+                kernel_bytes: 100,
+                disk_bytes: 4096,
+            })
+        }));
+        let source = app
+            .observe_lifecycle_source_work(&question.work, &context)
+            .unwrap();
+        base_state.lock().unwrap().full_proposal = Some(FullCaptureWorkRequest {
+            pause: source.work.pause_request().unwrap(),
+            compatibility: VmCompatibility {
+                snapshot_format: 1,
+                tool: ContentDigest::from_sha256([1; 32]),
+                cpu: ContentDigest::from_sha256([2; 32]),
+                devices: ContentDigest::from_sha256([3; 32]),
+                image_configuration: ContentDigest::from_sha256([4; 32]),
+                writable_drives: vec![WritableDrive {
+                    drive_id: "rootfs".try_into().unwrap(),
+                    jail_relative_path: "rootfs.ext4".into(),
+                }],
+            },
+            state_bytes: 4096,
+            memory_bytes: 4096,
+            disk_bytes: 4096,
+            api_timeout_ms: 1000,
+            worker_timeout_ms: 1000,
+        });
+        let unload_err = app
+            .advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
+            .unwrap_err();
+        assert_eq!(unload_err, ApplicationError::Busy);
+        (dir, app, create, sandbox)
+    }
+
+    #[tokio::test]
+    async fn b8_recorded_candidates_and_schedule_preserve_paused_pending_release_cleanup() {
+        let (_dir, app, create, sandbox) = setup_paused_release_unload_fixture();
+        assert_eq!(
+            app.pending_workflows().unwrap(),
+            vec![(sandbox, true)],
+            "fixture must leave sandbox Paused, reclaimed, and pending release"
+        );
+
+        // B8: recorded_candidates must preserve Candidate::Native(sandbox, true)
+        // alongside Candidate::Unload instead of masking it via `covered`.
+        let candidates = recorded_candidates(&app, &create.request.binding.node).unwrap();
+        assert!(candidates.iter().any(|c| matches!(c, Candidate::Unload(_))));
+        assert!(
+            candidates
+                .iter()
+                .any(|c| matches!(c, Candidate::Native(s, true) if *s == sandbox)),
+            "B8: Candidate::Native(sandbox, true) must not be masked by Candidate::Unload"
+        );
+
+        // schedule() must enter DrainReleasingSlot and scan both Unload and Native(true).
+        let host = HostLifecycle::new(Arc::clone(&app));
+        let config = DriverConfig {
+            node: create.request.binding.node.clone(),
+            compute: super::scheduler_test_lifecycle::fixture::compute(),
+            interval: std::time::Duration::from_millis(50),
+        };
+        let mut workers = JoinSet::new();
+        let report = host
+            .schedule(&config, Arc::new(NoTemplates), &mut workers)
+            .await
+            .unwrap();
+        assert_eq!(report.scanned, 2);
+        assert_eq!(report.unavailable, 0);
+        while let Some(res) = workers.join_next().await {
+            let _ = res.unwrap();
         }
     }
 }

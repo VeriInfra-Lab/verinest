@@ -1971,4 +1971,105 @@ theorem handle_effect_preserves_sandbox_and_vms_proof :
                             exact ⟨rfl, rfl, hUp, fun _ _ => rfl⟩
                 · rw [if_neg hAtt] at h; simp at h
 
+@[qedup.proof of := HandleRequestCreateContract]
+theorem handle_request_create_contract_proof : HandleRequestCreateContract := by
+  refine ⟨?_, ?_⟩
+  · intro world req hDown
+    unfold request.handle request.handle_create
+    simp [hDown]
+  · intro world req dec h
+    unfold request.handle request.handle_create at h
+    cases hUp : world.controller_up with
+    | false => simp [hUp] at h
+    | true =>
+      simp only [hUp, ↓reduceIte] at h
+      rcases bind_eq_ok h with ⟨bSb, hHasSb, h⟩
+      rcases if_err_eq_ok h with ⟨hbSb, h⟩
+      rw [hbSb] at hHasSb
+      rcases bind_eq_ok h with ⟨bWs, hHasWs, h⟩
+      rcases if_err_eq_ok h with ⟨hbWs, h⟩
+      rw [hbWs] at hHasWs
+      rcases bind_eq_ok h with ⟨_, _, h⟩
+      rcases bind_eq_ok h with ⟨_, _, h⟩
+      rcases if_err_eq_ok h with ⟨_, h⟩
+      rcases bind_eq_ok h with ⟨_, _, h⟩
+      rcases if_err_eq_ok h with ⟨_, h⟩
+      rcases bind_eq_ok h with ⟨_, _, h⟩
+      rcases if_not_err_eq_ok h with ⟨_, h⟩
+      rcases bind_eq_ok h with ⟨_, _, h⟩
+      rcases if_not_err_eq_ok h with ⟨_, h⟩
+      rcases bind_eq_ok h with ⟨np, hNp, h⟩
+      rcases bind_eq_ok h with ⟨wNext, hBegin, hRet⟩
+      have hOkDec : dec = {
+        event := Event.AcceptCreate req.actor req.owner req.sandbox req.workspace
+          req.file_policy np req.operation,
+        next := wNext
+      } := core.result.Result.Ok.inj (Result.ok_injective hRet).symm
+      subst hOkDec
+      unfold transition.begin_create at hBegin
+      rw [world_clone_eq, bind_tc_ok] at hBegin
+      rcases bind_eq_ok hBegin with ⟨next1, hRecId, hBegin⟩
+      rcases bind_eq_ok hBegin with ⟨np', hNp', hBegin⟩
+      have hNpEq : np' = np := Result.ok_injective (hNp'.symm.trans hNp)
+      subst hNpEq
+      rcases bind_eq_ok hBegin with ⟨_, _, hBegin⟩
+      rcases bind_eq_ok hBegin with ⟨sSb, hPutSb, hBegin⟩
+      rcases bind_eq_ok hBegin with ⟨w2, hStoreOp, hEnq⟩
+      rcases store_new_operation_spec _ w2 _ _ _ hStoreOp with
+        ⟨_, _, _, hW2Sb, hW2Vm, hW2Up⟩
+      have hEP := enqueue_preserves w2 wNext _ hEnq
+      have hNext1Vms : next1.vms = world.vms := by
+        unfold maintenance.record_identity at hRecId
+        cases hm : world.maintenance with
+        | none =>
+          rw [hm] at hRecId
+          rw [← Result.ok_injective hRecId]
+        | some st =>
+          rw [hm] at hRecId
+          rw [← Result.ok_injective hRecId]
+      have hNext1Up : next1.controller_up = true := by
+        unfold maintenance.record_identity at hRecId
+        cases hm : world.maintenance with
+        | none =>
+          rw [hm] at hRecId
+          rw [← Result.ok_injective hRecId]; exact hUp
+        | some st =>
+          rw [hm] at hRecId
+          rw [← Result.ok_injective hRecId]; exact hUp
+      let created : SandboxRecord := {
+        owner := req.owner,
+        phase := Phase.Starting,
+        terminal := false,
+        epoch := 1#u64,
+        generation := 1#u64,
+        current_vm := none,
+        workspace := req.workspace,
+        workspace_access := WorkspaceApiAccess.ManagedReadWrite,
+        file_policy := req.file_policy,
+        durable_snapshot := none,
+        restore_from := none,
+        net_slot := none,
+        policy := np',
+        desired := Authority.Closed,
+        effective := Authority.Closed,
+        current_operation := some {
+          id := req.operation,
+          epoch := 1#u64,
+          kind := OperationKind.Create,
+          status := OperationStatus.Pending
+        }
+      }
+      have hCurCap : transition.current_capture wNext req.sandbox created = ok none := by
+        unfold transition.current_capture
+        simp [created, core.option.Option.Insts.CoreOpsTry_traitTry.branch,
+          core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
+          OperationKind.Insts.CoreCmpPartialEqOperationKind.eq,
+          OperationKind.read_discriminant, bind_tc_ok]
+      exact ⟨next1, created, np', rfl, hHasSb, hHasWs, hRecId, hNp,
+        by rw [hEP.2.1, hW2Vm, hNext1Vms],
+        by rw [hEP.2.2.2.2.2.2.2, hW2Up, hNext1Up],
+        by rw [hEP.1, hW2Sb]; exact hPutSb,
+        rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
+        hCurCap, rfl⟩
+
 end Proofs.Units.ControllerCore.CoreSteps

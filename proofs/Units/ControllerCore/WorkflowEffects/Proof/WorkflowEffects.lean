@@ -2121,12 +2121,12 @@ theorem activation_stop_iff_ok : ActivationStopIff := by
 theorem activation_stop_covered_iff_ok : ActivationStopCoveredIff := by
   constructor
   · intro effectId cov cmd
-    unfold activation_stop_covered
+    unfold activation_stop_covered activation_stop
     have hCmd : EffectId.command effectId = ok effectId.logical.command := rfl
     rw [hCmd, bind_tc_ok]
     cases hC : effectId.logical.command with
     | ActivateVm sb ep gen vm =>
-      dsimp only
+      simp only [bind_tc_ok, core.option.Option.Insts.CoreOpsTry_traitTry.branch]
       by_cases hSb : cov.operation.sandbox = sb
       · have hNe : core.cmp.PartialEq.ne.trait_default
           ids.SandboxId.Insts.CoreCmpPartialEqSandboxId cov.operation.sandbox sb = ok false :=
@@ -2149,14 +2149,16 @@ theorem activation_stop_covered_iff_ok : ActivationStopCoveredIff := by
           ids.SandboxId.Insts.CoreCmpPartialEqSandboxId cov.operation.sandbox sb = ok true :=
           (partial_eq_ne_eq_true_iff _ sandbox_id_eq_iff sandbox_id_eq_tot _ _).mpr hSb
         simp [hNe, bind_tc_ok, Ne.symm hSb, Result.ok.injEq]
-    | _ => simp
+    | _ =>
+      simp [bind_tc_ok, core.option.Option.Insts.CoreOpsTry_traitTry.branch,
+        core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionInfallible.from_residual]
   · intro effectId cov
-    unfold activation_stop_covered
+    unfold activation_stop_covered activation_stop
     have hCmd : EffectId.command effectId = ok effectId.logical.command := rfl
     rw [hCmd, bind_tc_ok]
     cases hC : effectId.logical.command with
     | ActivateVm sb ep gen vm =>
-      dsimp only
+      simp only [bind_tc_ok, core.option.Option.Insts.CoreOpsTry_traitTry.branch]
       by_cases hSb : cov.operation.sandbox = sb
       · have hNe : core.cmp.PartialEq.ne.trait_default
           ids.SandboxId.Insts.CoreCmpPartialEqSandboxId cov.operation.sandbox sb = ok false :=
@@ -2173,7 +2175,9 @@ theorem activation_stop_covered_iff_ok : ActivationStopCoveredIff := by
           ids.SandboxId.Insts.CoreCmpPartialEqSandboxId cov.operation.sandbox sb = ok true :=
           (partial_eq_ne_eq_true_iff _ sandbox_id_eq_iff sandbox_id_eq_tot _ _).mpr hSb
         simp [hNe, bind_tc_ok, Ne.symm hSb]
-    | _ => simp
+    | _ =>
+      simp [bind_tc_ok, core.option.Option.Insts.CoreOpsTry_traitTry.branch,
+        core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionInfallible.from_residual]
 
 /-! ### Slice.contains helpers -/
 
@@ -4105,7 +4109,8 @@ private theorem capture_accepts_registration_tot (h : CaptureHandoff) :
     cases hu : h.unload_source <;> cases hc : h.commit <;>
     simp [RestoreEligibility.Insts.CoreCmpPartialEqRestoreEligibility.eq,
       RestoreEligibility.read_discriminant, core.cmp.PartialEq.ne.trait_default,
-      core.cmp.PartialEq.ne.default, CaptureCommit.Insts.CoreCmpPartialEqCaptureCommit.eq,
+      core.cmp.PartialEq.ne.default, CaptureHandoff.impl.commit, hc,
+      CaptureCommit.Insts.CoreCmpPartialEqCaptureCommit.eq,
       CaptureCommit.read_discriminant, bind_tc_ok]
 
 @[qedup.proof of := PauseStepH6Contract]

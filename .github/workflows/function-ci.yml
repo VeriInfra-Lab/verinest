@@ -38,6 +38,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -m tools.ci_pr_fastpath --event "$GITHUB_EVENT_PATH" --job sdk-contract --output "$GITHUB_OUTPUT"
+      - name: Check verified Rust roots are wired into production callers
+        run: |
+          python3 tools/check_verified_roots_wired.py --self-test
+          python3 tools/check_verified_roots_wired.py
       - name: Fast-path documentation check (integration docs/proof PR only)
         if: steps.scope.outputs.skip == 'true'
         run: |

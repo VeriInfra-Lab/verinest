@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use sandbox_controller_core::{NetworkPolicy, PLATFORM_DENY_IPV4};
+use sandbox_controller_core::{Ipv4Cidr, NetworkPolicy, PLATFORM_DENY_IPV4};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -36,6 +36,82 @@ pub fn uplink_subnet_base(number: u64) -> Option<u32> {
     Some(UPLINK_POOL_START + offset)
 }
 
+/// Ordered root-namespace FORWARD firewall IR rule for one VM uplink.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RootForwardRule {
+    DropIpv6,
+    DropSourceMismatch(u32),
+    DropFibLocal,
+    DropIpv4Cidr(Ipv4Cidr),
+    AcceptAll,
+}
+
+fn push_root_drop_cidrs(compiled: &mut Vec<RootForwardRule>, cidrs: &[Ipv4Cidr]) {
+    let mut i = 0;
+    while i < cidrs.len() {
+        compiled.push(RootForwardRule::DropIpv4Cidr(cidrs[i]));
+        i += 1;
+    }
+}
+
+/// Pure compiler for the root-namespace FORWARD hook guarding one VM's uplink.
+#[must_use]
+pub fn compile_root_forward_rules(expected_ns_addr: u32) -> Vec<RootForwardRule> {
+    let mut compiled = Vec::new();
+    compiled.push(RootForwardRule::DropIpv6);
+    compiled.push(RootForwardRule::DropSourceMismatch(expected_ns_addr));
+    compiled.push(RootForwardRule::DropFibLocal);
+    let platform_deny = PLATFORM_DENY_IPV4;
+    push_root_drop_cidrs(&mut compiled, platform_deny);
+    compiled.push(RootForwardRule::AcceptAll);
+    compiled
+}
+
+/// First-match semantics of compiled root-namespace FORWARD rules.
+#[must_use]
+pub fn eval_root_forward_rules(
+    rules: &[RootForwardRule],
+    is_ipv6: bool,
+    saddr: u32,
+    is_fib_local: bool,
+    daddr: u32,
+) -> crate::egress::FirewallVerdict {
+    if rules.is_empty() {
+        return crate::egress::FirewallVerdict::Drop;
+    }
+    let mut i = 0;
+    while i < rules.len() {
+        let rule = rules[i];
+        match rule {
+            RootForwardRule::DropIpv6 => {
+                if is_ipv6 {
+                    return crate::egress::FirewallVerdict::Drop;
+                }
+            }
+            RootForwardRule::DropSourceMismatch(expected_ns_addr) => {
+                if saddr != expected_ns_addr {
+                    return crate::egress::FirewallVerdict::Drop;
+                }
+            }
+            RootForwardRule::DropFibLocal => {
+                if is_fib_local {
+                    return crate::egress::FirewallVerdict::Drop;
+                }
+            }
+            RootForwardRule::DropIpv4Cidr(cidr) => {
+                if cidr.contains(daddr) {
+                    return crate::egress::FirewallVerdict::Drop;
+                }
+            }
+            RootForwardRule::AcceptAll => {
+                return crate::egress::FirewallVerdict::Accept;
+            }
+        }
+        i += 1;
+    }
+    crate::egress::FirewallVerdict::Drop
+}
+
 /// Pure decision for the root-namespace FORWARD hook guarding one VM's uplink.
 #[must_use]
 pub fn eval_root_forward_guard(
@@ -45,15 +121,8 @@ pub fn eval_root_forward_guard(
     is_fib_local: bool,
     daddr: u32,
 ) -> crate::egress::FirewallVerdict {
-    if is_ipv6
-        || saddr != expected_ns_addr
-        || is_fib_local
-        || sandbox_controller_core::platform_protected_ipv4(daddr)
-    {
-        crate::egress::FirewallVerdict::Drop
-    } else {
-        crate::egress::FirewallVerdict::Accept
-    }
+    let rules = compile_root_forward_rules(expected_ns_addr);
+    eval_root_forward_rules(&rules, is_ipv6, saddr, is_fib_local, daddr)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +183,24 @@ impl UplinkPlan {
         })
     }
 
+    /// Evaluate the root-namespace FORWARD guard for a packet leaving this VM.
+    #[must_use]
+    pub(crate) fn permits_forward(
+        &self,
+        is_ipv6: bool,
+        saddr: Ipv4Addr,
+        is_fib_local: bool,
+        daddr: Ipv4Addr,
+    ) -> bool {
+        eval_root_forward_guard(
+            is_ipv6,
+            u32::from(saddr),
+            u32::from(self.namespace_address),
+            is_fib_local,
+            u32::from(daddr),
+        ) == crate::egress::FirewallVerdict::Accept
+    }
+
     /// Root namespace receives only the matching VM link. The INPUT hook
     /// protects all current and future host-local addresses, while the
     /// FORWARD hook protects other sandboxes and reserved destinations.
@@ -123,26 +210,54 @@ impl UplinkPlan {
             "add table inet {filter}\n\
              add chain inet {filter} input {{ type filter hook input priority -10; policy accept; }}\n\
              add chain inet {filter} forward {{ type filter hook forward priority -10; policy accept; }}\n\
-             add rule inet {filter} input iifname \"{iface}\" drop\n\
-             add rule inet {filter} forward iifname \"{iface}\" meta nfproto ipv6 drop\n\
-             add rule inet {filter} forward iifname \"{iface}\" ip saddr != {ns}/32 drop\n\
-             add rule inet {filter} forward iifname \"{iface}\" fib daddr type local drop\n",
+             add rule inet {filter} input iifname \"{iface}\" drop\n",
             filter = self.filter_table,
             iface = self.root_interface,
-            ns = self.namespace_address,
         );
-        for range in PLATFORM_DENY_IPV4 {
-            writeln!(
-                script,
-                "add rule inet {} forward iifname \"{}\" ip daddr {range} drop",
-                self.filter_table, self.root_interface
-            )
-            .expect("string write");
+        let rules = compile_root_forward_rules(u32::from(self.namespace_address));
+        for rule in &rules {
+            match rule {
+                RootForwardRule::DropIpv6 => {
+                    let _ = writeln!(
+                        script,
+                        "add rule inet {} forward iifname \"{}\" meta nfproto ipv6 drop",
+                        self.filter_table, self.root_interface,
+                    );
+                }
+                RootForwardRule::DropSourceMismatch(expected) => {
+                    let ns = Ipv4Addr::from(*expected);
+                    let _ = writeln!(
+                        script,
+                        "add rule inet {} forward iifname \"{}\" ip saddr != {ns}/32 drop",
+                        self.filter_table, self.root_interface,
+                    );
+                }
+                RootForwardRule::DropFibLocal => {
+                    let _ = writeln!(
+                        script,
+                        "add rule inet {} forward iifname \"{}\" fib daddr type local drop",
+                        self.filter_table, self.root_interface,
+                    );
+                }
+                RootForwardRule::DropIpv4Cidr(range) => {
+                    let _ = writeln!(
+                        script,
+                        "add rule inet {} forward iifname \"{}\" ip daddr {range} drop",
+                        self.filter_table, self.root_interface,
+                    );
+                }
+                RootForwardRule::AcceptAll => {
+                    let _ = writeln!(
+                        script,
+                        "add rule inet {} forward iifname \"{}\" accept",
+                        self.filter_table, self.root_interface,
+                    );
+                }
+            }
         }
-        writeln!(
+        let _ = writeln!(
             script,
-            "add rule inet {filter} forward iifname \"{iface}\" accept\n\
-             add rule inet {filter} forward oifname \"{iface}\" ct state established,related accept\n\
+            "add rule inet {filter} forward oifname \"{iface}\" ct state established,related accept\n\
              add rule inet {filter} forward oifname \"{iface}\" drop\n\
              add table ip {nat}\n\
              add chain ip {nat} postrouting {{ type nat hook postrouting priority srcnat; policy accept; }}\n\
@@ -151,8 +266,7 @@ impl UplinkPlan {
             iface = self.root_interface,
             nat = self.nat_table,
             ns = self.namespace_address,
-        )
-        .expect("string write");
+        );
         script
     }
 
@@ -1153,6 +1267,20 @@ impl Runtime {
             plan: plan.clone(),
             policy: policy.clone(),
         };
+        if plan.permits_forward(false, plan.namespace_address, false, plan.root_address)
+            || plan.permits_forward(true, plan.namespace_address, false, plan.root_address)
+            || plan.permits_forward(false, plan.root_address, false, Ipv4Addr::new(1, 1, 1, 1))
+            || plan.permits_forward(
+                false,
+                plan.namespace_address,
+                true,
+                Ipv4Addr::new(1, 1, 1, 1),
+            )
+        {
+            return Err(RuntimeError::Protocol(
+                "root forward guard invariant violated",
+            ));
+        }
         self.write_new_record(&claim.join("uplink-intent.json"), &intent)?;
         self.root_nft_script("install root egress guard", &plan.root_firewall_script())?;
         self.run_ip(
@@ -1245,6 +1373,19 @@ impl Runtime {
             Some(UplinkPlan::namespace_nat_script()),
         )?;
         let host_addresses = host_ipv4_addresses()?;
+        if egress
+            .evaluate_guest_packet(crate::egress::GuestPacket::Ipv6, &host_addresses)
+            .map_err(|_| RuntimeError::Protocol("evaluate guest policy"))?
+            != crate::egress::FirewallVerdict::Drop
+            || egress
+                .evaluate_guest_packet(crate::egress::GuestPacket::OtherL3, &host_addresses)
+                .map_err(|_| RuntimeError::Protocol("evaluate guest policy"))?
+                != crate::egress::FirewallVerdict::Drop
+        {
+            return Err(RuntimeError::Protocol(
+                "guest firewall guard invariant violated",
+            ));
+        }
         self.run_nft_in_namespace(
             id,
             "stage guest IPv4 policy",
@@ -1335,6 +1476,7 @@ mod tests {
     use super::*;
     use crate::linux::{run_ip, run_nft_in_namespace, write_new_record};
     use std::{
+        fmt::Write as _,
         io::Write,
         os::unix::fs::{DirBuilderExt, MetadataExt},
         path::PathBuf,
@@ -1466,6 +1608,67 @@ mod tests {
                 "{range}"
             );
         }
+        // Empty rule list fails closed.
+        assert_eq!(
+            eval_root_forward_rules(&[], false, ns, false, public_dst),
+            FirewallVerdict::Drop
+        );
+        // Compiled rules match eval_root_forward_guard and render exact nft script.
+        let plan = UplinkPlan::new("vm-0123456789abcdef-0").unwrap();
+        assert!(!plan.permits_forward(false, plan.namespace_address, false, plan.root_address));
+        assert!(!plan.permits_forward(
+            true,
+            plan.namespace_address,
+            false,
+            Ipv4Addr::new(1, 1, 1, 1)
+        ));
+        assert!(!plan.permits_forward(false, plan.root_address, false, Ipv4Addr::new(1, 1, 1, 1)));
+        assert!(!plan.permits_forward(
+            false,
+            plan.namespace_address,
+            true,
+            Ipv4Addr::new(1, 1, 1, 1)
+        ));
+        assert!(plan.permits_forward(
+            false,
+            plan.namespace_address,
+            false,
+            Ipv4Addr::new(1, 1, 1, 1)
+        ));
+        let script = plan.root_firewall_script();
+        let mut expected = format!(
+            "add table inet {filter}\n\
+             add chain inet {filter} input {{ type filter hook input priority -10; policy accept; }}\n\
+             add chain inet {filter} forward {{ type filter hook forward priority -10; policy accept; }}\n\
+             add rule inet {filter} input iifname \"{iface}\" drop\n\
+             add rule inet {filter} forward iifname \"{iface}\" meta nfproto ipv6 drop\n\
+             add rule inet {filter} forward iifname \"{iface}\" ip saddr != {ns}/32 drop\n\
+             add rule inet {filter} forward iifname \"{iface}\" fib daddr type local drop\n",
+            filter = plan.filter_table,
+            iface = plan.root_interface,
+            ns = plan.namespace_address,
+        );
+        for range in PLATFORM_DENY_IPV4 {
+            let _ = writeln!(
+                expected,
+                "add rule inet {} forward iifname \"{}\" ip daddr {range} drop",
+                plan.filter_table, plan.root_interface
+            );
+        }
+        let _ = writeln!(
+            expected,
+            "add rule inet {filter} forward iifname \"{iface}\" accept\n\
+             add rule inet {filter} forward oifname \"{iface}\" ct state established,related accept\n\
+             add rule inet {filter} forward oifname \"{iface}\" drop\n\
+             add table ip {nat}\n\
+             add chain ip {nat} postrouting {{ type nat hook postrouting priority srcnat; policy accept; }}\n\
+             add rule ip {nat} postrouting iifname \"{iface}\" ip saddr {ns}/32 masquerade",
+            filter = plan.filter_table,
+            iface = plan.root_interface,
+            nat = plan.nat_table,
+            ns = plan.namespace_address,
+        );
+        assert_eq!(script, expected);
     }
 
     #[test]

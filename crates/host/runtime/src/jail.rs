@@ -141,7 +141,7 @@ pub(super) fn capture_root_for_retirement(
     };
     let claims = directory_at(runtime, c".claims")?.ok_or(RuntimeError::MissingRecord)?;
     let claim = directory_at(&claims, &name)?.ok_or(RuntimeError::MissingRecord)?;
-    for directory in [&claims, &claim, &jail] {
+    for directory in [&claims, &claim] {
         let metadata = directory.metadata()?;
         if metadata.uid() != owner || metadata.mode() & 0o077 != 0 {
             return Err(RuntimeError::IdentityMismatch(
@@ -505,7 +505,17 @@ impl Runtime {
             return Ok((JailObservation::Unregistered, None));
         };
         let parent = owned_directory(jail.parent().ok_or(RuntimeError::InvalidId)?, owner, false)?;
-        let directory = owned_directory(&jail, owner, true)?;
+        let directory = File::from(
+            rustix::fs::open(
+                &jail,
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::DIRECTORY
+                    | rustix::fs::OFlags::CLOEXEC
+                    | rustix::fs::OFlags::NOFOLLOW,
+                rustix::fs::Mode::empty(),
+            )
+            .map_err(io::Error::from)?,
+        );
         let dir_meta = directory.metadata()?;
         if !accepts_jail_witness_record(
             record.version,

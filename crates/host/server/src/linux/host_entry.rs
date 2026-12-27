@@ -408,6 +408,30 @@ fn register_checkpoint_preparation(
     Ok(())
 }
 
+fn configure_application_budgets(
+    config: &HostConfig,
+    hot_branch_limits: Option<sandproof_controller_service::application::HostBranchLimits>,
+    application: &ControllerApplication<NodeHost>,
+) -> Result<(), Box<dyn Error>> {
+    if let Some(limits) = hot_branch_limits {
+        application
+            .configure_host_branching(limits)
+            .map_err(|_| "failed to establish original host branching budget")?;
+    }
+    if let Some(saved) = &config.checkpoint_save {
+        application
+            .configure_checkpoint_materials(
+                &saved.root,
+                sandproof_controller_service::HostCheckpointMaterialLimits {
+                    max_checkpoints: saved.max_checkpoints.get(),
+                    max_bytes: saved.max_bytes.get(),
+                },
+            )
+            .map_err(|_| "failed to establish original checkpoint material budget")?;
+    }
+    register_checkpoint_preparation(config, application)
+}
+
 fn assemble(path: &Path) -> Result<ActivatedHost, Box<dyn Error>> {
     let config = read_configuration(path)?;
     let (contract, driver) = config.validate_static()?;
@@ -457,32 +481,23 @@ fn assemble(path: &Path) -> Result<ActivatedHost, Box<dyn Error>> {
     application.check_lifecycle_authority(&config.inbox)?;
     application.check_lifecycle_source_observations(&config.source_observation)?;
     application.establish_lifecycle_host_epoch()?;
-    if let Some(limits) = contract.hot_branch_limits {
-        application
-            .configure_host_branching(limits)
-            .map_err(|_| "failed to establish original host branching budget")?;
-    }
-    if let Some(saved) = &config.checkpoint_save {
-        application
-            .configure_checkpoint_materials(
-                &saved.root,
-                sandproof_controller_service::HostCheckpointMaterialLimits {
-                    max_checkpoints: saved.max_checkpoints.get(),
-                    max_bytes: saved.max_bytes.get(),
-                },
-            )
-            .map_err(|_| "failed to establish original checkpoint material budget")?;
-    }
-    register_checkpoint_preparation(&config, &application)?;
+    configure_application_budgets(&config, contract.hot_branch_limits, &application)?;
     // Register due termination/revocation in short transactions only. Slow
     // recovery belongs to the bounded per-session driver after assembly; one
     // unknown or large VM must not delay every other session's control path.
     application.accept_due_work().map_err(DueWorkFailure)?;
+    let mode2_winner_cleaner = DynamicMode2WinnerCleaner::for_host(
+        Arc::clone(&application),
+        config.native.chroot_base.clone(),
+        &config.native.firecracker,
+        config.native.namespace.clone(),
+    )?;
     let facade = HostFacade::new(
         Arc::clone(&application),
         contract.transfers.clone(),
         RequestAdmission::new(config.data_requests(&contract))?,
-    )?;
+    )?
+    .with_mode2_winner_cleaner(Arc::new(mode2_winner_cleaner));
     let templates = Arc::new(TemplateCache::open(
         config.template_cache.clone(),
         config.inbox.node.clone(),
@@ -511,6 +526,102 @@ fn assemble(path: &Path) -> Result<ActivatedHost, Box<dyn Error>> {
         limits,
         center_peer,
     })
+}
+
+const BRANCHD_CONTROL_VSOCK_PORT: u16 = 770;
+const HOT_FANOUT_VSOCK_NAME: &str = "fanout.vsock";
+
+/// Dynamically resolves the target VM's protected `fanout.vsock` inside its
+/// Firecracker jail root (`<chroot_base>/<firecracker>/vm-<ns>-<vm>/root/fanout.vsock`)
+/// and delegates Mode 2 winner unregistration to [`BranchdControlWinnerCleaner`].
+struct DynamicMode2WinnerCleaner<H: sandproof_controller_service::application::ControllerHost> {
+    app: Arc<ControllerApplication<H>>,
+    chroot_base: std::path::PathBuf,
+    firecracker_name: String,
+    namespace: String,
+    vsock_port: u16,
+    observed_vms: std::sync::Mutex<std::collections::BTreeMap<String, u64>>,
+}
+
+impl<H: sandproof_controller_service::application::ControllerHost> DynamicMode2WinnerCleaner<H> {
+    fn for_host(
+        app: Arc<ControllerApplication<H>>,
+        chroot_base: std::path::PathBuf,
+        firecracker: &Path,
+        namespace: String,
+    ) -> Result<Self, Box<dyn Error>> {
+        let firecracker_name = firecracker
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .ok_or("invalid firecracker executable name for mode2 winner cleaner")?
+            .to_owned();
+        Ok(Self {
+            app,
+            chroot_base,
+            firecracker_name,
+            namespace,
+            vsock_port: BRANCHD_CONTROL_VSOCK_PORT,
+            observed_vms: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+        })
+    }
+
+    fn resolve_socket_path(
+        &self,
+        session: &sandproof_protocol::lifecycle::SessionId,
+        promote_key: &str,
+    ) -> Result<std::path::PathBuf, sandproof_host_service::Mode2WinnerCleanupError> {
+        let key = format!("{}:{promote_key}", session.as_protocol_id().as_str());
+        let cached = self
+            .observed_vms
+            .lock()
+            .map_err(|_| sandproof_host_service::Mode2WinnerCleanupError::Unavailable)?
+            .get(&key)
+            .copied();
+        let vm_id = match cached {
+            Some(vm) => vm,
+            None => {
+                self.app
+                    .session_current_vm(session.as_protocol_id().as_str())
+                    .map_err(|_| sandproof_host_service::Mode2WinnerCleanupError::Unavailable)?
+                    .0
+            }
+        };
+        let runtime_id =
+            NodeHost::checkpoint_runtime_id(&self.namespace, sandbox_controller_core::VmId(vm_id));
+        Ok(self
+            .chroot_base
+            .join(&self.firecracker_name)
+            .join(runtime_id)
+            .join("root")
+            .join(HOT_FANOUT_VSOCK_NAME))
+    }
+}
+
+impl<H: sandproof_controller_service::application::ControllerHost + Send + Sync + 'static>
+    sandproof_host_service::Mode2WinnerCleaner for DynamicMode2WinnerCleaner<H>
+{
+    fn observe_target_vm(
+        &self,
+        session: &sandproof_protocol::lifecycle::SessionId,
+        promote_key: &str,
+        vm_id: u64,
+    ) {
+        if let Ok(mut map) = self.observed_vms.lock() {
+            let key = format!("{}:{promote_key}", session.as_protocol_id().as_str());
+            map.insert(key, vm_id);
+        }
+    }
+
+    fn delete_mode2_winner(
+        &self,
+        target: &sandproof_host_service::Mode2WinnerTarget,
+    ) -> Result<(), sandproof_host_service::Mode2WinnerCleanupError> {
+        let socket_path = self.resolve_socket_path(&target.session, &target.promote_key)?;
+        sandproof_host_service::BranchdControlWinnerCleaner::new(socket_path)
+            .with_vsock_port(self.vsock_port)
+            .delete_mode2_winner(target)
+    }
 }
 
 struct PrewarmPoolAdapter {
@@ -640,3 +751,223 @@ async fn shutdown_signal() -> Result<(), Box<dyn Error>> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[allow(
+    dead_code,
+    clippy::duplicate_mod,
+    reason = "shared original application fixture"
+)]
+#[path = "../../../controller/service/tests/support/lifecycle_application.rs"]
+mod mode2_test_lifecycle;
+
+#[cfg(test)]
+mod mode2_cleaner_tests {
+    use super::*;
+    use sandproof_api::admission::RequestAdmission;
+    use sandproof_controller_service::capture::SourceProcessIdentity;
+    use sandproof_data_transport::TransferLimits;
+    use sandproof_host_service::Mode2WinnerCleaner;
+    use sandproof_internal::promote::{HostPromoteCall, HostPromotePhase};
+    use sandproof_protocol::lifecycle::{
+        ContentDigest, LifecycleAccessIdentity, PROMOTE_DIFF_FORMAT_VERSION, PROTOCOL_VERSION,
+        PromoteDiffManifest, PublicPromoteState,
+    };
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::Mutex;
+
+    fn spawn_branchd_unregister_server(sock_path: &Path) -> std::thread::JoinHandle<()> {
+        let listener = UnixListener::bind(sock_path).unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = Vec::new();
+            let mut byte = [0u8; 1];
+            loop {
+                stream.read_exact(&mut byte).unwrap();
+                line.push(byte[0]);
+                if byte[0] == b'\n' {
+                    break;
+                }
+            }
+            assert_eq!(
+                line,
+                format!("CONNECT {BRANCHD_CONTROL_VSOCK_PORT}\n").as_bytes()
+            );
+            stream
+                .write_all(format!("OK {BRANCHD_CONTROL_VSOCK_PORT}\n").as_bytes())
+                .unwrap();
+            stream.flush().unwrap();
+            let mut len_buf = [0u8; 4];
+            stream.read_exact(&mut len_buf).unwrap();
+            let mut body = vec![0u8; u32::from_be_bytes(len_buf) as usize];
+            stream.read_exact(&mut body).unwrap();
+            let req: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                req,
+                serde_json::json!({"op": "unregister_branch", "branch_id": "7"})
+            );
+            let reply =
+                serde_json::to_vec(&serde_json::json!({"ok": true, "removed": true})).unwrap();
+            let len = u32::try_from(reply.len()).unwrap();
+            stream.write_all(&len.to_be_bytes()).unwrap();
+            stream.write_all(&reply).unwrap();
+            stream.flush().unwrap();
+        })
+    }
+
+    fn test_promote_facade(
+        app: Arc<ControllerApplication<super::mode2_test_lifecycle::fixture::TestHost>>,
+        cleaner: Arc<DynamicMode2WinnerCleaner<super::mode2_test_lifecycle::fixture::TestHost>>,
+    ) -> HostFacade<super::mode2_test_lifecycle::fixture::TestHost> {
+        HostFacade::new(
+            app,
+            TransferLimits {
+                file_upload_bytes: 8 * 1024 * 1024,
+                file_download_bytes: 8 * 1024 * 1024,
+                command_input_bytes: 1024 * 1024,
+                rpc_request_bytes: 64 * 1024,
+                rpc_response_bytes: 1024 * 1024,
+                max_transfers: 8,
+                max_transfers_per_vm: 4,
+                control_reserve: 1,
+                request_idle_seconds: 5,
+                file_idle_seconds: 10,
+                write_idle_seconds: 5,
+            },
+            Arc::new(RequestAdmission::default()),
+        )
+        .unwrap()
+        .with_mode2_winner_cleaner(cleaner)
+    }
+
+    fn test_empty_diff_digest() -> ContentDigest {
+        let empty_manifest = PromoteDiffManifest {
+            format_version: PROMOTE_DIFF_FORMAT_VERSION,
+            ops: Vec::new(),
+        };
+        ContentDigest::from_sha256(Sha256::digest(empty_manifest.canonical_bytes()).into())
+    }
+
+    fn setup_mode2_test_app(
+        db_path: &Path,
+    ) -> (
+        Arc<ControllerApplication<super::mode2_test_lifecycle::fixture::TestHost>>,
+        sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        sandproof_protocol::lifecycle::LifecycleAccessIdentity,
+        sandbox_controller_core::VmId,
+    ) {
+        use super::mode2_test_lifecycle as test_lifecycle;
+        let state = Arc::new(Mutex::new(test_lifecycle::fixture::State {
+            epoch: test_lifecycle::fixture::TestEpoch::Matching,
+            source: Some(SourceProcessIdentity {
+                pid: 1234,
+                start_time_ticks: 5678,
+                boot_id: "fixture-boot".into(),
+            }),
+            ..test_lifecycle::fixture::State::default()
+        }));
+        let app = Arc::new(test_lifecycle::application(db_path, state, true));
+        let create = test_lifecycle::request();
+        let context = test_lifecycle::context();
+        app.record_lifecycle_intent(&create, &context).unwrap();
+        app.establish_lifecycle_host_epoch().unwrap();
+        test_lifecycle::advance(&app).unwrap();
+        let access = LifecycleAccessIdentity {
+            protocol_version: PROTOCOL_VERSION,
+            center: create.center.clone(),
+            node: create.request.binding.node.clone(),
+            session: create.request.binding.session.clone(),
+            operation: create.request.binding.key.clone(),
+            accepted_version: create.accepted_version,
+            incarnation: 101.try_into().unwrap(),
+        };
+        let (permit, _) = app
+            .lifecycle_data_authorization(
+                &access,
+                &context,
+                sandproof_controller_service::application::DataKind::FileWrite,
+            )
+            .unwrap();
+        let vm_id = permit.target.vm;
+        drop(permit);
+        (app, create, access, vm_id)
+    }
+
+    #[tokio::test]
+    async fn dynamic_cleaner_resolves_fanout_vsock_and_settles_promote() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, create, access, vm_id) = setup_mode2_test_app(&dir.path().join("db"));
+        let context = super::mode2_test_lifecycle::context();
+
+        let namespace = "0123456789abcdef".to_owned();
+        let chroot_base = dir.path().join("jails");
+        let fc_path = Path::new("/usr/bin/firecracker");
+        let runtime_id = NodeHost::checkpoint_runtime_id(&namespace, vm_id);
+        let sock_dir = chroot_base
+            .join("firecracker")
+            .join(&runtime_id)
+            .join("root");
+        std::fs::create_dir_all(&sock_dir).unwrap();
+        let server = spawn_branchd_unregister_server(&sock_dir.join(HOT_FANOUT_VSOCK_NAME));
+
+        let cleaner = Arc::new(
+            DynamicMode2WinnerCleaner::for_host(Arc::clone(&app), chroot_base, fc_path, namespace)
+                .unwrap(),
+        );
+        // Unobserved unknown session fails closed instead of falling back.
+        let unknown_target = sandproof_host_service::Mode2WinnerTarget {
+            session: "unknown-session".try_into().unwrap(),
+            promote_key: "unknown-session:1:1".to_owned(),
+            winner_branch_id: 7,
+            winner_snapshot_id: 9,
+            mode1_commit_version: 2,
+            allow_already_removed: false,
+        };
+        assert_eq!(
+            cleaner.delete_mode2_winner(&unknown_target),
+            Err(sandproof_host_service::Mode2WinnerCleanupError::Unavailable)
+        );
+
+        let facade = test_promote_facade(app, cleaner);
+        let empty_digest = test_empty_diff_digest();
+        let pin_call = HostPromoteCall {
+            node: create.request.binding.node.clone(),
+            session: create.request.binding.session.clone(),
+            key: create.request.binding.key.clone(),
+            phase: HostPromotePhase::PinAndApply {
+                access,
+                winner_branch_id: 7,
+                winner_snapshot_id: 9,
+                expected_accepted_version: create.accepted_version,
+                diff_digest: empty_digest,
+                diff_bytes: 0,
+                diff_manifest: None,
+            },
+        };
+        let pin_reply = facade
+            .drive_promote(pin_call, context.clone(), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(pin_reply.view.state, PublicPromoteState::Mode1Applying);
+
+        let commit_call = HostPromoteCall {
+            node: create.request.binding.node.clone(),
+            session: create.request.binding.session.clone(),
+            key: create.request.binding.key.clone(),
+            phase: HostPromotePhase::CommitAndSettle {
+                mode1_commit_version: 2,
+                diff_digest: empty_digest,
+                diff_bytes: 0,
+            },
+        };
+        let settle_reply = facade
+            .drive_promote(commit_call, context, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(settle_reply.view.state, PublicPromoteState::Settled);
+        assert!(!settle_reply.view.winner_pinned_mode2);
+        server.join().unwrap();
+    }
+}

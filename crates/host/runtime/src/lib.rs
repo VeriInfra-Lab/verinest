@@ -15,7 +15,8 @@ mod uplink;
 
 #[cfg(target_os = "linux")]
 pub use uplink::{
-    MAX_UPLINK_VM_NUMBER, UPLINK_POOL_START, UplinkState, eval_root_forward_guard,
+    MAX_UPLINK_VM_NUMBER, RootForwardRule, UPLINK_POOL_START, UplinkState,
+    compile_root_forward_rules, eval_root_forward_guard, eval_root_forward_rules,
     uplink_subnet_base,
 };
 

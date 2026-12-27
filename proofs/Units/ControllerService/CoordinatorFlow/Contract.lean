@@ -221,11 +221,11 @@ def ReconcileDispatchedPostCommitActionExhaustive : Prop :=
 original controller launch options iff the durable slot is `Occupied` or `Releasing`
 (covering the crash window after durable `BeginRelease` and before physical release)
 and the physical host slot is still `some Occupied`. -/
-@[qedup.spec id := "host_slot_requires_launch_options_iff", root := "sandproof_controller_service::application::coordinator::recovery::host_slot_requires_launch_options"]
+@[qedup.spec id := "host_slot_requires_launch_options_iff", root := "sandproof_controller_service::startup_inventory::host_slot_requires_launch_options"]
 def HostSlotRequiresLaunchOptionsIff : Prop :=
   ∀ (durable_phase : sandbox_controller_core.maintenance.slots.HostSlotPhase)
     (observed_phase : Option sandbox_controller_core.maintenance.slots.HostSlotPhase),
-    host_slot_requires_launch_options durable_phase observed_phase = ok true ↔
+    startup_inventory.host_slot_requires_launch_options durable_phase observed_phase = ok true ↔
       ((durable_phase = sandbox_controller_core.maintenance.slots.HostSlotPhase.Occupied ∨
         durable_phase = sandbox_controller_core.maintenance.slots.HostSlotPhase.Releasing) ∧
        observed_phase = some sandbox_controller_core.maintenance.slots.HostSlotPhase.Occupied)

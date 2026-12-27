@@ -102,7 +102,8 @@ pub(crate) fn unload_matches_request_fields(
                     && facts.end_at_ms <= facts.max_end_at_ms
             }
             UnloadOutcome::OriginalContinued { facts } => {
-                facts.started_at_ms <= facts.startup_deadline_ms
+                outcome.continued().is_some()
+                    && facts.started_at_ms <= facts.startup_deadline_ms
                     && facts.started_at_ms <= facts.observed_at_ms
                     && facts.observed_at_ms < facts.end_at_ms
                     && facts.end_at_ms <= facts.max_end_at_ms
