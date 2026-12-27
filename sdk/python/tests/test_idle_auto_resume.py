@@ -633,6 +633,46 @@ class IdleClientAndRetryTests(unittest.TestCase):
         # Standard delay_for_attempt(0) == 0.01, NOT 0.2 from Retry-After
         self.assertEqual(self.sleeps, [0.01])
 
+    def test_data_plane_retries_429_request_admission_limit_transparently(self):
+        sb = self.client.create(template="base")
+        admission_429 = json.dumps(
+            {
+                "code": 429,
+                "reason": "request_admission_limit",
+                "message": "too many concurrent requests",
+            }
+        ).encode("utf-8")
+
+        self.sleeps.clear()
+        self.extra_responses[("POST", "/process.Process/Start")] = [
+            (429, {"Content-Type": "application/json"}, admission_429),
+            (200, {"Content-Type": "application/connect+json"}, _ok_exec_bytes(b"ok-after-429\n")),
+        ]
+        res = sb.exec("echo ok")
+        self.assertEqual(res.stdout, "ok-after-429\n")
+        self.assertEqual(len(self.sleeps), 1)
+
+        self.sleeps.clear()
+        self.extra_responses[("POST", "/files")] = [
+            (429, {"Content-Type": "application/json"}, admission_429),
+            (
+                200,
+                {"Content-Type": "application/json"},
+                json.dumps([{"name": "f.txt", "path": "/tmp/f.txt", "type": "file"}]).encode("utf-8"),
+            ),
+        ]
+        written = sb.write_file("/tmp/f.txt", "hello")
+        self.assertEqual(written[0]["path"], "/tmp/f.txt")
+        self.assertEqual(len(self.sleeps), 1)
+
+        self.sleeps.clear()
+        self.extra_responses[("GET", "/files")] = [
+            (429, {"Content-Type": "application/json"}, admission_429),
+            (200, {"Content-Type": "application/octet-stream"}, b"hello"),
+        ]
+        self.assertEqual(sb.read_file("/tmp/f.txt"), "hello")
+        self.assertEqual(len(self.sleeps), 1)
+
 
 class CliMcpOpsIdleTests(unittest.TestCase):
     def test_cli_create_and_init_up_flags(self):
@@ -658,13 +698,23 @@ class CliMcpOpsIdleTests(unittest.TestCase):
         self.assertIsNone(args_create_default.on_timeout)
         self.assertIsNone(args_create_default.auto_resume)
 
-        args_init = parser.parse_args(["init", "--operations-per-sandbox", "32"])
+        args_init = parser.parse_args(
+            ["init", "--operations-per-sandbox", "32", "--max-transfers-per-vm", "24"]
+        )
         self.assertEqual(args_init.operations_per_sandbox, 32)
-        self.assertEqual(_collect_init_kwargs(args_init)["operations_per_sandbox"], 32)
+        self.assertEqual(args_init.max_transfers_per_vm, 24)
+        init_kwargs = _collect_init_kwargs(args_init)
+        self.assertEqual(init_kwargs["operations_per_sandbox"], 32)
+        self.assertEqual(init_kwargs["max_transfers_per_vm"], 24)
 
-        args_up = parser.parse_args(["up", "--operations-per-sandbox", "64"])
+        args_up = parser.parse_args(
+            ["up", "--operations-per-sandbox", "64", "--max-transfers-per-vm", "32"]
+        )
         self.assertEqual(args_up.operations_per_sandbox, 64)
-        self.assertEqual(_collect_init_kwargs(args_up)["operations_per_sandbox"], 64)
+        self.assertEqual(args_up.max_transfers_per_vm, 32)
+        up_kwargs = _collect_init_kwargs(args_up)
+        self.assertEqual(up_kwargs["operations_per_sandbox"], 64)
+        self.assertEqual(up_kwargs["max_transfers_per_vm"], 32)
 
         # End-to-end CLI create forwarding to mock HTTP server
         state = MockVeriNestState()
@@ -771,12 +821,14 @@ class CliMcpOpsIdleTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(dir="/tmp", prefix="vn-ops-bound-") as tmp:
             root = Path(tmp)
-            for valid_ops in (8, 32, 128):
+            for valid_ops, slots, ret in ((8, 2, 4), (16, 2, 4), (32, 2, 4), (128, 1, 1)):
                 host_cfg = build_host_config(
                     state_dir=root / f"st-{valid_ops}",
                     capture_layout_parent=root / f"cap-{valid_ops}",
                     deployment_id="dep-1",
                     center_id="ctr-1",
+                    max_active=slots,
+                    retention_slots=ret,
                     operations_per_sandbox=valid_ops,
                 )
                 self.assertEqual(host_cfg["native"]["maintenance"]["max_operations_per_sandbox"], valid_ops)
@@ -791,6 +843,31 @@ class CliMcpOpsIdleTests(unittest.TestCase):
                 validate_host_config(host_cfg)
                 validate_center_config(center_cfg)
 
+            # Oversized ops at inbox_sessions=4 fail fast with clear OpsError naming 16 MiB limit and max ops
+            for oversized_ops in (64, 128):
+                with self.assertRaises(OpsError) as ctx:
+                    build_host_config(
+                        state_dir=root / f"over-{oversized_ops}",
+                        capture_layout_parent=root / f"cap-over-{oversized_ops}",
+                        deployment_id="dep-1",
+                        center_id="ctr-1",
+                        operations_per_sandbox=oversized_ops,
+                    )
+                msg = str(ctx.exception)
+                self.assertIn("16 MiB", msg)
+                self.assertIn("16777216", msg)
+                self.assertIn("is 45", msg)
+
+                with self.assertRaises(OpsError) as init_ctx:
+                    with mock.patch.dict(os.environ, {"VERINEST_ALIAS_ROOT": str(root / "a")}):
+                        init_deployment(
+                            root / f"init-over-{oversized_ops}",
+                            firecracker=Path("/usr/bin/firecracker"),
+                            prefer_bind_mount=False,
+                            operations_per_sandbox=oversized_ops,
+                        )
+                self.assertIn("16 MiB", str(init_ctx.exception))
+
             for invalid_ops in (7, 4, 129, True, False, "32"):
                 with self.assertRaises(ValueError):
                     build_host_config(
@@ -801,7 +878,7 @@ class CliMcpOpsIdleTests(unittest.TestCase):
                         operations_per_sandbox=invalid_ops,  # type: ignore[arg-type]
                     )
 
-            # validate_host_config and validate_center_config reject out-of-range / bool values with OpsError
+            # validate_host_config and validate_center_config reject out-of-range, bool, or 16 MiB overflow
             base_host = build_host_config(
                 state_dir=root / "val",
                 capture_layout_parent=root / "cap-val",
@@ -829,6 +906,17 @@ class CliMcpOpsIdleTests(unittest.TestCase):
                 bad_c["bounds"]["operations_per_sandbox"] = bad_val
                 with self.assertRaises(OpsError):
                     validate_center_config(bad_c)
+
+            over_h = json.loads(json.dumps(base_host))
+            over_h["native"]["maintenance"]["max_operations_per_sandbox"] = 64
+            over_h["inbox"]["max_operations_per_session"] = 64
+            with self.assertRaises(OpsError):
+                validate_host_config(over_h)
+
+            over_c = json.loads(json.dumps(base_center))
+            over_c["bounds"]["operations_per_sandbox"] = 64
+            with self.assertRaises(OpsError):
+                validate_center_config(over_c)
 
             # init_deployment propagates operations_per_sandbox to both host.json and center.json
             with mock.patch.dict(os.environ, {"VERINEST_ALIAS_ROOT": str(root / "a")}):

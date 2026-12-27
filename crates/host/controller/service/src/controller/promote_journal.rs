@@ -30,6 +30,11 @@ const PROMOTE_METADATA_SQL: &str = "CREATE TABLE IF NOT EXISTS promote_metadata(
     diff_applied INTEGER NOT NULL CHECK(diff_applied IN (0,1))
 );";
 
+const PROMOTE_VM_BINDINGS_SQL: &str = "CREATE TABLE IF NOT EXISTS promote_vm_bindings(
+    promote_key TEXT PRIMARY KEY NOT NULL CHECK(length(promote_key)>0 AND length(promote_key)<=256),
+    vm_id INTEGER NOT NULL CHECK(vm_id>=0)
+);";
+
 const MAX_PROMOTE_KEY_BYTES: usize = 256;
 
 /// Verified diff binding metadata persisted alongside a [`PromoteRecord`].
@@ -119,6 +124,8 @@ fn ensure_promote_tables_tx(tx: &WorldTransaction<'_>) -> Result<(), JournalErro
     tx.execute_batch(PROMOTE_RECORDS_SQL)
         .map_err(JournalError::from)?;
     tx.execute_batch(PROMOTE_METADATA_SQL)
+        .map_err(JournalError::from)?;
+    tx.execute_batch(PROMOTE_VM_BINDINGS_SQL)
         .map_err(JournalError::from)?;
     Ok(())
 }
@@ -534,5 +541,83 @@ impl ControllerJournal {
         crashes: &mut impl CrashInjector,
     ) -> Result<PromoteRecord, PromoteJournalError> {
         transition_promote_record(self, promote_key, crashes, settle_promote_delete_winner)
+    }
+
+    /// Durably bind `promote_key` to its running `vm_id` in `promote_vm_bindings`
+    /// so host crash recovery can locate the Mode 2 winner's control socket.
+    ///
+    /// # Errors
+    /// Rejects invalid keys, unrepresentable VM IDs, or `SQLite` transaction failures.
+    pub fn record_promote_target_vm(
+        &mut self,
+        promote_key: &str,
+        vm_id: u64,
+    ) -> Result<(), JournalError> {
+        validate_promote_key(promote_key)?;
+        let sql_vm_id = as_sql_u64(vm_id)?;
+        let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
+        ensure_promote_tables_tx(&tx)?;
+        tx.execute(
+            "INSERT INTO promote_vm_bindings(promote_key,vm_id)
+             VALUES (?1,?2)
+             ON CONFLICT(promote_key) DO UPDATE SET vm_id=excluded.vm_id",
+            params![promote_key, sql_vm_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Load the durably persisted target `vm_id` bound to `promote_key`,
+    /// returning `Ok(None)` if the table does not yet exist or the row is absent.
+    ///
+    /// # Errors
+    /// Rejects invalid keys, store identity mismatches, or corrupt persisted rows.
+    pub fn load_promote_target_vm(&self, promote_key: &str) -> Result<Option<u64>, JournalError> {
+        validate_promote_key(promote_key)?;
+        self.committed_world
+            .ensure_ready(&self.journal.connection)?;
+        if !table_exists(&self.journal.connection, "promote_vm_bindings")? {
+            return Ok(None);
+        }
+        let row: Option<i64> = self
+            .journal
+            .connection
+            .query_row(
+                "SELECT vm_id FROM promote_vm_bindings WHERE promote_key=?1",
+                [promote_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        row.map(from_sql_u64).transpose()
+    }
+
+    /// Resolve the host-local `SandboxId` currently bound to Center `session` in
+    /// the durable `lifecycle_inbox`, if present and non-terminal.
+    ///
+    /// # Errors
+    /// Rejects store identity mismatches or corrupt inbox/world state.
+    pub fn lifecycle_session_local_sandbox(
+        &self,
+        session: &sandproof_protocol::lifecycle::SessionId,
+    ) -> Result<Option<sandbox_controller_core::SandboxId>, JournalError> {
+        let world = self.world()?;
+        let Some(expected) = self.lifecycle_inbox_configuration()? else {
+            return Ok(None);
+        };
+        let tx = self.journal.connection.unchecked_transaction()?;
+        self.committed_world.check_identity(&tx)?;
+        let audit = super::lifecycle_inbox::audit::snapshot(&tx, &world, &expected)?;
+        self.committed_world.check_identity(&tx)?;
+        tx.commit()?;
+        for op in audit.operations {
+            if op.current
+                && !op.terminal
+                && op.binding.session == *session
+                && let Some(local) = op.local
+            {
+                return Ok(Some(local.sandbox));
+            }
+        }
+        Ok(None)
     }
 }

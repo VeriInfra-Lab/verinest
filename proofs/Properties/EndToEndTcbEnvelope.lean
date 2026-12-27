@@ -439,12 +439,11 @@ end PublicationSnapshotHelpers
 
 /-- End-to-end concrete transition relation mirroring all 35 zero-teleport `ConcreteCoreStep`
 constructors and gating external OS/VMM/DB/crypto effects solely through the 10 Mode 1
-`@[qedup.boundary]` primitive contracts plus Mode 2 `PromoteDiff` admission. -/
+`@[qedup.boundary]` primitive contracts. -/
 inductive ConcreteTcbStep
-    {S W B : Type}
+    {S W : Type}
     {decodeSql : W → CoreWorld}
     {readRedis : S → Nat}
-    {readBranch : B → Nat → Nat}
     {captureSnapshot : Nat → Nat → Nat → Prop} [Sc1FreezeCaptureContract captureSnapshot]
     {sealedDigestRel : Nat → Nat → Prop} [Sc2ImmutableBundleContract sealedDigestRel]
     {loadedExecuting : Nat → Bool} [Sc3LoadPausedInactiveContract loadedExecuting]
@@ -1057,14 +1056,10 @@ inductive ConcreteTcbStep
         tw.core.promote = ok (core.result.Result.Ok nextProm) →
       ConcreteTcbStep tw { tw with core := { tw.core with promote := nextProm } }
 
-  -- Redis CAS (on `tw.redisState`), Redis Durability, WriterLease flock, SQLite ACID,
-  -- Mode 2 winner digest, and `PromoteDiff` admission load-bearing.
+  -- Redis CAS (on `tw.redisState`), Redis Durability, WriterLease flock, and SQLite ACID load-bearing.
   | promoteCommitMode1 (tw : ConcreteTcbWorld S W) (mode1Ver : Std.U64)
       (nextProm : CorePromoteRecord)
-      (redisAfter : S) (nextVer writerId : Nat) (sqlAfter : W)
-      (mode2State : Mode2State B)
-      (isAbs hasParent isSym isHard isSpec : Bool)
-      (entryBytes cumBytes maxBytes entryCount maxEntries : Std.U64) :
+      (redisAfter : S) (nextVer writerId : Nat) (sqlAfter : W) :
       tw.core.crashed = false →
       tw.core.record.phase ≠ .Pausing →
       tw.core.record.phase ≠ .Revoking →
@@ -1080,12 +1075,6 @@ inductive ConcreteTcbStep
       holdsLease writerId →
       sqliteCommit tw.durableSqlWorld sqlAfter = true →
       decodeSql sqlAfter = tw.core.coreWorld →
-      mode2State.unauthorizedAccessLog = [] ∧ mode2State.symlinkEscapeLog = [] →
-      Extracted.SandproofProtocol.lifecycle.promote_diff.decide_promote_diff_entry
-        isAbs hasParent isSym isHard isSpec
-        entryBytes cumBytes maxBytes entryCount maxEntries =
-        ok Extracted.SandproofProtocol.lifecycle.promote_diff.PromoteDiffEntryDecision.ApplyRegularOrDir →
-      readBranch mode2State.fsState tw.core.promote.winner_branch_id.val = tw.core.dataDigest →
       ConcreteTcbStep tw
         { tw with
           core :=
@@ -1115,10 +1104,9 @@ inductive ConcreteTcbStep
 
 /-- Reflexive-transitive multi-step execution closure of `ConcreteTcbStep`. -/
 inductive ConcreteTcbStar
-    {S W B : Type}
+    {S W : Type}
     {decodeSql : W → CoreWorld}
     {readRedis : S → Nat}
-    {readBranch : B → Nat → Nat}
     {captureSnapshot : Nat → Nat → Nat → Prop} [Sc1FreezeCaptureContract captureSnapshot]
     {sealedDigestRel : Nat → Nat → Prop} [Sc2ImmutableBundleContract sealedDigestRel]
     {loadedExecuting : Nat → Bool} [Sc3LoadPausedInactiveContract loadedExecuting]
@@ -1134,8 +1122,8 @@ inductive ConcreteTcbStar
   | refl (tw : ConcreteTcbWorld S W) : ConcreteTcbStar tw tw
   | step {tw tw₁ tw₂ : ConcreteTcbWorld S W} :
       ConcreteTcbStep
-        (S := S) (W := W) (B := B)
-        (decodeSql := decodeSql) (readRedis := readRedis) (readBranch := readBranch)
+        (S := S) (W := W)
+        (decodeSql := decodeSql) (readRedis := readRedis)
         (captureSnapshot := captureSnapshot) (sealedDigestRel := sealedDigestRel)
         (loadedExecuting := loadedExecuting) (stopReceipt := stopReceipt)
         (deleteMaterial := deleteMaterial) (activated := activated)
@@ -1143,8 +1131,8 @@ inductive ConcreteTcbStar
         (holdsLease := holdsLease) (sqliteCommit := sqliteCommit) (sqlitePersisted := sqlitePersisted)
         tw tw₁ →
       ConcreteTcbStar
-        (S := S) (W := W) (B := B)
-        (decodeSql := decodeSql) (readRedis := readRedis) (readBranch := readBranch)
+        (S := S) (W := W)
+        (decodeSql := decodeSql) (readRedis := readRedis)
         (captureSnapshot := captureSnapshot) (sealedDigestRel := sealedDigestRel)
         (loadedExecuting := loadedExecuting) (stopReceipt := stopReceipt)
         (deleteMaterial := deleteMaterial) (activated := activated)
@@ -1155,10 +1143,9 @@ inductive ConcreteTcbStar
 
 /-- Transitivity of `ConcreteTcbStar`. -/
 theorem concreteTcbStar_trans
-    {S W B : Type}
+    {S W : Type}
     {decodeSql : W → CoreWorld}
     {readRedis : S → Nat}
-    {readBranch : B → Nat → Nat}
     {captureSnapshot : Nat → Nat → Nat → Prop} [Sc1FreezeCaptureContract captureSnapshot]
     {sealedDigestRel : Nat → Nat → Prop} [Sc2ImmutableBundleContract sealedDigestRel]
     {loadedExecuting : Nat → Bool} [Sc3LoadPausedInactiveContract loadedExecuting]
@@ -1172,8 +1159,8 @@ theorem concreteTcbStar_trans
       [SqliteWorldTransactionContract W sqliteCommit sqlitePersisted]
     {tw₀ tw₁ tw₂ : ConcreteTcbWorld S W}
     (h1 : ConcreteTcbStar
-      (S := S) (W := W) (B := B)
-      (decodeSql := decodeSql) (readRedis := readRedis) (readBranch := readBranch)
+      (S := S) (W := W)
+      (decodeSql := decodeSql) (readRedis := readRedis)
       (captureSnapshot := captureSnapshot) (sealedDigestRel := sealedDigestRel)
       (loadedExecuting := loadedExecuting) (stopReceipt := stopReceipt)
       (deleteMaterial := deleteMaterial) (activated := activated)
@@ -1181,8 +1168,8 @@ theorem concreteTcbStar_trans
       (holdsLease := holdsLease) (sqliteCommit := sqliteCommit) (sqlitePersisted := sqlitePersisted)
       tw₀ tw₁)
     (h2 : ConcreteTcbStar
-      (S := S) (W := W) (B := B)
-      (decodeSql := decodeSql) (readRedis := readRedis) (readBranch := readBranch)
+      (S := S) (W := W)
+      (decodeSql := decodeSql) (readRedis := readRedis)
       (captureSnapshot := captureSnapshot) (sealedDigestRel := sealedDigestRel)
       (loadedExecuting := loadedExecuting) (stopReceipt := stopReceipt)
       (deleteMaterial := deleteMaterial) (activated := activated)
@@ -1190,8 +1177,8 @@ theorem concreteTcbStar_trans
       (holdsLease := holdsLease) (sqliteCommit := sqliteCommit) (sqlitePersisted := sqlitePersisted)
       tw₁ tw₂) :
     ConcreteTcbStar
-      (S := S) (W := W) (B := B)
-      (decodeSql := decodeSql) (readRedis := readRedis) (readBranch := readBranch)
+      (S := S) (W := W)
+      (decodeSql := decodeSql) (readRedis := readRedis)
       (captureSnapshot := captureSnapshot) (sealedDigestRel := sealedDigestRel)
       (loadedExecuting := loadedExecuting) (stopReceipt := stopReceipt)
       (deleteMaterial := deleteMaterial) (activated := activated)
@@ -1205,10 +1192,9 @@ theorem concreteTcbStar_trans
 /-! ## Single-Step Simulation Under All 10 Mode 1 Boundaries -/
 
 private theorem concreteTcbStep_preserves_and_simulates
-    {S W B : Type}
+    {S W : Type}
     {decodeSql : W → CoreWorld}
     {readRedis : S → Nat}
-    {readBranch : B → Nat → Nat}
     {captureSnapshot : Nat → Nat → Nat → Prop} [Sc1FreezeCaptureContract captureSnapshot]
     {sealedDigestRel : Nat → Nat → Prop} [Sc2ImmutableBundleContract sealedDigestRel]
     {loadedExecuting : Nat → Bool} [Sc3LoadPausedInactiveContract loadedExecuting]
@@ -1223,8 +1209,8 @@ private theorem concreteTcbStep_preserves_and_simulates
     {tw tw' : ConcreteTcbWorld S W}
     (hInv : ConcreteTcbInv decodeSql readRedis sealedDigestRel redisDurable holdsLease sqlitePersisted tw)
     (hStep : ConcreteTcbStep
-      (S := S) (W := W) (B := B)
-      (decodeSql := decodeSql) (readRedis := readRedis) (readBranch := readBranch)
+      (S := S) (W := W)
+      (decodeSql := decodeSql) (readRedis := readRedis)
       (captureSnapshot := captureSnapshot) (sealedDigestRel := sealedDigestRel)
       (loadedExecuting := loadedExecuting) (stopReceipt := stopReceipt)
       (deleteMaterial := deleteMaterial) (activated := activated)
@@ -1752,10 +1738,8 @@ private theorem concreteTcbStep_preserves_and_simulates
     rw [hAbsEq, tcbAbstractState_eq_abstractState (loadedExecuting := loadedExecuting) _ (by dsimp only; exact hUnreaped)]; exact hSim
 
   | promoteCommitMode1 mode1Ver nextProm redisAfter nextVer writerId sqlAfter
-      _mode2State _isAbs _hasParent _isSym _isHard _isSpec
-      _entryBytes _cumBytes _maxBytes _entryCount _maxEntries
       hNotCrash hNoPausing hNoRev hNoDes hApplying hCommitStart hCom
-      hCas hReadAfter hRedis hLease hSql hDec _hLogs _hDiff _hDigest =>
+      hCas hReadAfter hRedis hLease hSql hDec =>
     have hNextVer : nextVer = tw.core.centerVersion + 1 :=
       RedisCasAtomicContract.version_guard tw.redisState tw.core.centerVersion nextVer redisAfter hCas
     have hDurNext : redisDurable nextVer :=
@@ -1842,8 +1826,8 @@ def V9EndToEndWithTcbBoundaries : Prop :=
     (∀ (tw tw' : ConcreteTcbWorld S W),
       ConcreteTcbInv decodeSql readRedis sealedDigestRel redisDurable holdsLease sqlitePersisted tw →
       ConcreteTcbStep
-        (S := S) (W := W) (B := B)
-        (decodeSql := decodeSql) (readRedis := readRedis) (readBranch := readBranch)
+        (S := S) (W := W)
+        (decodeSql := decodeSql) (readRedis := readRedis)
         (captureSnapshot := captureSnapshot) (sealedDigestRel := sealedDigestRel)
         (loadedExecuting := loadedExecuting) (stopReceipt := stopReceipt)
         (deleteMaterial := deleteMaterial) (activated := activated)
@@ -1856,8 +1840,8 @@ def V9EndToEndWithTcbBoundaries : Prop :=
     (∀ (tw₀ tw : ConcreteTcbWorld S W),
       ConcreteTcbInv decodeSql readRedis sealedDigestRel redisDurable holdsLease sqlitePersisted tw₀ →
       ConcreteTcbStar
-        (S := S) (W := W) (B := B)
-        (decodeSql := decodeSql) (readRedis := readRedis) (readBranch := readBranch)
+        (S := S) (W := W)
+        (decodeSql := decodeSql) (readRedis := readRedis)
         (captureSnapshot := captureSnapshot) (sealedDigestRel := sealedDigestRel)
         (loadedExecuting := loadedExecuting) (stopReceipt := stopReceipt)
         (deleteMaterial := deleteMaterial) (activated := activated)

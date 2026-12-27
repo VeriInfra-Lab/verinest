@@ -838,6 +838,7 @@ impl CenterState {
             self.bounds.operations_per_sandbox,
             destroy,
             true,
+            self.host_supports_cycle_compaction(),
         )?;
         if working.terminating() || (!destroy && working.phase() != SessionPhase::Running) {
             return Err(DecisionError::Conflict);

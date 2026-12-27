@@ -23,6 +23,7 @@ if str(_SDK_ROOT) not in sys.path:
 from verinest.cli import build_parser, main as cli_main  # noqa: E402
 from verinest.ops import (  # noqa: E402
     DEFAULT_ALIAS_ROOT,
+    DEFAULT_MAX_TRANSFERS_PER_VM,
     DEFAULT_REDIS_OPERATION_TIMEOUT_MS,
     DEFAULT_UID_BASE,
     MAX_ENCODED_SOCKET_PATH_BYTES,
@@ -33,6 +34,7 @@ from verinest.ops import (  # noqa: E402
     _ensure_cgroup_parent_delegated,
     _stage_binary_if_needed,
     allocate_short_alias,
+    build_center_config,
     build_host_config,
     cleanup_short_alias,
     down_deployment,
@@ -622,6 +624,8 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
                             "64011",
                             "--redis-uid",
                             "64012",
+                            "--max-transfers-per-vm",
+                            "20",
                             "--json",
                         ]
                     )
@@ -630,11 +634,17 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
                 self.assertEqual(meta1["short_alias"]["mode"], "symlink")
                 self.assertTrue(Path(meta1["short_alias"]["alias_path"]).is_relative_to(alias_root))
                 host_cfg1 = json.loads(Path(meta1["host_config"]).read_text(encoding="utf-8"))
+                center_cfg1 = json.loads(Path(meta1["center_config"]).read_text(encoding="utf-8"))
                 self.assertEqual(host_cfg1["native"]["max_active_global"], 3)
                 self.assertEqual(host_cfg1["inbox"]["max_sessions"], 6)
                 self.assertEqual(host_cfg1["native"]["vcpu_count"], 2)
                 self.assertEqual(host_cfg1["native"]["memory_mib"], 1024)
                 self.assertEqual(host_cfg1["native"]["host_resources"]["memory_max_bytes"], (1024 + 256) * MIB)
+                self.assertEqual(host_cfg1["native"]["data_transfer"]["max_transfers_per_vm"], 20)
+                self.assertEqual(host_cfg1["native"]["data_transfer"]["max_transfers"], 60)
+                self.assertEqual(center_cfg1["request_admission"]["max_pending_requests"], 68)
+                self.assertEqual(center_cfg1["tls"]["max_connections"], 68)
+                self.assertEqual(host_cfg1["internal"]["max_connections"], 68)
                 self.assertEqual(host_cfg1["capture"]["material_project"]["project_id"], 63809)
                 self.assertEqual(meta1["center_uid"], 64011)
                 self.assertEqual(meta1["redis_uid"], 64012)
@@ -854,6 +864,58 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
                     )
             self.assertIn("base-r1", str(ctx.exception))
             self.assertIn("not cached", str(ctx.exception))
+
+    def test_dynamic_host_budget_scaling_for_ops_8_16_32_and_concurrency_defaults(self):
+        self.assertEqual(DEFAULT_MAX_TRANSFERS_PER_VM, 16)
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="vn-dyn-") as tmp:
+            root = Path(tmp)
+            prev_online = 0
+            for ops in (8, 16, 32):
+                host_cfg = build_host_config(
+                    state_dir=root / f"st-{ops}",
+                    capture_layout_parent=root / f"cap-{ops}",
+                    deployment_id="dep-dyn",
+                    center_id="ctr-dyn",
+                    operations_per_sandbox=ops,
+                )
+                center_cfg = build_center_config(
+                    state_dir=root / f"st-{ops}",
+                    host_config=host_cfg,
+                    api_key="a" * 32,
+                    redis_password="b" * 32,
+                )
+                validate_host_config(host_cfg)
+                validate_center_config(center_cfg)
+
+                dt = host_cfg["native"]["data_transfer"]
+                self.assertEqual(dt["max_transfers_per_vm"], 16)
+                self.assertEqual(dt["max_transfers"], 32)
+                self.assertEqual(host_cfg["internal"]["max_connections"], 40)
+                self.assertEqual(center_cfg["request_admission"]["max_pending_requests"], 40)
+                self.assertEqual(center_cfg["tls"]["max_connections"], 40)
+
+                maint = host_cfg["native"]["maintenance"]
+                cap = maint["capacity"]
+                self.assertGreaterEqual(cap["checkpoint_scratch_bytes"], 2 * maint["max_checkpoint_bytes"])
+                self.assertGreaterEqual(
+                    cap["max_online_storage_bytes"],
+                    cap["max_database_bytes"]
+                    + cap["max_wal_bytes"]
+                    + cap["max_shm_bytes"]
+                    + cap["checkpoint_scratch_bytes"],
+                )
+                self.assertGreaterEqual(
+                    host_cfg["native"]["cleanup_reserve_bytes"],
+                    cap["max_online_storage_bytes"] + 768 * MIB,
+                )
+                self.assertGreaterEqual(cap["max_online_storage_bytes"], prev_online)
+                prev_online = cap["max_online_storage_bytes"]
+                if ops == 16:
+                    self.assertGreater(maint["max_checkpoint_bytes"], 32 * MIB)
+                    self.assertGreater(cap["max_sql_rows"], 8192)
+                if ops == 32:
+                    self.assertGreaterEqual(maint["max_checkpoint_bytes"], 37_446_396)
+                    self.assertGreater(cap["max_sql_rows"], 20_000)
 
 
 if __name__ == "__main__":

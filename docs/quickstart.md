@@ -48,6 +48,8 @@ sudo verinest up --data-dir /var/lib/verinest \
   --template /path/to/template-dir \
   --slots 2 \
   --inbox-sessions 4 \
+  --operations-per-sandbox 32 \
+  --max-transfers-per-vm 16 \
   --vcpu 1 \
   --memory-mib 512
 
@@ -163,8 +165,16 @@ verinest create --template base --idle-timeout-s 30 --on-timeout pause --auto-re
 # 显式关闭自动唤醒（暂停后需手动 verinest resume）
 verinest create --template base --idle-timeout-s 30 --on-timeout pause --no-auto-resume
 
-# 面向长生命周期高频自动暂停/恢复的部署，初始化时可调高单沙箱操作槽位上限（范围 8..=128）
-sudo verinest init --data-dir /var/lib/verinest --operations-per-sandbox 32
+# 面向长生命周期高频自动暂停/恢复的部署，初始化时调高单沙箱操作槽位上限：
+# Center 默认启用 Scheme 2 能力门控（host_supports_cycle_compaction=false，因 Host
+# 尚未单边压缩历史周期，Center 不会跳过 Host 槽位上限）；传入 --operations-per-sandbox 32
+# 可连续支持 14 轮完整空闲自动暂停/恢复（外加末次 Unload 与 Destroy，共 31 个操作，保留最后 1 个 Destroy 槽位）。
+# 注意：Center 权威状态与 Host inbox 均受 16 MiB 字节上限约束（例如 --inbox-sessions 4
+# 时上限为 45，超限会在 init/up 阶段立即 fail-fast 报错），且同时动态联动 SQLite/WAL/SHM
+# 与 cleanup_reserve_bytes 预算；--max-transfers-per-vm 默认为 16（可按需调整并发传输上限）。
+sudo verinest init --data-dir /var/lib/verinest \
+  --operations-per-sandbox 32 \
+  --max-transfers-per-vm 16
 ```
 
 ### 验证层级说明

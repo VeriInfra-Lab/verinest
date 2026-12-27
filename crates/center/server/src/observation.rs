@@ -9,12 +9,73 @@ use sandproof_center_service::{
     business::SharedBusinessAuthority,
 };
 use sandproof_controller_service::application::{Clock, SystemClock};
-use sandproof_internal::status::HostStatus;
-use sandproof_protocol::internal::lifecycle::Resources;
+use sandproof_internal::status::{HostIdleCandidate, HostStatus};
+use sandproof_protocol::internal::{NodeIdentity, lifecycle::Resources};
+use std::{
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 use tokio::runtime::Handle;
 
+static IDLE_DISPATCH_INFLIGHT: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+
+fn idle_dispatch_inflight() -> &'static Arc<AtomicBool> {
+    IDLE_DISPATCH_INFLIGHT.get_or_init(|| Arc::new(AtomicBool::new(false)))
+}
+
+struct InflightGuard(Arc<AtomicBool>);
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn idle_round_budget(policy: NodeObservationPolicy) -> Duration {
+    Duration::from_millis((policy.health_window_ms / 3).max(200))
+}
+
+fn dispatch_idle_batches_with<F>(
+    idle_batches: Vec<(NodeIdentity, Vec<HostIdleCandidate>)>,
+    policy: NodeObservationPolicy,
+    runtime: &Handle,
+    inflight: &Arc<AtomicBool>,
+    process_candidate: F,
+) -> bool
+where
+    F: Fn(&NodeIdentity, &HostIdleCandidate) + Send + Sync + 'static,
+{
+    if idle_batches.is_empty() {
+        return false;
+    }
+    if inflight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return false;
+    }
+    let guard = InflightGuard(Arc::clone(inflight));
+    let budget = idle_round_budget(policy);
+    runtime.spawn_blocking(move || {
+        let _guard = guard;
+        let started = Instant::now();
+        'outer: for (node_identity, candidates) in idle_batches {
+            for candidate in candidates {
+                if started.elapsed() >= budget {
+                    break 'outer;
+                }
+                process_candidate(&node_identity, &candidate);
+            }
+        }
+    });
+    true
+}
+
 pub fn refresh<T: TemplateProvider>(
-    application: &CenterApplication<SharedBusinessAuthority, RegisteredHosts, T>,
+    application: &Arc<CenterApplication<SharedBusinessAuthority, RegisteredHosts, T>>,
     authority: &SharedBusinessAuthority,
     hosts: &RegisteredHosts,
     policy: NodeObservationPolicy,
@@ -23,10 +84,49 @@ pub fn refresh<T: TemplateProvider>(
     // The fresh bounded authority supplies the exact registered generations;
     // HTTP never supplies a destination or a replacement node list.
     let nodes = authority.snapshot()?.center.nodes().to_vec();
+    refresh_with(
+        nodes,
+        policy,
+        |node_identity| runtime.block_on(hosts.status(node_identity)),
+        |node_identity, healthy_until, free, free_execution_slots| {
+            authority.refresh_node_capacity(
+                node_identity,
+                healthy_until,
+                free,
+                free_execution_slots,
+            )
+        },
+        |idle_batches| {
+            let app = Arc::clone(application);
+            dispatch_idle_batches_with(
+                idle_batches,
+                policy,
+                runtime,
+                idle_dispatch_inflight(),
+                move |node_identity, candidate| {
+                    app.process_idle_candidates(node_identity, std::slice::from_ref(candidate));
+                },
+            );
+        },
+    )
+}
+
+fn refresh_with<S, U, D>(
+    nodes: Vec<NodeRegistration>,
+    policy: NodeObservationPolicy,
+    fetch_status: S,
+    mut update_capacity: U,
+    dispatch_idle: D,
+) -> Result<(), PortError>
+where
+    S: Fn(&NodeIdentity) -> Result<HostStatus, PortError>,
+    U: FnMut(&NodeIdentity, u64, Resources, Option<u64>) -> Result<(), PortError>,
+    D: FnOnce(Vec<(NodeIdentity, Vec<HostIdleCandidate>)>),
+{
     let mut idle_batches = Vec::new();
     for (index, node) in nodes.into_iter().enumerate() {
         let before = now()?;
-        let observation = runtime.block_on(hosts.status(&node.identity));
+        let observation = fetch_status(&node.identity);
         let after = now()?;
         let Ok(status) = observation else {
             // A busy original host work slot or lost read-only reply cannot
@@ -49,20 +149,15 @@ pub fn refresh<T: TemplateProvider>(
             accepted.unwrap_or((0, Resources::ZERO, None));
         // An unavailable host affects its veto only; a shared commit fault
         // aborts the scan so no old observation can authorize later admission.
-        authority.refresh_node_capacity(
-            &node.identity,
-            healthy_until,
-            free,
-            free_execution_slots,
-        )?;
+        update_capacity(&node.identity, healthy_until, free, free_execution_slots)?;
         if accepted.is_some() && !status.idle_candidates.is_empty() {
             idle_batches.push((node.identity, status.idle_candidates));
         }
     }
-    // Process idle candidates strictly AFTER capacity refresh across all nodes
-    // so an individual candidate failure never blocks or aborts capacity refresh.
-    for (node_identity, candidates) in idle_batches {
-        application.process_idle_candidates(&node_identity, &candidates);
+    // Dispatch idle candidates asynchronously strictly AFTER capacity refresh
+    // across all nodes so slow idle RPCs never stall node health freshness.
+    if !idle_batches.is_empty() {
+        dispatch_idle(idle_batches);
     }
     Ok(())
 }
@@ -172,5 +267,176 @@ mod tests {
             status.retention_slots = slots;
             assert_eq!(accepted_observation(&node, &status, policy, 100, 200), None);
         }
+    }
+
+    fn idle_test_fixture() -> (
+        NodeRegistration,
+        NodeObservationPolicy,
+        Vec<HostIdleCandidate>,
+    ) {
+        use sandproof_protocol::lifecycle::{SessionId, TimeoutAction};
+        let identity = NodeIdentity {
+            deployment_id: "fixture-deployment".try_into().unwrap(),
+            node_id: "fixture-host".try_into().unwrap(),
+            node_generation: 1.try_into().unwrap(),
+        };
+        let limit = Resources {
+            instances: 4,
+            cpu: 4,
+            memory_bytes: 4096,
+            disk_bytes: 8192,
+        };
+        let node = NodeRegistration {
+            identity,
+            retention_slots: 4,
+            role: NodeRole::Runtime,
+            limit,
+            mode: NodeMode::Accepting,
+            healthy_until_ms: 0,
+            free: Resources::ZERO,
+            free_execution_slots: None,
+            templates: vec![],
+            protocol_version: INTERNAL_PROTOCOL_VERSION,
+        };
+        let policy = NodeObservationPolicy {
+            health_window_ms: 600,
+            max_clock_skew_ms: 600,
+        };
+        let candidates = vec![
+            HostIdleCandidate {
+                session: SessionId::try_from("sandbox-slow-1").unwrap(),
+                action: TimeoutAction::Pause,
+                last_activity_ms: 1,
+                active_user_leases: 0,
+            },
+            HostIdleCandidate {
+                session: SessionId::try_from("sandbox-slow-2").unwrap(),
+                action: TimeoutAction::Pause,
+                last_activity_ms: 1,
+                active_user_leases: 0,
+            },
+        ];
+        (node, policy, candidates)
+    }
+
+    fn status_for_node(
+        id: &NodeIdentity,
+        limit: Resources,
+        candidates: &[HostIdleCandidate],
+    ) -> HostStatus {
+        HostStatus {
+            node: id.clone(),
+            retention_slots: 4,
+            observed_at_ms: now().unwrap(),
+            free: limit,
+            free_execution_slots: Some(limit.instances),
+            idle_candidates: candidates.to_vec(),
+        }
+    }
+
+    fn wait_until_idle_released(inflight: &AtomicBool) {
+        let wait_start = Instant::now();
+        while inflight.load(Ordering::Acquire) {
+            assert!(wait_start.elapsed() < Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn refresh_once(
+        node: NodeRegistration,
+        policy: NodeObservationPolicy,
+        candidates: &[HostIdleCandidate],
+        on_dispatch: impl FnMut(Vec<(NodeIdentity, Vec<HostIdleCandidate>)>),
+    ) -> Vec<(NodeIdentity, u64)> {
+        let limit = node.limit;
+        let mut refreshed = Vec::new();
+        refresh_with(
+            vec![node],
+            policy,
+            |id| Ok(status_for_node(id, limit, candidates)),
+            |id, healthy_until, _, _| {
+                refreshed.push((id.clone(), healthy_until));
+                Ok(())
+            },
+            on_dispatch,
+        )
+        .unwrap();
+        refreshed
+    }
+
+    #[test]
+    fn refresh_returns_promptly_while_slow_idle_batch_runs_and_continues_capacity_refresh() {
+        use std::sync::{Condvar, Mutex, atomic::AtomicUsize};
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (node, policy, candidates) = idle_test_fixture();
+        let inflight = Arc::new(AtomicBool::new(false));
+        let worker_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let processed = Arc::new(AtomicUsize::new(0));
+        let dispatch_count = Arc::new(AtomicUsize::new(0));
+
+        let t0 = Instant::now();
+        let refreshed_round1 = refresh_once(node.clone(), policy, &candidates, |batches| {
+            let (entered, release) = (Arc::clone(&worker_entered), Arc::clone(&worker_release));
+            let processed = Arc::clone(&processed);
+            if dispatch_idle_batches_with(batches, policy, rt.handle(), &inflight, move |_, _| {
+                if processed.fetch_add(1, Ordering::SeqCst) == 0 {
+                    *entered.0.lock().unwrap() = true;
+                    entered.1.notify_all();
+                    let mut rel = release.0.lock().unwrap();
+                    while !*rel {
+                        rel = release.1.wait(rel).unwrap();
+                    }
+                }
+            }) {
+                dispatch_count.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        assert!(t0.elapsed() < Duration::from_millis(100));
+        assert_eq!(refreshed_round1.len(), 1);
+        assert!(refreshed_round1[0].1 > 0);
+        assert_eq!(dispatch_count.load(Ordering::SeqCst), 1);
+
+        let mut entered = worker_entered.0.lock().unwrap();
+        while !*entered {
+            entered = worker_entered.1.wait(entered).unwrap();
+        }
+        drop(entered);
+
+        let t1 = Instant::now();
+        let refreshed_round2 = refresh_once(node.clone(), policy, &candidates, |batches| {
+            if dispatch_idle_batches_with(batches, policy, rt.handle(), &inflight, |_, _| {
+                unreachable!("coalesced round must not spawn a second worker")
+            }) {
+                dispatch_count.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        assert!(t1.elapsed() < Duration::from_millis(100));
+        assert!(refreshed_round2[0].1 >= refreshed_round1[0].1);
+        assert_eq!(dispatch_count.load(Ordering::SeqCst), 1);
+
+        std::thread::sleep(Duration::from_millis(230));
+        *worker_release.0.lock().unwrap() = true;
+        worker_release.1.notify_all();
+        wait_until_idle_released(&inflight);
+        assert_eq!(processed.load(Ordering::SeqCst), 1);
+
+        let processed_round3 = Arc::new(AtomicUsize::new(0));
+        refresh_once(node, policy, &candidates[..1], |batches| {
+            let processed_round3 = Arc::clone(&processed_round3);
+            if dispatch_idle_batches_with(batches, policy, rt.handle(), &inflight, move |_, _| {
+                processed_round3.fetch_add(1, Ordering::SeqCst);
+            }) {
+                dispatch_count.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        wait_until_idle_released(&inflight);
+        assert_eq!(processed_round3.load(Ordering::SeqCst), 1);
+        assert_eq!(dispatch_count.load(Ordering::SeqCst), 2);
     }
 }

@@ -317,6 +317,37 @@ impl<H: ControllerHost> ControllerApplication<H> {
         }
         Ok((record, meta))
     }
+
+    /// Durably bind `promote_key` to its running `vm_id` so host restarts can
+    /// locate the Mode 2 winner's control socket during crash recovery.
+    ///
+    /// # Errors
+    /// Returns mapped journal/storage errors if key validation fails or the
+    /// store is unreadable/corrupt.
+    pub fn record_promote_target_vm(
+        &self,
+        promote_key: &str,
+        vm_id: u64,
+    ) -> Result<(), ApplicationError> {
+        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        inner
+            .journal
+            .record_promote_target_vm(promote_key, vm_id)
+            .map_err(map_journal)
+    }
+
+    /// Load the durably persisted target `vm_id` bound to `promote_key`, if any.
+    ///
+    /// # Errors
+    /// Returns mapped journal/storage errors if key validation fails or the
+    /// store is unreadable/corrupt.
+    pub fn promote_target_vm(&self, promote_key: &str) -> Result<Option<u64>, ApplicationError> {
+        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        inner
+            .journal
+            .load_promote_target_vm(promote_key)
+            .map_err(map_journal)
+    }
 }
 
 #[cfg(test)]
@@ -715,5 +746,27 @@ mod tests {
         assert_eq!(replayed_settled, settled);
         assert_eq!(replayed_settle_meta, settle_meta);
         assert_eq!(delete_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn promote_target_vm_persists_across_reopen_and_handles_missing_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("promote_vm.db");
+        let key = "sandbox-1:1:1";
+
+        let app = fresh_app(&db);
+        // Before table creation, promote_target_vm returns Ok(None).
+        assert_eq!(app.promote_target_vm(key).unwrap(), None);
+        assert_eq!(app.promote_target_vm(""), Err(ApplicationError::Conflict));
+
+        app.record_promote_target_vm(key, 42).unwrap();
+        assert_eq!(app.promote_target_vm(key).unwrap(), Some(42));
+        // Upsert updates existing binding cleanly.
+        app.record_promote_target_vm(key, 99).unwrap();
+        drop(app);
+
+        let reopened = reopen_app(&db);
+        assert_eq!(reopened.promote_target_vm(key).unwrap(), Some(99));
+        assert_eq!(reopened.promote_target_vm("missing:1:1").unwrap(), None);
     }
 }

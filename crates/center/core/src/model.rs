@@ -240,6 +240,14 @@ impl Sandbox {
         }
     }
 }
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if passes field by reference"
+)]
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CenterState {
@@ -253,6 +261,8 @@ pub struct CenterState {
     pub(crate) operation_highwater: u64,
     pub(crate) sandboxes: Vec<Sandbox>,
     pub(crate) lifecycle: crate::LifecycleProfile,
+    #[serde(default, skip_serializing_if = "is_false")]
+    host_supports_cycle_compaction: bool,
 }
 impl CenterState {
     /// # Errors
@@ -299,12 +309,22 @@ impl CenterState {
             operation_highwater: 0,
             sandboxes: vec![],
             lifecycle,
+            host_supports_cycle_compaction: false,
         };
         if state.is_valid() {
             Ok(state)
         } else {
             Err(DecisionError::Invalid)
         }
+    }
+    #[must_use]
+    pub fn with_host_cycle_compaction(mut self, enabled: bool) -> Self {
+        self.host_supports_cycle_compaction = enabled;
+        self
+    }
+    #[must_use]
+    pub const fn host_supports_cycle_compaction(&self) -> bool {
+        self.host_supports_cycle_compaction
     }
     #[must_use]
     pub const fn bounds(&self) -> &Bounds {
