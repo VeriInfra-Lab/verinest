@@ -65,6 +65,34 @@ impl DirectoryIdentity {
     }
 }
 
+/// Pure admission check for a persisted jail witness record and its directory metadata.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::fn_params_excessive_bools,
+    clippy::similar_names,
+    clippy::verbose_bit_mask
+)]
+#[must_use]
+pub fn accepts_jail_witness_record(
+    version: u32,
+    resource_id_matches: bool,
+    vm_uid: u32,
+    vm_gid: u32,
+    parent_matches: bool,
+    jail_matches: bool,
+    owner_matches: bool,
+    mode: u32,
+) -> bool {
+    version == 1
+        && resource_id_matches
+        && vm_uid != 0
+        && vm_gid != 0
+        && parent_matches
+        && jail_matches
+        && owner_matches
+        && (mode & 0o077) == 0
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct JailRecord {
@@ -158,13 +186,17 @@ pub(super) fn capture_root_for_retirement(
     }
     crate::snapshot_store::matches_entry(&claim, std::ffi::OsStr::new("jail.json"), &file)?;
     let record: JailRecord = serde_json::from_slice(&bytes)?;
-    if record.version != 1
-        || record.resource_id != id
-        || record.vm_uid == 0
-        || record.vm_gid == 0
-        || !record.parent.matches(&parent)?
-        || !record.jail.matches(&jail)?
-    {
+    let jail_meta = jail.metadata()?;
+    if !accepts_jail_witness_record(
+        record.version,
+        record.resource_id == id,
+        record.vm_uid,
+        record.vm_gid,
+        record.parent.matches(&parent)?,
+        record.jail.matches(&jail)?,
+        jail_meta.uid() == owner,
+        jail_meta.mode(),
+    ) {
         return Err(RuntimeError::IdentityMismatch(
             "capture jail original binding",
         ));
@@ -474,10 +506,18 @@ impl Runtime {
         };
         let parent = owned_directory(jail.parent().ok_or(RuntimeError::InvalidId)?, owner, false)?;
         let directory = owned_directory(&jail, owner, true)?;
-        if !record.parent.matches(&parent)?
-            || !record.jail.matches(&directory)?
-            || current.dev() != directory.metadata()?.dev()
-            || current.ino() != directory.metadata()?.ino()
+        let dir_meta = directory.metadata()?;
+        if !accepts_jail_witness_record(
+            record.version,
+            record.resource_id == id,
+            record.vm_uid,
+            record.vm_gid,
+            record.parent.matches(&parent)?,
+            record.jail.matches(&directory)?,
+            dir_meta.uid() == owner,
+            dir_meta.mode(),
+        ) || current.dev() != dir_meta.dev()
+            || current.ino() != dir_meta.ino()
         {
             return Err(RuntimeError::IdentityMismatch(
                 "jail directory identity changed",
@@ -918,6 +958,40 @@ mod tests {
         );
         assert_eq!(fs::read(jail.join("root/foreign-canary")).unwrap(), b"keep");
         assert!(!saved.join("root/private-disk").exists());
+    }
+
+    #[test]
+    fn jail_witness_record_predicate_enforces_version_nonroot_binding_and_private_mode() {
+        assert!(accepts_jail_witness_record(
+            1, true, 10_001, 10_001, true, true, true, 0o700
+        ));
+        assert!(!accepts_jail_witness_record(
+            2, true, 10_001, 10_001, true, true, true, 0o700
+        ));
+        assert!(!accepts_jail_witness_record(
+            1, false, 10_001, 10_001, true, true, true, 0o700
+        ));
+        assert!(!accepts_jail_witness_record(
+            1, true, 0, 10_001, true, true, true, 0o700
+        ));
+        assert!(!accepts_jail_witness_record(
+            1, true, 10_001, 0, true, true, true, 0o700
+        ));
+        assert!(!accepts_jail_witness_record(
+            1, true, 10_001, 10_001, false, true, true, 0o700
+        ));
+        assert!(!accepts_jail_witness_record(
+            1, true, 10_001, 10_001, true, false, true, 0o700
+        ));
+        assert!(!accepts_jail_witness_record(
+            1, true, 10_001, 10_001, true, true, false, 0o700
+        ));
+        for mode in [0o704, 0o740, 0o777, 0o077] {
+            assert!(
+                !accepts_jail_witness_record(1, true, 10_001, 10_001, true, true, true, mode),
+                "mode {mode:o}"
+            );
+        }
     }
 
     #[test]

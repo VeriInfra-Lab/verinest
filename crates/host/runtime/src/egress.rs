@@ -7,12 +7,13 @@ use std::fmt::Write;
 use std::net::Ipv4Addr;
 
 use sandbox_controller_core::{
-    Ipv4Cidr, NetworkPolicy, PLATFORM_DENY_IPV4, SdkIpv4Error, platform_protected_ipv4,
+    Ipv4Cidr, NetworkPolicy, PLATFORM_DENY_IPV4, SdkIpv4Error, decide_ipv4_egress,
 };
 
 const CHAIN_PREFIX: &str = "add table inet sandproof_guard\n\
 add chain inet sandproof_guard guest_out { type filter hook prerouting priority -10; policy accept; }\n\
 add rule inet sandproof_guard guest_out iifname \"tap0\" ct state established,related accept\n";
+#[cfg(test)]
 const CHAIN_SUFFIX: &str = "add rule inet sandproof_guard guest_out iifname \"tap0\" drop\n";
 
 // Platform exclusions are shared with the core. Actual host IPv4 addresses
@@ -41,8 +42,199 @@ pub enum PolicyError {
     MissingHostBoundary,
 }
 
-fn protected_destination(address: Ipv4Addr, host_addresses: &[Ipv4Addr]) -> bool {
-    host_addresses.contains(&address) || platform_protected_ipv4(u32::from(address))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirewallVerdict {
+    Accept,
+    Drop,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestPacket {
+    Ipv4(u32),
+    Ipv6,
+    OtherL3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestFirewallRule {
+    DropIpv4Cidr(Ipv4Cidr),
+    DropHostIpv4(u32),
+    AcceptIpv4Cidr(Ipv4Cidr),
+    AcceptAllIpv4,
+    DropAllTap0,
+}
+
+fn push_drop_cidrs(compiled: &mut Vec<GuestFirewallRule>, cidrs: &[Ipv4Cidr]) {
+    let mut i = 0;
+    while i < cidrs.len() {
+        compiled.push(GuestFirewallRule::DropIpv4Cidr(cidrs[i]));
+        i += 1;
+    }
+}
+
+fn push_drop_hosts(compiled: &mut Vec<GuestFirewallRule>, host_addresses: &[u32]) {
+    let mut i = 0;
+    while i < host_addresses.len() {
+        compiled.push(GuestFirewallRule::DropHostIpv4(host_addresses[i]));
+        i += 1;
+    }
+}
+
+fn push_accept_cidrs(compiled: &mut Vec<GuestFirewallRule>, cidrs: &[Ipv4Cidr]) {
+    let mut i = 0;
+    while i < cidrs.len() {
+        compiled.push(GuestFirewallRule::AcceptIpv4Cidr(cidrs[i]));
+        i += 1;
+    }
+}
+
+/// Pure compiler from normalized egress policy to ordered nftables rule IR.
+/// Rejects permissive IPv4 mode when `host_addresses` is empty (fail-closed).
+/// # Errors
+/// Returns `PolicyError::MissingHostBoundary` if `is_ipv4_mode` is true and `host_addresses` is empty.
+pub fn compile_guest_firewall_rules(
+    is_ipv4_mode: bool,
+    internet_access: bool,
+    allow_out: &[Ipv4Cidr],
+    deny_out: &[Ipv4Cidr],
+    host_addresses: &[u32],
+) -> Result<Vec<GuestFirewallRule>, PolicyError> {
+    let mut compiled = Vec::new();
+    if !is_ipv4_mode {
+        compiled.push(GuestFirewallRule::DropAllTap0);
+        return Ok(compiled);
+    }
+    if host_addresses.is_empty() {
+        return Err(PolicyError::MissingHostBoundary);
+    }
+    let platform_deny = PLATFORM_DENY_IPV4;
+    push_drop_cidrs(&mut compiled, platform_deny);
+    push_drop_hosts(&mut compiled, host_addresses);
+    push_accept_cidrs(&mut compiled, allow_out);
+    push_drop_cidrs(&mut compiled, deny_out);
+    if internet_access {
+        compiled.push(GuestFirewallRule::AcceptAllIpv4);
+    }
+    compiled.push(GuestFirewallRule::DropAllTap0);
+    Ok(compiled)
+}
+
+/// First-match semantics of compiled rules for any NEW guest-initiated packet on `tap0`.
+#[must_use]
+pub fn eval_guest_firewall_rules(
+    rules: &[GuestFirewallRule],
+    packet: GuestPacket,
+) -> FirewallVerdict {
+    if rules.is_empty() {
+        return FirewallVerdict::Drop;
+    }
+    let mut i = 0;
+    while i < rules.len() {
+        match (rules[i], packet) {
+            (GuestFirewallRule::DropIpv4Cidr(cidr), GuestPacket::Ipv4(addr)) => {
+                if cidr.contains(addr) {
+                    return FirewallVerdict::Drop;
+                }
+            }
+            (GuestFirewallRule::DropHostIpv4(host), GuestPacket::Ipv4(addr)) => {
+                if addr == host {
+                    return FirewallVerdict::Drop;
+                }
+            }
+            (GuestFirewallRule::AcceptIpv4Cidr(cidr), GuestPacket::Ipv4(addr)) => {
+                if cidr.contains(addr) {
+                    return FirewallVerdict::Accept;
+                }
+            }
+            (GuestFirewallRule::AcceptAllIpv4, GuestPacket::Ipv4(_)) => {
+                return FirewallVerdict::Accept;
+            }
+            (GuestFirewallRule::DropAllTap0, _) => return FirewallVerdict::Drop,
+            _ => {}
+        }
+        i += 1;
+    }
+    FirewallVerdict::Drop
+}
+
+/// Pure IPv4 destination evaluation combining policy mode, host-address snapshot, and `decide_ipv4_egress`.
+/// # Errors
+/// Permissive policies require a nonempty host-boundary snapshot.
+pub fn allows_ipv4_u32(
+    is_ipv4_mode: bool,
+    internet_access: bool,
+    allow_out: &[Ipv4Cidr],
+    deny_out: &[Ipv4Cidr],
+    host_addresses: &[u32],
+    destination: u32,
+) -> Result<bool, PolicyError> {
+    if !is_ipv4_mode {
+        return Ok(false);
+    }
+    if host_addresses.is_empty() {
+        return Err(PolicyError::MissingHostBoundary);
+    }
+    let mut i = 0;
+    while i < host_addresses.len() {
+        if host_addresses[i] == destination {
+            return Ok(false);
+        }
+        i += 1;
+    }
+    Ok(decide_ipv4_egress(
+        internet_access,
+        allow_out,
+        deny_out,
+        destination,
+    ))
+}
+
+fn sorted_host_addresses(host_addresses: &[Ipv4Addr]) -> Vec<u32> {
+    host_addresses
+        .iter()
+        .copied()
+        .map(u32::from)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+fn format_guest_firewall_rules(script: &mut String, chain: &str, rules: &[GuestFirewallRule]) {
+    for rule in rules {
+        match rule {
+            GuestFirewallRule::DropIpv4Cidr(range) => {
+                let _ = writeln!(
+                    script,
+                    "add rule inet sandproof_guard {chain} iifname \"tap0\" ip daddr {range} drop"
+                );
+            }
+            GuestFirewallRule::DropHostIpv4(addr) => {
+                let addr = Ipv4Addr::from(*addr);
+                let _ = writeln!(
+                    script,
+                    "add rule inet sandproof_guard {chain} iifname \"tap0\" ip daddr {addr}/32 drop"
+                );
+            }
+            GuestFirewallRule::AcceptIpv4Cidr(range) => {
+                let _ = writeln!(
+                    script,
+                    "add rule inet sandproof_guard {chain} iifname \"tap0\" ip daddr {range} accept"
+                );
+            }
+            GuestFirewallRule::AcceptAllIpv4 => {
+                let _ = writeln!(
+                    script,
+                    "add rule inet sandproof_guard {chain} iifname \"tap0\" meta nfproto ipv4 accept"
+                );
+            }
+            GuestFirewallRule::DropAllTap0 => {
+                let _ = writeln!(
+                    script,
+                    "add rule inet sandproof_guard {chain} iifname \"tap0\" drop"
+                );
+            }
+        }
+    }
 }
 
 impl From<SdkIpv4Error> for PolicyError {
@@ -104,30 +296,20 @@ impl EgressPolicy {
         destination: Ipv4Addr,
         host_addresses: &[Ipv4Addr],
     ) -> Result<bool, PolicyError> {
-        let Self::Ipv4(rules) = self else {
-            return Ok(false);
-        };
-        if host_addresses.is_empty() {
-            return Err(PolicyError::MissingHostBoundary);
+        let hosts: Vec<u32> = host_addresses.iter().copied().map(u32::from).collect();
+        match self {
+            Self::DenyAll => {
+                allows_ipv4_u32(false, false, &[], &[], &hosts, u32::from(destination))
+            }
+            Self::Ipv4(rules) => allows_ipv4_u32(
+                true,
+                rules.internet_access,
+                &rules.allow_out,
+                &rules.deny_out,
+                &hosts,
+                u32::from(destination),
+            ),
         }
-        if protected_destination(destination, host_addresses) {
-            return Ok(false);
-        }
-        if rules
-            .allow_out
-            .iter()
-            .any(|range| range.contains(u32::from(destination)))
-        {
-            return Ok(true);
-        }
-        if rules
-            .deny_out
-            .iter()
-            .any(|range| range.contains(u32::from(destination)))
-        {
-            return Ok(false);
-        }
-        Ok(rules.internet_access)
     }
 
     /// Render one nft transaction for the VM's TAP ingress: platform deny,
@@ -137,9 +319,19 @@ impl EgressPolicy {
     /// # Errors
     /// Permissive policies require a nonempty host-boundary snapshot.
     pub fn guest_guard_script(&self, host_addresses: &[Ipv4Addr]) -> Result<String, PolicyError> {
+        let hosts = sorted_host_addresses(host_addresses);
+        let rules = match self {
+            Self::DenyAll => compile_guest_firewall_rules(false, false, &[], &[], &hosts)?,
+            Self::Ipv4(rules) => compile_guest_firewall_rules(
+                true,
+                rules.internet_access,
+                &rules.allow_out,
+                &rules.deny_out,
+                &hosts,
+            )?,
+        };
         let mut script = String::from(CHAIN_PREFIX);
-        self.append_ipv4_rules(&mut script, "guest_out", host_addresses)?;
-        script.push_str(CHAIN_SUFFIX);
+        format_guest_firewall_rules(&mut script, "guest_out", &rules);
         Ok(script)
     }
 
@@ -149,12 +341,19 @@ impl EgressPolicy {
     /// # Errors
     /// Requires a supported IPv4 policy and a host-address snapshot.
     pub fn staged_policy_script(&self, host_addresses: &[Ipv4Addr]) -> Result<String, PolicyError> {
-        if !matches!(self, Self::Ipv4(_)) {
+        let Self::Ipv4(rules) = self else {
             return Err(PolicyError::UnsupportedAddressKind);
-        }
+        };
+        let hosts = sorted_host_addresses(host_addresses);
+        let compiled = compile_guest_firewall_rules(
+            true,
+            rules.internet_access,
+            &rules.allow_out,
+            &rules.deny_out,
+            &hosts,
+        )?;
         let mut script = String::from("add chain inet sandproof_guard guest_policy\n");
-        self.append_ipv4_rules(&mut script, "guest_policy", host_addresses)?;
-        script.push_str("add rule inet sandproof_guard guest_policy iifname \"tap0\" drop\n");
+        format_guest_firewall_rules(&mut script, "guest_policy", &compiled);
         Ok(script)
     }
 
@@ -166,56 +365,6 @@ impl EgressPolicy {
          add rule inet sandproof_guard guest_out iifname \"tap0\" ct state established,related accept\n\
          add rule inet sandproof_guard guest_out iifname \"tap0\" jump guest_policy\n\
          add rule inet sandproof_guard guest_out iifname \"tap0\" drop\n"
-    }
-
-    fn append_ipv4_rules(
-        &self,
-        script: &mut String,
-        chain: &str,
-        host_addresses: &[Ipv4Addr],
-    ) -> Result<(), PolicyError> {
-        let Self::Ipv4(rules) = self else {
-            return Ok(());
-        };
-        if host_addresses.is_empty() {
-            return Err(PolicyError::MissingHostBoundary);
-        }
-        for range in PLATFORM_DENY_IPV4 {
-            writeln!(
-                script,
-                "add rule inet sandproof_guard {chain} iifname \"tap0\" ip daddr {range} drop"
-            )
-            .expect("string write");
-        }
-        for address in host_addresses.iter().copied().collect::<BTreeSet<_>>() {
-            writeln!(
-                script,
-                "add rule inet sandproof_guard {chain} iifname \"tap0\" ip daddr {address}/32 drop"
-            )
-            .expect("string write");
-        }
-        for range in &rules.allow_out {
-            writeln!(
-                script,
-                "add rule inet sandproof_guard {chain} iifname \"tap0\" ip daddr {range} accept"
-            )
-            .expect("string write");
-        }
-        for range in &rules.deny_out {
-            writeln!(
-                script,
-                "add rule inet sandproof_guard {chain} iifname \"tap0\" ip daddr {range} drop"
-            )
-            .expect("string write");
-        }
-        if rules.internet_access {
-            writeln!(
-                script,
-                "add rule inet sandproof_guard {chain} iifname \"tap0\" meta nfproto ipv4 accept"
-            )
-            .expect("string write");
-        }
-        Ok(())
     }
 }
 
@@ -332,6 +481,114 @@ mod tests {
         assert_eq!(
             policy(None, &[], &[]).guest_guard_script(&[]),
             Err(PolicyError::MissingHostBoundary)
+        );
+    }
+
+    #[test]
+    fn compiled_rules_and_eval_match_policy_and_drop_non_ipv4_and_protected() {
+        let host_u32 = [u32::from(Ipv4Addr::new(8, 8, 4, 4))];
+        let all = Ipv4Cidr::from_sdk("0.0.0.0/0").unwrap();
+        let deny_one = Ipv4Cidr::from_sdk("9.9.9.9").unwrap();
+
+        // Missing host boundary fails closed in IPv4 mode.
+        assert_eq!(
+            compile_guest_firewall_rules(true, true, &[all], &[], &[]),
+            Err(PolicyError::MissingHostBoundary)
+        );
+        assert_eq!(
+            allows_ipv4_u32(
+                true,
+                true,
+                &[all],
+                &[],
+                &[],
+                u32::from(Ipv4Addr::new(1, 1, 1, 1))
+            ),
+            Err(PolicyError::MissingHostBoundary)
+        );
+
+        // DenyAll compiles to a single DropAllTap0 and drops every packet kind.
+        let deny_rules = compile_guest_firewall_rules(false, true, &[all], &[], &[]).unwrap();
+        assert_eq!(deny_rules, vec![GuestFirewallRule::DropAllTap0]);
+        for packet in [
+            GuestPacket::Ipv4(u32::from(Ipv4Addr::new(1, 1, 1, 1))),
+            GuestPacket::Ipv6,
+            GuestPacket::OtherL3,
+        ] {
+            assert_eq!(
+                eval_guest_firewall_rules(&deny_rules, packet),
+                FirewallVerdict::Drop
+            );
+        }
+
+        // Permissive policy with allow_out 0.0.0.0/0 still drops IPv6, OtherL3, metadata, and host IP.
+        let allow_all_rules =
+            compile_guest_firewall_rules(true, true, &[all], &[deny_one], &host_u32).unwrap();
+        assert_eq!(
+            eval_guest_firewall_rules(&allow_all_rules, GuestPacket::Ipv6),
+            FirewallVerdict::Drop
+        );
+        assert_eq!(
+            eval_guest_firewall_rules(&allow_all_rules, GuestPacket::OtherL3),
+            FirewallVerdict::Drop
+        );
+        assert_eq!(
+            eval_guest_firewall_rules(
+                &allow_all_rules,
+                GuestPacket::Ipv4(u32::from(Ipv4Addr::new(169, 254, 169, 254))),
+            ),
+            FirewallVerdict::Drop
+        );
+        assert_eq!(
+            eval_guest_firewall_rules(&allow_all_rules, GuestPacket::Ipv4(host_u32[0])),
+            FirewallVerdict::Drop
+        );
+        assert_eq!(
+            eval_guest_firewall_rules(
+                &allow_all_rules,
+                GuestPacket::Ipv4(u32::from(Ipv4Addr::new(1, 1, 1, 1))),
+            ),
+            FirewallVerdict::Accept
+        );
+
+        // Eval matches allows_ipv4 across representative destinations and policy scripts.
+        let egress = policy(Some(false), &["1.1.1.1", "0.0.0.0/0"], &["9.9.9.9"]);
+        let EgressPolicy::Ipv4(ref inner) = egress else {
+            panic!("expected IPv4 policy");
+        };
+        let compiled = compile_guest_firewall_rules(
+            true,
+            inner.internet_access,
+            &inner.allow_out,
+            &inner.deny_out,
+            &host_u32,
+        )
+        .unwrap();
+        for addr in [
+            [1, 1, 1, 1],
+            [9, 9, 9, 9],
+            [10, 0, 0, 1],
+            [100, 64, 0, 2],
+            [169, 254, 169, 254],
+            [8, 8, 4, 4],
+            [8, 8, 8, 8],
+        ] {
+            let ip = Ipv4Addr::from(addr);
+            let allowed = egress.allows_ipv4(ip, &host()).unwrap();
+            let verdict = eval_guest_firewall_rules(&compiled, GuestPacket::Ipv4(u32::from(ip)));
+            assert_eq!(verdict == FirewallVerdict::Accept, allowed, "{ip}");
+        }
+
+        // Script rendering matches compiled rules verbatim for both guest_out and guest_policy.
+        let mut expected_guard = String::from(CHAIN_PREFIX);
+        format_guest_firewall_rules(&mut expected_guard, "guest_out", &compiled);
+        assert_eq!(egress.guest_guard_script(&host()).unwrap(), expected_guard);
+
+        let mut expected_staged = String::from("add chain inet sandproof_guard guest_policy\n");
+        format_guest_firewall_rules(&mut expected_staged, "guest_policy", &compiled);
+        assert_eq!(
+            egress.staged_policy_script(&host()).unwrap(),
+            expected_staged
         );
     }
 

@@ -93,10 +93,6 @@ fn allows_network(record: &SandboxRecord, sandbox: SandboxId, vm: VmId, slot: Ne
     }
 }
 
-fn destination_allowed(record: &SandboxRecord, destination: &Endpoint) -> bool {
-    record.policy.destination_allowed(destination)
-}
-
 /// Record client-side uncertainty without inventing an adapter result.
 ///
 /// # Errors
@@ -267,6 +263,30 @@ pub(crate) fn egress_admission_gate(
     Ok(())
 }
 
+pub(crate) fn handle_egress_with_parsed_ipv4(
+    world: &World,
+    sandbox: SandboxId,
+    vm: VmId,
+    slot: NetSlotId,
+    destination: Endpoint,
+    parsed_ipv4: Option<u32>,
+) -> Result<AuxiliaryDecision, AuxiliaryReject> {
+    egress_admission_gate(world, sandbox, vm, slot)?;
+    let Some(record) = world.sandboxes.get(&sandbox) else {
+        return Err(AuxiliaryReject::SandboxNotFound);
+    };
+    if !record
+        .policy
+        .destination_allowed_with_parsed_ipv4(&destination, parsed_ipv4)
+    {
+        return Err(AuxiliaryReject::DestinationDenied);
+    }
+    Ok(AuxiliaryDecision {
+        event: AuxiliaryEvent::Egress(sandbox, destination),
+        next: world.clone(),
+    })
+}
+
 /// Admit egress only through the exact running authority and recorded policy.
 ///
 /// Phase 3 M4 (#1351 S1/S2) wires this pure verified root into the live host
@@ -281,17 +301,12 @@ pub fn handle_egress(
     slot: NetSlotId,
     destination: Endpoint,
 ) -> Result<AuxiliaryDecision, AuxiliaryReject> {
-    egress_admission_gate(world, sandbox, vm, slot)?;
-    let Some(record) = world.sandboxes.get(&sandbox) else {
-        return Err(AuxiliaryReject::SandboxNotFound);
-    };
-    if !destination_allowed(record, &destination) {
-        return Err(AuxiliaryReject::DestinationDenied);
-    }
-    Ok(AuxiliaryDecision {
-        event: AuxiliaryEvent::Egress(sandbox, destination),
-        next: world.clone(),
-    })
+    let parsed_ipv4 = destination
+        .address
+        .parse::<std::net::Ipv4Addr>()
+        .ok()
+        .map(u32::from);
+    handle_egress_with_parsed_ipv4(world, sandbox, vm, slot, destination, parsed_ipv4)
 }
 
 /// Execute one capability request through the same split as Lean.

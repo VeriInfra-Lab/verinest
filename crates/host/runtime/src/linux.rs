@@ -71,7 +71,7 @@ pub use helper_gate::{
     PreparedTrackedChild, RuntimeHelperGate, RuntimeHelperGuard, RuntimeProcessIdentity,
     RuntimeRouteSnapshot, RuntimeRouteState,
 };
-pub use jail::JailObservation;
+pub use jail::{JailObservation, accepts_jail_witness_record};
 pub use observation::{RuntimeObservationConfig, RuntimePhysicalObserver};
 pub use retirement::RetirementManifest;
 pub use snapshot::{
@@ -193,6 +193,102 @@ fn console_output(
 #[serde(rename_all = "snake_case")]
 pub enum ConsolePolicy {
     Discard,
+}
+
+/// Maximum physical host slot index fitting inside the `100.64.0.0/10` `/30` pool.
+pub const MAX_HOST_SLOT_INDEX: u64 = 1_048_575;
+/// Minimum admitted guest VM memory size in MiB.
+pub const MIN_VM_MEMORY_MIB: u32 = 128;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JailerLaunchDecision {
+    Admit,
+    RejectWorkcheckpointLegacyMmio,
+    RejectSlotOutOfRange,
+    RejectRootOrInvalidMachine,
+}
+
+/// Pure validation of jailer launch limits, host slot bounds, and legacy MMIO pairing.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::fn_params_excessive_bools,
+    clippy::similar_names
+)]
+#[must_use]
+pub fn decide_jailer_launch_limits(
+    vm_uid: u32,
+    vm_gid: u32,
+    vcpu_count: u8,
+    memory_mib: u32,
+    has_host_slot: bool,
+    slot_position: u64,
+    slot_uplink_index: u64,
+    has_workcheckpoint_kernel: bool,
+    workcheckpoint_legacy_mmio: bool,
+) -> JailerLaunchDecision {
+    if has_workcheckpoint_kernel && !workcheckpoint_legacy_mmio {
+        return JailerLaunchDecision::RejectWorkcheckpointLegacyMmio;
+    }
+    if has_host_slot
+        && (slot_position > MAX_HOST_SLOT_INDEX || slot_uplink_index > MAX_HOST_SLOT_INDEX)
+    {
+        return JailerLaunchDecision::RejectSlotOutOfRange;
+    }
+    if vm_uid == 0 || vm_gid == 0 || vcpu_count == 0 || memory_mib < MIN_VM_MEMORY_MIB {
+        return JailerLaunchDecision::RejectRootOrInvalidMachine;
+    }
+    JailerLaunchDecision::Admit
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MmdsAuthConfigDecision {
+    Admit,
+    RejectInvalidNetnsParent,
+    RejectMissingOrInvalidTokenHash,
+    RejectOrphanTokenHash,
+}
+
+#[allow(clippy::manual_is_ascii_check)]
+fn is_ascii_hex_byte(b: u8) -> bool {
+    matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F')
+}
+
+fn all_ascii_hex_bytes(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    let mut ok = true;
+    while i < bytes.len() && ok {
+        if !is_ascii_hex_byte(bytes[i]) {
+            ok = false;
+        }
+        i += 1;
+    }
+    ok
+}
+
+/// Pure validation of private-netns parent placement and SHA-512 hex MMDS token hash pairing.
+#[must_use]
+pub fn decide_mmds_auth_config(
+    has_private_netns: bool,
+    netns_under_run_netns: bool,
+    has_token_hash: bool,
+    token_hash_bytes: &[u8],
+) -> MmdsAuthConfigDecision {
+    if has_private_netns {
+        if !netns_under_run_netns {
+            return MmdsAuthConfigDecision::RejectInvalidNetnsParent;
+        }
+        if !has_token_hash || token_hash_bytes.len() != 128 {
+            return MmdsAuthConfigDecision::RejectMissingOrInvalidTokenHash;
+        }
+        if !all_ascii_hex_bytes(token_hash_bytes) {
+            return MmdsAuthConfigDecision::RejectMissingOrInvalidTokenHash;
+        }
+        MmdsAuthConfigDecision::Admit
+    } else if has_token_hash {
+        MmdsAuthConfigDecision::RejectOrphanTokenHash
+    } else {
+        MmdsAuthConfigDecision::Admit
+    }
 }
 
 /// Kernel admitted for the protected workcheckpoint legacy MMIO boot mode.
@@ -438,65 +534,88 @@ impl Runtime {
 
     fn validate_physical_values(config: &RuntimeConfig) -> Result<(), RuntimeError> {
         validate_id(&config.guest_instance_id)?;
-        if config.workcheckpoint_kernel.is_some() && !config.workcheckpoint_legacy_mmio {
-            return Err(RuntimeError::InvalidConfiguration(
-                "workcheckpoint kernel profile requires protected legacy MMIO",
-            ));
-        }
-        if config
-            .host_slot
-            .as_ref()
-            .is_some_and(|slot| slot.position > 1_048_575 || slot.uplink_index > 1_048_575)
-        {
-            return Err(RuntimeError::InvalidConfiguration(
+        let (has_host_slot, slot_position, slot_uplink_index) = match &config.host_slot {
+            Some(slot) => (true, slot.position, slot.uplink_index),
+            None => (false, 0, 0),
+        };
+        match decide_jailer_launch_limits(
+            config.vm_uid,
+            config.vm_gid,
+            config.vcpu_count,
+            config.memory_mib,
+            has_host_slot,
+            slot_position,
+            slot_uplink_index,
+            config.workcheckpoint_kernel.is_some(),
+            config.workcheckpoint_legacy_mmio,
+        ) {
+            JailerLaunchDecision::Admit => Ok(()),
+            JailerLaunchDecision::RejectWorkcheckpointLegacyMmio => {
+                Err(RuntimeError::InvalidConfiguration(
+                    "workcheckpoint kernel profile requires protected legacy MMIO",
+                ))
+            }
+            JailerLaunchDecision::RejectSlotOutOfRange => Err(RuntimeError::InvalidConfiguration(
                 "physical host slot exceeds IPv4 pool",
-            ));
+            )),
+            JailerLaunchDecision::RejectRootOrInvalidMachine => Err(
+                RuntimeError::InvalidConfiguration("invalid guest uid/gid or machine size"),
+            ),
         }
-        if config.vm_uid == 0
-            || config.vm_gid == 0
-            || config.vcpu_count == 0
-            || config.memory_mib < 128
-        {
-            return Err(RuntimeError::InvalidConfiguration(
-                "invalid guest uid/gid or machine size",
-            ));
-        }
-        Ok(())
+    }
+
+    fn mmds_auth_decision(config: &RuntimeConfig) -> MmdsAuthConfigDecision {
+        let has_private_netns = config.private_netns.is_some();
+        let netns_under_run_netns = config
+            .private_netns
+            .as_ref()
+            .is_some_and(|namespace| namespace.parent() == Some(Path::new("/run/netns")));
+        let has_token_hash = config.access_token_hash.is_some();
+        let token_hash_bytes = config
+            .access_token_hash
+            .as_deref()
+            .map_or(&[][..], str::as_bytes);
+        decide_mmds_auth_config(
+            has_private_netns,
+            netns_under_run_netns,
+            has_token_hash,
+            token_hash_bytes,
+        )
     }
 
     fn validate_namespace_config(config: &RuntimeConfig) -> Result<(), RuntimeError> {
-        if config
-            .private_netns
-            .as_ref()
-            .is_some_and(|namespace| namespace.parent() != Some(Path::new("/run/netns")))
-        {
-            return Err(RuntimeError::InvalidConfiguration(
-                "private network namespace must live under /run/netns",
-            ));
+        match Self::mmds_auth_decision(config) {
+            MmdsAuthConfigDecision::RejectInvalidNetnsParent => {
+                Err(RuntimeError::InvalidConfiguration(
+                    "private network namespace must live under /run/netns",
+                ))
+            }
+            MmdsAuthConfigDecision::Admit
+            | MmdsAuthConfigDecision::RejectMissingOrInvalidTokenHash
+            | MmdsAuthConfigDecision::RejectOrphanTokenHash => Ok(()),
         }
-        Ok(())
     }
 
     fn validate_access_token_config(config: &RuntimeConfig) -> Result<(), RuntimeError> {
-        if config.private_netns.is_some() {
-            let hash =
-                config
-                    .access_token_hash
-                    .as_deref()
-                    .ok_or(RuntimeError::InvalidConfiguration(
-                        "MMDS access token hash is required",
-                    ))?;
-            if hash.len() != 128 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                return Err(RuntimeError::InvalidConfiguration(
-                    "MMDS access token hash must be SHA-512 hex",
-                ));
+        match Self::mmds_auth_decision(config) {
+            MmdsAuthConfigDecision::Admit => Ok(()),
+            MmdsAuthConfigDecision::RejectInvalidNetnsParent => {
+                Err(RuntimeError::InvalidConfiguration(
+                    "private network namespace must live under /run/netns",
+                ))
             }
-        } else if config.access_token_hash.is_some() {
-            return Err(RuntimeError::InvalidConfiguration(
-                "MMDS token hash requires a private network",
-            ));
+            MmdsAuthConfigDecision::RejectMissingOrInvalidTokenHash => {
+                let message = if config.access_token_hash.is_none() {
+                    "MMDS access token hash is required"
+                } else {
+                    "MMDS access token hash must be SHA-512 hex"
+                };
+                Err(RuntimeError::InvalidConfiguration(message))
+            }
+            MmdsAuthConfigDecision::RejectOrphanTokenHash => Err(
+                RuntimeError::InvalidConfiguration("MMDS token hash requires a private network"),
+            ),
         }
-        Ok(())
     }
 
     pub(crate) fn validate_images(config: &RuntimeConfig) -> Result<(), RuntimeError> {
