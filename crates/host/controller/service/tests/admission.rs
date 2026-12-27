@@ -430,6 +430,7 @@ fn create_options_share_the_admission_commit_and_survive_reopen() {
             network: None,
         }),
         template: None,
+        idle_policy: None,
     };
     assert!(matches!(
         journal.admit_create_with_options(

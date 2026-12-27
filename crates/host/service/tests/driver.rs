@@ -199,6 +199,7 @@ async fn assert_initial_host_status(host: &HostLifecycle<local::TestHost>) {
         observed_at_ms,
         free,
         free_execution_slots: Some(free_execution_slots),
+        idle_candidates: Vec::new(),
     };
     status
         .validate_for(&StatusRequest {

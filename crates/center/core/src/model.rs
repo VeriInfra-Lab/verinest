@@ -129,6 +129,16 @@ impl NodeRegistration {
         }
     }
 }
+/// One contiguous version gap removed by settled-cycle rolling compaction.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompactedCycleSpan {
+    pub first_version: u64,
+    pub through_version: u64,
+    pub max_capture: u64,
+    pub end_incarnation: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Sandbox {
@@ -147,6 +157,18 @@ pub struct Sandbox {
     /// Preserve every removed Sampled time, including Some(0) and clock rollback.
     #[serde(deserialize_with = "crate::lifecycle::required_option")]
     pub compacted_sampled_acceptance_max_ms: Option<u64>,
+    /// Sorted, disjoint settled-cycle compaction spans preserved across pinned renewals.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compacted_cycle_spans: Vec<CompactedCycleSpan>,
+    /// Greatest accepted version removed by settled-cycle rolling compaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compacted_cycle_through: Option<u64>,
+    /// Greatest capture id removed by settled-cycle rolling compaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compacted_capture_highwater: Option<u64>,
+    /// Greatest sampled acceptance timestamp removed by settled-cycle rolling compaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compacted_cycle_sampled_max_ms: Option<u64>,
 }
 impl Sandbox {
     /// The latest execution-producing operation. Historical first Create is

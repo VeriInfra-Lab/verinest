@@ -8,7 +8,7 @@ use sandbox_controller_core::{
         slots::{HostBinding, HostSlotId},
     },
 };
-use sandproof_protocol::ResourceEvidence;
+use sandproof_protocol::{ResourceEvidence, lifecycle::IdlePolicy};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -29,6 +29,8 @@ pub struct CreateOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     /// Trusted resolved descriptor, never copied from a client's host-path input.
     pub template: Option<TemplateBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_policy: Option<IdlePolicy>,
 }
 
 /// Original supported network fields, before canonicalizing the enforced policy.
@@ -328,6 +330,16 @@ pub trait HostEvidence: ResourceEvidence {
     ) -> Option<crate::capture::SourceProcessIdentity> {
         None
     }
+}
+
+/// Read-only snapshot entry for one running sandbox carrying an active `IdlePolicy`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunningIdlePolicy {
+    pub session: sandproof_protocol::lifecycle::SessionId,
+    pub policy: sandproof_protocol::lifecycle::IdlePolicy,
+    pub has_pending_intent: bool,
+    pub generation: u64,
+    pub phase_is_running: bool,
 }
 
 /// An interrupted transport does not prove whether the worker ran the action.

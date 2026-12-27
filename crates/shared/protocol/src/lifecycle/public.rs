@@ -1,6 +1,6 @@
 //! Complete relative input to the explicitly selected lifecycle profile.
 //! Authentication and protected registration supply owner/deployment/node.
-use super::{OperationKey, RequestSequence, RequestWindowId, SessionId};
+use super::{IdlePolicy, OperationKey, RequestSequence, RequestWindowId, SessionId};
 use crate::{ResourceId, internal::lifecycle::Resources};
 use serde::{Deserialize, Serialize};
 
@@ -39,6 +39,8 @@ pub struct PublicCreateRequest {
     pub window: RequestWindowId,
     pub sequence: RequestSequence,
     pub parameters: CreateParameters,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_policy: Option<IdlePolicy>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

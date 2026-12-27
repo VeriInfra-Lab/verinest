@@ -12,6 +12,7 @@ pub struct CreateCommand {
     pub network: Option<CreateNetwork>,
     pub metadata: Option<BTreeMap<String, String>>,
     pub env_vars: Option<BTreeMap<String, String>>,
+    pub idle_policy: Option<sandproof_protocol::lifecycle::IdlePolicy>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]

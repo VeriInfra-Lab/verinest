@@ -28,6 +28,7 @@ mod tests {
             }),
             metadata: None,
             env_vars: None,
+            idle_policy: None,
         }
     }
 

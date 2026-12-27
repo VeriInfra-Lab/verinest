@@ -372,4 +372,77 @@ def PermitsFollowupOperationSlotExact : Prop :=
       op_count.val <
         (if is_destroy then operations_per_sandbox.val else operations_per_sandbox.val - 1)
 
+/-- Exact 3-branch `↔` classification of `decide_settled_cycle_compaction`, guaranteeing
+that `is_destroy = true` never compacts and always uses the reserved `Destroy` slot when
+`op_count < operations_per_sandbox`. -/
+@[qedup.spec id := "decide_settled_cycle_compaction_exhaustive", root := "sandproof_center_core::lifecycle::cycle_compaction::decide_settled_cycle_compaction"]
+def DecideSettledCycleCompactionExhaustive : Prop :=
+  ∀ (op_count : Std.Usize) (operations_per_sandbox : Std.U16)
+    (has_compactable_settled_cycle is_destroy : Bool),
+    (cycle_compaction.decide_settled_cycle_compaction op_count operations_per_sandbox
+        has_compactable_settled_cycle is_destroy =
+        ok cycle_compaction.CycleCompactionDecision.NoCompactionNeeded ↔
+      op_count.val <
+        (if is_destroy then operations_per_sandbox.val else operations_per_sandbox.val - 1)) ∧
+    (cycle_compaction.decide_settled_cycle_compaction op_count operations_per_sandbox
+        has_compactable_settled_cycle is_destroy =
+        ok cycle_compaction.CycleCompactionDecision.CompactOldestSettledCycle ↔
+      (is_destroy = false ∧
+       4 ≤ operations_per_sandbox.val ∧
+       op_count.val = operations_per_sandbox.val - 1 ∧
+       has_compactable_settled_cycle = true)) ∧
+    (cycle_compaction.decide_settled_cycle_compaction op_count operations_per_sandbox
+        has_compactable_settled_cycle is_destroy =
+        ok cycle_compaction.CycleCompactionDecision.RejectCapacity ↔
+      ((if is_destroy then operations_per_sandbox.val else operations_per_sandbox.val - 1) ≤
+        op_count.val ∧
+       ¬(is_destroy = false ∧
+         4 ≤ operations_per_sandbox.val ∧
+         op_count.val = operations_per_sandbox.val - 1 ∧
+         has_compactable_settled_cycle = true)))
+
+/-- Exact `↔` characterization of `valid_compacted_version_link`, covering both SDK-renewal
+compaction links (`valid_version_link_fields`) and settled-cycle compaction links
+(`prior_version < exp ≤ compacted_cycle_through < current_max_version`). -/
+@[qedup.spec id := "valid_compacted_version_link_exact", root := "sandproof_center_core::lifecycle::cycle_compaction::valid_compacted_version_link"]
+def ValidCompactedVersionLinkExact : Prop :=
+  ∀ (prior_version : Std.U64)
+    (expected : sandproof_protocol.lifecycle.identity.ExpectedSession)
+    (compacted_sdk_through confirmed_version compacted_cycle_through : Option Std.U64)
+    (current_max_version : Std.U64),
+    cycle_compaction.valid_compacted_version_link prior_version expected
+      compacted_sdk_through confirmed_version compacted_cycle_through current_max_version =
+      ok true ↔
+      (∃ v : Std.U64,
+        expected = sandproof_protocol.lifecycle.identity.ExpectedSession.Version v ∧
+        (v = prior_version ∨
+         (∃ through confirmed : Std.U64,
+           compacted_sdk_through = some through ∧
+           confirmed_version = some confirmed ∧
+           prior_version.val < v.val ∧
+           v.val ≤ through.val ∧
+           v.val < confirmed.val) ∨
+         (∃ through : Std.U64,
+           compacted_cycle_through = some through ∧
+           prior_version.val < v.val ∧
+           v.val ≤ through.val ∧
+           v.val < current_max_version.val)))
+
+/-- Exact `↔` characterization of `next_capture_with_highwater`: returns
+`Ok (max h m + 1)` (strictly above both `h` and `m`) iff `max h m < U64.max`, and
+`Err DecisionError.Exhausted` iff `max h m = U64.max`. -/
+@[qedup.spec id := "next_capture_with_highwater_monotone", root := "sandproof_center_core::lifecycle::cycle_compaction::next_capture_with_highwater"]
+def NextCaptureWithHighwaterMonotone : Prop :=
+  ∀ (compacted_capture_highwater history_max_capture : Std.U64),
+    (max compacted_capture_highwater.val history_max_capture.val = Std.U64.max ↔
+      cycle_compaction.next_capture_with_highwater compacted_capture_highwater history_max_capture =
+        ok (core.result.Result.Err DecisionError.Exhausted)) ∧
+    (max compacted_capture_highwater.val history_max_capture.val < Std.U64.max →
+      ∃ next : Std.U64,
+        cycle_compaction.next_capture_with_highwater compacted_capture_highwater history_max_capture =
+          ok (core.result.Result.Ok next) ∧
+        next.val = max compacted_capture_highwater.val history_max_capture.val + 1 ∧
+        compacted_capture_highwater.val < next.val ∧
+        history_max_capture.val < next.val)
+
 end Proofs.Units.CenterCore.LifecycleState

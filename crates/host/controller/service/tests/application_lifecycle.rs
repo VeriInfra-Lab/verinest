@@ -394,6 +394,7 @@ fn request() -> CreateCommand {
         network: None,
         metadata: None,
         env_vars: None,
+        idle_policy: None,
     }
 }
 fn application(directory: &TempDir, host: TestHost) -> ControllerApplication<TestHost> {

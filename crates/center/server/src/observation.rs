@@ -5,14 +5,16 @@ mod diagnostics;
 use sandproof_api::PortError;
 use sandproof_center_core::NodeRegistration;
 use sandproof_center_service::{
-    NodeObservationPolicy, RegisteredHosts, business::SharedBusinessAuthority,
+    CenterApplication, NodeObservationPolicy, RegisteredHosts, TemplateProvider,
+    business::SharedBusinessAuthority,
 };
 use sandproof_controller_service::application::{Clock, SystemClock};
 use sandproof_internal::status::HostStatus;
 use sandproof_protocol::internal::lifecycle::Resources;
 use tokio::runtime::Handle;
 
-pub fn refresh(
+pub fn refresh<T: TemplateProvider>(
+    application: &CenterApplication<SharedBusinessAuthority, RegisteredHosts, T>,
     authority: &SharedBusinessAuthority,
     hosts: &RegisteredHosts,
     policy: NodeObservationPolicy,
@@ -21,6 +23,7 @@ pub fn refresh(
     // The fresh bounded authority supplies the exact registered generations;
     // HTTP never supplies a destination or a replacement node list.
     let nodes = authority.snapshot()?.center.nodes().to_vec();
+    let mut idle_batches = Vec::new();
     for (index, node) in nodes.into_iter().enumerate() {
         let before = now()?;
         let observation = runtime.block_on(hosts.status(&node.identity));
@@ -52,6 +55,14 @@ pub fn refresh(
             free,
             free_execution_slots,
         )?;
+        if accepted.is_some() && !status.idle_candidates.is_empty() {
+            idle_batches.push((node.identity, status.idle_candidates));
+        }
+    }
+    // Process idle candidates strictly AFTER capacity refresh across all nodes
+    // so an individual candidate failure never blocks or aborts capacity refresh.
+    for (node_identity, candidates) in idle_batches {
+        application.process_idle_candidates(&node_identity, &candidates);
     }
     Ok(())
 }
@@ -117,6 +128,7 @@ mod tests {
             observed_at_ms: 150,
             free: limit,
             free_execution_slots: Some(limit.instances),
+            idle_candidates: Vec::new(),
         };
         let policy = NodeObservationPolicy {
             health_window_ms: 1000,

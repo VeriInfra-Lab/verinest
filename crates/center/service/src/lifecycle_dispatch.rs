@@ -37,6 +37,7 @@ use std::sync::{
 };
 use std::time::Instant;
 
+#[derive(Debug)]
 pub(crate) enum CurrentObservationError {
     Shared(PortError),
     Host(PortError),

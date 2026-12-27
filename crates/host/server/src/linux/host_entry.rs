@@ -432,6 +432,32 @@ fn configure_application_budgets(
     register_checkpoint_preparation(config, application)
 }
 
+fn collect_running_sessions(
+    audit: &sandproof_controller_service::LifecycleAudit,
+) -> Vec<(String, u64)> {
+    let running_sandboxes: std::collections::BTreeMap<_, _> = audit
+        .native
+        .iter()
+        .filter(|entry| entry.phase == sandbox_controller_core::Phase::Running && !entry.terminal)
+        .map(|entry| (entry.sandbox, entry.generation))
+        .collect();
+    let mut sessions = std::collections::BTreeMap::new();
+    for op in &audit.operations {
+        if op.current
+            && !op.terminal
+            && let Some(generation) = op
+                .local
+                .and_then(|local| running_sandboxes.get(&local.sandbox).copied())
+        {
+            sessions.insert(
+                op.binding.session.as_protocol_id().as_str().to_owned(),
+                generation,
+            );
+        }
+    }
+    sessions.into_iter().collect()
+}
+
 fn assemble(path: &Path) -> Result<ActivatedHost, Box<dyn Error>> {
     let config = read_configuration(path)?;
     let (contract, driver) = config.validate_static()?;
@@ -498,6 +524,13 @@ fn assemble(path: &Path) -> Result<ActivatedHost, Box<dyn Error>> {
         RequestAdmission::new(config.data_requests(&contract))?,
     )?
     .with_mode2_winner_cleaner(Arc::new(mode2_winner_cleaner));
+    let running_sessions = collect_running_sessions(&audit);
+    let boot_now_ms = sandproof_host_service::data_gateway::current_unix_ms();
+    if boot_now_ms > 0 {
+        facade
+            .activity()
+            .adopt_running_sandboxes_with_generations(&running_sessions, boot_now_ms);
+    }
     let templates = Arc::new(TemplateCache::open(
         config.template_cache.clone(),
         config.inbox.node.clone(),

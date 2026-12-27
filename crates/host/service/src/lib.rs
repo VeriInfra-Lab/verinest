@@ -26,6 +26,9 @@ pub mod data_gateway;
 #[cfg(unix)]
 pub use checkpoint_fork::{HistoricalPrepareBinding, HistoricalPrepareGuest};
 pub use checkpoint_save::{CheckpointGuestBinding, CheckpointGuestPort};
+pub use data_gateway::{
+    ActivityLeaseGuard, IdleTransitionDecision, SandboxActivityTracker, decide_idle_action,
+};
 mod driver;
 mod facade;
 mod observation;

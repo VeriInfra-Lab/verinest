@@ -984,4 +984,220 @@ theorem permits_followup_operation_slot_exact_ok :
     · intro h
       scalar_tac
 
+@[qedup.proof of := DecideSettledCycleCompactionExhaustive]
+theorem decide_settled_cycle_compaction_exhaustive_ok :
+    DecideSettledCycleCompactionExhaustive := by
+  intro op_count operations_per_sandbox has_compactable_settled_cycle is_destroy
+  have hPerm := permits_followup_operation_slot_exact_ok op_count operations_per_sandbox is_destroy
+  have hTotal : ∃ b : Bool,
+      permits_followup_operation_slot op_count operations_per_sandbox is_destroy = ok b := by
+    unfold permits_followup_operation_slot
+    simp only [lift, bind_tc_ok]
+    cases is_destroy <;> simp [core.num.Usize.saturating_sub]
+  rcases hTotal with ⟨b, hb⟩
+  unfold cycle_compaction.decide_settled_cycle_compaction
+  rw [hb]
+  simp only [bind_tc_ok]
+  cases b
+  · have hNotLt :
+        ¬(op_count.val <
+          if is_destroy then operations_per_sandbox.val else operations_per_sandbox.val - 1) := by
+      intro hLt
+      have := hPerm.mpr hLt
+      rw [hb] at this
+      simp at this
+    simp only [Bool.false_eq_true, ↓reduceIte,
+      show ¬(op_count.val <
+        if is_destroy then operations_per_sandbox.val else operations_per_sandbox.val - 1) from hNotLt]
+    cases is_destroy
+    · simp only [Bool.false_eq_true, ↓reduceIte] at hNotLt ⊢
+      by_cases h4 : operations_per_sandbox >= 4#u16
+      · rw [if_pos h4]
+        have h4Val : 4 ≤ operations_per_sandbox.val := by scalar_tac
+        simp only [lift, bind_tc_ok]
+        have hCap : (core.convert.num.FromUsizeU16.from operations_per_sandbox).val =
+            operations_per_sandbox.val := by scalar_tac
+        have hSub : ∃ i1 : Std.Usize,
+            core.convert.num.FromUsizeU16.from operations_per_sandbox - 1#usize = ok i1 ∧
+            i1.val = operations_per_sandbox.val - 1 := by
+          obtain ⟨i1, hi1, _⟩ := Aeneas.Std.WP.spec_imp_exists
+            (Usize.sub_spec (x := core.convert.num.FromUsizeU16.from operations_per_sandbox)
+              (y := 1#usize) (by scalar_tac))
+          exact ⟨i1, hi1, by scalar_tac⟩
+        rcases hSub with ⟨i1, hi1, hi1Val⟩
+        rw [hi1]
+        simp only [bind_tc_ok]
+        by_cases hEq : op_count = i1
+        · rw [if_pos hEq]
+          have hOpVal : op_count.val = operations_per_sandbox.val - 1 := by
+            rw [hEq, hi1Val]
+          cases has_compactable_settled_cycle <;>
+            simp [h4Val, hOpVal]
+        · rw [if_neg hEq]
+          have hOpNe : op_count.val ≠ operations_per_sandbox.val - 1 := by
+            intro hVal
+            exact hEq (by scalar_tac)
+          simp [hOpNe, Nat.le_of_not_lt hNotLt]
+      · rw [if_neg h4]
+        have hNot4 : ¬(4 ≤ operations_per_sandbox.val) := by scalar_tac
+        simp [hNot4, Nat.le_of_not_lt hNotLt]
+    · simp only [↓reduceIte] at hNotLt ⊢
+      simp [Nat.le_of_not_lt hNotLt]
+  · have hLt :
+        op_count.val <
+          if is_destroy then operations_per_sandbox.val else operations_per_sandbox.val - 1 :=
+      hPerm.mp hb
+    simp only [↓reduceIte, ok.injEq, reduceCtorEq, false_iff, hLt, not_and]
+    refine ⟨trivial, ?_, ?_⟩
+    · intro hNotDestroy _ hEq _
+      simp [hNotDestroy] at hLt
+      omega
+    · intro hGe _
+      omega
+
+@[qedup.proof of := ValidCompactedVersionLinkExact]
+theorem valid_compacted_version_link_exact_ok :
+    ValidCompactedVersionLinkExact := by
+  intro prior_version expected compacted_sdk_through confirmed_version
+    compacted_cycle_through current_max_version
+  have hSdk := valid_version_link_fields_exact_ok prior_version expected
+    compacted_sdk_through confirmed_version
+  have hTotal : ∃ b : Bool,
+      renewal.valid_version_link_fields prior_version expected
+        compacted_sdk_through confirmed_version = ok b := by
+    unfold renewal.valid_version_link_fields
+    cases expected with
+    | Absent => exact ⟨false, rfl⟩
+    | Version v =>
+      by_cases hEq : v = prior_version
+      · exact ⟨true, by simp [hEq]⟩
+      · cases compacted_sdk_through with
+        | none => exact ⟨false, by simp [hEq]⟩
+        | some through =>
+          cases confirmed_version with
+          | none => exact ⟨false, by simp [hEq]⟩
+          | some confirmed =>
+            by_cases h1 : prior_version < v
+            · by_cases h2 : v <= through
+              · exact ⟨decide (v < confirmed), by simp [hEq, h1, h2]⟩
+              · exact ⟨false, by simp [hEq, h1, h2]⟩
+            · exact ⟨false, by simp [hEq, h1]⟩
+  rcases hTotal with ⟨b, hb⟩
+  unfold cycle_compaction.valid_compacted_version_link
+  rw [hb]
+  simp only [bind_tc_ok]
+  cases b
+  · simp only [Bool.false_eq_true, ↓reduceIte]
+    have hSdkFalse :
+        ¬(∃ v : Std.U64,
+          expected = sandproof_protocol.lifecycle.identity.ExpectedSession.Version v ∧
+          (v = prior_version ∨
+           ∃ through confirmed : Std.U64,
+             compacted_sdk_through = some through ∧
+             confirmed_version = some confirmed ∧
+             prior_version.val < v.val ∧
+             v.val ≤ through.val ∧
+             v.val < confirmed.val)) := by
+      intro h
+      have := hSdk.mpr h
+      rw [hb] at this
+      simp at this
+    cases expected with
+    | Absent => simp
+    | Version exp =>
+      simp only
+      cases compacted_cycle_through with
+      | none =>
+        constructor
+        · intro h; simp at h
+        · rintro ⟨w, hW, hDisj⟩
+          cases hW
+          rcases hDisj with hEq | hSdkCase | ⟨_, hNone, _⟩
+          · exact False.elim (hSdkFalse ⟨exp, rfl, Or.inl hEq⟩)
+          · exact False.elim (hSdkFalse ⟨exp, rfl, Or.inr hSdkCase⟩)
+          · cases hNone
+      | some through =>
+        simp only
+        by_cases h1 : prior_version < exp
+        · rw [if_pos h1]
+          by_cases h2 : exp <= through
+          · rw [if_pos h2]
+            simp only [ok.injEq, decide_eq_true_eq]
+            constructor
+            · intro h3
+              exact ⟨exp, rfl, Or.inr (Or.inr ⟨through, rfl, by scalar_tac, by scalar_tac, by scalar_tac⟩)⟩
+            · rintro ⟨w, hW, hDisj⟩
+              cases hW
+              rcases hDisj with hEq | hSdkCase | ⟨t, hT, _, _, h3⟩
+              · exact False.elim (hSdkFalse ⟨exp, rfl, Or.inl hEq⟩)
+              · exact False.elim (hSdkFalse ⟨exp, rfl, Or.inr hSdkCase⟩)
+              · cases hT; scalar_tac
+          · rw [if_neg h2]
+            constructor
+            · intro h; simp at h
+            · rintro ⟨w, hW, hDisj⟩
+              cases hW
+              rcases hDisj with hEq | hSdkCase | ⟨t, hT, _, hLe, _⟩
+              · exact False.elim (hSdkFalse ⟨exp, rfl, Or.inl hEq⟩)
+              · exact False.elim (hSdkFalse ⟨exp, rfl, Or.inr hSdkCase⟩)
+              · cases hT; exact False.elim (h2 (by scalar_tac))
+        · rw [if_neg h1]
+          constructor
+          · intro h; simp at h
+          · rintro ⟨w, hW, hDisj⟩
+            cases hW
+            rcases hDisj with hEq | hSdkCase | ⟨t, hT, hLt, _, _⟩
+            · exact False.elim (hSdkFalse ⟨exp, rfl, Or.inl hEq⟩)
+            · exact False.elim (hSdkFalse ⟨exp, rfl, Or.inr hSdkCase⟩)
+            · cases hT; exact False.elim (h1 (by scalar_tac))
+  · simp only [↓reduceIte, true_iff]
+    rcases hSdk.mp hb with ⟨v, hV, hSdkDisj⟩
+    refine ⟨v, hV, ?_⟩
+    rcases hSdkDisj with hEq | hSdkCase
+    · exact Or.inl hEq
+    · exact Or.inr (Or.inl hSdkCase)
+
+@[qedup.proof of := NextCaptureWithHighwaterMonotone]
+theorem next_capture_with_highwater_monotone_ok :
+    NextCaptureWithHighwaterMonotone := by
+  intro compacted_capture_highwater history_max_capture
+  unfold cycle_compaction.next_capture_with_highwater
+  by_cases hGt : compacted_capture_highwater > history_max_capture
+  · have hMax : max compacted_capture_highwater.val history_max_capture.val =
+        compacted_capture_highwater.val := Nat.max_eq_left (by scalar_tac)
+    have hNext := next_capture_value_exact_ok compacted_capture_highwater
+    simp only [hGt, ↓reduceIte, bind_tc_ok, hMax]
+    refine ⟨?_, ?_⟩
+    · constructor
+      · exact hNext.1
+      · intro hErr
+        by_contra hNe
+        have hLt : compacted_capture_highwater.val < Std.U64.max := by
+          have hLeMax : compacted_capture_highwater.val ≤ Std.U64.max := by scalar_tac
+          omega
+        rcases hNext.2 hLt with ⟨next, hOk, _⟩
+        rw [hOk] at hErr
+        simp only [ok.injEq, reduceCtorEq] at hErr
+    · intro hLt
+      rcases hNext.2 hLt with ⟨next, hOk, hVal⟩
+      exact ⟨next, hOk, hVal, by omega, by scalar_tac⟩
+  · have hMax : max compacted_capture_highwater.val history_max_capture.val =
+        history_max_capture.val := Nat.max_eq_right (by scalar_tac)
+    have hNext := next_capture_value_exact_ok history_max_capture
+    simp only [hGt, ↓reduceIte, bind_tc_ok, hMax]
+    refine ⟨?_, ?_⟩
+    · constructor
+      · exact hNext.1
+      · intro hErr
+        by_contra hNe
+        have hLt : history_max_capture.val < Std.U64.max := by
+          have hLeMax : history_max_capture.val ≤ Std.U64.max := by scalar_tac
+          omega
+        rcases hNext.2 hLt with ⟨next, hOk, _⟩
+        rw [hOk] at hErr
+        simp only [ok.injEq, reduceCtorEq] at hErr
+    · intro hLt
+      rcases hNext.2 hLt with ⟨next, hOk, hVal⟩
+      exact ⟨next, hOk, hVal, by scalar_tac, by omega⟩
+
 end Proofs.Units.CenterCore.LifecycleState

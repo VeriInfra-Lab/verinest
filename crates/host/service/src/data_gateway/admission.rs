@@ -1,6 +1,6 @@
 //! Host wiring for the shared volatile transfer budget. Native authority and
 //! durable route leases remain in the original controller application.
-use super::TransferLimits;
+use super::{TransferLimits, activity::SandboxActivityTracker};
 use axum::http::StatusCode;
 use sandproof_api::admission::RequestAdmission;
 use sandproof_data_transport::{TransferBudget, TransferLease};
@@ -13,6 +13,7 @@ pub struct Gateway {
     pub limits: TransferLimits,
     pub requests: Arc<RequestAdmission>,
     budget: Arc<TransferBudget<Instance>>,
+    activity: Arc<SandboxActivityTracker>,
 }
 impl Gateway {
     #[cfg(test)]
@@ -36,7 +37,13 @@ impl Gateway {
             limits,
             requests,
             budget,
+            activity: Arc::new(SandboxActivityTracker::new()),
         })
+    }
+
+    #[must_use]
+    pub fn activity(&self) -> &Arc<SandboxActivityTracker> {
+        &self.activity
     }
     pub(super) fn acquire(
         self: &Arc<Self>,
