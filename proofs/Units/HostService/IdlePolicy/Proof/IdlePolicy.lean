@@ -29,7 +29,6 @@ theorem decide_idle_action_exhaustive_ok : DecideIdleActionExhaustive := by
     refine ⟨?_, ?_, ?_, ?_⟩
     · simp only [ok.injEq, reduceCtorEq, false_iff]
       cases phase_is_running <;> try simp
-      · scalar_tac
       · by_cases hL : active_user_leases > 0#u64
         · simp [hL]; scalar_tac
         · by_cases hP : has_pending_intent
@@ -65,10 +64,12 @@ theorem decide_idle_action_exhaustive_ok : DecideIdleActionExhaustive := by
                     have : ¬(diff.val < idle_timeout_ms.val) := by
                       intro h; exact hLt (by scalar_tac)
                     omega
+                  have hTPos : 0 < idle_timeout_ms.val := by scalar_tac
+                  have hAPos : 0 < last_activity_ms.val := by scalar_tac
                   cases on_timeout <;>
                     simp only [ok.injEq, reduceCtorEq, false_iff, not_and, not_or]
-                  · intro _; refine ⟨by simp, by omega, by simp, by omega, by omega, by omega⟩
-                  · intro _; refine ⟨by simp, by omega, by simp, by omega, by omega, by omega⟩
+                  · intro _; exact ⟨by simp, by omega, by simp, by omega, by omega, by omega⟩
+                  · intro _; exact ⟨by simp, by omega, by simp, by omega, by omega, by omega⟩
           · simp [hL, hGe]
     · cases phase_is_running
       · simp
@@ -85,9 +86,9 @@ theorem decide_idle_action_exhaustive_ok : DecideIdleActionExhaustive := by
                 rcases hSub with ⟨diff, hDiff, hDiffVal⟩
                 simp only [↓reduceIte, hL, hT, hA, Bool.false_eq_true, hDiff, bind_tc_ok]
                 by_cases hLt : diff < idle_timeout_ms
-                · simp [hLt]
-                  intro _ _ _ _ _ _ hGeT _
-                  have : diff.val < idle_timeout_ms.val := by scalar_tac
+                · have hLtNat : diff.val < idle_timeout_ms.val := by scalar_tac
+                  simp [hLt, hGe, hL0, hTPos, hAPos]
+                  intro hGeT
                   omega
                 · have hGeT : idle_timeout_ms.val ≤ now_ms.val - last_activity_ms.val := by
                     have : ¬(diff.val < idle_timeout_ms.val) := by
@@ -111,9 +112,9 @@ theorem decide_idle_action_exhaustive_ok : DecideIdleActionExhaustive := by
                 rcases hSub with ⟨diff, hDiff, hDiffVal⟩
                 simp only [↓reduceIte, hL, hT, hA, Bool.false_eq_true, hDiff, bind_tc_ok]
                 by_cases hLt : diff < idle_timeout_ms
-                · simp [hLt]
-                  intro _ _ _ _ _ _ hGeT _
-                  have : diff.val < idle_timeout_ms.val := by scalar_tac
+                · have hLtNat : diff.val < idle_timeout_ms.val := by scalar_tac
+                  simp [hLt, hGe, hL0, hTPos, hAPos]
+                  intro hGeT
                   omega
                 · have hGeT : idle_timeout_ms.val ≤ now_ms.val - last_activity_ms.val := by
                     have : ¬(diff.val < idle_timeout_ms.val) := by

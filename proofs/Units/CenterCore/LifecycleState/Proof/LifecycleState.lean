@@ -1006,7 +1006,7 @@ theorem decide_settled_cycle_compaction_exhaustive_ok :
       have := hPerm.mpr hLt
       rw [hb] at this
       simp at this
-    simp only [Bool.false_eq_true, ↓reduceIte, ok.injEq, reduceCtorEq, false_iff,
+    simp only [Bool.false_eq_true, ↓reduceIte,
       show ¬(op_count.val <
         if is_destroy then operations_per_sandbox.val else operations_per_sandbox.val - 1) from hNotLt]
     cases is_destroy
@@ -1032,7 +1032,7 @@ theorem decide_settled_cycle_compaction_exhaustive_ok :
           have hOpVal : op_count.val = operations_per_sandbox.val - 1 := by
             rw [hEq, hi1Val]
           cases has_compactable_settled_cycle <;>
-            simp [h4Val, hOpVal, Nat.le_of_not_lt hNotLt]
+            simp [h4Val, hOpVal]
         · rw [if_neg hEq]
           have hOpNe : op_count.val ≠ operations_per_sandbox.val - 1 := by
             intro hVal
@@ -1047,7 +1047,7 @@ theorem decide_settled_cycle_compaction_exhaustive_ok :
         op_count.val <
           if is_destroy then operations_per_sandbox.val else operations_per_sandbox.val - 1 :=
       hPerm.mp hb
-    simp only [↓reduceIte, ok.injEq, reduceCtorEq, true_iff, false_iff, hLt, not_and]
+    simp only [↓reduceIte, ok.injEq, reduceCtorEq, false_iff, hLt, not_and]
     refine ⟨trivial, ?_, ?_⟩
     · intro hNotDestroy _ hEq _
       simp [hNotDestroy] at hLt
@@ -1140,7 +1140,7 @@ theorem valid_compacted_version_link_exact_ok :
               rcases hDisj with hEq | hSdkCase | ⟨t, hT, _, hLe, _⟩
               · exact False.elim (hSdkFalse ⟨exp, rfl, Or.inl hEq⟩)
               · exact False.elim (hSdkFalse ⟨exp, rfl, Or.inr hSdkCase⟩)
-              · cases hT; exact h2 (by scalar_tac)
+              · cases hT; exact False.elim (h2 (by scalar_tac))
         · rw [if_neg h1]
           constructor
           · intro h; simp at h
@@ -1149,7 +1149,7 @@ theorem valid_compacted_version_link_exact_ok :
             rcases hDisj with hEq | hSdkCase | ⟨t, hT, hLt, _, _⟩
             · exact False.elim (hSdkFalse ⟨exp, rfl, Or.inl hEq⟩)
             · exact False.elim (hSdkFalse ⟨exp, rfl, Or.inr hSdkCase⟩)
-            · cases hT; exact h1 (by scalar_tac)
+            · cases hT; exact False.elim (h1 (by scalar_tac))
   · simp only [↓reduceIte, true_iff]
     rcases hSdk.mp hb with ⟨v, hV, hSdkDisj⟩
     refine ⟨v, hV, ?_⟩
