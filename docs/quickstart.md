@@ -121,14 +121,58 @@ with client.create(template="base") as sb:
 
 ### 方式 C：接入智能体（原生 stdio MCP 服务器）
 
-将 `verinest mcp` 注册为标准 stdio MCP 服务器（支持 `initialize`、`tools/list`、`tools/call`、`ping`，提供 `sandbox_create`、`sandbox_exec`、`sandbox_read_file`、`sandbox_write_file`、`sandbox_pause`、`sandbox_resume`、`sandbox_destroy`、`sandbox_status`、`sandbox_branch_speculate`、`sandbox_promote` 共 10 个工具，并支持缺省/命名沙箱自动复用）：
+将 `verinest mcp` 注册为标准 stdio MCP 服务器（支持 `initialize`、`tools/list`、`tools/call`、`ping`，提供 `sandbox_create`、`sandbox_exec`、`sandbox_read_file`、`sandbox_write_file`、`sandbox_pause`、`sandbox_resume`、`sandbox_destroy`、`sandbox_status`、`sandbox_branch_speculate`、`sandbox_promote`、`verinest_promote` 共 11 个工具，并支持缺省/命名沙箱自动复用；其中 `sandbox_create` 支持传入 `idle_timeout_s`、`on_timeout` 与 `auto_resume` 配置空闲策略）：
 
 ```sh
 export VERINEST_API_KEY="$(cat /var/lib/verinest/run/api.key)"
 agy mcp add --env "VERINEST_URL=http://127.0.0.1:3000" --env "VERINEST_API_KEY=$VERINEST_API_KEY" verinest -- verinest mcp
 ```
 
-## 5. 验证故障恢复：Pause → SIGKILL → Resume
+## 5. 空闲 `$0` 安全自动暂停与透明自动恢复（M3）
+
+当沙箱进入空闲且无活跃数据租约时，可按 `idle_policy` 自动卸载至 `$0` 持久化状态，并在后续用户数据请求到达时由网关通过 singleflight 透明唤醒恢复（仅占用 1 次 `Resume`）。
+
+### Python SDK 用法
+
+```python
+with client.create(
+    template="base",
+    idle_timeout_s=30,
+    on_timeout="pause",
+    auto_resume=True,
+) as sb:
+    sb.write_file("/workspace/work.txt", "before-idle\n")
+    # 空闲超过 30s 后自动暂停（Unloaded）；下一次 exec()/read_file()/write_file()
+    # 会触发网关单飞唤醒（singleflight），若同时有并发请求则仅唤醒一次并聚合等待。
+    # 唤醒期间的瞬时 503 Retry-After 会由 SDK 按有界退避策略自动重试；
+    # 恢复成功后响应头会自动带回 X-VeriNest-Lifecycle-Version 与 X-VeriNest-Access-Token，
+    # SDK 透明同步本地版本与访问令牌。
+    assert sb.read_file("/workspace/work.txt") == "before-idle\n"
+    res = sb.exec("echo resumed-ok")
+    assert res.exit_code == 0
+```
+
+> 说明：`GET /health` 探活不会唤醒已暂停（`Unloaded`）的沙箱；当 `auto_resume=False` 时，已暂停沙箱的数据请求会直接被拒绝，需显式调用 `sb.resume()`。此外，在 `pause()` 之后通过 `create()` 返回的 `Sandbox` 句柄（保留了访问令牌）可直接触发透明自动恢复；若通过 `client.connect()` 或 `verinest exec` 重新接入已处于 `unloaded` 状态的沙箱，则因 `GET /sandboxes/{id}` 不回传 `idle_policy`，需先显式执行 `resume()`。
+
+### CLI 与部署参数
+
+```sh
+# 创建带空闲自动暂停与透明唤醒的沙箱
+verinest create --template base --idle-timeout-s 30 --on-timeout pause --auto-resume
+
+# 显式关闭自动唤醒（暂停后需手动 verinest resume）
+verinest create --template base --idle-timeout-s 30 --on-timeout pause --no-auto-resume
+
+# 面向长生命周期高频自动暂停/恢复的部署，初始化时可调高单沙箱操作槽位上限（范围 8..=128）
+sudo verinest init --data-dir /var/lib/verinest --operations-per-sandbox 32
+```
+
+### 验证层级说明
+
+- **模型/证明与无 KVM 集成测试**：Lean 4 形式化证明及 `sandproof-center-service` 并发/故障集成测试（如 `m3_auto_resume_concurrency`）已验证 singleflight 唤醒、周期压缩与 `Destroy` CAS 竞争路径（不替代真实 KVM）。
+- **Linux/KVM 实机验收**：真实 Linux/KVM 宿主机上的 M3 端到端空闲自动暂停与透明自动恢复验收需在目标 KVM 环境实际执行后确认（本文不提前宣称 M3 KVM 实机已通过）。
+
+## 6. 验证故障恢复：Pause → SIGKILL → Resume
 
 验证“暂停/卸载后即便管理进程被 `SIGKILL` 强杀并重启，恢复后内存进程与磁盘数据均不丢失”：
 
@@ -153,7 +197,7 @@ verinest exec "$SB" -- pgrep -a sleep
 verinest destroy "$SB"
 ```
 
-## 6. 日志查看与零残留停止（`verinest down`）
+## 7. 日志查看与零残留停止（`verinest down`）
 
 ```sh
 verinest logs --data-dir /var/lib/verinest --service all --tail 100

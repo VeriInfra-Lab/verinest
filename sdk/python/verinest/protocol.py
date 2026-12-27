@@ -6,6 +6,7 @@ import base64
 from dataclasses import dataclass, field
 import hashlib
 import json
+import math
 import random
 import struct
 import threading
@@ -20,6 +21,11 @@ T = TypeVar("T")
 LIFECYCLE_PREFIX = "/sandproof/lifecycle"
 READYZ_PATH = "/sandproof/readyz"
 CHECKPOINT_PROTOCOL_VERSION = 1
+
+LIFECYCLE_VERSION_HEADER = "x-verinest-lifecycle-version"
+ACCESS_TOKEN_HEADER = "x-verinest-access-token"
+IDLE_TIMEOUT_ACTIONS = ("pause", "destroy")
+U64_MAX = (1 << 64) - 1
 
 PROMOTE_DIFF_FORMAT_VERSION = 1
 MAX_PROMOTE_DIFF_BYTES = 4 * 1024 * 1024
@@ -77,6 +83,23 @@ class VeriNestCapacityError(VeriNestRateLimitError):
 class VeriNestUnavailableError(VeriNestError):
     """Transient HTTP 503 Service Unavailable or connection failure."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        reason: str | None = None,
+        body: Any = None,
+        retry_after: float | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            status_code=status_code,
+            reason=reason,
+            body=body,
+        )
+        self.retry_after = retry_after
+
 
 class VeriNestTimeoutError(VeriNestError):
     """HTTP request or lifecycle polling deadline exceeded."""
@@ -113,6 +136,77 @@ class VeriNestExecError(VeriNestError):
         self.exit_code = exit_code
         self.stdout = stdout
         self.stderr = stderr
+
+
+@dataclass(frozen=True)
+class IdlePolicy:
+    """Server-enforced idle policy for auto-pause / auto-destroy and transparent resume."""
+
+    idle_timeout_ms: int
+    on_timeout: str = "pause"
+    auto_resume: bool = True
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.idle_timeout_ms, bool)
+            or not isinstance(self.idle_timeout_ms, int)
+            or self.idle_timeout_ms <= 0
+            or self.idle_timeout_ms > U64_MAX
+        ):
+            raise ValueError(
+                f"idle_timeout_ms must be a positive integer <= {U64_MAX}, got {self.idle_timeout_ms!r}"
+            )
+        if not isinstance(self.on_timeout, str) or self.on_timeout not in IDLE_TIMEOUT_ACTIONS:
+            raise ValueError(
+                f"on_timeout must be one of {IDLE_TIMEOUT_ACTIONS}, got {self.on_timeout!r}"
+            )
+        if not isinstance(self.auto_resume, bool):
+            raise ValueError(f"auto_resume must be a boolean, got {self.auto_resume!r}")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "idle_timeout_ms": self.idle_timeout_ms,
+            "on_timeout": self.on_timeout,
+            "auto_resume": self.auto_resume,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> IdlePolicy:
+        if not isinstance(data, dict):
+            raise ValueError("IdlePolicy must be a dict")
+        allowed = {"idle_timeout_ms", "on_timeout", "auto_resume"}
+        extra = set(data.keys()) - allowed
+        if extra:
+            raise ValueError(f"unexpected fields in IdlePolicy: {sorted(extra)}")
+        if "idle_timeout_ms" not in data:
+            raise ValueError("IdlePolicy requires 'idle_timeout_ms'")
+        return cls(
+            idle_timeout_ms=data["idle_timeout_ms"],
+            on_timeout=data.get("on_timeout", "pause"),
+            auto_resume=data.get("auto_resume", True),
+        )
+
+    @classmethod
+    def from_seconds(
+        cls,
+        idle_timeout_s: int,
+        *,
+        on_timeout: str = "pause",
+        auto_resume: bool = True,
+    ) -> IdlePolicy:
+        if (
+            isinstance(idle_timeout_s, bool)
+            or not isinstance(idle_timeout_s, int)
+            or idle_timeout_s <= 0
+        ):
+            raise ValueError(
+                f"idle_timeout_s must be a positive integer, got {idle_timeout_s!r}"
+            )
+        return cls(
+            idle_timeout_ms=idle_timeout_s * 1000,
+            on_timeout=on_timeout,
+            auto_resume=auto_resume,
+        )
 
 
 @dataclass(frozen=True)
@@ -798,12 +892,28 @@ def _decode_error_body(raw: bytes) -> tuple[Any, str | None, str | None]:
     return parsed, None, None
 
 
+def _parse_retry_after(raw: str | None) -> float | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text or "_" in text:
+        return None
+    try:
+        value = float(text)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value) or value < 0:
+        return None
+    return 0.0 if value == 0.0 else value
+
+
 def classify_http_error(
     status: int,
     raw_body: bytes,
     *,
     method: str,
     path: str,
+    retry_after: float | None = None,
 ) -> VeriNestError:
     """Map HTTP status and VeriNest/PR-1 JSON error payloads to typed exceptions."""
     parsed, server_message, reason = _decode_error_body(raw_body)
@@ -859,6 +969,7 @@ def classify_http_error(
             status_code=503,
             reason=reason,
             body=parsed,
+            retry_after=retry_after,
         )
     if status == 400:
         return VeriNestProtocolError(
@@ -1101,6 +1212,7 @@ class HttpTransport:
         body: bytes | None = None,
         idempotent: bool = False,
         timeout: float | None = None,
+        retry_on_retry_after_503: bool = False,
     ) -> tuple[int, dict[str, str], bytes]:
         """Execute an HTTP request with bounded retry on retryable rejections.
 
@@ -1108,9 +1220,11 @@ class HttpTransport:
         - HTTP ``429`` with ``reason == "request_admission_limit"`` is always safe to
           retry because the server's pre-dispatch concurrency gate rejected the call
           before executing side effects.
-        - HTTP ``503`` (``Service Unavailable``) is retried only when
-          ``idempotent=True`` (all ``GET``/``HEAD`` calls and ``(window, sequence)``-keyed
-          lifecycle/branch/checkpoint mutations replaying the exact same payload).
+        - HTTP ``503`` (``Service Unavailable``) is retried when ``idempotent=True``
+          (all ``GET``/``HEAD`` calls and ``(window, sequence)``-keyed lifecycle/branch/
+          checkpoint mutations replaying the exact same payload), or when
+          ``retry_on_retry_after_503=True`` and the response carries a valid
+          numeric ``Retry-After`` header (transparent auto-resume wait).
         - HTTP ``429`` with ``reason == "capacity_exhausted"``, ``409``, ``401``,
           ``404``, ``400``, and ``500`` are NEVER retried automatically.
         """
@@ -1135,7 +1249,21 @@ class HttpTransport:
             except urllib.error.HTTPError as exc:
                 status = int(exc.code)
                 raw = exc.read()
-                error = classify_http_error(status, raw, method=method, path=path)
+                retry_after: float | None = None
+                if status == 503 and exc.headers is not None:
+                    raw_retry = None
+                    for hdr_name, hdr_val in exc.headers.items():
+                        if str(hdr_name).lower() == "retry-after":
+                            raw_retry = hdr_val
+                            break
+                    retry_after = _parse_retry_after(raw_retry)
+                error = classify_http_error(
+                    status,
+                    raw,
+                    method=method,
+                    path=path,
+                    retry_after=retry_after,
+                )
             except TimeoutError as exc:
                 raise VeriNestTimeoutError(
                     f"HTTP timeout for {method} {path} after {effective_timeout}s"
@@ -1149,13 +1277,30 @@ class HttpTransport:
                     f"connection error for {method} {path}: {exc.reason}"
                 )
 
-            retryable = isinstance(error, VeriNestAdmissionLimitError) or (
-                idempotent and isinstance(error, VeriNestUnavailableError)
+            retry_after_503 = (
+                retry_on_retry_after_503
+                and isinstance(error, VeriNestUnavailableError)
+                and error.status_code == 503
+                and error.retry_after is not None
+            )
+            retryable = (
+                isinstance(error, VeriNestAdmissionLimitError)
+                or (idempotent and isinstance(error, VeriNestUnavailableError))
+                or retry_after_503
             )
             if not retryable or attempt >= self.retry_config.max_retries:
                 raise error
 
-            delay = self.retry_config.delay_for_attempt(attempt, rand=self._rand)
+            if retry_after_503:
+                assert isinstance(error, VeriNestUnavailableError)
+                assert error.retry_after is not None
+                delay = (
+                    min(error.retry_after, self.retry_config.max_delay_s)
+                    if error.retry_after > 0
+                    else self.retry_config.delay_for_attempt(attempt, rand=self._rand)
+                )
+            else:
+                delay = self.retry_config.delay_for_attempt(attempt, rand=self._rand)
             attempt += 1
             self._sleep(delay)
 

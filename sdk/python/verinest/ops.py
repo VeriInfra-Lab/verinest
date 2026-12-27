@@ -28,13 +28,12 @@ import time
 from typing import Any
 
 from .client import VeriNestClient
-from .protocol import VeriNestError, ReadyStatus
+from .protocol import U64_MAX, VeriNestError, ReadyStatus
 
 # Linux sockaddr_un.sun_path has 108 bytes INCLUDING the trailing NUL terminator,
 # so encoded path bytes must satisfy len(fsencode(path)) < 108 (<= 107).
 UNIX_SUN_PATH_MAX = 108
 MAX_ENCODED_SOCKET_PATH_BYTES = UNIX_SUN_PATH_MAX - 1
-U64_MAX = (1 << 64) - 1  # 18446744073709551615 (20 ASCII digits)
 
 DEFAULT_ALIAS_ROOT = Path("/run/vn")
 NONROOT_FALLBACK_ALIAS_ROOT = Path("/tmp/vn")
@@ -46,6 +45,9 @@ DEFAULT_CENTER_UID = 64001
 DEFAULT_REDIS_UID = 64002
 DEFAULT_REDIS_OPERATION_TIMEOUT_MS = 5000
 MAX_PREWARM_POOL_SIZE = 32
+DEFAULT_OPERATIONS_PER_SANDBOX = 8
+MIN_OPERATIONS_PER_SANDBOX = 8
+MAX_OPERATIONS_PER_SANDBOX = 128
 MIB = 1024 * 1024
 GIB = 1024 * 1024 * 1024
 
@@ -1244,6 +1246,20 @@ def build_redis_config(
     )
 
 
+def _validate_operations_per_sandbox(value: Any) -> int:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or value < MIN_OPERATIONS_PER_SANDBOX
+        or value > MAX_OPERATIONS_PER_SANDBOX
+    ):
+        raise ValueError(
+            "operations_per_sandbox must be an integer in "
+            f"{MIN_OPERATIONS_PER_SANDBOX}..={MAX_OPERATIONS_PER_SANDBOX}, got {value!r}"
+        )
+    return int(value)
+
+
 def build_host_config(
     *,
     state_dir: Path,
@@ -1275,8 +1291,10 @@ def build_host_config(
     template_snapshot_dir: Path | None = None,
     prewarm_pool_size: int | None = None,
     enable_memory_diff: bool | None = None,
+    operations_per_sandbox: int = DEFAULT_OPERATIONS_PER_SANDBOX,
 ) -> dict[str, Any]:
     """Generate a complete ``host.json`` matching ``crates/host/server/src/linux/host_entry/configuration.rs``."""
+    effective_ops_per_sandbox = _validate_operations_per_sandbox(operations_per_sandbox)
     if max_active <= 0:
         raise ValueError(f"max_active (--slots) must be positive, got {max_active}")
     effective_retention = max(max_active, 4) if retention_slots is None else int(retention_slots)
@@ -1536,7 +1554,7 @@ def build_host_config(
                     "max_online_storage_bytes": 8692695040,
                 },
                 "retention_ms": 60000,
-                "max_operations_per_sandbox": 8,
+                "max_operations_per_sandbox": effective_ops_per_sandbox,
                 "max_checkpoint_bytes": 32 * MIB,
                 "max_records": 10000,
                 "max_references": 4194304,
@@ -1587,7 +1605,7 @@ def build_host_config(
             },
             "host_epoch": None,
             "max_sessions": effective_retention,
-            "max_operations_per_session": 8,
+            "max_operations_per_session": effective_ops_per_sandbox,
             "max_options_bytes": 4096,
             "max_profile_bytes": 4096,
             "max_manifest_bytes": 32768,
@@ -1853,8 +1871,17 @@ def validate_center_config(config: dict[str, Any]) -> None:
         raise OpsError("center.json tls.max_connections must exceed data_transfer.max_transfers")
     if config["max_timeout_secs"] < 300:
         raise OpsError("center.json max_timeout_secs must be >= 300")
-    if config["bounds"]["operations_per_sandbox"] < 4:
-        raise OpsError("center.json bounds.operations_per_sandbox must be >= 4")
+    ops_per_sandbox = config["bounds"]["operations_per_sandbox"]
+    if (
+        isinstance(ops_per_sandbox, bool)
+        or not isinstance(ops_per_sandbox, int)
+        or ops_per_sandbox < MIN_OPERATIONS_PER_SANDBOX
+        or ops_per_sandbox > MAX_OPERATIONS_PER_SANDBOX
+    ):
+        raise OpsError(
+            "center.json bounds.operations_per_sandbox must be an integer in "
+            f"{MIN_OPERATIONS_PER_SANDBOX}..={MAX_OPERATIONS_PER_SANDBOX}"
+        )
 
     bind = config["bind"]
     artifact_bind = config["artifact_service"]["bind"]
@@ -1891,6 +1918,28 @@ def validate_host_config(config: dict[str, Any]) -> None:
 
     if native["default_timeout_secs"] != 300:
         raise OpsError("host.json native.default_timeout_secs must be 300")
+    max_ops_sandbox = native["maintenance"]["max_operations_per_sandbox"]
+    if (
+        isinstance(max_ops_sandbox, bool)
+        or not isinstance(max_ops_sandbox, int)
+        or max_ops_sandbox < MIN_OPERATIONS_PER_SANDBOX
+        or max_ops_sandbox > MAX_OPERATIONS_PER_SANDBOX
+    ):
+        raise OpsError(
+            "host.json native.maintenance.max_operations_per_sandbox must be an integer in "
+            f"{MIN_OPERATIONS_PER_SANDBOX}..={MAX_OPERATIONS_PER_SANDBOX}"
+        )
+    max_ops_session = config["inbox"]["max_operations_per_session"]
+    if (
+        isinstance(max_ops_session, bool)
+        or not isinstance(max_ops_session, int)
+        or max_ops_session < MIN_OPERATIONS_PER_SANDBOX
+        or max_ops_session > MAX_OPERATIONS_PER_SANDBOX
+    ):
+        raise OpsError(
+            "host.json inbox.max_operations_per_session must be an integer in "
+            f"{MIN_OPERATIONS_PER_SANDBOX}..={MAX_OPERATIONS_PER_SANDBOX}"
+        )
     if "template_snapshot_dir" in native and native["template_snapshot_dir"] is not None:
         snap_dir = native["template_snapshot_dir"]
         if not isinstance(snap_dir, str) or not Path(snap_dir).is_absolute():
@@ -2249,8 +2298,10 @@ def init_deployment(
     prewarm_pool_size: int | None = None,
     enable_memory_diff: bool | None = None,
     prewarm_template: bool | None = None,
+    operations_per_sandbox: int = DEFAULT_OPERATIONS_PER_SANDBOX,
 ) -> dict[str, Any]:
     """Initialize a private VeriNest local deployment directory, mTLS certs, staged assets, and configs."""
+    _validate_operations_per_sandbox(operations_per_sandbox)
     root = Path(state_dir).resolve(strict=False)
     is_root = os.geteuid() == 0
     ids = resolve_service_identities(
@@ -2443,6 +2494,7 @@ def init_deployment(
         template_snapshot_dir=resolved_snapshot_dir,
         prewarm_pool_size=prewarm_pool_size,
         enable_memory_diff=enable_memory_diff,
+        operations_per_sandbox=operations_per_sandbox,
     )
     center_cfg = build_center_config(
         state_dir=root,

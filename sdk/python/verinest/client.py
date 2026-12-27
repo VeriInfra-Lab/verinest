@@ -10,8 +10,10 @@ from typing import Any, Callable, Iterable, Iterator
 import urllib.parse
 
 from .protocol import (
+    ACCESS_TOKEN_HEADER,
     CHECKPOINT_PROTOCOL_VERSION,
     LIFECYCLE_PREFIX,
+    LIFECYCLE_VERSION_HEADER,
     READYZ_PATH,
     VeriNestAuthError,
     VeriNestCapacityError,
@@ -22,6 +24,7 @@ from .protocol import (
     VeriNestUnsupportedError,
     ExecResult,
     HttpTransport,
+    IdlePolicy,
     OperationKey,
     PromoteDiffManifest,
     PromoteView,
@@ -85,6 +88,8 @@ class Sandbox:
         domain: str = "",
         current_version: int | None = None,
         phase: str | None = None,
+        auto_resume: bool = False,
+        idle_policy: IdlePolicy | None = None,
     ) -> None:
         self.client = client
         self.sandbox_id = sandbox_id
@@ -95,6 +100,8 @@ class Sandbox:
         self.domain = domain
         self.current_version = current_version
         self.phase = phase
+        self.auto_resume = bool(auto_resume)
+        self.idle_policy = idle_policy
 
     def __repr__(self) -> str:
         return (
@@ -135,6 +142,33 @@ class Sandbox:
             self.phase = refreshed.phase
         return self.envd_access_token
 
+    def _sync_data_response_headers(self, resp_headers: dict[str, str]) -> None:
+        if self.phase in ("cleaned", "terminating"):
+            return
+        stale_version = False
+        raw_version = resp_headers.get(LIFECYCLE_VERSION_HEADER)
+        if raw_version is not None:
+            try:
+                parsed_version = int(str(raw_version).strip())
+            except (TypeError, ValueError):
+                parsed_version = 0
+            if parsed_version > 0:
+                if self.current_version is None or parsed_version >= self.current_version:
+                    version_advanced = (
+                        self.current_version is None or parsed_version > self.current_version
+                    )
+                    self.current_version = parsed_version
+                    if self.phase in (None, "unloaded") or version_advanced:
+                        self.phase = "running"
+                else:
+                    stale_version = True
+        if not stale_version:
+            raw_token = resp_headers.get(ACCESS_TOKEN_HEADER)
+            if isinstance(raw_token, str):
+                stripped_token = raw_token.strip()
+                if stripped_token:
+                    self.envd_access_token = stripped_token
+
     def exec(
         self,
         command: str,
@@ -170,19 +204,21 @@ class Sandbox:
         if timeout is not None and timeout > 0:
             headers["Connect-Timeout-Ms"] = str(int(timeout * 1000))
 
-        status, _, raw = self.client.transport.request_raw(
+        status, resp_headers, raw = self.client.transport.request_raw(
             "POST",
             "/process.Process/Start",
             headers=headers,
             body=body,
             idempotent=False,
             timeout=timeout,
+            retry_on_retry_after_503=True,
         )
         if status != 200:
             raise VeriNestProtocolError(
                 f"unexpected HTTP {status} from /process.Process/Start",
                 status_code=status,
             )
+        self._sync_data_response_headers(resp_headers)
         result = parse_process_start_stream(raw)
         if check and result.exit_code != 0:
             raise VeriNestExecError(
@@ -208,18 +244,20 @@ class Sandbox:
             params["username"] = user
         query = urllib.parse.urlencode(params)
         headers = self.client._data_headers(token, user=user)
-        status, _, data = self.client.transport.request_raw(
+        status, resp_headers, data = self.client.transport.request_raw(
             "GET",
             f"/files?{query}",
             headers=headers,
             idempotent=True,
             timeout=timeout,
+            retry_on_retry_after_503=True,
         )
         if status != 200:
             raise VeriNestProtocolError(
                 f"unexpected HTTP {status} reading file {path!r}",
                 status_code=status,
             )
+        self._sync_data_response_headers(resp_headers)
         return data if binary else data.decode("utf-8", errors="replace")
 
     def write_file(
@@ -242,19 +280,21 @@ class Sandbox:
             user=user,
             extra={"Content-Type": "application/octet-stream"},
         )
-        status, _, data = self.client.transport.request_raw(
+        status, resp_headers, data = self.client.transport.request_raw(
             "POST",
             f"/files?{query}",
             headers=headers,
             body=raw,
             idempotent=False,
             timeout=timeout,
+            retry_on_retry_after_503=True,
         )
         if status != 200:
             raise VeriNestProtocolError(
                 f"unexpected HTTP {status} writing file {path!r}",
                 status_code=status,
             )
+        self._sync_data_response_headers(resp_headers)
         if not data:
             return [{"name": path.rsplit("/", 1)[-1], "path": path, "type": "file"}]
         import json
@@ -266,14 +306,17 @@ class Sandbox:
         """Check guest envd liveness via ``GET /health``."""
         token = self._ensure_data_token()
         headers = self.client._data_headers(token)
-        status, _, _ = self.client.transport.request_raw(
+        status, resp_headers, _ = self.client.transport.request_raw(
             "GET",
             "/health",
             headers=headers,
             idempotent=True,
             timeout=timeout,
         )
-        return status in (200, 204)
+        if status in (200, 204):
+            self._sync_data_response_headers(resp_headers)
+            return True
+        return False
 
     def status(self) -> SessionStatus:
         """Fetch current lifecycle status and synchronize local version."""
@@ -292,8 +335,9 @@ class Sandbox:
         )
         self.current_version = view.current_version
         self.phase = view.phase
-        # Unload revokes the previous incarnation's data token.
-        self.envd_access_token = None
+        # Unload revokes the previous incarnation's data token unless auto_resume keeps it valid.
+        if not self.auto_resume:
+            self.envd_access_token = None
         return view
 
     def resume(self, *, wait: bool = True, poll_timeout: float = 120.0) -> Sandbox:
@@ -414,7 +458,7 @@ class Sandbox:
         return view
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "sandbox_id": self.sandbox_id,
             "template_id": self.template_id,
             "client_id": self.client_id,
@@ -423,6 +467,11 @@ class Sandbox:
             "current_version": self.current_version,
             "phase": self.phase,
         }
+        if self.auto_resume or self.idle_policy is not None:
+            out["auto_resume"] = self.auto_resume
+        if self.idle_policy is not None:
+            out["idle_policy"] = self.idle_policy.to_dict()
+        return out
 
 
 class BranchHandle(Sandbox):
@@ -784,14 +833,53 @@ class VeriNestClient:
         network: dict[str, Any] | None = None,
         metadata: dict[str, str] | None = None,
         env_vars: dict[str, str] | None = None,
+        idle_timeout_s: int | None = None,
+        on_timeout: str | None = None,
+        auto_resume: bool | None = None,
+        idle_policy: IdlePolicy | dict[str, Any] | None = None,
         lifecycle_parameters: dict[str, Any] | None = None,
         wait_ready: bool = True,
         poll_timeout: float = 120.0,
     ) -> Sandbox:
         """Create a sandbox via ``POST /v2/sandboxes`` (or explicit lifecycle create)."""
+        resolved_idle_policy: IdlePolicy | None = None
+        if idle_policy is not None and idle_timeout_s is not None:
+            raise ValueError("cannot specify both idle_policy and idle_timeout_s")
+        if idle_policy is not None and (on_timeout is not None or auto_resume is not None):
+            raise ValueError("cannot specify on_timeout or auto_resume alongside idle_policy")
+        if idle_timeout_s is None and idle_policy is None and (
+            on_timeout is not None or auto_resume is not None
+        ):
+            raise ValueError("on_timeout and auto_resume require idle_timeout_s or idle_policy")
+        if idle_policy is not None:
+            if isinstance(idle_policy, IdlePolicy):
+                resolved_idle_policy = idle_policy
+            elif isinstance(idle_policy, dict):
+                resolved_idle_policy = IdlePolicy.from_dict(idle_policy)
+            else:
+                raise ValueError(
+                    f"idle_policy must be IdlePolicy or dict, got {type(idle_policy).__name__}"
+                )
+        elif idle_timeout_s is not None:
+            resolved_idle_policy = IdlePolicy.from_seconds(
+                idle_timeout_s,
+                on_timeout="pause" if on_timeout is None else on_timeout,
+                auto_resume=True if auto_resume is None else auto_resume,
+            )
+
         if lifecycle_parameters is not None:
+            if not isinstance(lifecycle_parameters, dict):
+                raise ValueError(
+                    f"lifecycle_parameters must be a dict, got {type(lifecycle_parameters).__name__}"
+                )
+            if "idle_policy" in lifecycle_parameters:
+                raise ValueError(
+                    "idle_policy must be passed via idle_policy=... or idle_timeout_s=..., "
+                    "not inside lifecycle_parameters"
+                )
             return self.create_lifecycle(
                 lifecycle_parameters,
+                idle_policy=resolved_idle_policy,
                 wait_ready=wait_ready,
                 poll_timeout=poll_timeout,
             )
@@ -807,6 +895,8 @@ class VeriNestClient:
             body["metadata"] = dict(metadata)
         if env_vars is not None:
             body["envVars"] = dict(env_vars)
+        if resolved_idle_policy is not None:
+            body["idle_policy"] = resolved_idle_policy.to_dict()
 
         _, _, session = self.transport.request_json(
             "POST",
@@ -827,6 +917,8 @@ class VeriNestClient:
             domain=str(session.get("domain", "")),
             current_version=1,
             phase="running",
+            auto_resume=resolved_idle_policy.auto_resume if resolved_idle_policy is not None else False,
+            idle_policy=resolved_idle_policy,
         )
         # Synchronize authoritative lifecycle version when available.
         try:
@@ -841,16 +933,37 @@ class VeriNestClient:
         self,
         parameters: dict[str, Any],
         *,
+        idle_policy: IdlePolicy | dict[str, Any] | None = None,
         wait_ready: bool = True,
         poll_timeout: float = 120.0,
     ) -> Sandbox:
         """Idempotent lifecycle create via ``POST /sandproof/lifecycle/create``."""
+        if not isinstance(parameters, dict):
+            raise ValueError(f"parameters must be a dict, got {type(parameters).__name__}")
+        if "idle_policy" in parameters:
+            raise ValueError(
+                "idle_policy must be passed via idle_policy=... (top-level PublicCreateRequest field), "
+                "not inside parameters"
+            )
+        resolved_idle_policy: IdlePolicy | None = None
+        if idle_policy is not None:
+            if isinstance(idle_policy, IdlePolicy):
+                resolved_idle_policy = idle_policy
+            elif isinstance(idle_policy, dict):
+                resolved_idle_policy = IdlePolicy.from_dict(idle_policy)
+            else:
+                raise ValueError(
+                    f"idle_policy must be IdlePolicy or dict, got {type(idle_policy).__name__}"
+                )
+
         window, sequence = self._allocate_key()
-        payload = {
+        payload: dict[str, Any] = {
             "window": window,
             "sequence": sequence,
             "parameters": parameters,
         }
+        if resolved_idle_policy is not None:
+            payload["idle_policy"] = resolved_idle_policy.to_dict()
         _, _, accepted_raw = self.transport.request_json(
             "POST",
             f"{LIFECYCLE_PREFIX}/create",
@@ -865,6 +978,8 @@ class VeriNestClient:
             sandbox_id=accepted.session,
             current_version=accepted.accepted_version,
             phase="creating",
+            auto_resume=resolved_idle_policy.auto_resume if resolved_idle_policy is not None else False,
+            idle_policy=resolved_idle_policy,
         )
         if not wait_ready:
             return sb
@@ -915,7 +1030,13 @@ class VeriNestClient:
         timeout: int | None = None,
         renew: bool = False,
     ) -> Sandbox:
-        """Attach to an existing sandbox (or branch) and obtain a fresh data token."""
+        """Attach to an existing sandbox (or branch) and obtain a fresh data token.
+
+        Because ``GET /sandboxes/{id}`` does not currently echo ``idle_policy``,
+        keeping the :class:`Sandbox` handle returned by :meth:`create` is required
+        for transparent auto-resume after :meth:`pause`; :meth:`connect` on an
+        already ``unloaded`` sandbox requires an explicit :meth:`resume`.
+        """
         seg = _path_segment(sandbox_id, "sandbox_id")
         is_branch = sandbox_id.startswith("branch-")
         detail: dict[str, Any] | None = None
