@@ -6,14 +6,18 @@ use super::{
 };
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path, State, rejection::JsonRejection},
+    extract::{
+        DefaultBodyLimit, Path, Query, State,
+        rejection::{JsonRejection, QueryRejection},
+    },
     http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
 use sandproof_protocol::lifecycle::{
     PROMOTE_BODY_BYTES, PublicAcceptance, PublicCreateRequest, PublicDestroyRequest,
     PublicPromoteRequest, PublicPromoteView, PublicRequestWindow, PublicResumeRequest,
-    PublicSessionView, PublicUnloadRequest, SessionId, valid_promote_key_for_session,
+    PublicSessionPhase, PublicSessionView, PublicUnloadRequest, SessionId,
+    valid_promote_key_for_session,
 };
 use std::sync::Arc;
 #[cfg(test)]
@@ -61,6 +65,10 @@ pub trait LifecyclePort: Send + Sync + 'static {
         owner: &str,
         session: SessionId,
     ) -> Result<PublicSessionView, PortError>;
+    /// Optional state-change notifier used by `GET /sandproof/lifecycle/sessions/{session}` long-poll.
+    fn lifecycle_state_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
+        None
+    }
     /// # Errors
     /// Promotes a Mode 2 winner into a live Mode 1 session and settles durably.
     fn promote_lifecycle(
@@ -172,13 +180,70 @@ async fn unload<P: LifecyclePort>(
     Ok((StatusCode::ACCEPTED, Json(result)))
 }
 
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionWaitQuery {
+    #[serde(default)]
+    wait_ms: Option<u64>,
+    #[serde(default)]
+    while_phase: Option<String>,
+}
+
+const MAX_SESSION_WAIT_MS: u64 = 15_000;
+const MAX_WHILE_PHASE_LEN: usize = 32;
+
+const fn phase_str(phase: PublicSessionPhase) -> &'static str {
+    match phase {
+        PublicSessionPhase::Creating => "creating",
+        PublicSessionPhase::Running => "running",
+        PublicSessionPhase::Renewing => "renewing",
+        PublicSessionPhase::Unloading => "unloading",
+        PublicSessionPhase::Unloaded => "unloaded",
+        PublicSessionPhase::Resuming => "resuming",
+        PublicSessionPhase::StateLost => "state_lost",
+        PublicSessionPhase::Terminating => "terminating",
+        PublicSessionPhase::Cleaned => "cleaned",
+    }
+}
+
 async fn query<P: LifecyclePort>(
     State(state): State<ApiState<P>>,
     headers: HeaderMap,
     Path(session): Path<String>,
+    query: Result<Query<SessionWaitQuery>, QueryRejection>,
 ) -> Result<Json<PublicSessionView>, ApiFailure> {
     let owner = authenticate(&state, &headers)?;
+    let Query(wait) = query.map_err(|_| ApiFailure::BadRequest)?;
+    if wait
+        .while_phase
+        .as_deref()
+        .is_some_and(|phase| phase.len() > MAX_WHILE_PHASE_LEN)
+    {
+        return Err(ApiFailure::BadRequest);
+    }
     let session = SessionId::try_from(session.as_str()).map_err(|_| PortError::NotFound)?;
+    let wait_ms = wait.wait_ms.unwrap_or(0).min(MAX_SESSION_WAIT_MS);
+    if wait_ms > 0
+        && let Some(expected_phase) = wait.while_phase
+        && let Some(notify) = state.port.lifecycle_state_notify()
+    {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let port = Arc::clone(&state.port);
+        let owner_first = owner.clone();
+        let session_first = session.clone();
+        let view = blocking(
+            Arc::clone(&state.admission),
+            RequestClass::Ordinary,
+            move || port.query_lifecycle(&owner_first, session_first),
+        )
+        .await?;
+        if phase_str(view.phase) != expected_phase {
+            return Ok(Json(view));
+        }
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(wait_ms), notified).await;
+    }
     blocking(state.admission, RequestClass::Ordinary, move || {
         state.port.query_lifecycle(&owner, session)
     })
@@ -249,4 +314,224 @@ async fn query_promote<P: LifecyclePort>(
     })
     .await
     .map(Json)
+}
+
+#[cfg(test)]
+mod long_poll_tests {
+    use super::*;
+    use crate::admission::{RequestAdmission, RequestAdmissionLimits};
+    use axum::{body::Body, http::Request};
+    use sandproof_protocol::lifecycle::OperationKey;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    use tokio::sync::Notify;
+    use tower::ServiceExt;
+
+    const SECRET: &str = "public-lifecycle-long-poll-only-key-0001";
+
+    struct LongPollPort {
+        phase: Mutex<PublicSessionPhase>,
+        notify: Arc<Notify>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl LongPollPort {
+        fn new(initial: PublicSessionPhase) -> Self {
+            Self {
+                phase: Mutex::new(initial),
+                notify: Arc::new(Notify::new()),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl LifecyclePort for LongPollPort {
+        fn request_window(&self, _owner: &str) -> Result<PublicRequestWindow, PortError> {
+            Ok(PublicRequestWindow { window: None })
+        }
+        fn destroy_lifecycle(
+            &self,
+            _: &str,
+            _: SessionId,
+            _: PublicDestroyRequest,
+        ) -> Result<PublicAcceptance, PortError> {
+            Err(PortError::Conflict)
+        }
+        fn create_lifecycle(
+            &self,
+            _: &str,
+            _: PublicCreateRequest,
+        ) -> Result<PublicAcceptance, PortError> {
+            Err(PortError::Conflict)
+        }
+        fn unload_lifecycle(
+            &self,
+            _: &str,
+            _: SessionId,
+            _: PublicUnloadRequest,
+        ) -> Result<PublicAcceptance, PortError> {
+            Err(PortError::Conflict)
+        }
+        fn resume_lifecycle(
+            &self,
+            _: &str,
+            _: SessionId,
+            _: PublicResumeRequest,
+        ) -> Result<PublicAcceptance, PortError> {
+            Err(PortError::Conflict)
+        }
+        fn query_lifecycle(
+            &self,
+            owner: &str,
+            session: SessionId,
+        ) -> Result<PublicSessionView, PortError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let phase = *self.phase.lock().unwrap();
+            Ok(PublicSessionView {
+                session,
+                operation: OperationKey {
+                    deployment: "lp-deployment".try_into().unwrap(),
+                    owner: owner.try_into().unwrap(),
+                    window: 1.try_into().unwrap(),
+                    sequence: 1.try_into().unwrap(),
+                },
+                current_version: 2,
+                phase,
+                unload_outcome: None,
+                create_refusal: None,
+            })
+        }
+        fn lifecycle_state_notify(&self) -> Option<Arc<Notify>> {
+            Some(Arc::clone(&self.notify))
+        }
+    }
+
+    fn get_session_req(query: &str) -> Request<Body> {
+        let uri = if query.is_empty() {
+            "/sandproof/lifecycle/sessions/session-1".to_owned()
+        } else {
+            format!("/sandproof/lifecycle/sessions/session-1?{query}")
+        };
+        Request::builder()
+            .method("GET")
+            .uri(uri)
+            .header("x-api-key", SECRET)
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn session_long_poll_wakes_immediately_without_holding_admission_lease() {
+        let port = Arc::new(LongPollPort::new(PublicSessionPhase::Unloading));
+        // Only 1 ordinary request slot available (2 total - 1 control reserve).
+        let admission = RequestAdmission::new(RequestAdmissionLimits {
+            max_pending_requests: 2,
+            control_reserve: 1,
+        })
+        .unwrap();
+        let router = router_with_admission(
+            Arc::clone(&port),
+            vec![ApiCredential {
+                tenant: "8".into(),
+                secret: SECRET.into(),
+            }],
+            Arc::clone(&admission),
+        )
+        .unwrap();
+
+        // 1) wait_ms=0 / omitted returns immediately.
+        let started = Instant::now();
+        let resp = router
+            .clone()
+            .oneshot(get_session_req("wait_ms=0&while_phase=unloading"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(started.elapsed() < Duration::from_millis(50));
+        let body = axum::body::to_bytes(resp.into_body(), MAX_JSON_BYTES)
+            .await
+            .unwrap();
+        let view: PublicSessionView = serde_json::from_slice(&body).unwrap();
+        assert_eq!(view.phase, PublicSessionPhase::Unloading);
+        assert_eq!(port.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 2) wait_ms=2000&while_phase=unloading wakes immediately on Notify AND holds zero admission leases while waiting.
+        let port_bg = Arc::clone(&port);
+        let admission_bg = Arc::clone(&admission);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            // Prove the single Ordinary admission lease is NOT held while sleeping in long-poll.
+            let lease = admission_bg
+                .try_acquire(RequestClass::Ordinary)
+                .expect("ordinary admission lease must be free during long-poll wait");
+            drop(lease);
+            *port_bg.phase.lock().unwrap() = PublicSessionPhase::Unloaded;
+            port_bg.notify.notify_waiters();
+        });
+        let started = Instant::now();
+        let resp = router
+            .clone()
+            .oneshot(get_session_req("wait_ms=2000&while_phase=unloading"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "long-poll took {:?}",
+            started.elapsed()
+        );
+        let body = axum::body::to_bytes(resp.into_body(), MAX_JSON_BYTES)
+            .await
+            .unwrap();
+        let view: PublicSessionView = serde_json::from_slice(&body).unwrap();
+        assert_eq!(view.phase, PublicSessionPhase::Unloaded);
+
+        // 3) Already transitioned: returns immediately with 1 query call.
+        let before_calls = port.calls.load(std::sync::atomic::Ordering::SeqCst);
+        let started = Instant::now();
+        let resp = router
+            .clone()
+            .oneshot(get_session_req("wait_ms=2000&while_phase=unloading"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(started.elapsed() < Duration::from_millis(50));
+        assert_eq!(
+            port.calls.load(std::sync::atomic::Ordering::SeqCst),
+            before_calls + 1
+        );
+
+        // 4) Timeout expiry returns current phase cleanly.
+        *port.phase.lock().unwrap() = PublicSessionPhase::Resuming;
+        let started = Instant::now();
+        let resp = router
+            .clone()
+            .oneshot(get_session_req("wait_ms=60&while_phase=resuming"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        let body = axum::body::to_bytes(resp.into_body(), MAX_JSON_BYTES)
+            .await
+            .unwrap();
+        let view: PublicSessionView = serde_json::from_slice(&body).unwrap();
+        assert_eq!(view.phase, PublicSessionPhase::Resuming);
+
+        // 5) Validation rejections: while_phase > 32 chars or malformed wait_ms.
+        let long_phase = "a".repeat(33);
+        let resp = router
+            .clone()
+            .oneshot(get_session_req(&format!(
+                "wait_ms=100&while_phase={long_phase}"
+            )))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        let resp = router
+            .oneshot(get_session_req("wait_ms=abc&while_phase=unloading"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
 }

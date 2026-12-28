@@ -87,7 +87,11 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         let budget = time_left(deadline).map_err(|_| observation_deadline())?;
         let view = self
             .hosts
-            .observe_lifecycle_resume(origin, budget)
+            .observe_lifecycle_resume_with_wait(
+                origin,
+                budget,
+                policy.safe_long_poll_wait_ms(budget),
+            )
             .map_err(CurrentObservationError::Host)?;
         let after = self.now().map_err(CurrentObservationError::Shared)?;
         if after < before {

@@ -3,7 +3,103 @@ use super::{InternalClient, TransportError, timeout};
 use crate::lifecycle::REQUEST_BODY_BYTES;
 use sandproof_protocol::lifecycle::{AcceptedLifecycleIntent, RecordedLifecycleIntent};
 
+const WAIT_MS_HEADER: &str = "x-sandproof-wait-ms";
+const MAX_WAIT_MS: u64 = 10_000;
+
 impl InternalClient {
+    async fn exchange_bytes_with_wait(
+        &self,
+        path: &'static str,
+        encoded: Vec<u8>,
+        request_limit: usize,
+        response_limit: usize,
+        wait_ms: u64,
+    ) -> Result<hyper::body::Bytes, TransportError> {
+        use http_body_util::{BodyExt, Full, Limited};
+        use hyper::{Request, body::Bytes};
+
+        if wait_ms == 0 {
+            return self
+                .exchange_bytes(path, encoded, request_limit, response_limit)
+                .await;
+        }
+        if encoded.len() > request_limit {
+            return Err(TransportError::Rejected);
+        }
+        let max_client_wait_ms = u64::try_from(self.limits.request_timeout.as_millis())
+            .unwrap_or(u64::MAX)
+            .saturating_sub(250)
+            .min(MAX_WAIT_MS);
+        let effective_wait_ms = wait_ms.min(max_client_wait_ms);
+        if effective_wait_ms == 0 {
+            return self
+                .exchange_bytes(path, encoded, request_limit, response_limit)
+                .await;
+        }
+        let (mut sender, mut connection) = match self.checkout_connection().await {
+            Some(pair) => pair,
+            None => self.connect_http1().await?,
+        };
+        let http_request = Request::post(path)
+            .header(
+                hyper::header::HOST,
+                self.endpoint.server_name.to_str().as_ref(),
+            )
+            .header(hyper::header::CONTENT_TYPE, "application/json")
+            .header(WAIT_MS_HEADER, effective_wait_ms.to_string())
+            .body(Full::new(Bytes::from(encoded)))
+            .map_err(|_| TransportError::Configuration)?;
+        let mut peer_closed = false;
+        let mut conn_done = false;
+        let result = {
+            let exchange = async {
+                let response = sender
+                    .send_request(http_request)
+                    .await
+                    .map_err(|_| TransportError::Communication)?;
+                if response.status() != hyper::StatusCode::OK {
+                    return Err(TransportError::Rejected);
+                }
+                if response
+                    .headers()
+                    .get(hyper::header::CONTENT_TYPE)
+                    .map(hyper::header::HeaderValue::as_bytes)
+                    != Some(b"application/json")
+                    || response
+                        .headers()
+                        .contains_key(hyper::header::CONTENT_ENCODING)
+                {
+                    return Err(TransportError::InvalidResponse);
+                }
+                peer_closed =
+                    super::response_requests_close(response.version(), response.headers());
+                let body = Limited::new(response.into_body(), response_limit)
+                    .collect()
+                    .await
+                    .map_err(|_| TransportError::InvalidResponse)?;
+                Ok(body.to_bytes())
+            };
+            tokio::pin!(exchange);
+            tokio::select! {
+                biased;
+                result = &mut exchange => result,
+                result = &mut connection => {
+                    result.map_err(|_| TransportError::Communication)?;
+                    conn_done = true;
+                    exchange.as_mut().await
+                }
+            }
+        };
+        if result.is_ok()
+            && !peer_closed
+            && !conn_done
+            && super::is_connection_alive(&mut sender, &mut connection).await
+        {
+            self.checkin_connection(sender, connection);
+        }
+        result
+    }
+
     /// Observe the named selected SDK listener over the original authenticated connection.
     /// # Errors
     /// A foreign, unavailable or different listener receipt stays unconfirmed.
@@ -62,6 +158,18 @@ impl InternalClient {
         &self,
         intent: &AcceptedLifecycleIntent,
     ) -> Result<sandproof_protocol::lifecycle::ResumeObservation, TransportError> {
+        self.observe_lifecycle_resume_wait(intent, 0).await
+    }
+
+    /// Long-poll variant of [`Self::observe_lifecycle_resume`].
+    /// # Errors
+    /// Rejects wrong nodes, other operation kinds, excess bytes and changed
+    /// response envelopes. No failure permits retrying a different candidate.
+    pub async fn observe_lifecycle_resume_wait(
+        &self,
+        intent: &AcceptedLifecycleIntent,
+        wait_ms: u64,
+    ) -> Result<sandproof_protocol::lifecycle::ResumeObservation, TransportError> {
         use sandproof_protocol::lifecycle::{
             LifecycleOperation, RESUME_OBSERVATION_PATH, ResumeObservation,
         };
@@ -84,11 +192,12 @@ impl InternalClient {
                 )
                 .map_err(|_| TransportError::Rejected)?;
             let bytes = self
-                .exchange_bytes(
+                .exchange_bytes_with_wait(
                     RESUME_OBSERVATION_PATH,
                     encoded,
                     REQUEST_BODY_BYTES,
                     crate::lifecycle::RESUME_OBSERVATION_BODY_BYTES,
+                    wait_ms,
                 )
                 .await?;
             let view: ResumeObservation =
@@ -258,6 +367,17 @@ impl InternalClient {
         &self,
         intent: &AcceptedLifecycleIntent,
     ) -> Result<sandproof_protocol::lifecycle::TerminalLifecycleObservation, TransportError> {
+        self.observe_lifecycle_terminal_wait(intent, 0).await
+    }
+
+    /// Long-poll variant of [`Self::observe_lifecycle_terminal`].
+    /// # Errors
+    /// Wrong node/request, overload, timeout and changed response retain work.
+    pub async fn observe_lifecycle_terminal_wait(
+        &self,
+        intent: &AcceptedLifecycleIntent,
+        wait_ms: u64,
+    ) -> Result<sandproof_protocol::lifecycle::TerminalLifecycleObservation, TransportError> {
         intent
             .request
             .validate(&self.endpoint.node)
@@ -280,11 +400,12 @@ impl InternalClient {
                 )
                 .map_err(|_| TransportError::Rejected)?;
             let bytes = self
-                .exchange_bytes(
+                .exchange_bytes_with_wait(
                     sandproof_protocol::lifecycle::TERMINAL_OBSERVATION_PATH,
                     encoded,
                     REQUEST_BODY_BYTES,
                     REQUEST_BODY_BYTES,
+                    wait_ms,
                 )
                 .await?;
             let view: sandproof_protocol::lifecycle::TerminalLifecycleObservation =
@@ -306,6 +427,17 @@ impl InternalClient {
         &self,
         intent: &AcceptedLifecycleIntent,
     ) -> Result<sandproof_protocol::lifecycle::CreateObservation, TransportError> {
+        self.observe_lifecycle_create_wait(intent, 0).await
+    }
+
+    /// Long-poll variant of [`Self::observe_lifecycle_create`].
+    /// # Errors
+    /// Missing, stale, wrong-envelope or unavailable evidence is not Ready.
+    pub async fn observe_lifecycle_create_wait(
+        &self,
+        intent: &AcceptedLifecycleIntent,
+        wait_ms: u64,
+    ) -> Result<sandproof_protocol::lifecycle::CreateObservation, TransportError> {
         intent
             .request
             .validate(&self.endpoint.node)
@@ -322,11 +454,12 @@ impl InternalClient {
                 )
                 .map_err(|_| TransportError::Rejected)?;
             let bytes = self
-                .exchange_bytes(
+                .exchange_bytes_with_wait(
                     sandproof_protocol::lifecycle::CREATE_OBSERVATION_PATH,
                     encoded,
                     REQUEST_BODY_BYTES,
                     crate::lifecycle::CREATE_OBSERVATION_BODY_BYTES,
+                    wait_ms,
                 )
                 .await?;
             let view: sandproof_protocol::lifecycle::CreateObservation =
@@ -389,6 +522,17 @@ impl InternalClient {
         &self,
         intent: &AcceptedLifecycleIntent,
     ) -> Result<sandproof_protocol::lifecycle::UnloadObservation, TransportError> {
+        self.observe_lifecycle_unload_wait(intent, 0).await
+    }
+
+    /// Long-poll variant of [`Self::observe_lifecycle_unload`].
+    /// # Errors
+    /// Pending, foreign or unavailable evidence never establishes Unloaded.
+    pub async fn observe_lifecycle_unload_wait(
+        &self,
+        intent: &AcceptedLifecycleIntent,
+        wait_ms: u64,
+    ) -> Result<sandproof_protocol::lifecycle::UnloadObservation, TransportError> {
         intent
             .request
             .validate(&self.endpoint.node)
@@ -411,11 +555,12 @@ impl InternalClient {
                 )
                 .map_err(|_| TransportError::Rejected)?;
             let bytes = self
-                .exchange_bytes(
+                .exchange_bytes_with_wait(
                     sandproof_protocol::lifecycle::UNLOAD_OBSERVATION_PATH,
                     encoded,
                     REQUEST_BODY_BYTES,
                     sandproof_protocol::lifecycle::TERMINAL_RESULT_BODY_BYTES,
+                    wait_ms,
                 )
                 .await?;
             let view: sandproof_protocol::lifecycle::UnloadObservation =

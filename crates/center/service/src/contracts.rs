@@ -45,6 +45,24 @@ impl NodeObservationPolicy {
         let deadline = before_ms.checked_add(self.health_window_ms)?;
         (deadline > after_ms).then_some(deadline)
     }
+
+    /// Maximum server-side long-poll wait (ms) safe against `healthy_until`
+    /// (`before_ms + health_window_ms > after_ms`) and the call's `budget`.
+    #[must_use]
+    pub fn safe_long_poll_wait_ms(&self, budget: Duration) -> u64 {
+        if self.health_window_ms <= 800 {
+            return 0;
+        }
+        let policy_cap = (self.health_window_ms / 2)
+            .min(self.health_window_ms.saturating_sub(500))
+            .min(2_000);
+        let budget_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX);
+        if budget_ms <= 250 {
+            0
+        } else {
+            policy_cap.min(budget_ms.saturating_sub(250))
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -268,6 +286,17 @@ pub trait HostPort: Send + Sync + 'static {
     ) -> Result<sandproof_protocol::lifecycle::ResumeObservation, PortError> {
         Err(PortError::Busy)
     }
+    /// Long-poll variant of [`Self::observe_lifecycle_resume`]; default delegates immediately.
+    /// # Errors
+    /// Same as [`Self::observe_lifecycle_resume`].
+    fn observe_lifecycle_resume_with_wait(
+        &self,
+        intent: &sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        deadline: Duration,
+        _wait_ms: u64,
+    ) -> Result<sandproof_protocol::lifecycle::ResumeObservation, PortError> {
+        self.observe_lifecycle_resume(intent, deadline)
+    }
     /// # Errors
     /// Only the original journal may report durable custody and execution exit.
     fn observe_lifecycle_unload(
@@ -322,6 +351,17 @@ pub trait HostPort: Send + Sync + 'static {
         _deadline: Duration,
     ) -> Result<sandproof_protocol::lifecycle::CreateObservation, PortError> {
         Err(PortError::Busy)
+    }
+    /// Long-poll variant of [`Self::observe_lifecycle_create`]; default delegates immediately.
+    /// # Errors
+    /// Same as [`Self::observe_lifecycle_create`].
+    fn observe_lifecycle_create_with_wait(
+        &self,
+        intent: &sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        deadline: Duration,
+        _wait_ms: u64,
+    ) -> Result<sandproof_protocol::lifecycle::CreateObservation, PortError> {
+        self.observe_lifecycle_create(intent, deadline)
     }
     /// # Errors
     /// Observe only the exact published in-place Restore listener.
@@ -529,4 +569,35 @@ pub trait AuthorityPort: Send + 'static {
     /// # Errors
     /// Unknown commits require explicit durable reconciliation.
     fn recover(&mut self) -> Result<(), AuthorityError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_long_poll_wait_ms_preserves_healthy_until_headroom() {
+        let p = |health_window_ms| NodeObservationPolicy {
+            health_window_ms,
+            max_clock_skew_ms: 100,
+        };
+        let ten_secs = Duration::from_secs(10);
+        assert_eq!(p(600).safe_long_poll_wait_ms(ten_secs), 0);
+        assert_eq!(p(800).safe_long_poll_wait_ms(ten_secs), 0);
+        assert_eq!(p(1_000).safe_long_poll_wait_ms(ten_secs), 500);
+        assert_eq!(p(1_500).safe_long_poll_wait_ms(ten_secs), 750);
+        assert_eq!(p(5_000).safe_long_poll_wait_ms(ten_secs), 2_000);
+        assert_eq!(
+            p(5_000).safe_long_poll_wait_ms(Duration::from_millis(250)),
+            0
+        );
+        assert_eq!(
+            p(5_000).safe_long_poll_wait_ms(Duration::from_millis(600)),
+            350
+        );
+        assert_eq!(
+            p(1_000).safe_long_poll_wait_ms(Duration::from_millis(600)),
+            350
+        );
+    }
 }

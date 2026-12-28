@@ -711,6 +711,11 @@ impl<H: HostPort, T: TemplateProvider> LifecyclePort for CenterPort<SharedBusine
     ) -> Result<PublicSessionView, PortError> {
         self.application().query_lifecycle(owner, &session)
     }
+    fn lifecycle_state_notify(&self) -> Option<std::sync::Arc<tokio::sync::Notify>> {
+        Some(std::sync::Arc::clone(
+            self.application().lifecycle_state_notify(),
+        ))
+    }
     fn resume_lifecycle(
         &self,
         owner: &str,

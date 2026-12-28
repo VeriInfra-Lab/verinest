@@ -984,8 +984,15 @@ class VeriNestClient:
         if not wait_ready:
             return sb
 
+        deadline = self._clock() + poll_timeout
+        expected_phase = ["creating"]
+
         def _poll_create() -> tuple[bool, SessionStatus | None]:
-            view = self.status(accepted.session)
+            view = self.status(
+                accepted.session,
+                wait_ms=self._long_poll_wait_ms(deadline),
+                while_phase=expected_phase[0],
+            )
             if view.create_refusal is not None:
                 raise VeriNestCapacityError(
                     f"sandbox create refused: {view.create_refusal}",
@@ -996,6 +1003,7 @@ class VeriNestClient:
             if view.phase == "running":
                 return True, view
             if view.phase in ("creating", "renewing"):
+                expected_phase[0] = view.phase
                 return False, None
             raise VeriNestError(
                 f"sandbox {accepted.session!r} entered unexpected phase {view.phase!r} during create",
@@ -1099,12 +1107,34 @@ class VeriNestClient:
             raise VeriNestProtocolError("malformed sandbox detail response", body=data)
         return data
 
-    def status(self, sandbox_id: str) -> SessionStatus:
+    def _long_poll_wait_ms(self, deadline: float, max_wait_ms: int = 5000) -> int | None:
+        remaining_s = deadline - self._clock()
+        if remaining_s <= 0:
+            return None
+        socket_budget_s = max(0.0, float(self.transport.timeout) - 0.5)
+        wait_ms = min(max_wait_ms, int(min(remaining_s, socket_budget_s) * 1000))
+        return wait_ms if wait_ms > 0 else None
+
+    def status(
+        self,
+        sandbox_id: str,
+        *,
+        wait_ms: int | None = None,
+        while_phase: str | None = None,
+    ) -> SessionStatus:
         """Query authoritative lifecycle state via ``GET /sandproof/lifecycle/sessions/{id}``."""
         seg = _path_segment(sandbox_id, "sandbox_id")
+        params: dict[str, str] = {}
+        if wait_ms is not None:
+            params["wait_ms"] = str(max(0, int(wait_ms)))
+        if while_phase is not None:
+            params["while_phase"] = str(while_phase)
+        path = f"{LIFECYCLE_PREFIX}/sessions/{seg}"
+        if params:
+            path = f"{path}?{urllib.parse.urlencode(params)}"
         _, _, data = self.transport.request_json(
             "GET",
-            f"{LIFECYCLE_PREFIX}/sessions/{seg}",
+            path,
             headers=self._mgmt_headers(),
             idempotent=True,
             expected_statuses=(200,),
@@ -1199,8 +1229,14 @@ class VeriNestClient:
                 unload_outcome={"state": "pending"},
             )
 
+        deadline = self._clock() + poll_timeout
+
         def _poll_unload() -> tuple[bool, SessionStatus | None]:
-            view = self.status(sandbox_id)
+            view = self.status(
+                sandbox_id,
+                wait_ms=self._long_poll_wait_ms(deadline),
+                while_phase="unloading",
+            )
             if view.phase == "unloaded":
                 return True, view
             if view.phase == "unloading":
@@ -1262,8 +1298,14 @@ class VeriNestClient:
                 phase="resuming",
             )
 
+        deadline = self._clock() + poll_timeout
+
         def _poll_resume() -> tuple[bool, SessionStatus | None]:
-            view = self.status(sandbox_id)
+            view = self.status(
+                sandbox_id,
+                wait_ms=self._long_poll_wait_ms(deadline),
+                while_phase="resuming",
+            )
             if view.phase == "running":
                 return True, view
             if view.phase == "resuming":
@@ -1343,8 +1385,14 @@ class VeriNestClient:
                 phase="terminating",
             )
 
+        deadline = self._clock() + poll_timeout
+
         def _poll_destroy() -> tuple[bool, SessionStatus | None]:
-            view = self.status(sandbox_id)
+            view = self.status(
+                sandbox_id,
+                wait_ms=self._long_poll_wait_ms(deadline),
+                while_phase="terminating",
+            )
             if view.phase == "cleaned":
                 return True, view
             if view.phase == "terminating":

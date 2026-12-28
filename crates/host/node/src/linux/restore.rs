@@ -346,6 +346,32 @@ fn bind_restored_listener(
     Ok(())
 }
 
+fn prewarm_handoff_from_claimed(
+    shell: &super::prewarm_pool::ClaimedPrewarmShell,
+) -> sandbox_runtime::PrewarmedNetworkHandoff {
+    sandbox_runtime::PrewarmedNetworkHandoff {
+        source_netns: shell.netns_name.clone(),
+        expected_inode: shell.netns_inode,
+        expected_device: shell.netns_device,
+    }
+}
+
+fn load_restore_with_prewarm<T>(
+    pool: &super::prewarm_pool::PrewarmPool,
+    load: impl FnOnce(
+        Option<&sandbox_runtime::PrewarmedNetworkHandoff>,
+    ) -> Result<T, sandbox_runtime::RuntimeError>,
+) -> NodeResult<(T, bool)> {
+    let claimed_shell = pool.claim_prewarm_shell();
+    let handoff = claimed_shell.as_ref().map(prewarm_handoff_from_claimed);
+    let prewarmed = handoff.is_some();
+    let result = load(handoff.as_ref());
+    if let Some(shell) = claimed_shell.as_ref() {
+        pool.retire_claimed_shell(shell);
+    }
+    Ok((result?, prewarmed))
+}
+
 impl LinuxWorker {
     fn restore_runtime(
         &self,
@@ -665,18 +691,29 @@ impl LinuxWorker {
                     slot,
                 },
             )?;
-            context.runtime.load_paused_snapshot(
-                &context.name,
-                stored.bundle(),
-                &context.profile.layout,
-                context.manifest,
-                *context.work_digest.as_bytes(),
-                sandbox_runtime::SnapshotRestoreOptions {
-                    timeout: context.profile.api_timeout,
-                    track_dirty_pages: self.config.enable_memory_diff,
-                    protected_boot_plan: context.protected_boot_plan,
-                },
-            )?
+            let started = std::time::Instant::now();
+            let (loaded, prewarmed) = load_restore_with_prewarm(&self.prewarm_pool, |handoff| {
+                context.runtime.load_paused_snapshot_with_handoff(
+                    &context.name,
+                    stored.bundle(),
+                    &context.profile.layout,
+                    context.manifest,
+                    *context.work_digest.as_bytes(),
+                    sandbox_runtime::SnapshotRestoreOptions {
+                        timeout: context.profile.api_timeout,
+                        track_dirty_pages: self.config.enable_memory_diff,
+                        protected_boot_plan: context.protected_boot_plan,
+                    },
+                    handoff,
+                )
+            })?;
+            if sandbox_runtime::timing_log_enabled() {
+                eprintln!(
+                    "[sandproof-timing] stage=restore_prepare prewarmed={prewarmed} elapsed_ms={:.3}",
+                    started.elapsed().as_secs_f64() * 1_000.0
+                );
+            }
+            loaded
         };
         let observed = require_loaded_candidate(observed, observe_only)?;
         Ok(ObservedResult::Prepared {
@@ -926,5 +963,100 @@ mod restore_perf_tests {
         let mut exited = running.clone();
         exited.state = LoadedSnapshotState::Exited;
         assert!(confirm_running_credential_once(&running, || Ok(exited), || Ok(true)).is_err());
+    }
+
+    #[test]
+    fn prewarm_pool_resume_handoff_rejects_ever_bound_and_builds_validated_handoff() {
+        use super::super::prewarm_pool::{
+            ClaimedPrewarmShell, PREWARM_META_FILE, PREWARM_PREFIX, PrewarmClaimDecision,
+            PrewarmPool, PrewarmShellMeta, PrewarmSlotState, decide_prewarm_claim,
+        };
+        use std::collections::BTreeSet;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // Pure claim policy must reject any shell that was ever bound to a tenant.
+        assert_eq!(
+            decide_prewarm_claim(PrewarmSlotState::ReadyFresh, true, true, true),
+            PrewarmClaimDecision::DiscardCorruptSlot
+        );
+        assert_eq!(
+            decide_prewarm_claim(PrewarmSlotState::ReadyFresh, false, true, true),
+            PrewarmClaimDecision::ClaimFreshSlot
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let chroot = dir.path().join("chroot");
+        let netns = dir.path().join("netns");
+        std::fs::create_dir(&chroot).unwrap();
+        std::fs::create_dir(&netns).unwrap();
+        let owner = rustix::process::geteuid().as_raw();
+        let pool = PrewarmPool::new_for_test(
+            "0123456789abcdef".to_owned(),
+            chroot.clone(),
+            netns,
+            owner,
+            2,
+            11,
+            "boot-restore-test",
+        );
+
+        // An ever_bound_to_tenant=true shell on disk is flagged as bound and never handed off.
+        let shell_id = format!("{PREWARM_PREFIX}0123456789abcdef-0");
+        let prewarm_root = chroot.join(".prewarm");
+        std::fs::create_dir(&prewarm_root).unwrap();
+        std::fs::set_permissions(&prewarm_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let shell_dir = prewarm_root.join(&shell_id);
+        std::fs::create_dir(&shell_dir).unwrap();
+        std::fs::set_permissions(&shell_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let bound_meta = PrewarmShellMeta {
+            shell_id: shell_id.clone(),
+            netns_name: shell_id.clone(),
+            netns_inode: 101,
+            netns_device: 22,
+            pool_epoch: 11,
+            host_boot_id: "boot-restore-test".to_owned(),
+            ever_bound_to_tenant: true,
+            state: PrewarmSlotState::ReadyFresh,
+        };
+        let meta_path = shell_dir.join(PREWARM_META_FILE);
+        std::fs::write(&meta_path, serde_json::to_vec(&bound_meta).unwrap()).unwrap();
+        std::fs::set_permissions(&meta_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        assert!(pool.inspect_startup_meta_bound(&shell_dir, &shell_id));
+        assert!(
+            pool.reclaim_unbound_prewarm_shells(&BTreeSet::new(), &BTreeSet::new())
+                .is_err()
+        );
+
+        let (ok_val, prewarmed_ok) = load_restore_with_prewarm(&pool, |handoff| {
+            assert!(handoff.is_none());
+            Ok(42_u32)
+        })
+        .unwrap();
+        assert_eq!(ok_val, 42);
+        assert!(!prewarmed_ok);
+
+        let err = load_restore_with_prewarm(&pool, |handoff| -> Result<(), _> {
+            assert!(handoff.is_none());
+            Err(sandbox_runtime::RuntimeError::InvalidConfiguration(
+                "simulated restore failure",
+            ))
+        });
+        assert!(err.is_err());
+
+        // Claimed shell maps cleanly into PrewarmedNetworkHandoff and retires shell_dir.
+        let claimed = ClaimedPrewarmShell {
+            shell_id,
+            netns_name: format!("{PREWARM_PREFIX}0123456789abcdef-1"),
+            netns_inode: 555,
+            netns_device: 8,
+            shell_dir: shell_dir.clone(),
+        };
+        let handoff = prewarm_handoff_from_claimed(&claimed);
+        assert_eq!(handoff.source_netns, claimed.netns_name);
+        assert_eq!(handoff.expected_inode, 555);
+        assert_eq!(handoff.expected_device, 8);
+        pool.retire_claimed_shell(&claimed);
+        assert!(!shell_dir.exists());
     }
 }

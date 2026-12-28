@@ -421,12 +421,34 @@ impl LifecycleReceiver for RegisteredHost {
         self.facade.observe_resume(intent, context).await
     }
 
+    async fn observe_resume_wait(
+        &self,
+        intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+        wait_ms: u64,
+    ) -> Result<sandproof_protocol::lifecycle::ResumeObservation, ReceiveError> {
+        self.facade
+            .observe_resume_wait(intent, context, wait_ms)
+            .await
+    }
+
     async fn observe_unload(
         &self,
         intent: AcceptedLifecycleIntent,
         context: AuthenticatedCenterContext,
     ) -> Result<sandproof_protocol::lifecycle::UnloadObservation, ReceiveError> {
         self.facade.observe_unload(intent, context).await
+    }
+
+    async fn observe_unload_wait(
+        &self,
+        intent: AcceptedLifecycleIntent,
+        context: AuthenticatedCenterContext,
+        wait_ms: u64,
+    ) -> Result<sandproof_protocol::lifecycle::UnloadObservation, ReceiveError> {
+        self.facade
+            .observe_unload_wait(intent, context, wait_ms)
+            .await
     }
     async fn confirm_renewal(
         &self,
@@ -456,6 +478,16 @@ impl LifecycleReceiver for RegisteredHost {
     ) -> Result<sandproof_protocol::lifecycle::TerminalLifecycleObservation, ReceiveError> {
         self.facade.observe_terminal(intent, context).await
     }
+    async fn observe_terminal_wait(
+        &self,
+        intent: AcceptedLifecycleIntent,
+        context: AuthenticatedCenterContext,
+        wait_ms: u64,
+    ) -> Result<sandproof_protocol::lifecycle::TerminalLifecycleObservation, ReceiveError> {
+        self.facade
+            .observe_terminal_wait(intent, context, wait_ms)
+            .await
+    }
     async fn record_lifecycle(
         &self,
         intent: AcceptedLifecycleIntent,
@@ -469,6 +501,16 @@ impl LifecycleReceiver for RegisteredHost {
         context: AuthenticatedCenterContext,
     ) -> Result<CreateObservation, ReceiveError> {
         self.facade.observe_create(intent, context).await
+    }
+    async fn observe_create_wait(
+        &self,
+        intent: AcceptedLifecycleIntent,
+        context: AuthenticatedCenterContext,
+        wait_ms: u64,
+    ) -> Result<CreateObservation, ReceiveError> {
+        self.facade
+            .observe_create_wait(intent, context, wait_ms)
+            .await
     }
     async fn observe_checkpoint_create(
         &self,

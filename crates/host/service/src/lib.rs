@@ -77,6 +77,7 @@ pub struct HostLifecycle<H: ControllerHost> {
     max_work: usize,
     scan_cursor: Arc<AtomicUsize>,
     wakeup: Arc<Notify>,
+    state_changed: Arc<Notify>,
     mode2_winner_cleaner: Arc<dyn Mode2WinnerCleaner>,
 }
 impl<H: ControllerHost> Clone for HostLifecycle<H> {
@@ -92,6 +93,7 @@ impl<H: ControllerHost> Clone for HostLifecycle<H> {
             max_work: self.max_work,
             scan_cursor: Arc::clone(&self.scan_cursor),
             wakeup: Arc::clone(&self.wakeup),
+            state_changed: Arc::clone(&self.state_changed),
             mode2_winner_cleaner: Arc::clone(&self.mode2_winner_cleaner),
         }
     }
@@ -238,6 +240,7 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
             max_work: 4,
             scan_cursor: Arc::new(AtomicUsize::new(0)),
             wakeup: Arc::new(Notify::new()),
+            state_changed: Arc::new(Notify::new()),
             mode2_winner_cleaner: Arc::new(UnconfiguredMode2WinnerCleaner),
         }
     }
@@ -251,6 +254,10 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
 
     pub fn wake_driver(&self) {
         self.wakeup.notify_one();
+    }
+
+    pub fn notify_state_changed(&self) {
+        self.state_changed.notify_waiters();
     }
 
     #[must_use]
@@ -285,6 +292,7 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
                 )
             })
             .await?;
+        self.notify_state_changed();
         self.wake_driver();
         Ok(result)
     }
@@ -383,7 +391,10 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         }
         while let Some(result) = workers.join_next().await {
             match result.map_err(|_| ApplicationError::OutcomeUnknown)? {
-                Ok(true) => report.workflows_completed += 1,
+                Ok(true) => {
+                    report.workflows_completed += 1;
+                    self.notify_state_changed();
+                }
                 Ok(false) | Err(ApplicationError::Busy) => report.unresolved_sandboxes += 1,
                 Err(error) => return Err(error),
             }
@@ -457,6 +468,30 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
         Ok(observation)
     }
 
+    async fn observe_unload_wait(
+        &self,
+        intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+        wait_ms: u64,
+    ) -> Result<sandproof_protocol::lifecycle::UnloadObservation, ReceiveError> {
+        let wait_ms = wait_ms.min(10_000);
+        if wait_ms == 0 {
+            return self.observe_unload(intent, context).await;
+        }
+        let notified = self.state_changed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let observation = self.observe_unload(intent.clone(), context.clone()).await?;
+        if !matches!(
+            observation.outcome,
+            sandproof_protocol::lifecycle::UnloadOutcome::Pending
+        ) {
+            return Ok(observation);
+        }
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(wait_ms), notified).await;
+        self.observe_unload(intent, context).await
+    }
+
     async fn confirm_renewal(
         &self,
         result: sandproof_protocol::lifecycle::RenewalConfirmation,
@@ -477,6 +512,7 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
         })
         .await
         .map_err(|_| ReceiveError::Unavailable)??;
+        self.notify_state_changed();
         self.wake_driver();
         Ok(confirmed)
     }
@@ -501,6 +537,7 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
         })
         .await
         .map_err(|_| ReceiveError::Unavailable)??;
+        self.notify_state_changed();
         self.wake_driver();
         Ok(confirmed)
     }
@@ -525,6 +562,7 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
         })
         .await
         .map_err(|_| ReceiveError::Unavailable)??;
+        self.notify_state_changed();
         self.wake_driver();
         Ok(closed)
     }
@@ -566,12 +604,59 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
         Ok(observation)
     }
 
+    async fn observe_terminal_wait(
+        &self,
+        intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+        wait_ms: u64,
+    ) -> Result<sandproof_protocol::lifecycle::TerminalLifecycleObservation, ReceiveError> {
+        let wait_ms = wait_ms.min(10_000);
+        if wait_ms == 0 {
+            return self.observe_terminal(intent, context).await;
+        }
+        let notified = self.state_changed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let observation = self
+            .observe_terminal(intent.clone(), context.clone())
+            .await?;
+        if observation.status != sandproof_protocol::lifecycle::TerminalStatus::Pending {
+            return Ok(observation);
+        }
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(wait_ms), notified).await;
+        self.observe_terminal(intent, context).await
+    }
+
     async fn observe_create(
         &self,
         intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
         context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
     ) -> Result<sandproof_protocol::lifecycle::CreateObservation, ReceiveError> {
         self.observe_create_using(intent, context, None).await
+    }
+
+    async fn observe_create_wait(
+        &self,
+        intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+        wait_ms: u64,
+    ) -> Result<sandproof_protocol::lifecycle::CreateObservation, ReceiveError> {
+        let wait_ms = wait_ms.min(10_000);
+        if wait_ms == 0 {
+            return self.observe_create(intent, context).await;
+        }
+        let notified = self.state_changed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let observation = self.observe_create(intent.clone(), context.clone()).await?;
+        if !matches!(
+            observation.readiness,
+            sandproof_protocol::lifecycle::CurrentCreateReadiness::Pending
+        ) {
+            return Ok(observation);
+        }
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(wait_ms), notified).await;
+        self.observe_create(intent, context).await
     }
 
     async fn observe_checkpoint_create(
@@ -609,6 +694,29 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
             self.wake_driver();
         }
         Ok(observation)
+    }
+    async fn observe_resume_wait(
+        &self,
+        intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+        wait_ms: u64,
+    ) -> Result<sandproof_protocol::lifecycle::ResumeObservation, ReceiveError> {
+        let wait_ms = wait_ms.min(10_000);
+        if wait_ms == 0 {
+            return self.observe_resume(intent, context).await;
+        }
+        let notified = self.state_changed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let observation = self.observe_resume(intent.clone(), context.clone()).await?;
+        if !matches!(
+            observation.readiness,
+            sandproof_protocol::lifecycle::CurrentResumeReadiness::Pending
+        ) {
+            return Ok(observation);
+        }
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(wait_ms), notified).await;
+        self.observe_resume(intent, context).await
     }
     async fn record_lifecycle(
         &self,
@@ -653,6 +761,7 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
         })
         .await
         .map_err(|_| ReceiveError::Unavailable)??;
+        self.notify_state_changed();
         self.wake_driver();
         Ok(recorded)
     }
@@ -685,5 +794,393 @@ impl<H: ControllerHost + Send + 'static> ValidationReceiver for HostLifecycle<H>
         })
         .await
         .map_err(|_| ReceiveError::Unavailable)?
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    dead_code,
+    clippy::duplicate_mod,
+    reason = "shared original application fixture"
+)]
+#[path = "../../controller/service/tests/support/lifecycle_application.rs"]
+mod long_poll_local;
+
+#[cfg(test)]
+mod long_poll_tests {
+    use super::long_poll_local as local;
+    use super::*;
+    use sandproof_controller_service::{InternalTemplate, capture::SourceProcessIdentity};
+    use sandproof_protocol::internal::lifecycle::CreateBinding;
+    use sandproof_protocol::lifecycle::{
+        CurrentCreateReadiness, CurrentResumeReadiness, ExpectedSession, LifecycleOperation,
+        TerminalStatus, UnloadOutcome,
+    };
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    struct Templates;
+    impl TemplateSource for Templates {
+        fn bound(&self, binding: &CreateBinding) -> Result<InternalTemplate, ApplicationError> {
+            let original = local::fixture::template();
+            if binding.template_revision != original.revision
+                || binding.template_digest != original.digest
+            {
+                return Err(ApplicationError::NotFound);
+            }
+            Ok(original)
+        }
+    }
+
+    fn setup_host_with_lose_activation(
+        lose_activation: bool,
+    ) -> (
+        tempfile::TempDir,
+        Arc<ControllerApplication<local::fixture::TestHost>>,
+        HostLifecycle<local::fixture::TestHost>,
+        AcceptedLifecycleIntent,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(local::fixture::State {
+            epoch: local::fixture::TestEpoch::Matching,
+            lose_activation,
+            source: Some(SourceProcessIdentity {
+                pid: 1234,
+                start_time_ticks: 5678,
+                boot_id: "fixture-boot".into(),
+            }),
+            ..local::fixture::State::default()
+        }));
+        let app = Arc::new(local::application(&dir.path().join("db"), state, true));
+        app.establish_lifecycle_host_epoch().unwrap();
+        let host = HostLifecycle::new(Arc::clone(&app));
+        let create = local::request();
+        (dir, app, host, create)
+    }
+
+    fn setup_host() -> (
+        tempfile::TempDir,
+        Arc<ControllerApplication<local::fixture::TestHost>>,
+        HostLifecycle<local::fixture::TestHost>,
+        AcceptedLifecycleIntent,
+    ) {
+        setup_host_with_lose_activation(false)
+    }
+
+    #[tokio::test]
+    async fn observe_wait_zero_returns_immediately_and_expiry_returns_pending() {
+        let (_dir, _app, host, create) = setup_host();
+        let ctx = local::context();
+        host.record_lifecycle(create.clone(), ctx.clone())
+            .await
+            .unwrap();
+
+        let started = Instant::now();
+        let obs = host
+            .observe_create_wait(create.clone(), ctx.clone(), 0)
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_millis(50));
+        assert!(matches!(obs.readiness, CurrentCreateReadiness::Pending));
+
+        let started = Instant::now();
+        let obs = host
+            .observe_create_wait(create.clone(), ctx.clone(), 60)
+            .await
+            .unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        assert!(matches!(obs.readiness, CurrentCreateReadiness::Pending));
+
+        host.advance(
+            create.clone(),
+            Some(local::fixture::template()),
+            local::fixture::compute(),
+        )
+        .await
+        .unwrap();
+        let mut unload = create.clone();
+        unload.accepted_version = 2;
+        unload.request.binding.expected = ExpectedSession::Version(1);
+        unload.request.binding.key.sequence = 2.try_into().unwrap();
+        unload.request.operation = LifecycleOperation::Unload {
+            source_incarnation: 101.try_into().unwrap(),
+            capture: 1.try_into().unwrap(),
+        };
+        host.record_lifecycle(unload.clone(), ctx.clone())
+            .await
+            .unwrap();
+        let started = Instant::now();
+        let unload_obs = host
+            .observe_unload_wait(unload, ctx.clone(), 0)
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_millis(50));
+        assert!(matches!(unload_obs.outcome, UnloadOutcome::Pending));
+
+        let mut destroy = create;
+        destroy.accepted_version = 3;
+        destroy.request.binding.expected = ExpectedSession::Version(2);
+        destroy.request.binding.key.sequence = 3.try_into().unwrap();
+        destroy.request.operation = LifecycleOperation::Destroy {};
+        host.record_lifecycle(destroy.clone(), ctx.clone())
+            .await
+            .unwrap();
+        let started = Instant::now();
+        let term_obs = host.observe_terminal_wait(destroy, ctx, 60).await.unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        assert_eq!(term_obs.status, TerminalStatus::Pending);
+    }
+
+    #[tokio::test]
+    async fn observe_resume_wait_zero_returns_immediately_and_expiry_returns_pending() {
+        let ctx = local::context();
+        let (_dir, _app, resume_host, resume_create) = setup_host_with_lose_activation(true);
+        resume_host
+            .record_lifecycle(resume_create.clone(), ctx.clone())
+            .await
+            .unwrap();
+        resume_host
+            .advance(
+                resume_create.clone(),
+                Some(local::fixture::template()),
+                local::fixture::compute(),
+            )
+            .await
+            .unwrap();
+        let mut unload = resume_create.clone();
+        unload.accepted_version = 2;
+        unload.request.binding.expected = ExpectedSession::Version(1);
+        unload.request.binding.key.sequence = 2.try_into().unwrap();
+        unload.request.operation = LifecycleOperation::Unload {
+            source_incarnation: 101.try_into().unwrap(),
+            capture: 1.try_into().unwrap(),
+        };
+        resume_host
+            .record_lifecycle(unload, ctx.clone())
+            .await
+            .unwrap();
+        let mut resume = resume_create;
+        resume.accepted_version = 3;
+        resume.request.binding.expected = ExpectedSession::Version(2);
+        resume.request.binding.key.sequence = 3.try_into().unwrap();
+        resume.request.operation = LifecycleOperation::Resume {
+            source_incarnation: 101.try_into().unwrap(),
+            capture: 1.try_into().unwrap(),
+            target_incarnation: 102.try_into().unwrap(),
+            manifest_digest: sandproof_protocol::lifecycle::ContentDigest::from_sha256([7; 32]),
+        };
+        resume_host
+            .record_lifecycle(resume.clone(), ctx.clone())
+            .await
+            .unwrap();
+        let started = Instant::now();
+        let resume_obs = resume_host
+            .observe_resume_wait(resume.clone(), ctx.clone(), 0)
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_millis(50));
+        assert!(matches!(
+            resume_obs.readiness,
+            CurrentResumeReadiness::Pending
+        ));
+
+        let started = Instant::now();
+        let resume_obs = resume_host
+            .observe_resume_wait(resume, ctx, 60)
+            .await
+            .unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        assert!(matches!(
+            resume_obs.readiness,
+            CurrentResumeReadiness::Pending
+        ));
+    }
+
+    #[tokio::test]
+    async fn observe_create_and_terminal_wait_wake_immediately_without_holding_permits() {
+        let (_dir, _app, host, create) = setup_host();
+        let ctx = local::context();
+        host.record_lifecycle(create.clone(), ctx.clone())
+            .await
+            .unwrap();
+
+        // Spawn two concurrent long-polls while a third non-wait observe runs.
+        // Because permits are dropped before sleeping, zero observation permits
+        // or waiters are consumed during the wait!
+        let h1 = host.clone();
+        let c1 = create.clone();
+        let ctx1 = ctx.clone();
+        let waiter1 = tokio::spawn(async move { h1.observe_create_wait(c1, ctx1, 2000).await });
+
+        let h2 = host.clone();
+        let c2 = create.clone();
+        let ctx2 = ctx.clone();
+        let waiter2 = tokio::spawn(async move { h2.observe_create_wait(c2, ctx2, 2000).await });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(host.observations.available_permits(), 2);
+        assert_eq!(host.observation_waiters.available_permits(), 2);
+
+        // Concurrent non-wait observe succeeds without contention while both long-polls sleep.
+        let instant = host
+            .observe_create_wait(create.clone(), ctx.clone(), 0)
+            .await
+            .unwrap();
+        assert!(matches!(instant.readiness, CurrentCreateReadiness::Pending));
+
+        // Drive Create via scheduler -> notifies state_changed and wakes both waiters immediately.
+        let driver_cfg = DriverConfig {
+            node: local::config().node,
+            compute: local::fixture::compute(),
+            interval: Duration::from_millis(100),
+        };
+        let total_started = Instant::now();
+        let report = host
+            .drive_once(driver_cfg.clone(), Arc::new(Templates))
+            .await
+            .unwrap();
+        assert_eq!(report.advanced, 1);
+        let wake_started = Instant::now();
+
+        let obs1 = waiter1.await.unwrap().unwrap();
+        let obs2 = waiter2.await.unwrap().unwrap();
+        assert!(wake_started.elapsed() < Duration::from_millis(200));
+        assert!(total_started.elapsed() < Duration::from_secs(1));
+        assert!(matches!(
+            obs1.readiness,
+            CurrentCreateReadiness::Observed { .. }
+        ));
+        assert!(matches!(
+            obs2.readiness,
+            CurrentCreateReadiness::Observed { .. }
+        ));
+
+        // Now test Destroy / observe_terminal_wait wakeup via scheduler driver.
+        let mut destroy = create.clone();
+        destroy.accepted_version = 2;
+        destroy.request.binding.expected = ExpectedSession::Version(1);
+        destroy.request.binding.key.sequence = 2.try_into().unwrap();
+        destroy.request.operation = LifecycleOperation::Destroy {};
+        host.record_lifecycle(destroy.clone(), ctx.clone())
+            .await
+            .unwrap();
+
+        let h3 = host.clone();
+        let d3 = destroy.clone();
+        let ctx3 = ctx.clone();
+        let term_waiter =
+            tokio::spawn(async move { h3.observe_terminal_wait(d3, ctx3, 2000).await });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(host.observations.available_permits(), 2);
+        let total_started = Instant::now();
+        for _ in 0..2 {
+            let report = host
+                .drive_once(driver_cfg.clone(), Arc::new(Templates))
+                .await
+                .unwrap();
+            if report.advanced > 0 {
+                break;
+            }
+        }
+        let wake_started = Instant::now();
+        let term_obs = term_waiter.await.unwrap().unwrap();
+        assert!(wake_started.elapsed() < Duration::from_millis(200));
+        assert!(total_started.elapsed() < Duration::from_secs(1));
+        assert_eq!(term_obs.status, TerminalStatus::Cleaned);
+    }
+
+    #[tokio::test]
+    async fn observe_unload_and_resume_wait_wake_immediately_on_notify_state_changed() {
+        let (_dir, _app, host, create) = setup_host();
+        let ctx = local::context();
+        host.record_lifecycle(create.clone(), ctx.clone())
+            .await
+            .unwrap();
+        host.advance(
+            create.clone(),
+            Some(local::fixture::template()),
+            local::fixture::compute(),
+        )
+        .await
+        .unwrap();
+
+        let mut unload = create.clone();
+        unload.accepted_version = 2;
+        unload.request.binding.expected = ExpectedSession::Version(1);
+        unload.request.binding.key.sequence = 2.try_into().unwrap();
+        unload.request.operation = LifecycleOperation::Unload {
+            source_incarnation: 101.try_into().unwrap(),
+            capture: 1.try_into().unwrap(),
+        };
+        host.record_lifecycle(unload.clone(), ctx.clone())
+            .await
+            .unwrap();
+
+        let h_notify = host.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            h_notify.notify_state_changed();
+        });
+        let started = Instant::now();
+        let obs = host
+            .observe_unload_wait(unload, ctx.clone(), 2000)
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_millis(150));
+        assert!(matches!(obs.outcome, UnloadOutcome::Pending));
+
+        let (_dir2, _app2, resume_host, resume_create) = setup_host_with_lose_activation(true);
+        resume_host
+            .record_lifecycle(resume_create.clone(), ctx.clone())
+            .await
+            .unwrap();
+        resume_host
+            .advance(
+                resume_create.clone(),
+                Some(local::fixture::template()),
+                local::fixture::compute(),
+            )
+            .await
+            .unwrap();
+        let mut unload_for_resume = resume_create.clone();
+        unload_for_resume.accepted_version = 2;
+        unload_for_resume.request.binding.expected = ExpectedSession::Version(1);
+        unload_for_resume.request.binding.key.sequence = 2.try_into().unwrap();
+        unload_for_resume.request.operation = LifecycleOperation::Unload {
+            source_incarnation: 101.try_into().unwrap(),
+            capture: 1.try_into().unwrap(),
+        };
+        resume_host
+            .record_lifecycle(unload_for_resume, ctx.clone())
+            .await
+            .unwrap();
+        let mut resume = resume_create;
+        resume.accepted_version = 3;
+        resume.request.binding.expected = ExpectedSession::Version(2);
+        resume.request.binding.key.sequence = 3.try_into().unwrap();
+        resume.request.operation = LifecycleOperation::Resume {
+            source_incarnation: 101.try_into().unwrap(),
+            capture: 1.try_into().unwrap(),
+            target_incarnation: 102.try_into().unwrap(),
+            manifest_digest: sandproof_protocol::lifecycle::ContentDigest::from_sha256([7; 32]),
+        };
+        resume_host
+            .record_lifecycle(resume.clone(), ctx.clone())
+            .await
+            .unwrap();
+
+        let h_notify = resume_host.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            h_notify.notify_state_changed();
+        });
+        let started = Instant::now();
+        let obs = resume_host
+            .observe_resume_wait(resume, ctx, 2000)
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_millis(150));
+        assert!(matches!(obs.readiness, CurrentResumeReadiness::Pending));
     }
 }

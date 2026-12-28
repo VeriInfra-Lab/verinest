@@ -734,71 +734,75 @@ impl LinuxWorker {
         secret: &super::GuestSecret,
     ) -> NodeResult<()> {
         let total_started = Instant::now();
-        let deadline = total_started + Duration::from_secs(30);
-        let mut poll_index: u32 = 0;
-        loop {
-            let status = self
-                .guest_status(name, "GET", "/health", None)
-                .during(ActivationCheck::EnvdHealth)?;
-            if status == "204" {
-                break;
-            }
-            if Instant::now() >= deadline {
-                return Err(guest_status_error(ActivationCheck::EnvdHealth, &status));
-            }
-            let backoff_ms = if poll_index < 40 {
-                5
-            } else if poll_index < 80 {
-                25
-            } else {
-                100
-            };
-            poll_index = poll_index.saturating_add(1);
-            thread::sleep(Duration::from_millis(backoff_ms));
-        }
-        let health_elapsed = total_started.elapsed();
-
-        let init_started = Instant::now();
+        let token = secret.token.clone();
+        let env_vars = secret.env_vars.clone();
         let startup = secret
             .template
             .as_ref()
-            .and_then(|value| value.startup.as_ref());
-        let timestamp_unix_ms = current_unix_ms().during(ActivationCheck::EnvdInit)?;
-        let entropy_seed_hex = generate_entropy_seed_hex().during(ActivationCheck::EnvdInit)?;
-        let init = crate::startup::init_payload_with_reseed(
-            &secret.token,
-            &secret.env_vars,
-            startup,
-            Some(timestamp_unix_ms),
-            Some(&entropy_seed_hex),
-        );
-        let body = serde_json::to_vec(&init).during(ActivationCheck::EnvdInit)?;
-        let status = self
-            .guest_status(name, "POST", "/init", Some(&body))
-            .during(ActivationCheck::EnvdInit)?;
-        if status != "204" {
-            return Err(guest_status_error(ActivationCheck::EnvdInit, &status));
-        }
-        let init_elapsed = init_started.elapsed();
+            .and_then(|value| value.startup.clone());
 
-        // A debug-only crash window after envd accepted the request but
-        // before the host can record authenticated readiness.
-        #[cfg(debug_assertions)]
-        if std::env::var("SANDPROOF_TEST_EXIT_AFTER_GUEST_INIT")
-            .ok()
-            .as_deref()
-            == Some("activate_vm")
-        {
-            std::process::exit(88);
-        }
-        let file_started = Instant::now();
-        self.require_guest_file_access(name, &secret.token)?;
+        let result = self.activate_guest_keepalive(
+            name,
+            &secret.token,
+            total_started,
+            move || -> Result<Vec<u8>, String> {
+                let timestamp_unix_ms = current_unix_ms().map_err(|err| err.to_string())?;
+                let entropy_seed_hex =
+                    generate_entropy_seed_hex().map_err(|err| err.to_string())?;
+                let init = crate::startup::init_payload_with_reseed(
+                    &token,
+                    &env_vars,
+                    startup.as_ref(),
+                    Some(timestamp_unix_ms),
+                    Some(&entropy_seed_hex),
+                );
+                serde_json::to_vec(&init).map_err(|err| err.to_string())
+            },
+            || {
+                // A debug-only crash window after envd accepted the request but
+                // before the host can record authenticated readiness.
+                #[cfg(debug_assertions)]
+                if std::env::var("SANDPROOF_TEST_EXIT_AFTER_GUEST_INIT")
+                    .ok()
+                    .as_deref()
+                    == Some("activate_vm")
+                {
+                    std::process::exit(88);
+                }
+            },
+        );
+
+        let timings = match result {
+            Ok(timings) => timings,
+            Err(super::guest_transport::ActivateGuestFailure::HttpStatus { stage, status }) => {
+                let check = match stage {
+                    super::guest_transport::ActivateStage::Health => ActivationCheck::EnvdHealth,
+                    super::guest_transport::ActivateStage::Init => ActivationCheck::EnvdInit,
+                    super::guest_transport::ActivateStage::FileAccess => {
+                        ActivationCheck::EnvdFileAccess
+                    }
+                };
+                return Err(guest_status_error(check, &status));
+            }
+            Err(super::guest_transport::ActivateGuestFailure::Transport { stage, message }) => {
+                let check = match stage {
+                    super::guest_transport::ActivateStage::Health => ActivationCheck::EnvdHealth,
+                    super::guest_transport::ActivateStage::Init => ActivationCheck::EnvdInit,
+                    super::guest_transport::ActivateStage::FileAccess => {
+                        ActivationCheck::EnvdFileAccess
+                    }
+                };
+                return Err(activation_error(check, message.into()));
+            }
+        };
+
         if sandbox_runtime::timing_log_enabled() {
             eprintln!(
-                "[sandproof-timing] stage=activate_guest vm={name} health_polls={poll_index} health_ms={:.3} init_ms={:.3} file_ms={:.3} total_ms={:.3}",
-                health_elapsed.as_secs_f64() * 1_000.0,
-                init_elapsed.as_secs_f64() * 1_000.0,
-                file_started.elapsed().as_secs_f64() * 1_000.0,
+                "[sandproof-timing] stage=activate_guest vm={name} health_polls={} health_ms={:.3} init_ms={:.3} file_ms={:.3} total_ms={:.3}",
+                timings.health_polls,
+                timings.health_elapsed.as_secs_f64() * 1_000.0,
+                timings.init_elapsed.as_secs_f64() * 1_000.0,
+                timings.file_elapsed.as_secs_f64() * 1_000.0,
                 total_started.elapsed().as_secs_f64() * 1_000.0,
             );
         }

@@ -2,9 +2,9 @@
 //! Durable claim/pins/MayHaveExecuted are controller obligations, not inferred
 //! from a path, this physical record, or a paused response.
 use super::{
-    OriginalPauseObservation, Runtime, RuntimeConfig, RuntimeError, RuntimeProcessIdentity,
-    SnapshotLayout, boot_plan::BootPlan, copy_private_kernel, read_trusted_record, validate_id,
-    validate_socket_path, verify_workcheckpoint_legacy_kernel,
+    OriginalPauseObservation, PrewarmedNetworkHandoff, Runtime, RuntimeConfig, RuntimeError,
+    RuntimeProcessIdentity, SnapshotLayout, boot_plan::BootPlan, copy_private_kernel,
+    read_trusted_record, validate_id, validate_socket_path, verify_workcheckpoint_legacy_kernel,
 };
 use crate::snapshot_store::{FileStamp, SnapshotArtifact, SnapshotBundle, matches_entry};
 use rustix::fs::{self, Mode, OFlags};
@@ -73,6 +73,9 @@ pub struct SnapshotRestoreOptions {
     /// for the legacy `workcheckpoint` profile and absent for ordinary restore.
     pub protected_boot_plan: Option<[u8; 32]>,
 }
+
+const RESTORE_PREFETCH_MEMORY_BYTES: u64 = 128 * 1024 * 1024;
+const RESTORE_PREFETCH_DISK_BYTES: u64 = 64 * 1024 * 1024;
 
 fn invalid(message: &'static str) -> RuntimeError {
     RuntimeError::IdentityMismatch(message)
@@ -197,6 +200,32 @@ pub(super) fn sync_restore_staging(root: &File, backing: &File) -> Result<(), Ru
     backing.sync_all()?;
     root.sync_all()?;
     Ok(())
+}
+
+fn prefetch_restore_working_set(root: &File, backing: &File, tracked_memory: Option<&File>) {
+    if crate::snapshot_store::host_memory_low() {
+        return;
+    }
+    if let Some(memory) = tracked_memory {
+        let _ = uffd::advise_restore_working_set_willneed(memory, RESTORE_PREFETCH_MEMORY_BYTES);
+    } else if let Ok(fd) = fs::openat(
+        backing,
+        "restore-memory.bin",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        let memory = File::from(fd);
+        let _ = uffd::advise_restore_working_set_willneed(&memory, RESTORE_PREFETCH_MEMORY_BYTES);
+    }
+    if let Ok(fd) = fs::openat(
+        root,
+        "rootfs.ext4",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        let disk = File::from(fd);
+        let _ = uffd::advise_restore_working_set_willneed(&disk, RESTORE_PREFETCH_DISK_BYTES);
+    }
 }
 
 fn load_request_with_backend(
@@ -341,6 +370,32 @@ impl Runtime {
         work_sha256: [u8; 32],
         options: SnapshotRestoreOptions,
     ) -> Result<LoadedSnapshotObservation, RuntimeError> {
+        self.load_paused_snapshot_with_handoff(
+            id,
+            bundle,
+            layout,
+            manifest_sha256,
+            work_sha256,
+            options,
+            None,
+        )
+    }
+
+    /// Issue the only load for a fresh candidate, optionally adopting a validated
+    /// prewarmed network namespace shell when `prewarm_net` is `Some`.
+    /// # Errors
+    /// Every error preserves the claim, source and partial private materials.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_paused_snapshot_with_handoff(
+        &self,
+        id: &str,
+        bundle: &SnapshotBundle,
+        layout: &SnapshotLayout,
+        manifest_sha256: [u8; 32],
+        work_sha256: [u8; 32],
+        options: SnapshotRestoreOptions,
+        prewarm_net: Option<&PrewarmedNetworkHandoff>,
+    ) -> Result<LoadedSnapshotObservation, RuntimeError> {
         self.load_paused_snapshot_inner(
             id,
             bundle,
@@ -348,6 +403,7 @@ impl Runtime {
             manifest_sha256,
             work_sha256,
             options,
+            prewarm_net,
             &uffd::MemBackend::default_restore_file(),
             |_, _| Ok(()),
         )
@@ -389,36 +445,39 @@ impl Runtime {
             manifest_sha256,
             work_sha256,
             options,
+            None,
             &mem_backend,
             prepare_uffd,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn load_paused_snapshot_inner(
+    fn validate_restore_preconditions(
         &self,
         id: &str,
         bundle: &SnapshotBundle,
         layout: &SnapshotLayout,
         manifest_sha256: [u8; 32],
-        work_sha256: [u8; 32],
         options: SnapshotRestoreOptions,
+        prewarm_net: Option<&PrewarmedNetworkHandoff>,
         mem_backend: &uffd::MemBackend,
-        prepare_uffd: impl FnOnce(&Path, &Path) -> Result<(), RuntimeError>,
-    ) -> Result<LoadedSnapshotObservation, RuntimeError> {
+    ) -> Result<(), RuntimeError> {
         mem_backend.validate()?;
-        let SnapshotRestoreOptions {
-            timeout,
-            track_dirty_pages,
-            protected_boot_plan,
-        } = options;
-        if track_dirty_pages && matches!(mem_backend, uffd::MemBackend::Uffd { .. }) {
+        if options.track_dirty_pages && matches!(mem_backend, uffd::MemBackend::Uffd { .. }) {
             return Err(RuntimeError::InvalidConfiguration(
                 "UFFD memory backend does not support dirty-page diff tracking",
             ));
         }
-        require_snapshot_boot_plan(&self.config, protected_boot_plan)?;
-        if !restore_timeout_valid(timeout.as_secs(), timeout.subsec_nanos()) {
+        if let Some(handoff) = prewarm_net {
+            if self.config.private_netns.is_none() {
+                return Err(RuntimeError::InvalidConfiguration(
+                    "prewarmed network handoff requires private_netns",
+                ));
+            }
+            handoff.validate()?;
+        }
+        require_snapshot_boot_plan(&self.config, options.protected_boot_plan)?;
+        if !restore_timeout_valid(options.timeout.as_secs(), options.timeout.subsec_nanos()) {
             return Err(invalid("restore API timeout"));
         }
         validate_id(id)?;
@@ -432,6 +491,52 @@ impl Runtime {
         // Validate the fixed template kernel, but never copy its pristine disk
         // over the saved writable drive.
         super::check_trusted_path(&self.config.kernel)?;
+        Ok(())
+    }
+
+    fn prepare_restore_network(
+        &self,
+        id: &str,
+        claim: &Path,
+        prewarm_net: Option<&PrewarmedNetworkHandoff>,
+    ) -> Result<(), RuntimeError> {
+        if self.config.private_netns.is_some() {
+            if let Some(handoff) = prewarm_net {
+                self.adopt_prewarmed_network(id, claim, handoff)?;
+            } else {
+                self.prepare_private_network(id, claim)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_paused_snapshot_inner(
+        &self,
+        id: &str,
+        bundle: &SnapshotBundle,
+        layout: &SnapshotLayout,
+        manifest_sha256: [u8; 32],
+        work_sha256: [u8; 32],
+        options: SnapshotRestoreOptions,
+        prewarm_net: Option<&PrewarmedNetworkHandoff>,
+        mem_backend: &uffd::MemBackend,
+        prepare_uffd: impl FnOnce(&Path, &Path) -> Result<(), RuntimeError>,
+    ) -> Result<LoadedSnapshotObservation, RuntimeError> {
+        self.validate_restore_preconditions(
+            id,
+            bundle,
+            layout,
+            manifest_sha256,
+            options,
+            prewarm_net,
+            mem_backend,
+        )?;
+        let SnapshotRestoreOptions {
+            timeout,
+            track_dirty_pages,
+            protected_boot_plan,
+        } = options;
         let intent = RestoreIntent {
             version: 1,
             resource_id: id.into(),
@@ -446,9 +551,7 @@ impl Runtime {
         self.write_new_record(&claim.join("restore-intent.json"), &intent)?;
         self.reserve_jail(id, 0)?;
         self.prepare_cgroup(id)?;
-        if self.config.private_netns.is_some() {
-            self.prepare_private_network(id, &claim)?;
-        }
+        self.prepare_restore_network(id, &claim, prewarm_net)?;
         // Network helpers have completed; hold the original exclusive gate
         // across process launch, private clones and the load API exchange.
         let _gate = self.acquire_helper_gate()?;
@@ -486,6 +589,13 @@ impl Runtime {
         }
         let load_bytes = load_request_with_backend(track_dirty_pages, mem_backend)?;
         self.api_with_timeout(id, "PUT", "/snapshot/load", Some(&load_bytes), timeout)?;
+        if matches!(mem_backend, uffd::MemBackend::File { .. }) {
+            prefetch_restore_working_set(
+                &root,
+                &backing,
+                diff_parent.as_ref().map(|(memory, _)| memory),
+            );
+        }
         let observed = self.observe_loaded_snapshot(id, manifest_sha256, work_sha256)?;
         if observed.state != LoadedSnapshotState::Paused {
             return Err(invalid("load did not leave exact candidate paused"));
@@ -1003,5 +1113,182 @@ mod tests {
         );
         std::fs::set_permissions(&bundle_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(matches!(result, Err(RuntimeError::InvalidConfiguration(_))));
+    }
+
+    fn test_handoff_fixture(
+        key: [u8; 32],
+    ) -> (
+        tempfile::TempDir,
+        SnapshotLayout,
+        SnapshotBundle,
+        PathBuf,
+        RuntimeConfig,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let owner = rustix::process::geteuid().as_raw();
+        let layout =
+            SnapshotLayout::initialize_for_owner_without_xfs_probe(temp.path(), [1; 32], owner)
+                .unwrap();
+        let mut hex = String::from("capture-");
+        for byte in key {
+            use std::fmt::Write as _;
+            write!(&mut hex, "{byte:02x}").unwrap();
+        }
+        let bundle_dir = layout.store_root().join(hex);
+        std::fs::create_dir(&bundle_dir).unwrap();
+        for (name, bytes) in [
+            ("manifest.json", b"manifest" as &[u8]),
+            ("state.bin", b"state"),
+            ("memory.bin", b"memory"),
+            ("disk-0.img", b"disk"),
+        ] {
+            let p = bundle_dir.join(name);
+            std::fs::write(&p, bytes).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o400)).unwrap();
+        }
+        std::fs::set_permissions(&bundle_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let bundle = layout
+            .open_bundle_for_test(
+                key,
+                crate::snapshot_store::BundleReadLimits {
+                    state_bytes: 64,
+                    memory_bytes: 64,
+                    disk_bytes: 64,
+                },
+            )
+            .unwrap();
+        let config = RuntimeConfig {
+            workcheckpoint_legacy_mmio: false,
+            workcheckpoint_kernel: None,
+            guest_instance_id: "guest".into(),
+            console_policy: None,
+            host_slot: None,
+            jailer: "/usr/bin/true".into(),
+            firecracker: "/usr/bin/true".into(),
+            chroot_base: layout.runtime_root(),
+            kernel: "/kernel".into(),
+            rootfs: "/rootfs".into(),
+            vm_uid: owner,
+            vm_gid: rustix::process::getegid().as_raw(),
+            vcpu_count: 1,
+            memory_mib: 128,
+            host_resources: None,
+            private_netns: None,
+            access_token_hash: None,
+        };
+        (temp, layout, bundle, bundle_dir, config)
+    }
+
+    #[test]
+    fn load_paused_snapshot_with_handoff_validates_prewarm_before_claiming() {
+        let (_temp, layout, bundle, bundle_dir, base_config) = test_handoff_fixture([9_u8; 32]);
+        let valid_handoff = PrewarmedNetworkHandoff {
+            source_netns: "sp-prewarm-0123456789abcdef-0".into(),
+            expected_inode: 42,
+            expected_device: 7,
+        };
+        let no_netns_runtime = Runtime {
+            config: base_config.clone(),
+        };
+        let missing_netns_err = no_netns_runtime.load_paused_snapshot_with_handoff(
+            "vm-handoff-no-netns",
+            &bundle,
+            &layout,
+            [1; 32],
+            [2; 32],
+            SnapshotRestoreOptions {
+                timeout: Duration::from_secs(5),
+                track_dirty_pages: false,
+                protected_boot_plan: None,
+            },
+            Some(&valid_handoff),
+        );
+        assert!(matches!(
+            missing_netns_err,
+            Err(RuntimeError::InvalidConfiguration(_))
+        ));
+        assert!(
+            !layout
+                .runtime_root()
+                .join(".claims")
+                .join("vm-handoff-no-netns")
+                .exists()
+        );
+
+        let mut netns_config = base_config;
+        netns_config.private_netns = Some(PathBuf::from("/run/netns/vm-handoff-bad"));
+        let netns_runtime = Runtime {
+            config: netns_config,
+        };
+        let bad_handoff = PrewarmedNetworkHandoff {
+            source_netns: "not-a-prewarm-ns".into(),
+            expected_inode: 42,
+            expected_device: 7,
+        };
+        let bad_handoff_err = netns_runtime.load_paused_snapshot_with_handoff(
+            "vm-handoff-bad",
+            &bundle,
+            &layout,
+            [1; 32],
+            [2; 32],
+            SnapshotRestoreOptions {
+                timeout: Duration::from_secs(5),
+                track_dirty_pages: false,
+                protected_boot_plan: None,
+            },
+            Some(&bad_handoff),
+        );
+        assert!(matches!(
+            bad_handoff_err,
+            Err(RuntimeError::InvalidConfiguration(_))
+        ));
+        assert!(
+            !layout
+                .runtime_root()
+                .join(".claims")
+                .join("vm-handoff-bad")
+                .exists()
+        );
+        std::fs::set_permissions(&bundle_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn prefetch_restore_working_set_preserves_sparse_files_and_handles_missing_files() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let restore_dir = dir.path().join("restore");
+        std::fs::create_dir(&restore_dir).unwrap();
+        let mem_file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(restore_dir.join("restore-memory.bin"))
+            .unwrap();
+        mem_file.set_len(256 * 1024 * 1024).unwrap();
+        let disk_file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(dir.path().join("rootfs.ext4"))
+            .unwrap();
+        disk_file.set_len(128 * 1024 * 1024).unwrap();
+
+        let root_fd = File::open(dir.path()).unwrap();
+        let backing_fd = File::open(&restore_dir).unwrap();
+
+        prefetch_restore_working_set(&root_fd, &backing_fd, None);
+        assert_eq!(mem_file.metadata().unwrap().blocks(), 0);
+        assert_eq!(disk_file.metadata().unwrap().blocks(), 0);
+
+        prefetch_restore_working_set(&root_fd, &backing_fd, Some(&mem_file));
+        assert_eq!(mem_file.metadata().unwrap().blocks(), 0);
+        assert_eq!(disk_file.metadata().unwrap().blocks(), 0);
+
+        // Missing files or symlinks must not panic or error.
+        let empty_dir = tempfile::tempdir().unwrap();
+        let empty_fd = File::open(empty_dir.path()).unwrap();
+        prefetch_restore_working_set(&empty_fd, &empty_fd, None);
     }
 }

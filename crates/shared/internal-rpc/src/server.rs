@@ -168,6 +168,17 @@ pub trait LifecycleReceiver: Send + Sync + 'static {
     ) -> impl std::future::Future<
         Output = Result<sandproof_protocol::lifecycle::ResumeObservation, ReceiveError>,
     > + Send;
+    /// Long-poll variant of [`Self::observe_resume`]; default delegates immediately.
+    fn observe_resume_wait(
+        &self,
+        intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+        _wait_ms: u64,
+    ) -> impl std::future::Future<
+        Output = Result<sandproof_protocol::lifecycle::ResumeObservation, ReceiveError>,
+    > + Send {
+        self.observe_resume(intent, context)
+    }
     /// Read a completed original Unload from durable host state only.
     fn observe_unload(
         &self,
@@ -177,6 +188,17 @@ pub trait LifecycleReceiver: Send + Sync + 'static {
         Output = Result<sandproof_protocol::lifecycle::UnloadObservation, ReceiveError>,
     > + Send {
         std::future::ready(Err(ReceiveError::Unavailable))
+    }
+    /// Long-poll variant of [`Self::observe_unload`]; default delegates immediately.
+    fn observe_unload_wait(
+        &self,
+        intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+        _wait_ms: u64,
+    ) -> impl std::future::Future<
+        Output = Result<sandproof_protocol::lifecycle::UnloadObservation, ReceiveError>,
+    > + Send {
+        self.observe_unload(intent, context)
     }
 
     /// Exact SDK Renew result only; unsupported receivers cannot confirm it.
@@ -218,6 +240,17 @@ pub trait LifecycleReceiver: Send + Sync + 'static {
     > + Send {
         std::future::ready(Err(ReceiveError::Unavailable))
     }
+    /// Long-poll variant of [`Self::observe_terminal`]; default delegates immediately.
+    fn observe_terminal_wait(
+        &self,
+        intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+        _wait_ms: u64,
+    ) -> impl std::future::Future<
+        Output = Result<sandproof_protocol::lifecycle::TerminalLifecycleObservation, ReceiveError>,
+    > + Send {
+        self.observe_terminal(intent, context)
+    }
     /// One original readonly Create observation; unsupported receivers refuse.
     fn observe_create(
         &self,
@@ -227,6 +260,17 @@ pub trait LifecycleReceiver: Send + Sync + 'static {
         Output = Result<sandproof_protocol::lifecycle::CreateObservation, ReceiveError>,
     > + Send {
         std::future::ready(Err(ReceiveError::Unavailable))
+    }
+    /// Long-poll variant of [`Self::observe_create`]; default delegates immediately.
+    fn observe_create_wait(
+        &self,
+        intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+        _wait_ms: u64,
+    ) -> impl std::future::Future<
+        Output = Result<sandproof_protocol::lifecycle::CreateObservation, ReceiveError>,
+    > + Send {
+        self.observe_create(intent, context)
     }
     /// Observe Create using only this published checkpoint listener.
     fn observe_checkpoint_create(
@@ -464,8 +508,14 @@ impl<H: LifecycleReceiver + DataReceiver + ValidationReceiver + CacheReceiver + 
             return Ok(receive_data(request, context, prefix, &*self.handler, streaming).await);
         }
         if let Some(call) = lifecycle_call_for_path(request.uri().path()) {
-            let work =
-                lifecycle::respond(request, peer, self.lifecycle.as_ref(), &*self.handler, call);
+            let work = lifecycle::respond(
+                request,
+                peer,
+                self.lifecycle.as_ref(),
+                &*self.handler,
+                call,
+                self.limits.request_timeout,
+            );
             return Ok(timeout(self.limits.request_timeout, work)
                 .await
                 .unwrap_or_else(|_| response(StatusCode::REQUEST_TIMEOUT, Bytes::new()))

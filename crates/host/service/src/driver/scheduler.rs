@@ -288,62 +288,67 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
             let config = config.clone();
             workers.spawn(async move {
                 let node = config.node.clone();
-                host.execute_blocking(permit, move |app| {
-                    let result = match candidate {
-                        Candidate::Create(intent) => {
-                            let LifecycleOperation::Create { create, .. } =
-                                &intent.request.operation
-                            else {
-                                return Err(ApplicationError::Invalid);
-                            };
-                            let template = templates.bound(create).ok();
-                            let verification = template
-                                .as_ref()
-                                .and_then(|_| templates.verification(create));
-                            app.advance_recorded_lifecycle_create_with_verification(
+                let outcome = host
+                    .execute_blocking(permit, move |app| {
+                        let result = match candidate {
+                            Candidate::Create(intent) => {
+                                let LifecycleOperation::Create { create, .. } =
+                                    &intent.request.operation
+                                else {
+                                    return Err(ApplicationError::Invalid);
+                                };
+                                let template = templates.bound(create).ok();
+                                let verification = template
+                                    .as_ref()
+                                    .and_then(|_| templates.verification(create));
+                                app.advance_recorded_lifecycle_create_with_verification(
+                                    &intent,
+                                    &config.node,
+                                    template,
+                                    config.compute,
+                                    verification.as_deref(),
+                                )
+                                .map(|_| true)
+                            }
+                            Candidate::Unload(intent) => {
+                                let result =
+                                    app.advance_recorded_lifecycle_unload(&intent, &config.node);
+                                #[cfg(all(target_os = "linux", debug_assertions))]
+                                if matches!(result, Err(ApplicationError::Busy)) {
+                                    crate::data_gateway::test_unload_busy(&intent, app);
+                                }
+                                result
+                            }
+                            Candidate::Resume(intent) => app.advance_recorded_lifecycle_resume(
                                 &intent,
                                 &config.node,
-                                template,
                                 config.compute,
-                                verification.as_deref(),
-                            )
-                            .map(|_| true)
-                        }
-                        Candidate::Unload(intent) => {
-                            let result =
-                                app.advance_recorded_lifecycle_unload(&intent, &config.node);
-                            #[cfg(all(target_os = "linux", debug_assertions))]
-                            if matches!(result, Err(ApplicationError::Busy)) {
-                                crate::data_gateway::test_unload_busy(&intent, app);
-                            }
-                            result
-                        }
-                        Candidate::Resume(intent) => app.advance_recorded_lifecycle_resume(
-                            &intent,
-                            &config.node,
-                            config.compute,
-                        ),
-                        Candidate::Native(sandbox, _) => app.advance_current_workflow(sandbox),
-                        Candidate::Renew(intent) => app
-                            .apply_recorded_lifecycle_renew(&intent, &config.node)
-                            .map(|_| true),
-                        Candidate::Maintenance => app.maintain().map(|_| false),
-                    };
-                    let advanced = if let Ok(value) = result {
-                        value
-                    } else {
-                        // Classify against the original authority while this
-                        // actual callback still owns its work permit. Failed
-                        // local work must not compete again for control slots.
-                        app.check_internal_authority(&node)
-                            .map_err(|_| ApplicationError::OutcomeUnknown)?;
-                        false
-                    };
-                    // Preserve business progress counters; a maintenance pass
-                    // is neither a public operation nor a missing observation.
-                    Ok(emits_progress.then_some(advanced))
-                })
-                .await
+                            ),
+                            Candidate::Native(sandbox, _) => app.advance_current_workflow(sandbox),
+                            Candidate::Renew(intent) => app
+                                .apply_recorded_lifecycle_renew(&intent, &config.node)
+                                .map(|_| true),
+                            Candidate::Maintenance => app.maintain().map(|_| false),
+                        };
+                        let advanced = if let Ok(value) = result {
+                            value
+                        } else {
+                            // Classify against the original authority while this
+                            // actual callback still owns its work permit. Failed
+                            // local work must not compete again for control slots.
+                            app.check_internal_authority(&node)
+                                .map_err(|_| ApplicationError::OutcomeUnknown)?;
+                            false
+                        };
+                        // Preserve business progress counters; a maintenance pass
+                        // is neither a public operation nor a missing observation.
+                        Ok(emits_progress.then_some(advanced))
+                    })
+                    .await;
+                if matches!(outcome, Ok(Some(true))) {
+                    host.notify_state_changed();
+                }
+                outcome
             });
         }
     }

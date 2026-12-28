@@ -29,7 +29,11 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         let budget = time_left(deadline)?;
         // The existing authenticated origin observation independently verifies
         // its retained failed Unload and the actual same candidate on the host.
-        let view = self.hosts.observe_lifecycle_create(origin, budget)?;
+        let view = self.hosts.observe_lifecycle_create_with_wait(
+            origin,
+            budget,
+            policy.safe_long_poll_wait_ms(budget),
+        )?;
         let after = self.now()?;
         let deadline_ok = time_left(deadline).is_ok();
         match decide_create_observation_readiness(

@@ -10,12 +10,11 @@ use rustix::{
     net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg, sockopt},
 };
 use serde::{Deserialize, Serialize};
-use std::{fs::File, path::Component};
+use std::{fs::File, num::NonZeroU64, path::Component};
 #[cfg(feature = "experimental-uffd-balloon")]
 use std::{
     io::IoSliceMut,
     mem::MaybeUninit,
-    num::NonZeroU64,
     os::{fd::OwnedFd, unix::net::UnixStream},
 };
 
@@ -409,6 +408,50 @@ pub(crate) fn advise_lazy_file_backing(memory_file: &File) -> Result<(), Runtime
     Ok(())
 }
 
+/// Clamp a requested working-set prefetch window to the backing file length.
+/// Returns `None` when either `file_len` or `window_bytes` is zero.
+pub(crate) fn clamp_prefetch_window(file_len: u64, window_bytes: u64) -> Option<NonZeroU64> {
+    NonZeroU64::new(file_len.min(window_bytes))
+}
+
+/// Issue `POSIX_FADV_WILLNEED` for `min(file_len, window_bytes)` unless
+/// `low_memory` is `true` or the clamped length is zero.
+///
+/// # Errors
+/// Returns [`RuntimeError::Io`] if metadata inspection or `posix_fadvise` fails.
+pub(crate) fn advise_restore_working_set_willneed_with(
+    file: &File,
+    window_bytes: u64,
+    low_memory: bool,
+) -> Result<bool, RuntimeError> {
+    if low_memory {
+        return Ok(false);
+    }
+    let file_len = file.metadata()?.len();
+    let Some(nonzero_len) = clamp_prefetch_window(file_len, window_bytes) else {
+        return Ok(false);
+    };
+    fadvise(file, 0, Some(nonzero_len), Advice::WillNeed).map_err(std::io::Error::from)?;
+    Ok(true)
+}
+
+/// Hint the Linux page cache to asynchronously readahead a bounded working-set
+/// prefix (`min(file_len, window_bytes)`) via `POSIX_FADV_WILLNEED`, skipping
+/// when host `/proc/meminfo` reports `MemAvailable < 20% MemTotal`.
+///
+/// # Errors
+/// Returns [`RuntimeError::Io`] if metadata inspection or `posix_fadvise` fails.
+pub(crate) fn advise_restore_working_set_willneed(
+    file: &File,
+    window_bytes: u64,
+) -> Result<bool, RuntimeError> {
+    advise_restore_working_set_willneed_with(
+        file,
+        window_bytes,
+        crate::snapshot_store::host_memory_low(),
+    )
+}
+
 /// Hint a specific hot byte range (e.g. guest runtime / envd pages) with
 /// `POSIX_FADV_WILLNEED` for asynchronous kernel readahead without blocking
 /// restore on the full memory image.
@@ -608,6 +651,68 @@ mod tests {
         advise_lazy_file_backing(&file).unwrap();
         // Sparse file keeps zero allocated blocks after fadvise(RANDOM).
         assert_eq!(file.metadata().unwrap().blocks(), 0);
+    }
+
+    #[test]
+    fn willneed_prefetch_clamps_bounds_skips_empty_and_preserves_sparse_blocks() {
+        assert_eq!(clamp_prefetch_window(0, 128 * 1024 * 1024), None);
+        assert_eq!(clamp_prefetch_window(4096, 0), None);
+        assert_eq!(
+            clamp_prefetch_window(4096, 128 * 1024 * 1024),
+            NonZeroU64::new(4096)
+        );
+        assert_eq!(
+            clamp_prefetch_window(256 * 1024 * 1024, 128 * 1024 * 1024),
+            NonZeroU64::new(128 * 1024 * 1024)
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let empty_path = dir.path().join("empty.bin");
+        let empty_file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&empty_path)
+            .unwrap();
+        assert!(
+            !advise_restore_working_set_willneed_with(&empty_file, 128 * 1024 * 1024, false)
+                .unwrap()
+        );
+        assert!(!advise_restore_working_set_willneed(&empty_file, 128 * 1024 * 1024).unwrap());
+
+        let sparse_path = dir.path().join("sparse-restore-memory.bin");
+        let sparse_file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&sparse_path)
+            .unwrap();
+        sparse_file.set_len(2 * 1024 * 1024 * 1024).unwrap();
+        advise_lazy_file_backing(&sparse_file).unwrap();
+        assert!(
+            advise_restore_working_set_willneed_with(&sparse_file, 128 * 1024 * 1024, false)
+                .unwrap()
+        );
+        assert_eq!(sparse_file.metadata().unwrap().blocks(), 0);
+
+        let small_path = dir.path().join("small.bin");
+        let small_file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&small_path)
+            .unwrap();
+        small_file.set_len(4096).unwrap();
+        // Window larger than file length is clamped to file length without error.
+        assert!(advise_restore_working_set_willneed_with(&small_file, u64::MAX, false).unwrap());
+        assert_eq!(small_file.metadata().unwrap().blocks(), 0);
+
+        // Simulated low-memory watermark skips fadvise(WillNeed).
+        assert!(
+            !advise_restore_working_set_willneed_with(&sparse_file, 128 * 1024 * 1024, true)
+                .unwrap()
+        );
+        assert!(!advise_restore_working_set_willneed_with(&small_file, 4096, true).unwrap());
     }
 
     #[cfg(feature = "experimental-uffd-balloon")]

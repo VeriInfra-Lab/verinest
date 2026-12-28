@@ -177,7 +177,11 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             Some(selected) => self
                 .hosts
                 .observe_checkpoint_create(original, selected, budget),
-            None => self.hosts.observe_lifecycle_create(original, budget),
+            None => self.hosts.observe_lifecycle_create_with_wait(
+                original,
+                budget,
+                policy.safe_long_poll_wait_ms(budget),
+            ),
         }
         .map_err(CurrentObservationError::Host)?;
         let after = self.now().map_err(CurrentObservationError::Shared)?;
