@@ -593,14 +593,14 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             }
             result
         });
-        if let Some(t0) = timing_started {
-            if pending_count > 0 {
-                eprintln!(
-                    "[sandproof-timing] stage=center_reconcile_once pending_count={pending_count} completed={:?} elapsed_ms={:.3}",
-                    outcome.as_ref().ok().copied(),
-                    t0.elapsed().as_secs_f64() * 1_000.0
-                );
-            }
+        if let Some(t0) = timing_started
+            && pending_count > 0
+        {
+            eprintln!(
+                "[sandproof-timing] stage=center_reconcile_once pending_count={pending_count} completed={:?} elapsed_ms={:.3}",
+                outcome.as_ref().ok().copied(),
+                t0.elapsed().as_secs_f64() * 1_000.0
+            );
         }
         outcome
     }
