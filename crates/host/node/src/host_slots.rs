@@ -111,10 +111,11 @@ impl NodeRetirement {
                 return Err("original unload file changed".into());
             }
         }
-        for (path, expected) in &self.files {
-            remove_exact(path, expected.as_ref())?;
-        }
-        Ok(())
+        remove_exact_batch(
+            self.files
+                .iter()
+                .map(|(path, expected)| (path.as_path(), expected.as_ref())),
+        )
     }
 }
 
@@ -267,17 +268,28 @@ fn stamp(path: &Path) -> NodeResult<Option<FileStamp>> {
     }
 }
 
-fn remove_exact(path: &Path, expected: Option<&FileStamp>) -> NodeResult<()> {
-    let actual = stamp(path)?;
-    if actual.is_none() {
-        File::open(path.parent().ok_or("retirement parent")?)?.sync_all()?;
-        return Ok(());
+fn remove_exact_batch<'a>(
+    items: impl IntoIterator<Item = (&'a Path, Option<&'a FileStamp>)>,
+) -> NodeResult<()> {
+    let mut parents = BTreeSet::new();
+    for (path, expected) in items {
+        let parent = path.parent().ok_or("retirement parent")?;
+        match stamp(path)? {
+            None => {
+                parents.insert(parent);
+            }
+            Some(actual) => {
+                if Some(&actual) != expected {
+                    return Err("retirement file identity changed".into());
+                }
+                fs::remove_file(path)?;
+                parents.insert(parent);
+            }
+        }
     }
-    if actual.as_ref() != expected {
-        return Err("retirement file identity changed".into());
+    for dir in parents {
+        File::open(dir)?.sync_all()?;
     }
-    fs::remove_file(path)?;
-    File::open(path.parent().ok_or("retirement parent")?)?.sync_all()?;
     Ok(())
 }
 
@@ -1199,10 +1211,12 @@ impl LinuxWorker {
         let runtime = Runtime::for_existing(retired.runtime.clone())?;
         let id = self.vm_name(context.binding.vm);
         let remove_files = || -> NodeResult<()> {
-            for (path, expected) in &retired.files {
-                remove_exact(path, expected.as_ref())?;
-            }
-            Ok(())
+            remove_exact_batch(
+                retired
+                    .files
+                    .iter()
+                    .map(|(path, expected)| (path.as_path(), expected.as_ref())),
+            )
         };
         if let Some((source, backing)) = retired.manifest.released_save_backing() {
             return runtime.with_slot_retirement(

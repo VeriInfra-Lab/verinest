@@ -5,14 +5,66 @@
 use super::{
     Runtime, RuntimeError, check_trusted_path, path_present, read_trusted_record, validate_id,
 };
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fs::{Mode, OFlags, open};
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
 
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 const CPU_PERIOD_US: u64 = 100_000;
 const CGROUP2_MAGIC: i64 = 0x6367_7270;
+const CGROUP_KILL_POLL_SLICE: Duration = Duration::from_millis(25);
+const CGROUP_KILL_FALLBACK_SLEEP: Duration = Duration::from_millis(5);
+
+/// Pure parser for Linux cgroup v2 `cgroup.events` contents.
+/// Returns `true` iff `"populated 0"` is present and no conflicting
+/// `"populated ..."` line appears.
+pub(crate) fn cgroup_events_populated_zero(events: &str) -> bool {
+    let mut populated_zero = false;
+    for line in events.lines() {
+        if line == "populated 0" {
+            populated_zero = true;
+        } else if line.starts_with("populated ") {
+            return false;
+        }
+    }
+    populated_zero
+}
+
+/// Return `true` iff `cgroup_parent` resides on `cgroup2` (`CGROUP2_MAGIC`)
+/// and exposes a writable `cgroup.kill` file alongside `cgroup.events`.
+pub(crate) fn cgroup_v2_kill_supported(cgroup_parent: &Path) -> bool {
+    cgroup_v2_kill_supported_with(cgroup_parent, |path| {
+        rustix::fs::statfs(path).is_ok_and(|status| status.f_type == CGROUP2_MAGIC)
+    })
+}
+
+fn cgroup_v2_kill_supported_with(
+    cgroup_parent: &Path,
+    is_cgroup2_fs: impl FnOnce(&Path) -> bool,
+) -> bool {
+    let Ok(parent_meta) = fs::symlink_metadata(cgroup_parent) else {
+        return false;
+    };
+    if !parent_meta.is_dir() || !is_cgroup2_fs(cgroup_parent) {
+        return false;
+    }
+    let Ok(kill_meta) = fs::symlink_metadata(cgroup_parent.join("cgroup.kill")) else {
+        return false;
+    };
+    if !kill_meta.is_file() || kill_meta.permissions().readonly() || kill_meta.mode() & 0o200 == 0 {
+        return false;
+    }
+    let Ok(events_meta) = fs::symlink_metadata(cgroup_parent.join("cgroup.events")) else {
+        return false;
+    };
+    events_meta.is_file()
+}
 
 /// Trusted deployment settings, never supplied by a sandbox API request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,6 +316,78 @@ impl Runtime {
         Ok(())
     }
 
+    pub(super) fn kill_cgroup_and_wait_empty(
+        &self,
+        id: &str,
+        timeout: Duration,
+    ) -> Result<(), RuntimeError> {
+        let Some(settings) = self.cgroup_settings(id)? else {
+            return Ok(());
+        };
+        let path = settings.cgroup_parent.join(id);
+        if !path_present(&path)? {
+            return Ok(());
+        }
+        self.checked_cgroup_record(id, settings)?;
+        kill_cgroup_path_and_wait_empty(&path, timeout)
+    }
+
+    pub(super) fn kill_and_cleanup_cgroup(
+        &self,
+        id: &str,
+        timeout: Duration,
+    ) -> Result<(), RuntimeError> {
+        let Some(settings) = self.cgroup_settings(id)? else {
+            return Ok(());
+        };
+        let path = settings.cgroup_parent.join(id);
+        if !path_present(&path)? {
+            return Ok(());
+        }
+        if path_present(&path.join("cgroup.kill"))? {
+            self.kill_cgroup_and_wait_empty(id, timeout)?;
+        }
+        self.cleanup_cgroup(id, false)
+    }
+
+    pub(super) fn cgroup_leaf_proven_empty_and_removed(
+        &self,
+        id: &str,
+        manifest_has_cgroup: bool,
+    ) -> Result<bool, RuntimeError> {
+        self.cgroup_leaf_proven_empty_and_removed_with(
+            id,
+            manifest_has_cgroup,
+            cgroup_v2_kill_supported,
+        )
+    }
+
+    fn cgroup_leaf_proven_empty_and_removed_with(
+        &self,
+        id: &str,
+        manifest_has_cgroup: bool,
+        kill_supported: impl FnOnce(&Path) -> bool,
+    ) -> Result<bool, RuntimeError> {
+        let Some(settings) = self.cgroup_settings(id)? else {
+            return Ok(false);
+        };
+        if !kill_supported(&settings.cgroup_parent) {
+            return Ok(false);
+        }
+        let claim = self.cgroup_claim(id);
+        let has_cgroup_record = manifest_has_cgroup
+            || path_present(&claim.join("cgroup.json"))?
+            || path_present(&claim.join("cgroup-intent.json"))?;
+        if !has_cgroup_record {
+            return Ok(false);
+        }
+        match self.require_cgroup_absent(id) {
+            Ok(()) => Ok(true),
+            Err(RuntimeError::IdentityMismatch(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     pub(super) fn cleanup_cgroup(&self, id: &str, unlaunched: bool) -> Result<(), RuntimeError> {
         let Some(settings) = self.cgroup_settings(id)? else {
             return Ok(());
@@ -299,9 +423,7 @@ impl Runtime {
         if !fs::read_to_string(path.join("cgroup.procs"))?
             .trim()
             .is_empty()
-            || !fs::read_to_string(path.join("cgroup.events"))?
-                .lines()
-                .any(|line| line == "populated 0")
+            || !cgroup_events_populated_zero(&fs::read_to_string(path.join("cgroup.events"))?)
         {
             return Err(RuntimeError::IdentityMismatch(
                 "cgroup still contains tasks",
@@ -324,6 +446,104 @@ impl Runtime {
         // rmdir also refuses child groups; never recursively remove a subtree.
         fs::remove_dir(path)?;
         Ok(())
+    }
+}
+
+fn cgroup_procs_empty(path: &Path) -> Result<bool, RuntimeError> {
+    let mut procs_file = fs::File::from(
+        open(
+            path.join("cgroup.procs"),
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(io::Error::from)?,
+    );
+    if !procs_file.metadata()?.is_file() {
+        return Err(RuntimeError::IdentityMismatch("invalid cgroup.procs file"));
+    }
+    let mut procs = String::new();
+    procs_file.read_to_string(&mut procs)?;
+    Ok(procs.trim().is_empty())
+}
+
+fn kill_cgroup_path_and_wait_empty(path: &Path, timeout: Duration) -> Result<(), RuntimeError> {
+    let mut events_file = fs::File::from(
+        open(
+            path.join("cgroup.events"),
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(io::Error::from)?,
+    );
+    if !events_file.metadata()?.is_file() {
+        return Err(RuntimeError::IdentityMismatch("invalid cgroup.events file"));
+    }
+
+    match open(
+        path.join("cgroup.kill"),
+        OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => {
+            let mut kill_file = fs::File::from(fd);
+            if !kill_file.metadata()?.is_file() {
+                return Err(RuntimeError::IdentityMismatch("invalid cgroup.kill file"));
+            }
+            kill_file.write_all(b"1")?;
+        }
+        Err(rustix::io::Errno::NOENT) => {}
+        Err(error) => return Err(io::Error::from(error).into()),
+    }
+
+    let _ = i64::try_from(timeout.as_secs())
+        .map_err(|_| RuntimeError::Protocol("invalid cgroup kill timeout"))?;
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or(RuntimeError::Protocol("invalid cgroup kill timeout"))?;
+    let mut events = String::new();
+    loop {
+        events.clear();
+        events_file.seek(SeekFrom::Start(0))?;
+        events_file.read_to_string(&mut events)?;
+        if cgroup_events_populated_zero(&events) && cgroup_procs_empty(path)? {
+            return Ok(());
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(RuntimeError::TimedOut("cgroup kill drain"));
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let wait = remaining.min(CGROUP_KILL_POLL_SLICE);
+        let ts = Timespec {
+            tv_sec: i64::try_from(wait.as_secs())
+                .map_err(|_| RuntimeError::Protocol("invalid cgroup kill timeout"))?,
+            tv_nsec: i64::from(wait.subsec_nanos()),
+        };
+        let mut fds = [PollFd::new(&events_file, PollFlags::PRI | PollFlags::ERR)];
+        let before_poll = Instant::now();
+        match poll(&mut fds, Some(&ts)) {
+            Ok(ready) => {
+                if ready > 0 && !fds[0].revents().intersects(PollFlags::PRI | PollFlags::ERR) {
+                    thread::sleep(remaining.min(CGROUP_KILL_FALLBACK_SLEEP));
+                } else if ready > 0 && before_poll.elapsed() < Duration::from_millis(1) {
+                    events.clear();
+                    events_file.seek(SeekFrom::Start(0))?;
+                    events_file.read_to_string(&mut events)?;
+                    if cgroup_events_populated_zero(&events) && cgroup_procs_empty(path)? {
+                        return Ok(());
+                    }
+                    thread::sleep(
+                        deadline
+                            .saturating_duration_since(Instant::now())
+                            .min(CGROUP_KILL_FALLBACK_SLEEP),
+                    );
+                }
+            }
+            Err(rustix::io::Errno::INTR) => {}
+            Err(_) => {
+                thread::sleep(remaining.min(CGROUP_KILL_FALLBACK_SLEEP));
+            }
+        }
     }
 }
 
@@ -631,6 +851,272 @@ mod tests {
         assert!(runtime.was_reclaimed_unlaunched(&id).is_err());
         assert!(runtime.reclaim_unlaunched(&id).is_err());
         fs::remove_dir(path).unwrap();
+        fs::remove_dir_all(work).unwrap();
+    }
+
+    #[test]
+    fn cgroup_events_populated_zero_parses_kernel_states() {
+        assert!(cgroup_events_populated_zero("populated 0\nfrozen 0\n"));
+        assert!(cgroup_events_populated_zero("frozen 0\npopulated 0\n"));
+        assert!(cgroup_events_populated_zero("populated 0"));
+        assert!(cgroup_events_populated_zero("populated 0\r\nfrozen 0\r\n"));
+
+        assert!(!cgroup_events_populated_zero("populated 1\nfrozen 0\n"));
+        assert!(!cgroup_events_populated_zero("populated 1"));
+        assert!(!cgroup_events_populated_zero(""));
+        assert!(!cgroup_events_populated_zero("frozen 0\n"));
+        assert!(!cgroup_events_populated_zero("populated 00\n"));
+        assert!(!cgroup_events_populated_zero("populated 0 \n"));
+        assert!(!cgroup_events_populated_zero("unpopulated 0\n"));
+        assert!(!cgroup_events_populated_zero("populated 1\npopulated 0\n"));
+        assert!(!cgroup_events_populated_zero("populated 0\npopulated 1\n"));
+    }
+
+    #[test]
+    fn cgroup_v2_kill_supported_checks_magic_and_kill_events_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path();
+
+        // Missing files -> false even when fs magic matches.
+        assert!(!cgroup_v2_kill_supported_with(parent, |_| true));
+
+        let kill = parent.join("cgroup.kill");
+        let events = parent.join("cgroup.events");
+        fs::write(&kill, b"").unwrap();
+        fs::set_permissions(&kill, fs::Permissions::from_mode(0o200)).unwrap();
+        assert!(!cgroup_v2_kill_supported_with(parent, |_| true));
+
+        fs::write(&events, b"populated 0\n").unwrap();
+        fs::set_permissions(&events, fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(cgroup_v2_kill_supported_with(parent, |_| true));
+
+        // Real statfs on a regular tempdir is not CGROUP2_MAGIC -> false.
+        assert!(!cgroup_v2_kill_supported(parent));
+
+        // Read-only cgroup.kill must be rejected.
+        fs::set_permissions(&kill, fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(!cgroup_v2_kill_supported_with(parent, |_| true));
+
+        // Symlinked cgroup.kill must be rejected.
+        fs::set_permissions(&kill, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::remove_file(&kill).unwrap();
+        let target = parent.join("other");
+        fs::write(&target, b"").unwrap();
+        std::os::unix::fs::symlink(&target, &kill).unwrap();
+        assert!(!cgroup_v2_kill_supported_with(parent, |_| true));
+    }
+
+    fn test_runtime(chroot_base: PathBuf, host_resources: Option<HostResources>) -> Runtime {
+        Runtime {
+            config: RuntimeConfig {
+                workcheckpoint_legacy_mmio: false,
+                workcheckpoint_kernel: None,
+                guest_instance_id: "guest-instance".into(),
+                console_policy: None,
+                host_slot: None,
+                jailer: "/unused/jailer".into(),
+                firecracker: "/unused/firecracker".into(),
+                chroot_base,
+                kernel: "/unused/kernel".into(),
+                rootfs: "/unused/rootfs".into(),
+                vm_uid: 60001,
+                vm_gid: 60001,
+                vcpu_count: 1,
+                memory_mib: 128,
+                host_resources,
+                private_netns: None,
+                access_token_hash: None,
+            },
+        }
+    }
+
+    #[test]
+    fn cgroup_leaf_proven_empty_and_removed_checks_manifest_claim_and_absence() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let chroot_base = dir.path().join("chroot");
+        let parent = dir.path().join("cgroup_parent");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&chroot_base)
+            .unwrap();
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&parent)
+            .unwrap();
+        fs::write(parent.join("cgroup.kill"), b"").unwrap();
+        fs::set_permissions(
+            parent.join("cgroup.kill"),
+            fs::Permissions::from_mode(0o200),
+        )
+        .unwrap();
+        fs::write(parent.join("cgroup.events"), b"populated 0\n").unwrap();
+
+        let id = "vm-leaf-proof-1";
+        let no_res = test_runtime(chroot_base.clone(), None);
+        assert!(
+            !no_res
+                .cgroup_leaf_proven_empty_and_removed_with(id, true, |_| true)
+                .unwrap()
+        );
+
+        let rt = test_runtime(
+            chroot_base,
+            Some(HostResources {
+                cgroup_parent: parent.clone(),
+                memory_max_bytes: 256 * 1024 * 1024,
+            }),
+        );
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(rt.cgroup_claim(id))
+            .unwrap();
+
+        // Real cgroup_v2_kill_supported returns false on non-cgroup2 fs -> Ok(false).
+        assert!(!rt.cgroup_leaf_proven_empty_and_removed(id, true).unwrap());
+
+        // Without manifest_has_cgroup or claim cgroup record -> Ok(false).
+        assert!(
+            !rt.cgroup_leaf_proven_empty_and_removed_with(id, false, |_| true)
+                .unwrap()
+        );
+
+        // Leaf still present -> Ok(false).
+        let leaf = parent.join(id);
+        fs::DirBuilder::new().mode(0o700).create(&leaf).unwrap();
+        assert!(
+            !rt.cgroup_leaf_proven_empty_and_removed_with(id, true, |_| true)
+                .unwrap()
+        );
+
+        // Leaf removed + manifest_has_cgroup -> Ok(true).
+        fs::remove_dir(&leaf).unwrap();
+        assert!(
+            rt.cgroup_leaf_proven_empty_and_removed_with(id, true, |_| true)
+                .unwrap()
+        );
+
+        // Leaf removed + cgroup-intent.json + cgroup.json on disk -> Ok(true) when
+        // root-owned, or fail-closed Err when claim records are non-root owned.
+        let claim = rt.cgroup_claim(id);
+        let intent = rt
+            .cgroup_intent(id, rt.config.host_resources.as_ref().unwrap())
+            .unwrap();
+        write_new_record(&claim.join("cgroup-intent.json"), &intent).unwrap();
+        write_new_record(
+            &claim.join("cgroup.json"),
+            &Record {
+                intent,
+                device: 1,
+                inode: 2,
+            },
+        )
+        .unwrap();
+        if rustix::process::geteuid().as_raw() == 0 {
+            assert!(
+                rt.cgroup_leaf_proven_empty_and_removed_with(id, false, |_| true)
+                    .unwrap()
+            );
+        } else {
+            assert!(
+                rt.cgroup_leaf_proven_empty_and_removed_with(id, false, |_| true)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn jailer_cgroup_binds_leaf_under_root_only_parent_before_uid_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let chroot_base = dir.path().join("chroot");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&chroot_base)
+            .unwrap();
+        let id = "vm-jailer-cg-1";
+        let rt = test_runtime(
+            chroot_base,
+            Some(HostResources {
+                cgroup_parent: PathBuf::from("/sys/fs/cgroup/sandproof-test"),
+                memory_max_bytes: 256 * 1024 * 1024,
+            }),
+        );
+        let relative = rt.jailer_cgroup(id).unwrap().unwrap();
+        assert_eq!(relative, PathBuf::from("sandproof-test").join(id));
+        assert!(
+            rt.config
+                .host_resources
+                .as_ref()
+                .unwrap()
+                .validate_values(rt.config.memory_mib)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn kill_cgroup_path_and_wait_empty_handles_empty_and_timeout_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let leaf = dir.path().join("leaf");
+        fs::create_dir(&leaf).unwrap();
+        fs::write(leaf.join("cgroup.kill"), b"").unwrap();
+        fs::write(leaf.join("cgroup.events"), b"populated 0\nfrozen 0\n").unwrap();
+        fs::write(leaf.join("cgroup.procs"), b"").unwrap();
+
+        kill_cgroup_path_and_wait_empty(&leaf, Duration::ZERO).unwrap();
+        assert_eq!(fs::read(leaf.join("cgroup.kill")).unwrap(), b"1");
+
+        // Non-empty cgroup must time out cleanly even after writing cgroup.kill.
+        fs::write(leaf.join("cgroup.kill"), b"").unwrap();
+        fs::write(leaf.join("cgroup.events"), b"populated 1\nfrozen 0\n").unwrap();
+        fs::write(leaf.join("cgroup.procs"), b"12345\n").unwrap();
+        let result = kill_cgroup_path_and_wait_empty(&leaf, Duration::from_millis(15));
+        assert!(matches!(result, Err(RuntimeError::TimedOut(_))));
+        assert_eq!(fs::read(leaf.join("cgroup.kill")).unwrap(), b"1");
+    }
+
+    #[test]
+    #[ignore = "requires root, cgroup.kill support and an exclusively delegated cgroup v2 parent"]
+    fn real_cgroup_kill_empties_leaf_and_allows_rmdir() {
+        let (runtime, work, id) = fixture();
+        let parent = &runtime
+            .config
+            .host_resources
+            .as_ref()
+            .unwrap()
+            .cgroup_parent;
+        assert!(
+            cgroup_v2_kill_supported(parent),
+            "delegated cgroup v2 parent must support cgroup.kill"
+        );
+        runtime.prepare_cgroup(&id).unwrap();
+        let path = parent.join(&id);
+        {
+            let child = ChildGuard(Command::new("/usr/bin/sleep").arg("60").spawn().unwrap());
+            fs::write(path.join("cgroup.procs"), child.0.id().to_string()).unwrap();
+            runtime.verify_cgroup(&id, Some(child.0.id())).unwrap();
+            assert!(runtime.cleanup_cgroup(&id, false).is_err());
+            assert!(
+                !runtime
+                    .cgroup_leaf_proven_empty_and_removed(&id, true)
+                    .unwrap()
+            );
+            runtime
+                .kill_and_cleanup_cgroup(&id, Duration::from_secs(5))
+                .unwrap();
+        }
+        runtime.require_cgroup_absent(&id).unwrap();
+        assert!(
+            runtime
+                .cgroup_leaf_proven_empty_and_removed(&id, true)
+                .unwrap()
+        );
         fs::remove_dir_all(work).unwrap();
     }
 }

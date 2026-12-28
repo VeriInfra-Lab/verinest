@@ -46,6 +46,12 @@ pub enum RuntimeRouteState {
     Unknown,
 }
 
+/// Read-only status of bounded tracked helper children under a slot gate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HelperGateTrackedStatus {
+    pub all_tracked_reaped_and_closed: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeRouteSnapshot {
     pub index: u64,
@@ -373,6 +379,116 @@ impl RuntimeHelperGate {
         Ok(result)
     }
 
+    /// Read-only check that every tracked singleton and route helper cell
+    /// under this gate is idle and all `.staging-*` reservations are absent.
+    ///
+    /// Note on FD closure: `OwnedChild` and `helper_gate` spawn commands via
+    /// `std::process::Command` and open markers/locks via `std::fs::File` and
+    /// `rustix::fs::OFlags::CLOEXEC` (with `pidfd_open` also `O_CLOEXEC`), so
+    /// once a tracked child exits and is reaped (`is_alive() == Ok(false)`),
+    /// all of its pipes and descriptors are closed by the kernel.
+    ///
+    /// # Errors
+    /// Rejects untrusted gates, foreign/corrupt markers, or identity mismatches.
+    pub(crate) fn tracked_children_reaped_and_closed(
+        &self,
+        expected: &RuntimeHostSlot,
+    ) -> Result<HelperGateTrackedStatus, RuntimeError> {
+        check_trusted_path(&self.path)?;
+        self.tracked_children_reaped_and_closed_for_owner(expected, 0)
+    }
+
+    pub(crate) fn tracked_children_reaped_and_closed_for_owner(
+        &self,
+        expected: &RuntimeHostSlot,
+        owner: u32,
+    ) -> Result<HelperGateTrackedStatus, RuntimeError> {
+        if expected.helper_gate != *self
+            || self.max_data_routes_per_slot == 0
+            || usize::try_from(self.max_data_routes_per_slot).is_err()
+            || self.inode == 0
+        {
+            return Err(RuntimeError::IdentityMismatch(
+                "tracked helper status expected gate",
+            ));
+        }
+        let metadata = fs::symlink_metadata(&self.path)?;
+        if !metadata.is_file()
+            || metadata.uid() != owner
+            || metadata.mode() & 0o077 != 0
+            || metadata.nlink() != 1
+            || metadata.dev() != self.device
+            || metadata.ino() != self.inode
+        {
+            return Err(RuntimeError::IdentityMismatch(
+                "tracked helper status gate identity",
+            ));
+        }
+
+        let mut all_reaped = true;
+
+        let (inflight_path, inflight_stage) = self.inflight_paths()?;
+        if !Self::tracked_cell_reaped_for_owner(
+            self,
+            expected,
+            owner,
+            &inflight_path,
+            &inflight_stage,
+            None,
+        )? {
+            all_reaped = false;
+        }
+
+        for index in 0..self.max_data_routes_per_slot {
+            let (route_path, route_stage) = self.route_paths(index)?;
+            if !Self::tracked_cell_reaped_for_owner(
+                self,
+                expected,
+                owner,
+                &route_path,
+                &route_stage,
+                Some(index),
+            )? {
+                all_reaped = false;
+            }
+        }
+
+        Ok(HelperGateTrackedStatus {
+            all_tracked_reaped_and_closed: all_reaped,
+        })
+    }
+
+    fn tracked_cell_reaped_for_owner(
+        gate: &Self,
+        expected: &RuntimeHostSlot,
+        owner: u32,
+        path: &Path,
+        stage: &Path,
+        route_index: Option<u64>,
+    ) -> Result<bool, RuntimeError> {
+        let marker = read_marker(path, gate, owner, route_index)?;
+        if marker
+            .as_ref()
+            .is_some_and(|marker| &marker.record.context != expected)
+        {
+            return Err(RuntimeError::IdentityMismatch(
+                "tracked helper marker incarnation",
+            ));
+        }
+        if let Some(staged) = private_metadata(stage, owner)? {
+            if staged.len() > MAX_HELPER_MARKER_BYTES {
+                return Err(RuntimeError::IdentityMismatch(
+                    "tracked helper staging byte bound",
+                ));
+            }
+            return Ok(false);
+        }
+        let Some(marker) = marker else {
+            return Ok(true);
+        };
+        Ok(tracked_process_reaped(&marker.record.process))
+    }
+
     /// Acquire the exact gate and establish that no prior tracked helper lives.
     /// # Errors
     /// Missing/replaced/untrusted gates, live helpers and unknown evidence fail.
@@ -462,6 +578,29 @@ fn branch_routes_drained(routes: &[RuntimeRouteSnapshot], port: NonZeroU16) -> b
         route.state == RuntimeRouteState::Idle
             || (route.control.is_some() && route.branch_port != Some(port))
     })
+}
+
+fn tracked_process_reaped(process: &RuntimeProcessIdentity) -> bool {
+    // `is_alive()` checks `boot_id` and `/proc/<pid>/stat` `start_time_ticks`.
+    // Unreaped zombies retain their `/proc/<pid>/stat` entry and report
+    // `Ok(true)`, so only `Ok(false)` proves the tracked child disappeared.
+    if !matches!(process.is_alive(), Ok(false)) {
+        return false;
+    }
+    if boot_id().is_ok_and(|current| current != process.boot_id) {
+        return true;
+    }
+    let Ok(raw_pid) = i32::try_from(process.pid) else {
+        return false;
+    };
+    let Some(pid) = rustix::process::Pid::from_raw(raw_pid) else {
+        return false;
+    };
+    match rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()) {
+        Err(rustix::io::Errno::SRCH) => true,
+        Ok(_pidfd) => matches!(process.is_alive(), Ok(false)),
+        Err(_) => false,
+    }
 }
 
 fn lock(file: &File, shared: bool) -> Result<(), RuntimeError> {
@@ -2416,5 +2555,120 @@ mod tests {
         assert_reaped(process.pid);
         flock(&contender, FlockOperation::NonBlockingLockExclusive).unwrap();
         assert!(!effect.exists());
+    }
+
+    #[test]
+    fn tracked_children_reaped_and_closed_reflects_live_staging_zombie_and_idle_states() {
+        let _serial = super::super::PROCESS_TEST_LOCK.lock().unwrap();
+        let (_temp, context) = fixture(2);
+        let owner = rustix::process::geteuid().as_raw();
+        let observe = || {
+            context
+                .helper_gate
+                .tracked_children_reaped_and_closed_for_owner(&context, owner)
+                .unwrap()
+        };
+
+        // Idle gate with no markers or staging files -> true.
+        assert_eq!(
+            observe(),
+            HelperGateTrackedStatus {
+                all_tracked_reaped_and_closed: true
+            }
+        );
+
+        // Live singleton helper -> false.
+        let guard = acquire(&context, false).unwrap();
+        let child = paused(&guard, &context, false);
+        drop(guard);
+        assert_eq!(
+            observe(),
+            HelperGateTrackedStatus {
+                all_tracked_reaped_and_closed: false
+            }
+        );
+
+        // Exited & reaped singleton helper (even before marker unlink) -> true.
+        finish(child);
+        assert_eq!(
+            observe(),
+            HelperGateTrackedStatus {
+                all_tracked_reaped_and_closed: true
+            }
+        );
+
+        // Staging marker present (singleton or route) -> false.
+        let (_, inflight_stage) = context.helper_gate.inflight_paths().unwrap();
+        File::options()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&inflight_stage)
+            .unwrap();
+        assert_eq!(
+            observe(),
+            HelperGateTrackedStatus {
+                all_tracked_reaped_and_closed: false
+            }
+        );
+        fs::remove_file(&inflight_stage).unwrap();
+
+        let (_, route_stage) = context.helper_gate.route_paths(1).unwrap();
+        File::options()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&route_stage)
+            .unwrap();
+        assert_eq!(
+            observe(),
+            HelperGateTrackedStatus {
+                all_tracked_reaped_and_closed: false
+            }
+        );
+        fs::remove_file(&route_stage).unwrap();
+
+        // Live route helper and unreaped zombie route helper -> false, then reaped -> true.
+        let guard = acquire(&context, false).unwrap();
+        let mut route_child = paused(&guard, &context, true);
+        let pid = rustix::process::Pid::from_raw(i32::try_from(route_child.id()).unwrap()).unwrap();
+        let pidfd = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).unwrap();
+        drop(guard);
+        assert_eq!(
+            observe(),
+            HelperGateTrackedStatus {
+                all_tracked_reaped_and_closed: false
+            }
+        );
+        route_child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"finish\n")
+            .unwrap();
+        assert!(super::super::wait_pidfd_exit(&pidfd, std::time::Duration::from_secs(5)).unwrap());
+        assert_eq!(
+            observe(),
+            HelperGateTrackedStatus {
+                all_tracked_reaped_and_closed: false
+            }
+        );
+        assert!(route_child.wait().unwrap().success());
+        assert_eq!(
+            observe(),
+            HelperGateTrackedStatus {
+                all_tracked_reaped_and_closed: true
+            }
+        );
+
+        // Foreign incarnation mismatch on gate or marker -> Err(IdentityMismatch).
+        let mut wrong = context.clone();
+        wrong.vm -= 1;
+        assert!(matches!(
+            context
+                .helper_gate
+                .tracked_children_reaped_and_closed_for_owner(&wrong, owner),
+            Err(RuntimeError::IdentityMismatch(_))
+        ));
     }
 }

@@ -396,7 +396,8 @@ theorem v9_controller_state_machine_safety_ok : V9ControllerStateMachineSafety :
    abort_dispatch_command_allowed_only_permits_abort_commands_ok⟩
 
 /-- V6 `sandbox-runtime` physical retirement manifest, birth-identity anti-reuse, claim-dir,
-and observation completeness invariants (`L3:KernelProved`, 0 external axioms). -/
+O(1) vs `/proc` probe-mode selection, and observation completeness invariants
+(`L3:KernelProved`, 0 external axioms). -/
 @[qedup.property id := "v9_runtime_retirement_safety",
   uses := [
     "unit:sandbox_runtime::retirement_plan#claim_dir_identity_matches_iff",
@@ -411,7 +412,11 @@ and observation completeness invariants (`L3:KernelProved`, 0 external axioms). 
     "unit:sandbox_runtime::retirement_plan#permits_released_save_backing_iff",
     "unit:sandbox_runtime::retirement_plan#checked_record_read_limit_bounds",
     "unit:sandbox_runtime::retirement_plan#checked_u64_from_usize_bounds",
-    "unit:sandbox_runtime::retirement_plan#base_template_never_retired"
+    "unit:sandbox_runtime::retirement_plan#base_template_never_retired",
+    "unit:sandbox_runtime::retirement_plan#decide_retirement_probe_mode_fast_iff",
+    "unit:sandbox_runtime::retirement_plan#decide_retirement_probe_mode_legacy_iff",
+    "unit:sandbox_runtime::retirement_plan#decide_retirement_probe_mode_no_private_netns_iff",
+    "unit:sandbox_runtime::retirement_plan#decide_retirement_probe_mode_private_netns_requires_removed_iff"
   ],
   stack := "pure_lean"]
 def V9RuntimeRetirementSafety : Prop :=
@@ -427,7 +432,11 @@ def V9RuntimeRetirementSafety : Prop :=
   PermitsReleasedSaveBackingIff ∧
   CheckedRecordReadLimitBounds ∧
   CheckedU64FromUsizeBounds ∧
-  BaseTemplateNeverRetired
+  BaseTemplateNeverRetired ∧
+  DecideRetirementProbeModeFastIff ∧
+  DecideRetirementProbeModeLegacyIff ∧
+  DecideRetirementProbeModeNoPrivateNetnsIff ∧
+  DecideRetirementProbeModePrivateNetnsRequiresRemovedIff
 
 @[qedup.proof of := V9RuntimeRetirementSafety]
 theorem v9_runtime_retirement_safety_ok : V9RuntimeRetirementSafety :=
@@ -443,7 +452,11 @@ theorem v9_runtime_retirement_safety_ok : V9RuntimeRetirementSafety :=
    permits_released_save_backing_iff_ok,
    checked_record_read_limit_bounds_ok,
    checked_u64_from_usize_bounds_ok,
-   base_template_never_retired_ok⟩
+   base_template_never_retired_ok,
+   decide_retirement_probe_mode_fast_iff_ok,
+   decide_retirement_probe_mode_legacy_iff_ok,
+   decide_retirement_probe_mode_no_private_netns_iff_ok,
+   decide_retirement_probe_mode_private_netns_requires_removed_iff_ok⟩
 
 /-- Cross-layer Mode 2 -> Mode 1 `Promote` pure state-machine safety, deletion-order
 enforcement, exhaustive crash recovery, and zero-loss inductive invariant (`L3:KernelProved`,

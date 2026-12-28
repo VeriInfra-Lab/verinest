@@ -202,4 +202,82 @@ def BaseTemplateNeverRetired : Prop :=
       Extracted.SandboxRuntime.snapshot_store.material_retirement.allow_artifact_retirement
         is_base_template_artifact closure_retirement_ok = ok false)
 
+/-- Constructive O(1) retirement probe mode (`FastCgroupAndTrackedHelpers`) is selected
+iff the VM ran inside an isolated cgroup v2 leaf, the cgroup leaf reached `populated 0`
+and was removed, the VM used an exclusive `host_slot` `vm_uid`, all tracked helper
+children in `helper_gate` were reaped and closed, and any configured private netns
+handle was unmounted and removed. -/
+@[qedup.spec id := "decide_retirement_probe_mode_fast_iff", root := "sandbox_runtime::linux::retirement::decide_retirement_probe_mode"]
+def DecideRetirementProbeModeFastIff : Prop :=
+  ∀ (has_cgroup_v2_leaf cgroup_populated_zero_and_removed
+     has_exclusive_vm_uid tracked_helpers_reaped_and_closed
+     has_private_netns named_netns_removed : Bool),
+    decide_retirement_probe_mode
+        has_cgroup_v2_leaf cgroup_populated_zero_and_removed
+        has_exclusive_vm_uid tracked_helpers_reaped_and_closed
+        has_private_netns named_netns_removed =
+        ok RetirementProbeMode.FastCgroupAndTrackedHelpers ↔
+      (has_cgroup_v2_leaf = true ∧
+       cgroup_populated_zero_and_removed = true ∧
+       has_exclusive_vm_uid = true ∧
+       tracked_helpers_reaped_and_closed = true ∧
+       (has_private_netns = true → named_netns_removed = true))
+
+/-- Fallback `/proc` retirement probe mode (`LegacyProcScan`) is selected iff any
+constructive O(1) precondition fails: missing cgroup v2 leaf, non-empty/unremoved
+cgroup leaf, non-exclusive `vm_uid`, unconfirmed helper reap/close, or an unremoved
+private netns handle. -/
+@[qedup.spec id := "decide_retirement_probe_mode_legacy_iff", root := "sandbox_runtime::linux::retirement::decide_retirement_probe_mode"]
+def DecideRetirementProbeModeLegacyIff : Prop :=
+  ∀ (has_cgroup_v2_leaf cgroup_populated_zero_and_removed
+     has_exclusive_vm_uid tracked_helpers_reaped_and_closed
+     has_private_netns named_netns_removed : Bool),
+    decide_retirement_probe_mode
+        has_cgroup_v2_leaf cgroup_populated_zero_and_removed
+        has_exclusive_vm_uid tracked_helpers_reaped_and_closed
+        has_private_netns named_netns_removed =
+        ok RetirementProbeMode.LegacyProcScan ↔
+      (has_cgroup_v2_leaf = false ∨
+       cgroup_populated_zero_and_removed = false ∨
+       has_exclusive_vm_uid = false ∨
+       tracked_helpers_reaped_and_closed = false ∨
+       (has_private_netns = true ∧ named_netns_removed = false))
+
+/-- When `has_private_netns = false`, `decide_retirement_probe_mode` selects
+`FastCgroupAndTrackedHelpers` iff all four cgroup/UID/helper-gate preconditions hold,
+independently of `named_netns_removed`. -/
+@[qedup.spec id := "decide_retirement_probe_mode_no_private_netns_iff", root := "sandbox_runtime::linux::retirement::decide_retirement_probe_mode"]
+def DecideRetirementProbeModeNoPrivateNetnsIff : Prop :=
+  ∀ (has_cgroup_v2_leaf cgroup_populated_zero_and_removed
+     has_exclusive_vm_uid tracked_helpers_reaped_and_closed
+     named_netns_removed : Bool),
+    decide_retirement_probe_mode
+        has_cgroup_v2_leaf cgroup_populated_zero_and_removed
+        has_exclusive_vm_uid tracked_helpers_reaped_and_closed
+        false named_netns_removed =
+        ok RetirementProbeMode.FastCgroupAndTrackedHelpers ↔
+      (has_cgroup_v2_leaf = true ∧
+       cgroup_populated_zero_and_removed = true ∧
+       has_exclusive_vm_uid = true ∧
+       tracked_helpers_reaped_and_closed = true)
+
+/-- When `has_private_netns = true`, `decide_retirement_probe_mode` selects
+`FastCgroupAndTrackedHelpers` iff all four cgroup/UID/helper-gate preconditions hold
+and `named_netns_removed = true`. -/
+@[qedup.spec id := "decide_retirement_probe_mode_private_netns_requires_removed_iff", root := "sandbox_runtime::linux::retirement::decide_retirement_probe_mode"]
+def DecideRetirementProbeModePrivateNetnsRequiresRemovedIff : Prop :=
+  ∀ (has_cgroup_v2_leaf cgroup_populated_zero_and_removed
+     has_exclusive_vm_uid tracked_helpers_reaped_and_closed
+     named_netns_removed : Bool),
+    decide_retirement_probe_mode
+        has_cgroup_v2_leaf cgroup_populated_zero_and_removed
+        has_exclusive_vm_uid tracked_helpers_reaped_and_closed
+        true named_netns_removed =
+        ok RetirementProbeMode.FastCgroupAndTrackedHelpers ↔
+      (has_cgroup_v2_leaf = true ∧
+       cgroup_populated_zero_and_removed = true ∧
+       has_exclusive_vm_uid = true ∧
+       tracked_helpers_reaped_and_closed = true ∧
+       named_netns_removed = true)
+
 end Proofs.Units.SandboxRuntime.RetirementPlan

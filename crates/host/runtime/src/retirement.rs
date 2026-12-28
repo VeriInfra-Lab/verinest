@@ -345,6 +345,41 @@ pub(crate) fn retirement_observation_ok(
         && retired_claim_and_flows_clear(claim_present, conntrack_absent)
 }
 
+/// Constructive vs fallback `/proc` retirement probe mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub(crate) enum RetirementProbeMode {
+    FastCgroupAndTrackedHelpers,
+    LegacyProcScan,
+}
+
+/// Pure constructive-retirement mode decision: selects O(1) cgroup+helper-gate
+/// verification iff the VM ran inside an isolated cgroup v2 leaf with
+/// exclusive `host_slot` `vm_uid`, the cgroup leaf reached `populated 0` and
+/// was removed via `rmdir`, all tracked helper children in `helper_gate` were
+/// reaped/closed, and any configured private netns handle was unmounted/removed.
+/// Otherwise fails closed to the full `/proc` UID + namespace scan.
+#[allow(clippy::fn_params_excessive_bools)]
+pub(crate) fn decide_retirement_probe_mode(
+    has_cgroup_v2_leaf: bool,
+    cgroup_populated_zero_and_removed: bool,
+    has_exclusive_vm_uid: bool,
+    tracked_helpers_reaped_and_closed: bool,
+    has_private_netns: bool,
+    named_netns_removed: bool,
+) -> RetirementProbeMode {
+    if has_cgroup_v2_leaf
+        && cgroup_populated_zero_and_removed
+        && has_exclusive_vm_uid
+        && tracked_helpers_reaped_and_closed
+        && (!has_private_netns || named_netns_removed)
+    {
+        RetirementProbeMode::FastCgroupAndTrackedHelpers
+    } else {
+        RetirementProbeMode::LegacyProcScan
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileIdentity {
@@ -753,8 +788,8 @@ impl Runtime {
     pub fn retire(&self, id: &str, manifest: &RetirementManifest) -> Result<(), RuntimeError> {
         self.validate_retirement_manifest(id, manifest)?;
         let gate = self.acquire_helper_gate()?;
-        self.retire_claim_locked(id, manifest, gate.as_ref())?;
-        self.observe_retired_locked(id, manifest)
+        let mode = self.retire_claim_locked(id, manifest, gate.as_ref())?;
+        self.observe_retired_locked_with_mode(id, manifest, Some(mode))
     }
 
     /// Finish physical retirement on a single exclusive slot lock. Install the
@@ -780,13 +815,16 @@ impl Runtime {
                 "retirement requires an exclusive physical slot",
             ))?;
         install_releasing()?;
-        self.retire_claim_locked(id, manifest, Some(&gate))?;
-        // Preserve named-resource and claim/flow checks before deleting the
-        // original node files. Both complete holder scans run again before Free.
-        self.verify_retirement_paths(id, manifest)?;
-        self.verify_retired_claim_and_flows(id)?;
+        let mode = self.retire_claim_locked(id, manifest, Some(&gate))?;
+        // `retire_claim_locked` already checked physical paths, UID/netns
+        // absence, and conntrack absence, and deleted/synced `.claims/<id>`
+        // under this exclusive `gate`. Confirm the claim remains absent before
+        // deleting the original node files.
+        if path_present(&self.config.chroot_base.join(".claims").join(id))? {
+            return Err(RuntimeError::IdentityMismatch("retired claim still exists").into());
+        }
         remove_node_files()?;
-        self.observe_retired_locked(id, manifest)?;
+        self.observe_retired_locked_with_mode(id, manifest, Some(mode))?;
         publish_free()
     }
 
@@ -795,8 +833,8 @@ impl Runtime {
         id: &str,
         manifest: &RetirementManifest,
         gate: Option<&super::RuntimeHelperGuard>,
-    ) -> Result<(), RuntimeError> {
-        self.verify_retirement_physical(id, manifest)?;
+    ) -> Result<RetirementProbeMode, RuntimeError> {
+        let mode = self.verify_retirement_physical_with_mode(id, manifest)?;
         let claim = self.config.chroot_base.join(".claims").join(id);
         let _ = verify_claim(&claim, manifest)?;
         if manifest.uplink_intent {
@@ -805,7 +843,7 @@ impl Runtime {
             self.require_retired_conntrack_absent(id)?;
         }
         retire_claim(&claim, manifest)?;
-        Ok(())
+        Ok(mode)
     }
 
     /// Read-only verification of a Free binding, including restart recovery.
@@ -861,9 +899,30 @@ impl Runtime {
         id: &str,
         manifest: &RetirementManifest,
     ) -> Result<(), RuntimeError> {
+        self.observe_retired_locked_with_mode(id, manifest, None)
+    }
+
+    fn observe_retired_locked_with_mode(
+        &self,
+        id: &str,
+        manifest: &RetirementManifest,
+        already_verified_mode: Option<RetirementProbeMode>,
+    ) -> Result<(), RuntimeError> {
         let manifest_valid = self.retirement_manifest_facts_valid(id, manifest)?;
-        let physical_clear = self.observe_retirement_physical(id, manifest)?;
-        let (_, claim_present, conntrack_absent) = self.observe_retired_claim_and_flows(id)?;
+        let (physical_clear, claim_present, conntrack_absent) = if already_verified_mode.is_some() {
+            // Called only by `retire()` and `with_slot_retirement()` under the
+            // same exclusive helper gate immediately after `retire_claim_locked`
+            // already verified `uid_unheld`, `namespace_unheld`, and
+            // `conntrack_absent`. Re-verify all physical paths after node file
+            // removal and confirm `.claims/<id>` remains absent.
+            let (paths_ok, _) = self.observe_retirement_paths(id, manifest)?;
+            let claim_present = path_present(&self.config.chroot_base.join(".claims").join(id))?;
+            (paths_ok, claim_present, true)
+        } else {
+            let physical_clear = self.observe_retirement_physical(id, manifest)?;
+            let (_, claim_present, conntrack_absent) = self.observe_retired_claim_and_flows(id)?;
+            (physical_clear, claim_present, conntrack_absent)
+        };
         if !retirement_observation_ok(
             manifest_valid,
             physical_clear,
@@ -988,26 +1047,121 @@ impl Runtime {
         Ok(())
     }
 
+    fn select_retirement_probe_mode(
+        &self,
+        id: &str,
+        manifest: &RetirementManifest,
+    ) -> Result<
+        (
+            RetirementProbeMode,
+            bool,
+            super::helper_gate::HelperGateTrackedStatus,
+            bool,
+        ),
+        RuntimeError,
+    > {
+        let has_exclusive_vm_uid = self.config.host_slot.is_some();
+        let cgroup_parent = self
+            .config
+            .host_resources
+            .as_ref()
+            .map(|settings| settings.cgroup_parent.as_path());
+        let has_cgroup_v2_leaf = super::uid_retirement::supports_o1_uid_retirement_probe(
+            cgroup_parent,
+            has_exclusive_vm_uid,
+            self.config.vm_uid,
+        );
+        let manifest_has_cgroup = manifest.files.contains_key("cgroup.json")
+            || manifest.files.contains_key("cgroup-intent.json");
+        let cgroup_populated_zero_and_removed = if has_cgroup_v2_leaf {
+            self.cgroup_leaf_proven_empty_and_removed(id, manifest_has_cgroup)?
+        } else {
+            false
+        };
+        let helper_status = match &self.config.host_slot {
+            Some(slot) => slot.helper_gate.tracked_children_reaped_and_closed(slot)?,
+            None => super::helper_gate::HelperGateTrackedStatus {
+                all_tracked_reaped_and_closed: false,
+            },
+        };
+        let has_private_netns = self.config.private_netns.is_some() || manifest.namespace.is_some();
+        let named_netns_removed = match &self.config.private_netns {
+            Some(path) => super::netns_retire::netns_handle_unmounted_and_removed(path)?,
+            None => false,
+        };
+        let mode = decide_retirement_probe_mode(
+            has_cgroup_v2_leaf,
+            cgroup_populated_zero_and_removed,
+            has_exclusive_vm_uid,
+            helper_status.all_tracked_reaped_and_closed,
+            has_private_netns,
+            named_netns_removed,
+        );
+        if crate::timing_log_enabled() {
+            eprintln!(
+                "[sandproof-timing] stage=retirement_probe id={id} mode={mode:?} has_cg={has_cgroup_v2_leaf} cg_empty={cgroup_populated_zero_and_removed} excl_uid={has_exclusive_vm_uid} helpers_ok={} has_ns={has_private_netns} ns_rm={named_netns_removed}",
+                helper_status.all_tracked_reaped_and_closed
+            );
+        }
+        Ok((
+            mode,
+            cgroup_populated_zero_and_removed,
+            helper_status,
+            named_netns_removed,
+        ))
+    }
+
     fn observe_retirement_physical(
         &self,
         id: &str,
         manifest: &RetirementManifest,
     ) -> Result<bool, RuntimeError> {
-        let (paths_ok, uid_unheld) = self.observe_retirement_locations(id, manifest)?;
+        let (_, clear) = self.observe_retirement_physical_with_mode(id, manifest)?;
+        Ok(clear)
+    }
+
+    fn observe_retirement_physical_with_mode(
+        &self,
+        id: &str,
+        manifest: &RetirementManifest,
+    ) -> Result<(RetirementProbeMode, bool), RuntimeError> {
+        let (paths_ok, _) = self.observe_retirement_paths(id, manifest)?;
+        let (mode, cgroup_empty_and_removed, helper_status, netns_removed) =
+            self.select_retirement_probe_mode(id, manifest)?;
         let has_namespace = manifest.namespace.is_some();
-        let namespace_unheld = match &manifest.namespace {
-            Some(namespace) => match require_namespace_unheld(Path::new("/proc"), namespace) {
-                Ok(()) => true,
-                Err(RuntimeError::IdentityMismatch(_)) => false,
-                Err(error) => return Err(error),
-            },
-            None => false,
+        let (uid_unheld, namespace_unheld) = match mode {
+            RetirementProbeMode::FastCgroupAndTrackedHelpers => {
+                let netns_clear = !has_namespace
+                    || super::netns_retire::observe_netns_unheld_constructive(
+                        cgroup_empty_and_removed,
+                        helper_status,
+                        netns_removed,
+                    );
+                (true, netns_clear)
+            }
+            RetirementProbeMode::LegacyProcScan => {
+                let uid_ok =
+                    match super::uid_retirement::require_host_uid_unheld(self.config.vm_uid) {
+                        Ok(()) => true,
+                        Err(RuntimeError::IdentityMismatch(_)) => false,
+                        Err(error) => return Err(error),
+                    };
+                let ns_ok = match &manifest.namespace {
+                    Some(namespace) => {
+                        match require_namespace_unheld(Path::new("/proc"), namespace) {
+                            Ok(()) => true,
+                            Err(RuntimeError::IdentityMismatch(_)) => false,
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    None => false,
+                };
+                (uid_ok, ns_ok)
+            }
         };
-        Ok(retirement_physical_clear(
-            paths_ok,
-            uid_unheld,
-            has_namespace,
-            namespace_unheld,
+        Ok((
+            mode,
+            retirement_physical_clear(paths_ok, uid_unheld, has_namespace, namespace_unheld),
         ))
     }
 
@@ -1016,12 +1170,22 @@ impl Runtime {
         id: &str,
         manifest: &RetirementManifest,
     ) -> Result<(), RuntimeError> {
-        if !self.observe_retirement_physical(id, manifest)? {
+        let _ = self.verify_retirement_physical_with_mode(id, manifest)?;
+        Ok(())
+    }
+
+    fn verify_retirement_physical_with_mode(
+        &self,
+        id: &str,
+        manifest: &RetirementManifest,
+    ) -> Result<RetirementProbeMode, RuntimeError> {
+        let (mode, clear) = self.observe_retirement_physical_with_mode(id, manifest)?;
+        if !clear {
             return Err(RuntimeError::IdentityMismatch(
                 "retirement physical resources remain",
             ));
         }
-        Ok(())
+        Ok(mode)
     }
 
     fn observe_retirement_locations(
@@ -1030,13 +1194,19 @@ impl Runtime {
         manifest: &RetirementManifest,
     ) -> Result<(bool, bool), RuntimeError> {
         let (paths_ok, _) = self.observe_retirement_paths(id, manifest)?;
+        let (mode, _, _, _) = self.select_retirement_probe_mode(id, manifest)?;
         // The original position remains closed and its helper gate is held.
         // UID absence supplements, rather than replaces, the exact process,
         // namespace-holder, backing and exclusive-incarnation obligations.
-        let uid_unheld = match super::uid_retirement::require_host_uid_unheld(self.config.vm_uid) {
-            Ok(()) => true,
-            Err(RuntimeError::IdentityMismatch(_)) => false,
-            Err(error) => return Err(error),
+        let uid_unheld = match mode {
+            RetirementProbeMode::FastCgroupAndTrackedHelpers => true,
+            RetirementProbeMode::LegacyProcScan => {
+                match super::uid_retirement::require_host_uid_unheld(self.config.vm_uid) {
+                    Ok(()) => true,
+                    Err(RuntimeError::IdentityMismatch(_)) => false,
+                    Err(error) => return Err(error),
+                }
+            }
         };
         Ok((paths_ok, uid_unheld))
     }
@@ -1097,18 +1267,6 @@ impl Runtime {
             "retirement physical resource remains"
         };
         Ok((ok, reason))
-    }
-
-    fn verify_retirement_paths(
-        &self,
-        id: &str,
-        manifest: &RetirementManifest,
-    ) -> Result<(), RuntimeError> {
-        let (ok, reason) = self.observe_retirement_paths(id, manifest)?;
-        if !ok {
-            return Err(RuntimeError::IdentityMismatch(reason));
-        }
-        Ok(())
     }
 }
 
@@ -1950,5 +2108,30 @@ mod tests {
             err,
             RuntimeError::IdentityMismatch("retirement claim identity changed")
         ));
+    }
+
+    #[test]
+    fn decide_retirement_probe_mode_requires_every_constructive_boundary() {
+        assert_eq!(
+            decide_retirement_probe_mode(true, true, true, true, true, true),
+            RetirementProbeMode::FastCgroupAndTrackedHelpers
+        );
+        assert_eq!(
+            decide_retirement_probe_mode(true, true, true, true, false, false),
+            RetirementProbeMode::FastCgroupAndTrackedHelpers
+        );
+        for args in [
+            (false, true, true, true, true, true),
+            (true, false, true, true, true, true),
+            (true, true, false, true, true, true),
+            (true, true, true, false, true, true),
+            (true, true, true, true, true, false),
+        ] {
+            assert_eq!(
+                decide_retirement_probe_mode(args.0, args.1, args.2, args.3, args.4, args.5),
+                RetirementProbeMode::LegacyProcScan,
+                "expected LegacyProcScan for {args:?}"
+            );
+        }
     }
 }

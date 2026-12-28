@@ -36,6 +36,8 @@ use crate::snapshot_store::{
 pub(crate) mod helper_gate;
 #[path = "jail.rs"]
 mod jail;
+#[path = "netns_retire.rs"]
+mod netns_retire;
 #[path = "observation.rs"]
 mod observation;
 #[path = "original_stop.rs"]
@@ -1074,7 +1076,7 @@ impl Runtime {
         // A foreign jail must not authorize other cleanup, and the original
         // group must be verified empty before deleting any backing disk.
         self.observe_cleanup_jail(id, owner)?;
-        self.cleanup_cgroup(id, false)?;
+        self.kill_and_cleanup_cgroup(id, STOP_TIMEOUT)?;
         let backing = self.open_tracked_save_backing(id, owner);
         self.cleanup_jail(id, owner, false)?;
         if self.config.private_netns.is_some() {

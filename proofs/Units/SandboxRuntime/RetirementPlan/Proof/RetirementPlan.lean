@@ -470,4 +470,60 @@ theorem base_template_never_retired_ok : BaseTemplateNeverRetired := by
   cases is_base_template_artifact <;> cases closure_retirement_ok <;>
     simp [Extracted.SandboxRuntime.snapshot_store.material_retirement.allow_artifact_retirement]
 
+@[qedup.proof of := DecideRetirementProbeModeFastIff]
+theorem decide_retirement_probe_mode_fast_iff_ok : DecideRetirementProbeModeFastIff := by
+  intro has_cgroup_v2_leaf cgroup_populated_zero_and_removed
+    has_exclusive_vm_uid tracked_helpers_reaped_and_closed
+    has_private_netns named_netns_removed
+  unfold decide_retirement_probe_mode
+  cases has_cgroup_v2_leaf <;>
+    cases cgroup_populated_zero_and_removed <;>
+    cases has_exclusive_vm_uid <;>
+    cases tracked_helpers_reaped_and_closed <;>
+    cases has_private_netns <;>
+    cases named_netns_removed <;>
+    simp
+
+@[qedup.proof of := DecideRetirementProbeModeLegacyIff]
+theorem decide_retirement_probe_mode_legacy_iff_ok : DecideRetirementProbeModeLegacyIff := by
+  intro has_cgroup_v2_leaf cgroup_populated_zero_and_removed
+    has_exclusive_vm_uid tracked_helpers_reaped_and_closed
+    has_private_netns named_netns_removed
+  unfold decide_retirement_probe_mode
+  cases has_cgroup_v2_leaf <;>
+    cases cgroup_populated_zero_and_removed <;>
+    cases has_exclusive_vm_uid <;>
+    cases tracked_helpers_reaped_and_closed <;>
+    cases has_private_netns <;>
+    cases named_netns_removed <;>
+    simp
+
+@[qedup.proof of := DecideRetirementProbeModeNoPrivateNetnsIff]
+theorem decide_retirement_probe_mode_no_private_netns_iff_ok :
+    DecideRetirementProbeModeNoPrivateNetnsIff := by
+  intro has_cgroup_v2_leaf cgroup_populated_zero_and_removed
+    has_exclusive_vm_uid tracked_helpers_reaped_and_closed
+    named_netns_removed
+  unfold decide_retirement_probe_mode
+  cases has_cgroup_v2_leaf <;>
+    cases cgroup_populated_zero_and_removed <;>
+    cases has_exclusive_vm_uid <;>
+    cases tracked_helpers_reaped_and_closed <;>
+    cases named_netns_removed <;>
+    simp
+
+@[qedup.proof of := DecideRetirementProbeModePrivateNetnsRequiresRemovedIff]
+theorem decide_retirement_probe_mode_private_netns_requires_removed_iff_ok :
+    DecideRetirementProbeModePrivateNetnsRequiresRemovedIff := by
+  intro has_cgroup_v2_leaf cgroup_populated_zero_and_removed
+    has_exclusive_vm_uid tracked_helpers_reaped_and_closed
+    named_netns_removed
+  unfold decide_retirement_probe_mode
+  cases has_cgroup_v2_leaf <;>
+    cases cgroup_populated_zero_and_removed <;>
+    cases has_exclusive_vm_uid <;>
+    cases tracked_helpers_reaped_and_closed <;>
+    cases named_netns_removed <;>
+    simp
+
 end Proofs.Units.SandboxRuntime.RetirementPlan
