@@ -7,6 +7,65 @@ use crate::SourceWorkRecord;
 use crate::capture::{CommittedCaptureExpectation, FullCaptureResult};
 
 type CaptureActionContext = (SourceWorkRecord, Option<CommittedCaptureExpectation>);
+
+struct UnloadTiming {
+    enabled: bool,
+    last: std::time::Instant,
+    prepare_source_ms: f64,
+    observe_source_ms: f64,
+    propose_full_ms: f64,
+    admit_ms: f64,
+}
+
+impl UnloadTiming {
+    fn start() -> Self {
+        Self {
+            enabled: std::env::var_os("SANDPROOF_TIMING_LOG").is_some_and(|v| v == "1"),
+            last: std::time::Instant::now(),
+            prepare_source_ms: 0.0,
+            observe_source_ms: 0.0,
+            propose_full_ms: 0.0,
+            admit_ms: 0.0,
+        }
+    }
+
+    fn lap(&mut self) -> f64 {
+        if !self.enabled {
+            return 0.0;
+        }
+        let now = std::time::Instant::now();
+        let ms = now.duration_since(self.last).as_secs_f64() * 1_000.0;
+        self.last = now;
+        ms
+    }
+
+    fn mark_prepare(&mut self) {
+        self.prepare_source_ms = self.lap();
+    }
+
+    fn mark_observe(&mut self) {
+        self.observe_source_ms = self.lap();
+    }
+
+    fn mark_propose(&mut self) {
+        self.propose_full_ms = self.lap();
+    }
+
+    fn mark_admit(&mut self) {
+        self.admit_ms = self.lap();
+    }
+
+    fn emit(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        let workflow_ms = self.lap();
+        eprintln!(
+            "[sandproof-timing] stage=advance_lifecycle_unload prepare_source_ms={:.3} observe_source_ms={:.3} propose_full_ms={:.3} admit_ms={:.3} workflow_ms={workflow_ms:.3}",
+            self.prepare_source_ms, self.observe_source_ms, self.propose_full_ms, self.admit_ms,
+        );
+    }
+}
 use sandproof_protocol::{
     WorkAction, WorkReceipt,
     internal::NodeIdentity,
@@ -65,16 +124,14 @@ impl<H: ControllerHost> ControllerApplication<H> {
         if let Some(done) = self.advance_closed_unload(intent, &context)? {
             return Ok(done);
         }
-        let timing_on = std::env::var_os("SANDPROOF_TIMING_LOG").is_some_and(|v| v == "1");
-        let prep_t0 = timing_on.then(std::time::Instant::now);
+        let mut timing = UnloadTiming::start();
         let record = match self.prepare_lifecycle_source_work(intent, &context) {
             Ok(record) => record,
             Err(error) => {
                 return self.close_failed_unadmitted_unload(intent, &context, map_journal(error));
             }
         };
-        let prepare_source_ms = prep_t0.map_or(0.0, |t0| t0.elapsed().as_secs_f64() * 1_000.0);
-        let obs_t0 = timing_on.then(std::time::Instant::now);
+        timing.mark_prepare();
         let record = if record.observation.is_none() {
             match self.observe_lifecycle_source_work(&record.work, &context) {
                 Ok(record) => record,
@@ -89,15 +146,12 @@ impl<H: ControllerHost> ControllerApplication<H> {
         } else {
             record
         };
-        let observe_source_ms = obs_t0.map_or(0.0, |t0| t0.elapsed().as_secs_f64() * 1_000.0);
-        let mut propose_full_ms = 0.0;
-        let mut admit_ms = 0.0;
+        timing.mark_observe();
         if record.full_capture().is_none() {
             let host = {
                 let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
                 std::sync::Arc::clone(&inner.host)
             };
-            let prop_t0 = timing_on.then(std::time::Instant::now);
             let full = match host.propose_lifecycle_full(
                 &record.work.pause_request().map_err(map_journal)?,
                 record.work.requirement(),
@@ -106,7 +160,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 Ok(full) => full,
                 Err(error) => return self.close_failed_unadmitted_unload(intent, &context, error),
             };
-            propose_full_ms = prop_t0.map_or(0.0, |t0| t0.elapsed().as_secs_f64() * 1_000.0);
+            timing.mark_propose();
             let freeze = if let Some(roster) = roster {
                 Some(self.observe_or_dispatch_branch_freeze(
                     &record,
@@ -118,7 +172,6 @@ impl<H: ControllerHost> ControllerApplication<H> {
             } else {
                 None
             };
-            let adm_t0 = timing_on.then(std::time::Instant::now);
             let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
             let physical = Self::lifecycle_capture_admission(&inner)?;
             let now = self.clock.now_ms()?;
@@ -136,7 +189,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 inner.revoke_data(record.source_sandbox());
             }
             drop(inner);
-            admit_ms = adm_t0.map_or(0.0, |t0| t0.elapsed().as_secs_f64() * 1_000.0);
+            timing.mark_admit();
             if let Err(error) = admitted {
                 if freeze.is_some() {
                     return Err(error);
@@ -156,14 +209,8 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .local
             .ok_or(ApplicationError::OutcomeUnknown)?
             .sandbox;
-        let wf_t0 = timing_on.then(std::time::Instant::now);
         let result = self.advance_current_workflow(sandbox);
-        if timing_on {
-            let workflow_ms = wf_t0.map_or(0.0, |t0| t0.elapsed().as_secs_f64() * 1_000.0);
-            eprintln!(
-                "[sandproof-timing] stage=advance_lifecycle_unload prepare_source_ms={prepare_source_ms:.3} observe_source_ms={observe_source_ms:.3} propose_full_ms={propose_full_ms:.3} admit_ms={admit_ms:.3} workflow_ms={workflow_ms:.3}"
-            );
-        }
+        timing.emit();
         result
     }
 

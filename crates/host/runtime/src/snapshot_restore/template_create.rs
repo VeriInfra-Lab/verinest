@@ -260,6 +260,55 @@ fn open_and_inspect_template_snapshot_bundle_open(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn verify_or_lookup_template_bundle(
+    dir: &File,
+    dir_stamp: &FileStamp,
+    base_state: &mut File,
+    base_mem: &mut File,
+    base_rootfs: &mut File,
+    candidate: CachedTemplateBundle,
+    cache: Option<&TemplateBundleDigestCache>,
+    hash_artifact: &mut impl FnMut(&mut File, &FileStamp) -> Result<String, RuntimeError>,
+) -> Result<bool, RuntimeError> {
+    let cache_hit = cache.is_some_and(|c| c.lookup(&candidate))
+        && FileStamp::from_metadata(&dir.metadata()?) == *dir_stamp
+        && FileStamp::from_metadata(&base_state.metadata()?) == candidate.state_stamp
+        && FileStamp::from_metadata(&base_mem.metadata()?) == candidate.mem_stamp
+        && FileStamp::from_metadata(&base_rootfs.metadata()?) == candidate.rootfs_stamp;
+    if cache_hit {
+        return Ok(true);
+    }
+    if let Some(c) = cache {
+        c.clear();
+    }
+    verify_artifact_digest(
+        base_state,
+        &candidate.state_stamp,
+        &candidate.state_sha256,
+        hash_artifact,
+    )?;
+    verify_artifact_digest(
+        base_mem,
+        &candidate.mem_stamp,
+        &candidate.mem_sha256,
+        hash_artifact,
+    )?;
+    verify_artifact_digest(
+        base_rootfs,
+        &candidate.rootfs_stamp,
+        &candidate.rootfs_sha256,
+        hash_artifact,
+    )?;
+    if FileStamp::from_metadata(&dir.metadata()?) != *dir_stamp {
+        return Err(invalid("template directory changed during verification"));
+    }
+    if let Some(c) = cache {
+        c.install(candidate);
+    }
+    Ok(false)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn open_and_inspect_template_snapshot_bundle_with_dir(
     dir: File,
     template_dir_path: &Path,
@@ -313,42 +362,16 @@ fn open_and_inspect_template_snapshot_bundle_with_dir(
         rootfs_sha256: expected_disk_sha.to_owned(),
     };
 
-    let cache_hit = cache.is_some_and(|c| c.lookup(&candidate))
-        && FileStamp::from_metadata(&dir.metadata()?) == dir_stamp
-        && FileStamp::from_metadata(&base_state.metadata()?) == base_state_stamp
-        && FileStamp::from_metadata(&base_mem.metadata()?) == base_mem_stamp
-        && FileStamp::from_metadata(&base_rootfs.metadata()?) == base_rootfs_stamp;
-
-    if !cache_hit {
-        if let Some(c) = cache {
-            c.clear();
-        }
-        verify_artifact_digest(
-            &mut base_state,
-            &base_state_stamp,
-            expected_state_sha,
-            &mut hash_artifact,
-        )?;
-        verify_artifact_digest(
-            &mut base_mem,
-            &base_mem_stamp,
-            expected_mem_sha,
-            &mut hash_artifact,
-        )?;
-        verify_artifact_digest(
-            &mut base_rootfs,
-            &base_rootfs_stamp,
-            expected_disk_sha,
-            &mut hash_artifact,
-        )?;
-        if FileStamp::from_metadata(&dir.metadata()?) != dir_stamp {
-            return Err(invalid("template directory changed during verification"));
-        }
-        if let Some(c) = cache {
-            c.install(candidate);
-        }
-    }
-
+    let cache_hit = verify_or_lookup_template_bundle(
+        &dir,
+        &dir_stamp,
+        &mut base_state,
+        &mut base_mem,
+        &mut base_rootfs,
+        candidate,
+        cache,
+        &mut hash_artifact,
+    )?;
     if let Some(t0) = started {
         eprintln!(
             "[sandproof-timing] stage=inspect_template_bundle cache_hit={cache_hit} elapsed_ms={:.3}",
