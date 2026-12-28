@@ -64,6 +64,8 @@ fn create_observation_failure(category: &'static str) {
     }
 }
 
+const LONG_POLL_RECHECK_SLICE: std::time::Duration = std::time::Duration::from_millis(80);
+
 /// Separate bounded budgets for control, observation, normal work and cleanup.
 /// A canceled caller retains its permit until actual blocking work has exited.
 pub struct HostLifecycle<H: ControllerHost> {
@@ -478,18 +480,27 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
         if wait_ms == 0 {
             return self.observe_unload(intent, context).await;
         }
-        let notified = self.state_changed.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        let observation = self.observe_unload(intent.clone(), context.clone()).await?;
-        if !matches!(
-            observation.outcome,
-            sandproof_protocol::lifecycle::UnloadOutcome::Pending
-        ) {
-            return Ok(observation);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+        loop {
+            let notified = self.state_changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let observation = self.observe_unload(intent.clone(), context.clone()).await?;
+            if !matches!(
+                observation.outcome,
+                sandproof_protocol::lifecycle::UnloadOutcome::Pending
+            ) {
+                return Ok(observation);
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Ok(observation);
+            }
+            let slice = (deadline - now).min(LONG_POLL_RECHECK_SLICE);
+            if tokio::time::timeout(slice, notified).await.is_ok() {
+                return self.observe_unload(intent, context).await;
+            }
         }
-        let _ = tokio::time::timeout(std::time::Duration::from_millis(wait_ms), notified).await;
-        self.observe_unload(intent, context).await
     }
 
     async fn confirm_renewal(
@@ -614,17 +625,26 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
         if wait_ms == 0 {
             return self.observe_terminal(intent, context).await;
         }
-        let notified = self.state_changed.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        let observation = self
-            .observe_terminal(intent.clone(), context.clone())
-            .await?;
-        if observation.status != sandproof_protocol::lifecycle::TerminalStatus::Pending {
-            return Ok(observation);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+        loop {
+            let notified = self.state_changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let observation = self
+                .observe_terminal(intent.clone(), context.clone())
+                .await?;
+            if observation.status != sandproof_protocol::lifecycle::TerminalStatus::Pending {
+                return Ok(observation);
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Ok(observation);
+            }
+            let slice = (deadline - now).min(LONG_POLL_RECHECK_SLICE);
+            if tokio::time::timeout(slice, notified).await.is_ok() {
+                return self.observe_terminal(intent, context).await;
+            }
         }
-        let _ = tokio::time::timeout(std::time::Duration::from_millis(wait_ms), notified).await;
-        self.observe_terminal(intent, context).await
     }
 
     async fn observe_create(
@@ -645,18 +665,27 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
         if wait_ms == 0 {
             return self.observe_create(intent, context).await;
         }
-        let notified = self.state_changed.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        let observation = self.observe_create(intent.clone(), context.clone()).await?;
-        if !matches!(
-            observation.readiness,
-            sandproof_protocol::lifecycle::CurrentCreateReadiness::Pending
-        ) {
-            return Ok(observation);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+        loop {
+            let notified = self.state_changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let observation = self.observe_create(intent.clone(), context.clone()).await?;
+            if !matches!(
+                observation.readiness,
+                sandproof_protocol::lifecycle::CurrentCreateReadiness::Pending
+            ) {
+                return Ok(observation);
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Ok(observation);
+            }
+            let slice = (deadline - now).min(LONG_POLL_RECHECK_SLICE);
+            if tokio::time::timeout(slice, notified).await.is_ok() {
+                return self.observe_create(intent, context).await;
+            }
         }
-        let _ = tokio::time::timeout(std::time::Duration::from_millis(wait_ms), notified).await;
-        self.observe_create(intent, context).await
     }
 
     async fn observe_checkpoint_create(
@@ -705,18 +734,27 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
         if wait_ms == 0 {
             return self.observe_resume(intent, context).await;
         }
-        let notified = self.state_changed.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        let observation = self.observe_resume(intent.clone(), context.clone()).await?;
-        if !matches!(
-            observation.readiness,
-            sandproof_protocol::lifecycle::CurrentResumeReadiness::Pending
-        ) {
-            return Ok(observation);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+        loop {
+            let notified = self.state_changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let observation = self.observe_resume(intent.clone(), context.clone()).await?;
+            if !matches!(
+                observation.readiness,
+                sandproof_protocol::lifecycle::CurrentResumeReadiness::Pending
+            ) {
+                return Ok(observation);
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Ok(observation);
+            }
+            let slice = (deadline - now).min(LONG_POLL_RECHECK_SLICE);
+            if tokio::time::timeout(slice, notified).await.is_ok() {
+                return self.observe_resume(intent, context).await;
+            }
         }
-        let _ = tokio::time::timeout(std::time::Duration::from_millis(wait_ms), notified).await;
-        self.observe_resume(intent, context).await
     }
     async fn record_lifecycle(
         &self,
@@ -1182,5 +1220,88 @@ mod long_poll_tests {
             .unwrap();
         assert!(started.elapsed() < Duration::from_millis(150));
         assert!(matches!(obs.readiness, CurrentResumeReadiness::Pending));
+    }
+
+    #[tokio::test]
+    async fn observe_unload_wait_rechecks_within_slice_and_terminal_wakes_on_maintenance() {
+        let (_dir, _app, host, create) = setup_host();
+        let ctx = local::context();
+        host.record_lifecycle(create.clone(), ctx.clone())
+            .await
+            .unwrap();
+        host.advance(
+            create.clone(),
+            Some(local::fixture::template()),
+            local::fixture::compute(),
+        )
+        .await
+        .unwrap();
+
+        let mut unload = create.clone();
+        unload.accepted_version = 2;
+        unload.request.binding.expected = ExpectedSession::Version(1);
+        unload.request.binding.key.sequence = 2.try_into().unwrap();
+        unload.request.operation = LifecycleOperation::Unload {
+            source_incarnation: 101.try_into().unwrap(),
+            capture: 1.try_into().unwrap(),
+        };
+        host.record_lifecycle(unload.clone(), ctx.clone())
+            .await
+            .unwrap();
+
+        // Even with NO notify fired after entering the wait loop, the safety slice
+        // re-checks promptly and returns well before the 2000ms caller deadline.
+        let started = Instant::now();
+        let obs = host
+            .observe_unload_wait(unload, ctx.clone(), 160)
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_millis(350));
+        assert!(matches!(obs.outcome, UnloadOutcome::Pending));
+
+        // Verify observe_terminal_wait wakes immediately when Candidate::Maintenance finishes
+        // (emits Ok(None)) via notify_state_changed().
+        let (_d2, _a2, term_host, term_create) = setup_host();
+        term_host
+            .record_lifecycle(term_create.clone(), ctx.clone())
+            .await
+            .unwrap();
+        term_host
+            .advance(
+                term_create.clone(),
+                Some(local::fixture::template()),
+                local::fixture::compute(),
+            )
+            .await
+            .unwrap();
+        let mut term_destroy = term_create;
+        term_destroy.accepted_version = 2;
+        term_destroy.request.binding.expected = ExpectedSession::Version(1);
+        term_destroy.request.binding.key.sequence = 2.try_into().unwrap();
+        term_destroy.request.operation = LifecycleOperation::Destroy {};
+        term_host
+            .record_lifecycle(term_destroy.clone(), ctx.clone())
+            .await
+            .unwrap();
+        let waiter_host = term_host.clone();
+        let waiter = tokio::spawn(async move {
+            waiter_host
+                .observe_terminal_wait(term_destroy, ctx, 2000)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let driver_cfg = DriverConfig {
+            node: local::config().node,
+            compute: local::fixture::compute(),
+            interval: Duration::from_millis(100),
+        };
+        let t0 = Instant::now();
+        let _ = term_host
+            .drive_once(driver_cfg, Arc::new(Templates))
+            .await
+            .unwrap();
+        let term_obs = waiter.await.unwrap().unwrap();
+        assert!(t0.elapsed() < Duration::from_millis(400));
+        assert_eq!(term_obs.status, TerminalStatus::Cleaned);
     }
 }

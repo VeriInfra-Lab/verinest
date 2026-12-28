@@ -1363,12 +1363,56 @@ impl Runtime {
         self.cleanup_uplink_after_namespace_with_gate(id, gate)
     }
 
+    fn netns_empty_via_o1_cgroup_guard(
+        &self,
+        id: &str,
+        gate: Option<&RuntimeHelperGuard>,
+    ) -> Result<bool, RuntimeError> {
+        let Some(_held) = gate else {
+            return Ok(false);
+        };
+        let Some(slot) = self.config.host_slot.as_ref() else {
+            return Ok(false);
+        };
+        let cgroup_parent = self
+            .config
+            .host_resources
+            .as_ref()
+            .map(|settings| settings.cgroup_parent.as_path());
+        let has_exclusive_vm_uid = true;
+        let has_cgroup_v2_leaf = uid_retirement::supports_o1_uid_retirement_probe(
+            cgroup_parent,
+            has_exclusive_vm_uid,
+            self.config.vm_uid,
+        );
+        if !has_cgroup_v2_leaf {
+            return Ok(false);
+        }
+        let cgroup_empty_and_removed = self.cgroup_leaf_proven_empty_and_removed(id, false)?;
+        let helper_status = slot.helper_gate.tracked_children_reaped_and_closed(slot)?;
+        let mode = retirement::decide_retirement_probe_mode(
+            has_cgroup_v2_leaf,
+            cgroup_empty_and_removed,
+            has_exclusive_vm_uid,
+            helper_status.all_tracked_reaped_and_closed,
+            false,
+            false,
+        );
+        Ok(matches!(
+            mode,
+            retirement::RetirementProbeMode::FastCgroupAndTrackedHelpers
+        ))
+    }
+
     fn require_netns_empty(
         &self,
         id: &str,
         namespace_metadata: &fs::Metadata,
         gate: Option<&RuntimeHelperGuard>,
     ) -> Result<(), RuntimeError> {
+        if self.netns_empty_via_o1_cgroup_guard(id, gate)? {
+            return Ok(());
+        }
         if let Some(has_processes) =
             netns_has_processes_via_proc(namespace_metadata.dev(), namespace_metadata.ino())
         {
@@ -4041,6 +4085,37 @@ mod p3_cleanup_tests {
             "rollback must unlink target_ns on umount failure"
         );
         assert!(!claim_umount.join("network.json").exists());
+    }
+
+    #[test]
+    fn netns_empty_via_o1_cgroup_guard_falls_back_without_gate_or_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Runtime {
+            config: RuntimeConfig {
+                workcheckpoint_legacy_mmio: false,
+                workcheckpoint_kernel: None,
+                guest_instance_id: "guest-instance".into(),
+                console_policy: None,
+                host_slot: None,
+                jailer: PathBuf::from("/usr/bin/true"),
+                firecracker: PathBuf::from("/usr/bin/firecracker"),
+                chroot_base: dir.path().to_path_buf(),
+                kernel: PathBuf::new(),
+                rootfs: PathBuf::new(),
+                vm_uid: 10001,
+                vm_gid: 10001,
+                vcpu_count: 1,
+                memory_mib: 128,
+                host_resources: None,
+                private_netns: None,
+                access_token_hash: None,
+            },
+        };
+        assert!(
+            !runtime
+                .netns_empty_via_o1_cgroup_guard("vm-test-1", None)
+                .unwrap()
+        );
     }
 }
 
