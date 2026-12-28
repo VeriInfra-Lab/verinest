@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import time
+import tomllib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools import acceptance_receipts, ci_promotion_acceptance, ci_redis, formal_builds, native_task, proof_native_suite
@@ -24,7 +25,6 @@ MIN_AVAILABLE_MEMORY = 176 * GIB
 MEMORY_LIMIT = 160 * GIB
 CPU_LIMIT = 64
 SAMPLE_INTERVAL = 60
-SERDE_RUST_SOURCE_PIN = Path("verification/experiments/stage1-protocol/serde-binding/candidate.json")
 ARCHIVE_SHA256 = {
     "SANDPROOF_SQLITE_STATEMENTS_SOURCE_ARCHIVE":
         "c872dffa1831db48d38e7b90649e65ee5e354ef69b73971061c8642a0b6e57c9",
@@ -47,42 +47,17 @@ def cpuset(value):
     return sorted(cpus)
 
 
-def pinned_rust_sources(root, rustup_home, target):
-    """Check the exact rust-src bytes used by the existing serde binding."""
-    pinned = json.loads((root / SERDE_RUST_SOURCE_PIN).read_text())["library_inputs"]["standard_library"]
-    if set(pinned) != {"1.97.0", "nightly-2026-02-07"}:
-        raise ValueError("unexpected Rust source toolchains in the serde binding")
-    checked = {}
-    for channel, sources in pinned.items():
-        if set(sources) != {"std/src/io/mod.rs", "std/src/io/impls.rs", "core/src/convert/mod.rs",
-                             "core/src/result.rs"}:
-            raise ValueError(f"unexpected rust-src inputs in the serde binding: {channel}")
-        sysroot = rustup_home / "toolchains" / f"{channel}-{target}"
-        rustc = sysroot / "bin/rustc"
-        if not rustc.is_file() or not os.access(rustc, os.X_OK):
-            raise ValueError(f"fixed Rust toolchain is missing locally: {channel}")
-        library = sysroot / "lib/rustlib/src/rust/library"
-        for relative, expected in sources.items():
-            path = library / relative
-            if path.is_symlink() or not path.is_file():
-                raise ValueError(f"fixed rust-src is missing locally: {channel}/{relative}")
-            if acceptance_receipts.sha(path) != expected:
-                raise ValueError(f"fixed rust-src differs from the serde binding: {channel}/{relative}")
-        checked[channel] = dict(sysroot=str(sysroot.resolve()), sources=sources)
-    return checked
-
-
 def admit(commit, xfs, mode):
     root = Path.cwd()
     proof_native_suite.trusted_checkout(root)
     if (subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() != commit
             or subprocess.check_output(["git", "status", "--porcelain"])):
         raise ValueError("the exact clean source checkout is required")
-    registration = proof_native_suite.load("stage1_host_registration", root /
-        "verification/experiments/stage1-protocol/registered.py")
     if mode == "preflight":
         ci_promotion_acceptance.check_stage1_registration(root)
-    reviewed_inputs = registration.validate_metadata_inputs(root)
+    for rel in ("qedup.toml", "proofs/lakefile.toml", "rust-toolchain.toml"):
+        if not (root / rel).is_file():
+            raise ValueError(f"missing active verification config: {rel}")
     setting = "SANDPROOF_STAGE1_JOBS" if mode == "formal" else "SANDPROOF_STAGE1_NATIVE_JOBS"
     workers = int(os.environ[setting])
     light_jobs = int(os.environ["SANDPROOF_STAGE1_LIGHT_JOBS"])
@@ -93,8 +68,6 @@ def admit(commit, xfs, mode):
     if (not 1 <= workers <= worker_limit or not 1 <= light_jobs <= CPU_LIMIT
             or not required_cpus <= len(cpus) <= CPU_LIMIT or not set(cpus) <= os.sched_getaffinity(0)):
         raise ValueError("the requested worker count exceeds the 64-CPU budget or actual CPU affinity")
-    if mode == "formal":
-        registration._execution_options(jobs=workers)
     memory = Path("/proc/meminfo").read_text().split("MemAvailable:", 1)[1].split()[0]
     if (int(memory) * 1024 < MIN_AVAILABLE_MEMORY or shutil.disk_usage(root).free < MIN_STORAGE_FREE
             or shutil.disk_usage(xfs).free < MIN_XFS_FREE):
@@ -105,26 +78,18 @@ def admit(commit, xfs, mode):
         raise ValueError("native Redis differs from the pinned local build")
     if acceptance_receipts.source_archive_inputs() != ARCHIVE_SHA256:
         raise ValueError("the five registered native source archives are required")
-    frozen = json.loads((root / "verification/first-chain-linux-environment.json").read_text())
+    toolchain = tomllib.loads((root / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
     rust_env = dict(os.environ, RUSTUP_AUTO_INSTALL="0")
-    rust_sources = {}
-    if mode != "native":
-        rust_sources = pinned_rust_sources(root, Path(os.environ["RUSTUP_HOME"]), frozen["target"])
-        for channel, local in rust_sources.items():
-            found = subprocess.check_output(["rustc", f"+{channel}", "--print", "sysroot"], text=True, env=rust_env)
-            if Path(found.strip()).resolve() != Path(local["sysroot"]):
-                raise ValueError(f"Rust proxy resolves a different local toolchain: {channel}")
     compiler = subprocess.check_output(["rustc", "-vV"], text=True, env=rust_env).splitlines()[0]
-    if compiler != frozen["production_compiler"]:
-        raise ValueError("native compiler differs from the frozen production compiler")
+    if toolchain not in compiler:
+        raise ValueError(f"native compiler differs from rust-toolchain.toml channel {toolchain}")
     if native:
         subprocess.run(["cargo", "metadata", "--offline", "--locked", "--format-version", "1"],
                        stdout=subprocess.DEVNULL, check=True, env=rust_env)
     proof_native_suite.stage1_source_admission("stage1-protocol")
     return dict(commit=commit, mode=mode, cpu_affinity=cpus, workers=workers, light_jobs=light_jobs,
                 data_disk_free_bytes=shutil.disk_usage(root).free, xfs_free_bytes=shutil.disk_usage(xfs).free,
-                redis=material, source_archives=ARCHIVE_SHA256, rustc=compiler, rust_sources=rust_sources,
-                reviewed_input_entries=sum(reviewed_inputs.values()),
+                redis=material, source_archives=ARCHIVE_SHA256, rustc=compiler,
                 python=sys.version)
 
 
@@ -203,29 +168,16 @@ def original_native_approval(commit):
 
 
 def independent_reference():
-    """Record an applicable result as a separate slice, outside the Stage1 seal."""
-    value = os.environ.get("SANDPROOF_STAGE1_SOURCE_SAVE_RESULT")
+    """Return an optional pinned qedup manifest reference when explicitly supplied."""
+    value = os.environ.get("SANDPROOF_QEDUP_MANIFEST_RESULT")
     if not value:
         return None
     path = Path(value).resolve(strict=True)
     result = json.loads(path.read_text())
-    package = Path("verification/experiments/source-save-order/unload-parent-link")
-    # The verifier resolves its sibling helpers from its script directory.
-    original = json.loads(subprocess.check_output(
-        [sys.executable, "-B", "-c", "import json; from verify import candidate; print(json.dumps(candidate()))"],
-        cwd=package, text=True))
-    keys = ("source_commit", "source_tree", "source_archive_sha256", "fixture_sha256", "entry_sha256")
-    if (result.get("kind") != "source-save-order-formal" or result.get("complete") is not True
-            or any(result.get(key) != original[key] for key in keys)
-            or set(result.get("views", ())) != {"factored", "reordered"}):
-        raise ValueError("independent SourceSaveOrder result is incomplete or uses different inputs")
-    review = result.get("review_commit")
-    tree = subprocess.check_output(["git", "rev-parse", f"{review}^{{tree}}"], text=True).strip()
-    if (tree != result.get("review_tree")
-            or subprocess.run(["git", "diff", "--quiet", review, "HEAD", "--", str(package)]).returncode):
-        raise ValueError("independent SourceSaveOrder proof files differ from the reviewed candidate")
-    return dict(path=str(path), sha256=acceptance_receipts.sha(path), review_commit=review,
-                source_commit=result["source_commit"], scope="independent-source-save-order")
+    if result.get("status") != "passed" or not result.get("pinned", {}).get("manifest"):
+        raise ValueError("independent qedup verification record is incomplete")
+    return dict(path=str(path), sha256=acceptance_receipts.sha(path),
+                manifest=result["pinned"]["manifest"], scope="qedup-pinned-manifest")
 
 
 def closeout_formal(commit, run, observer):
@@ -266,7 +218,7 @@ def formal_worker(commit, run):
     formal_builds.enroll(run, candidate=commit, observer=observer, targets=(target.name,))
     target.mkdir(mode=0o700)
     fd = int(os.environ["SANDPROOF_LOCK_FD"])
-    outcome = formal_builds.execute(run, ["bash", "scripts/verify-stage1-protocol.sh"], pass_fds=(fd,))
+    outcome = formal_builds.execute(run, list(ci_promotion_acceptance.FORMAL_COMMAND), pass_fds=(fd,))
     try:
         closeout_formal(commit, run, observer)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:

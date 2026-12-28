@@ -135,8 +135,14 @@ fn ops_py_maintenance(ops: u64, max_active: u64, retention: u64) -> (Maintenance
         .max((base + 6) * SCALAR_BYTES + live * per_sb_ckpt + max_retained * SCALAR_BYTES);
     let max_ckpt = (32 * MIB).max(ceil_mib(needed_ckpt));
     let scratch = (64 * MIB).max(2 * max_ckpt);
-    let max_sql_rows = 8192_u64.max(live * g.sql_rows + 10 + max_active + 1024);
-    let fixed_sql = 211 + 256 * 1024 + max_active * SCALAR_BYTES;
+    let inbox_sql_bytes =
+        (retention * (4 * 4096 + ops * 8192 + 2 * 32_768 + 4096 + 4 * 8192) + 8192) + 48;
+    let source_work_rows = retention * (ops - 2);
+    let source_work_sql_bytes = (8192 + 48) + source_work_rows * 352_336;
+    let max_sql_rows =
+        8192_u64.max(live * g.sql_rows + source_work_rows + 2 + 10 + max_active + 1024);
+    let fixed_sql =
+        211 + 256 * 1024 + max_active * SCALAR_BYTES + inbox_sql_bytes + source_work_sql_bytes;
     let max_sql_bytes = (256 * MIB).max(ceil_mib(fixed_sql + live * lease));
 
     let page = 4096_u64;
@@ -914,6 +920,26 @@ fn create_in_both(
     harness: &SymmetryHarness<'_>,
 ) -> (CenterState, SessionId, core::SandboxId, u64) {
     let owner: TenantId = "1".try_into().unwrap();
+    create_in_both_with_key(
+        state,
+        harness,
+        OperationKey {
+            deployment: wire::node("host-a").deployment_id,
+            owner,
+            window: 1.try_into().unwrap(),
+            sequence: 1.try_into().unwrap(),
+        },
+        100,
+    )
+}
+
+fn create_in_both_with_key(
+    state: &CenterState,
+    harness: &SymmetryHarness<'_>,
+    key: OperationKey,
+    now_ms: u64,
+) -> (CenterState, SessionId, core::SandboxId, u64) {
+    let owner: TenantId = key.owner.clone();
     let tpl = internal_template();
     let options = serde_json::to_vec(&CreateOptions {
         networking: Some(CreateNetworking {
@@ -927,12 +953,7 @@ fn create_in_both(
         .accept_lifecycle(
             &owner,
             &LifecycleSubmission::Create {
-                key: OperationKey {
-                    deployment: wire::node("host-a").deployment_id,
-                    owner: owner.clone(),
-                    window: 1.try_into().unwrap(),
-                    sequence: 1.try_into().unwrap(),
-                },
+                key,
                 parameters: CreateParameters {
                     template_revision: tpl.revision.clone(),
                     template_digest: tpl.digest,
@@ -948,9 +969,13 @@ fn create_in_both(
                     max_lifetime_ms: 3_600_000,
                 },
             },
-            100,
+            now_ms,
         )
         .unwrap();
+    harness
+        .clock
+        .0
+        .store(i64::try_from(now_ms).unwrap(), Ordering::SeqCst);
     let work = harness
         .app
         .record_lifecycle_intent(&intent, harness.ctx)
@@ -967,7 +992,10 @@ fn create_in_both(
         )
         .unwrap();
     let sandbox = created.local.unwrap().sandbox;
-    harness.clock.0.store(110, Ordering::SeqCst);
+    harness
+        .clock
+        .0
+        .store(i64::try_from(now_ms + 10).unwrap(), Ordering::SeqCst);
     let obs = harness
         .app
         .observe_lifecycle_create(&intent, harness.ctx)
@@ -1257,5 +1285,130 @@ fn ops_py_dynamic_host_config_initializes_real_sqlite_journal_for_8_16_32() {
         let stored_inbox = journal.lifecycle_inbox_configuration().unwrap().unwrap();
         assert_eq!(stored_inbox.max_operations_per_session, ops);
         assert_eq!(stored_inbox.max_sessions, 4);
+    }
+}
+
+fn load_ops_py_host_json(
+    dir: &Path,
+    ops: u16,
+    slots: u64,
+    ret: u16,
+) -> (MaintenanceConfig, u64, u64, u64) {
+    let sdk_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../sdk/python");
+    let script = format!(
+        "import json; from pathlib import Path; from verinest.ops import build_host_config; \
+         cfg = build_host_config(state_dir=Path({st:?}), capture_layout_parent=Path('/tmp/vn-sym'), \
+         deployment_id='dep-sym', center_id='center-1', max_active={slots}, retention_slots={ret}, \
+         operations_per_sandbox={ops}); print(json.dumps(cfg))",
+        st = dir.join("st").display().to_string(),
+    );
+    let output = std::process::Command::new("python3")
+        .env("PYTHONPATH", &sdk_root)
+        .args(["-c", &script])
+        .output()
+        .expect("run python3 for ops.py build_host_config");
+    assert!(
+        output.status.success(),
+        "ops.py failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let native = &parsed["native"];
+    let maint: MaintenanceConfig = serde_json::from_value(native["maintenance"].clone()).unwrap();
+    let max_retained = native["bounded_host"]["maintenance"]["max_retained_results"]
+        .as_u64()
+        .unwrap();
+    let cleanup_reserve = native["cleanup_reserve_bytes"].as_u64().unwrap();
+    let max_material = parsed["source_observation"]["max_material_bytes"]
+        .as_u64()
+        .unwrap();
+    (maint, max_retained, cleanup_reserve, max_material)
+}
+
+fn open_ops_py_app(
+    ops: u16,
+    slots: u64,
+    sessions: u16,
+) -> (
+    TempDir,
+    ControllerApplication<SymmetryHost>,
+    Arc<SymmetryClock>,
+    AuthenticatedCenterContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("controller.db");
+    let (maint, max_retained, cleanup_reserve, max_material) =
+        load_ops_py_host_json(dir.path(), ops, slots, sessions);
+    let bounded = ops_py_bounded_host(&db_path, slots, max_retained, cleanup_reserve);
+    let mut journal =
+        ControllerJournal::open_complete(&db_path, NAMESPACE, bounded, maint, 0).unwrap();
+    let inbox = inbox_config(ops, sessions);
+    let mut src = source_config();
+    src.max_material_bytes = max_material;
+    journal
+        .initialize_lifecycle_inbox(inbox.clone(), src, &mut NeverCrash)
+        .unwrap();
+    let ctx = AuthenticatedCenterContext::from_verified_peer_registration(inbox.center, inbox.node);
+    let clock = Arc::new(SymmetryClock(AtomicI64::new(100)));
+    let app = ControllerApplication::new(
+        journal,
+        SymmetryHost(Arc::new(Mutex::new(SymmetryHostState::default()))),
+        ApplicationConfig {
+            public_ipv4_enabled: false,
+            limits: AdmissionLimits {
+                max_active_global: slots,
+                max_active_per_tenant: slots,
+                max_disk_bytes_global: cleanup_reserve + 2 * GIB,
+                max_disk_bytes_per_tenant: 2 * GIB,
+                cleanup_reserve_bytes: cleanup_reserve,
+                max_timeout_secs: 600,
+                max_lifetime_secs: 3600,
+                startup_timeout_secs: 60,
+            },
+            disk_bytes: 4096,
+            file_policy_digest: core::PolicyDigest(1),
+            cpu_count: 1,
+            memory_mb: 128,
+            disk_size_mb: 1,
+            envd_version: "0.9.0".into(),
+            domain: "verinest.local".into(),
+        },
+    )
+    .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+    app.establish_lifecycle_host_epoch().unwrap();
+    (dir, app, clock, ctx)
+}
+
+fn fill_all_retention_slots(ops: u16, slots: u64, retention: u16) {
+    let (_dir, app, clock, ctx) = open_ops_py_app(ops, slots, retention);
+    let harness = SymmetryHarness {
+        app: &app,
+        clock: &clock,
+        ctx: &ctx,
+    };
+    let mut state = center_state(ops, retention);
+    let owner: TenantId = "1".try_into().unwrap();
+    let mut now_ms = 200_u64;
+    for idx in 1..=retention {
+        let key = state.next_sdk_operation_key(&owner).unwrap();
+        let (running, session, _sandbox, version) =
+            create_in_both_with_key(&state, &harness, key, now_ms);
+        if u64::from(idx) <= u64::from(retention) - slots {
+            let (unloaded, _) =
+                step_unload_both(&running, &harness, &session, version, now_ms + 20);
+            state = unloaded;
+        } else {
+            state = running;
+        }
+        now_ms += 40;
+    }
+    assert_eq!(state.sandboxes().len(), usize::from(retention));
+}
+
+#[test]
+fn ops_py_generated_config_admits_all_retained_sandboxes_in_real_sqlite_journal() {
+    fill_all_retention_slots(32, 2, 4);
+    for (ops, slots, ret) in [(8, 2, 4), (16, 2, 4), (40, 2, 4), (45, 2, 4), (128, 1, 1)] {
+        fill_all_retention_slots(ops, slots, ret);
     }
 }

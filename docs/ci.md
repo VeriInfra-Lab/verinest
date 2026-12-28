@@ -506,14 +506,14 @@ host="$SANDPROOF_STAGE1_STORAGE_ROOT/bin/stage1-host"
 在证明机的私有开发工程根目录中使用[模块构建脚本](../scripts/stage1-lean-build-dev.sh)。
 工程及开发缓存应位于已配置的 `SANDPROOF_STAGE1_STORAGE_ROOT` 下。固定 Lean 4.31.0
 由宿主准备，默认从该根的 `runtime/` 读取，可信宿主配置也可设
-`SANDPROOF_PROOF_RUNTIME_ROOT`。启动前需准备好工程的 `.lake/packages`。
+`SANDPROOF_PROOF_RUNTIME_ROOT`。启动前需准备好工程的 `proofs/.lake/packages`。
 每个任务使用自己的工作目录，同一用户的可信开发任务可以指定
 同一个私有缓存目录（权限 0700）。缓存须与工程、依赖及工具目录分开，只存开发编译产物。
 
 ```sh
 export SANDPROOF_DEV_LAKE_CACHE="$SANDPROOF_STAGE1_STORAGE_ROOT/cache/lean-dev-4.31"
 export SANDPROOF_DEV_LAKE_LIMIT_MIB=4096
-bash scripts/stage1-lean-build-dev.sh SandboxModel.Lifecycle.Protocol.RenewalResultTag
+bash scripts/stage1-lean-build-dev.sh Proofs.Models.LifecycleKernel
 ```
 
 私有派生工程中没有仓库脚本时，可在相同工作目录使用宿主安装的入口

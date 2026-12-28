@@ -13,11 +13,11 @@ paths_overlap() {
 }
 [[ $# -gt 0 && "$limit" =~ ^[1-9][0-9]{0,6}$ ]]
 [[ -z ${SANDPROOF_ACCEPTANCE_ROLE:-} && "$project" == "$storage/"* ]]
-[[ -f lakefile.toml && -f lean-toolchain && "$(cat lean-toolchain)" == leanprover/lean4:v4.31.0 ]]
-[[ -d .lake/packages && "$cache" == /* ]]
+[[ -f proofs/lakefile.toml && -f proofs/lean-toolchain && "$(cat proofs/lean-toolchain)" == leanprover/lean4:v4.31.0 ]]
+[[ -d proofs/.lake/packages && "$cache" == /* ]]
 for target in "$@"; do [[ "$target" =~ ^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$ ]]; done
 cache=$(realpath -m -- "$cache")
-packages=$(realpath -e -- .lake/packages)
+packages=$(realpath -e -- proofs/.lake/packages)
 runtime=${SANDPROOF_PROOF_RUNTIME_ROOT:-"$storage/runtime"}
 lean_home=$(realpath -e -- "$runtime/lean-4.31.0-linux")
 if [[ "$cache" != "$storage/"* ]] || paths_overlap "$cache" "$project" ||
@@ -25,7 +25,7 @@ if [[ "$cache" != "$storage/"* ]] || paths_overlap "$cache" "$project" ||
     echo 'Development cache must be separate from project, package inputs, and tools.' >&2
     exit 1
 fi
-if [[ -L .lake || -L .lake/build || -L .lake/config ]]; then
+if [[ -L proofs/.lake || -L proofs/.lake/build || -L proofs/.lake/config ]]; then
     echo 'Development build and configuration outputs must use private project directories.' >&2
     exit 1
 fi
@@ -35,13 +35,13 @@ used=$(du -sm "$cache" | cut -f1)
 if (( used >= limit )); then echo "Development cache at threshold: $used MiB of $limit MiB" >&2; exit 1; fi
 config=$(mktemp "$cache/.package-config.XXXXXXXX")
 trap 'rm -f -- "$config"' EXIT
-{ echo 'enableArtifactCache = true'; cat lakefile.toml; } > "$config"
+{ echo 'enableArtifactCache = true'; cat proofs/lakefile.toml; } > "$config"
 lake_bin="$lean_home/bin"
 export PATH="$lake_bin:$PATH" LAKE_CACHE_DIR="$cache" LAKE_ARTIFACT_CACHE=0 LAKE_RESTORE_ARTIFACTS=1
-mkdir -p .lake/build .lake/config
+mkdir -p proofs/.lake/build proofs/.lake/config
 # Bind only the private build and Lake configuration outputs. Source, package inputs, and the global tool installation stay read-only.
 bwrap --ro-bind / / --dev /dev --proc /proc --unshare-net --tmpfs /tmp \
-    --bind "$cache" "$cache" --bind "$project/.lake/build" "$project/.lake/build" \
-    --bind "$project/.lake/config" "$project/.lake/config" \
-    --ro-bind "$config" "$project/lakefile.toml" --chdir "$project" \
+    --bind "$cache" "$cache" --bind "$project/proofs/.lake/build" "$project/proofs/.lake/build" \
+    --bind "$project/proofs/.lake/config" "$project/proofs/.lake/config" \
+    --ro-bind "$config" "$project/proofs/lakefile.toml" --chdir "$project/proofs" \
     "$lake_bin/lake" build "$@"

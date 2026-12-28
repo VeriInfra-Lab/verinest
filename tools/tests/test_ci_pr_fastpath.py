@@ -34,10 +34,8 @@ class CiPrFastpathTests(unittest.TestCase):
             {'filename': 'README.md'},
             {'filename': 'docs/proof-coverage.md'},
             {'filename': 'proofs/Models/LifecycleKernel.lean'},
-            {'filename': 'SandboxModel/BranchCheckpoint/HistoricalFork.lean'},
-            {'filename': 'verification/README.zh-CN.md'},
+            {'filename': 'proofs/lakefile.toml'},
             {'filename': 'qedup.toml'},
-            {'filename': 'lake-first-chain.toml'},
         ]
         skip, reason = fp.evaluate(
             'pull_request', pr_event(), 'sdk-contract', 'tok',

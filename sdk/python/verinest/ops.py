@@ -49,6 +49,7 @@ DEFAULT_OPERATIONS_PER_SANDBOX = 8
 MIN_OPERATIONS_PER_SANDBOX = 8
 MAX_OPERATIONS_PER_SANDBOX = 128
 DEFAULT_MAX_TRANSFERS_PER_VM = 16
+MIN_MAX_TRANSFERS_PER_VM = 2
 DEFAULT_RETRY_LIMIT = 3
 SCALAR_BYTES = 4096
 OPTIONS_BYTES = 65536
@@ -1271,8 +1272,15 @@ def _validate_operations_per_sandbox(value: Any) -> int:
 
 
 def _validate_max_transfers_per_vm(value: Any) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise ValueError(f"max_transfers_per_vm must be a positive integer, got {value!r}")
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or value < MIN_MAX_TRANSFERS_PER_VM
+    ):
+        raise ValueError(
+            f"max_transfers_per_vm must be an integer >= {MIN_MAX_TRANSFERS_PER_VM} "
+            f"(strictly greater than control_reserve=1), got {value!r}"
+        )
     return int(value)
 
 
@@ -1382,6 +1390,11 @@ def compute_host_capacity_budget(
     max_receipt_bytes: int = 16384,
     max_tail_inputs: int = 1000,
     max_tail_bytes: int = 4 * MIB,
+    max_options_bytes: int = 4096,
+    max_profile_bytes: int = 4096,
+    max_manifest_bytes: int = 32768,
+    max_work_bytes: int = 65536,
+    max_configuration_bytes: int = 16384,
 ) -> dict[str, int]:
     """Compute coupled controller maintenance, SQLite, WAL, SHM, and cleanup budgets."""
     g = graph(operations_per_sandbox)
@@ -1406,8 +1419,36 @@ def compute_host_capacity_budget(
     )
     max_checkpoint_bytes = max(32 * MIB, _ceil_mib(needed_checkpoint))
     checkpoint_scratch_bytes = max(64 * MIB, 2 * max_checkpoint_bytes)
-    max_sql_rows = max(8192, live_budget * g["sql_rows"] + 10 + max_active + 1024)
-    fixed_sql_upper = 211 + 256 * 1024 + max_active * SCALAR_BYTES
+    # Global pre-reserved SQLite table charges (see capacity.rs, lifecycle_inbox/codec.rs,
+    # capture/source.rs, and source_work/codec.rs).
+    inbox_sql_bytes = (
+        host_inbox_required_bytes(
+            max_sessions=effective_retention,
+            max_operations_per_session=operations_per_sandbox,
+            max_options_bytes=max_options_bytes,
+            max_profile_bytes=max_profile_bytes,
+            max_manifest_bytes=max_manifest_bytes,
+        )
+        + 48
+    )
+    source_work_rows = effective_retention * (operations_per_sandbox - 2)
+    source_work_row_bytes = (
+        max_work_bytes
+        + 4 * max_configuration_bytes
+        + 8192
+        + 131_072
+        + 69_632
+        + 4096
+        + 8192
+    ) + 80
+    source_work_sql_bytes = (8192 + 48) + source_work_rows * source_work_row_bytes
+    max_sql_rows = max(
+        8192,
+        live_budget * g["sql_rows"] + source_work_rows + 2 + 10 + max_active + 1024,
+    )
+    fixed_sql_upper = (
+        211 + 256 * 1024 + max_active * SCALAR_BYTES + inbox_sql_bytes + source_work_sql_bytes
+    )
     max_sql_bytes = max(256 * MIB, _ceil_mib(fixed_sql_upper + live_budget * lease))
 
     page = 4096
@@ -1434,6 +1475,8 @@ def compute_host_capacity_budget(
         "checkpoint_scratch_bytes": checkpoint_scratch_bytes,
         "max_sql_rows": max_sql_rows,
         "max_sql_bytes": max_sql_bytes,
+        "inbox_sql_bytes": inbox_sql_bytes,
+        "source_work_sql_bytes": source_work_sql_bytes,
         "max_database_bytes": max_database_bytes,
         "max_wal_bytes": max_wal_bytes,
         "max_shm_bytes": max_shm_bytes,
@@ -2206,11 +2249,19 @@ def validate_center_config(config: dict[str, Any]) -> None:
     if set(dt.keys()) != DATA_TRANSFER_KEYS:
         raise OpsError(f"center.json data_transfer key mismatch: {sorted(dt.keys())}")
     if (
-        isinstance(dt["max_transfers_per_vm"], bool)
+        isinstance(dt["control_reserve"], bool)
+        or not isinstance(dt["control_reserve"], int)
+        or dt["control_reserve"] < 1
+        or isinstance(dt["max_transfers_per_vm"], bool)
         or not isinstance(dt["max_transfers_per_vm"], int)
-        or dt["max_transfers_per_vm"] <= 0
+        or dt["max_transfers_per_vm"] < MIN_MAX_TRANSFERS_PER_VM
+        or dt["max_transfers_per_vm"] <= dt["control_reserve"]
+        or dt["max_transfers_per_vm"] > dt["max_transfers"]
     ):
-        raise OpsError("center.json data_transfer.max_transfers_per_vm must be a positive integer")
+        raise OpsError(
+            "center.json data_transfer must satisfy "
+            f"1 <= control_reserve < max_transfers_per_vm (and >= {MIN_MAX_TRANSFERS_PER_VM}) <= max_transfers"
+        )
     if config["tls"]["max_connections"] <= dt["max_transfers"]:
         raise OpsError("center.json tls.max_connections must exceed data_transfer.max_transfers")
     if config["max_timeout_secs"] < 300:
@@ -2317,11 +2368,19 @@ def validate_host_config(config: dict[str, Any]) -> None:
     if set(dt.keys()) != DATA_TRANSFER_KEYS:
         raise OpsError(f"host.json data_transfer key mismatch: {sorted(dt.keys())}")
     if (
-        isinstance(dt["max_transfers_per_vm"], bool)
+        isinstance(dt["control_reserve"], bool)
+        or not isinstance(dt["control_reserve"], int)
+        or dt["control_reserve"] < 1
+        or isinstance(dt["max_transfers_per_vm"], bool)
         or not isinstance(dt["max_transfers_per_vm"], int)
-        or dt["max_transfers_per_vm"] <= 0
+        or dt["max_transfers_per_vm"] < MIN_MAX_TRANSFERS_PER_VM
+        or dt["max_transfers_per_vm"] <= dt["control_reserve"]
+        or dt["max_transfers_per_vm"] > dt["max_transfers"]
     ):
-        raise OpsError("host.json data_transfer.max_transfers_per_vm must be a positive integer")
+        raise OpsError(
+            "host.json data_transfer must satisfy "
+            f"1 <= control_reserve < max_transfers_per_vm (and >= {MIN_MAX_TRANSFERS_PER_VM}) <= max_transfers"
+        )
     if config["internal"]["max_connections"] <= dt["max_transfers"]:
         raise OpsError("host.json internal.max_connections must exceed data_transfer.max_transfers")
 
