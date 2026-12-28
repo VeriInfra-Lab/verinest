@@ -7,7 +7,7 @@ Each property records:
   - `rule`: the checker rule that enforces it, if one is implemented.
 
 `tools/coverage.py` renders this into the coverage report. Keep this file in
-sync with `SandboxModel/Safety.lean`; it is intentionally data, not logic.
+sync with `proofs/README.md` and `docs/proof-coverage.md`; it is intentionally data, not logic.
 """
 from dataclasses import dataclass, field
 from typing import Optional

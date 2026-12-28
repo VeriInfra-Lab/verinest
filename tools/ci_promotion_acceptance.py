@@ -35,6 +35,13 @@ BINARY = ['bash', 'scripts/python-entry.sh']
 MOUNT = Path('/mnt')
 STORAGE_POLICY = Path('/etc/sandproof-stage1-promotion.json')
 FORMAL_TARGET = Path('formal-cargo-target')
+FORMAL_COMMAND = ['qedup', 'verify', '--full', '--pin', '--jobs', '8', '--json']
+REGISTRATION_FILES = (
+    'qedup.toml',
+    'proofs/lakefile.toml',
+    'tools/check_external_tcb.py',
+    'tools/check_verified_roots_wired.py',
+)
 
 
 def oid(value):
@@ -161,29 +168,22 @@ def run_entry(command, *, log, checkout, env, pass_fds=()):
 
 
 def check_stage1_registration(root):
-    from tools.proof_native_suite import load
-
-    stage1 = root / 'verification/experiments/stage1-protocol'
-    registered = load('stage1_promotion_sources', stage1 / 'registered.py')
-    registered.validate_registration(root, profile='full')
-    # The original drivers check these reviewed input closures separately.
-    # Run those same guards before compiling the workspace and native cases.
-    for case in ('pause-request', 'source-question', 'source-origin', 'lifetime-row'):
-        support = load('stage1_promotion_' + case.replace('-', '_'), stage1 / case / 'support.py')
+    root = Path(root)
+    for rel in REGISTRATION_FILES:
+        path = root / rel
+        if not path.is_file():
+            raise ValueError(f'missing active proof registration file: {rel}')
+    for script in ('tools/check_external_tcb.py', 'tools/check_verified_roots_wired.py'):
         try:
-            support.source_guard()
-        except (OSError, ValueError) as error:
-            raise ValueError(f'{case}: {error}') from error
+            subprocess.run([*BINARY, script], cwd=root, check=True)
+        except (OSError, subprocess.CalledProcessError) as error:
+            raise ValueError(f'{script}: {error}') from error
 
 
 def check_stage1_inputs(checkout, output, env):
-    registration = ('from pathlib import Path; '
-                    'from tools.ci_promotion_acceptance import check_stage1_registration; '
-                    'check_stage1_registration(Path.cwd())')
     checks = (
-        ('stage1-freeze.log', ['shasum', '-a', '256', '--check', '--quiet',
-                              'verification/stage1-protocol-inputs.sha256']),
-        ('stage1-registration.log', [*BINARY, '-c', registration]),
+        ('stage1-tcb.log', [*BINARY, 'tools/check_external_tcb.py']),
+        ('stage1-wiring.log', [*BINARY, 'tools/check_verified_roots_wired.py']),
     )
     for filename, command in checks:
         log = output / filename
@@ -476,7 +476,7 @@ def run_stage(candidate, checkout, output, *, native=None, resume_from=None, reg
             formal_env.pop('SANDPROOF_STAGE1_RESUME_FROM', None)
             if prior is not None:
                 formal_env['SANDPROOF_STAGE1_RESUME_FROM'] = str(prior)
-        command = ['bash', 'scripts/verify-stage1-protocol.sh']
+        command = list(FORMAL_COMMAND)
         exit_record = formal_builds.execute(output, command, cwd=checkout, env=formal_env,
             pass_fds=(fd,) if registration_fd is None else (fd, registration_fd))
         code = exit_record['returncode']

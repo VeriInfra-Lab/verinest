@@ -22,17 +22,12 @@ MAX_FILE_PAGES = 3
 PER_PAGE = 100
 CONTRACT_TESTED_DOCS = frozenset({'docs/testing-plan.md'})
 EXACT_PROOF_ROOT_FILES = frozenset({
-    'SandboxModel.lean',
     'lean-toolchain',
-    'lakefile.toml',
-    'lake-manifest.json',
     'qedup.toml',
 })
 SAFE_PREFIXES = (
     'docs/',
-    'SandboxModel/',
     'proofs/',
-    'verification/',
 )
 JOB_CHECK_NAMES = {
     'sdk-contract': ('sdk-contract', 'Function CI / sdk-contract'),
@@ -47,8 +42,6 @@ def is_fastpath_safe_path(path: str) -> bool:
     if path in CONTRACT_TESTED_DOCS:
         return False
     if path in EXACT_PROOF_ROOT_FILES:
-        return True
-    if '/' not in path and path.startswith('lake-') and path.endswith('.toml'):
         return True
     if path.endswith('.md'):
         return True

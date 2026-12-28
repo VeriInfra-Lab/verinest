@@ -129,7 +129,7 @@ def _add_deployment_init_args(subparser: argparse.ArgumentParser) -> None:
         "--max-transfers-per-vm",
         type=int,
         default=None,
-        help=f"Maximum concurrent data transfers per VM (default: {DEFAULT_MAX_TRANSFERS_PER_VM})",
+        help=f"Maximum concurrent data transfers per VM (>= 2, default: {DEFAULT_MAX_TRANSFERS_PER_VM})",
     )
     subparser.add_argument("--vcpu", type=int, default=None, help="vCPU count per VM (default: 1)")
     subparser.add_argument("--memory-mib", type=int, default=None, help="Guest RAM in MiB (default: 512)")

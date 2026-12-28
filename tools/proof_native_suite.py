@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import stat
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -44,10 +45,15 @@ def runtime(*, temporary_parent=None):
         if name in ('rustc', 'cargo', 'rustfmt', 'clippy-driver'):
             path = subprocess.check_output(['rustup', 'which', name], text=True).strip()
         result[name] = dict(sha256=sha(path), version=subprocess.check_output([path, *arguments], text=True))
-    frozen = json.loads((ROOT / 'verification/first-chain-linux-environment.json').read_text())
-    if result['rustc']['version'].splitlines()[0] != frozen['production_compiler']:
-        raise ValueError('native compiler differs from frozen production compiler')
-    result['target_cfg'] = subprocess.check_output(['rustc', '--print', 'cfg', '--target', frozen['target']], text=True)
+    toolchain = tomllib.loads((ROOT / 'rust-toolchain.toml').read_text())['toolchain']['channel']
+    host_triple = next(
+        line.split(':', 1)[1].strip()
+        for line in subprocess.check_output(['rustc', '-vV'], text=True).splitlines()
+        if line.startswith('host:')
+    )
+    if toolchain not in result['rustc']['version'].splitlines()[0]:
+        raise ValueError(f'native compiler differs from rust-toolchain.toml channel {toolchain}')
+    result['target_cfg'] = subprocess.check_output(['rustc', '--print', 'cfg', '--target', host_triple], text=True)
     redis = Path(os.environ['SANDPROOF_REDIS_SERVER']).resolve()
     result['redis'] = dict(sha256=sha(redis), version=subprocess.check_output([redis, '--version'], text=True))
     result['python'] = sys.version
@@ -124,12 +130,20 @@ def run_suite(output, *, scope='all'):
         return run_locked_suite(output, scope=scope)
 
 
+def _archived_pre_qedup(scope):
+    raise RuntimeError(
+        f'pre-qedup experiment scope {scope!r} was archived in Git tag '
+        'archive/legacy-pre-qedup-20261227; use qedup verify --full --pin'
+    )
+
+
 def stage1_source_admission(scope, *, prepare=False):
+    del prepare
     if scope in ('all', 'stage1-protocol', 'stage1-create-delivery',
                  'stage1-protocol-convergence'):
-        registered = load('stage1_source_only_admission',
-            ROOT/'verification/experiments/stage1-protocol/registered.py')
-        (registered.prepare_create_sources if prepare else registered.check_create_sources)(ROOT)
+        for rel in ('qedup.toml', 'proofs/lakefile.toml', 'rust-toolchain.toml'):
+            if not (ROOT / rel).is_file():
+                raise ValueError(f'missing active verification file: {rel}')
 
 
 def run_locked_suite(output, *, scope='all'):
@@ -210,83 +224,7 @@ def run_locked_suite(output, *, scope='all'):
     for cmd in [['cargo','fmt','--all','--','--check'],['cargo','test','--workspace'],
                 ['cargo','clippy','--workspace','--all-targets','--','-D','warnings']]:
         command(cmd)
-    for name in ('controller','foundations','json-request','json-identifiers',
-                 'network','first-chain-linux','data-drain','task-contract','json-counter'):
-        text = (ROOT / f'scripts/verify-{name}.sh').read_text().replace('\\\n', '')
-        for line in text.splitlines():
-            prefix = 'bash scripts/acceptance-native.sh '
-            if line.startswith(prefix):
-                command(shlex.split(line[len(prefix):]))
-    for name, filename in [('task','check_task_contract_components.py'),
-                           ('revocation','check_revocation_components.py'),
-                           ('owned-message','check_owned_message_components.py'),
-                           ('notify','check_notify_components.py'),
-                           ('joinset','check_joinset_components.py'),
-                           ('std-mutex','check_std_mutex_components.py'),
-                           ('condvar','check_condvar_components.py'),
-                           ('tokio-rwlock','check_tokio_rwlock_components.py'),
-                           ('callback-state','check_callback_state_components.py')]:
-        target = work / name
-        native_case(name, ROOT, target, lambda n=filename, p=target:
-                    call(['tools/' + n, '--output', p]))
-    for name, driver in [('btree-set-binding','tools/check_btree_set_binding_components.py'),
-                         ('tokio-mutex','verification/experiments/tokio-mutex/native.py')]:
-        target=work/name
-        native_case(name, ROOT, target, lambda d=driver,p=target: call([d,'--output',p]))
-    target=work/'protected-directory'
-    library_archive=Path(os.environ['SANDPROOF_LIBRARY_SOURCE_ARCHIVE']).resolve(strict=True)
-    def protected_directory_native():
-        call(['verification/experiments/protected-directory/check.py'])
-        call(['verification/experiments/protected-directory/test_checks.py'])
-        call(['verification/experiments/protected-directory/native.py','--archive',library_archive,'--output',target])
-    native_case('protected-directory',ROOT,target,protected_directory_native)
-    run_capture_caller_native(work)
-    run_pause_publication_native(work)
-    run_pause_stop_native(work)
-    run_pause_dispatch_native(work)
-    run_pause_receipt_native(work)
-    run_stage1_native(work)
-    target = work / 'schema-domains'
-    native_case('schema-domains', ROOT, target, lambda p=target:
-        call(['verification/experiments/schema-domains/native.py', '--output', p]))
-    target = work / 'loop-callbacks'
-    native_case('loop-callbacks', ROOT, target, lambda p=target:
-        call(['tools/check_loop_callbacks_components.py', '--output', p]))
-    target = work / 'bounded-writer'
-    writer_archive=Path(os.environ['SANDPROOF_WRITER_SOURCE_ARCHIVE']).resolve(strict=True)
-    native_case('bounded-writer', ROOT, target, lambda p=target:
-        call(['verification/experiments/bounded-writer/native.py', '--source-archive', writer_archive, '--output', p]))
-    target = work / 'child-observation'
-    child_archive=Path(os.environ['SANDPROOF_CHILD_OBSERVATION_SOURCE_ARCHIVE']).resolve(strict=True)
-    native_case('child-observation', ROOT, target, lambda p=target:
-        call(['verification/experiments/child-observation/native.py', '--archive', child_archive, '--output', p]))
-    target = work / 'sqlite-statements'
-    archive = Path(os.environ['SANDPROOF_SQLITE_STATEMENTS_SOURCE_ARCHIVE']).resolve(strict=True)
-    native_case('sqlite-statements', ROOT, target, lambda p=target:
-        call(['verification/experiments/sqlite-statements/native.py',
-              '--source-archive', archive, '--output', p]))
-    target = work / 'sqlite-correct'
-    native_case('sqlite-correct', ROOT, target, lambda:
-        call(['verification/experiments/sqlite-commit/native.py', '--source-base', ROOT,
-              '--destination', target]))
-    for driver in JSON_NEGATIVE_DRIVERS:
-        call(['tools/' + driver, '--native-only', '--output', work / driver.removesuffix('.py')])
-    call(['verification/experiments/tunnel-contract/replay.py', '--native-only',
-          '--source-base', ROOT, '--destination', work / 'tunnel', '--tool-root', ROOT / '.tools'])
-    for kind in ('sqlite-commit','redis-result'):
-        call([f'verification/experiments/{kind}/negative.py', '--native-only',
-              '--source-base', ROOT, '--destination', work / (kind+'-negative'),
-              '--correct-replay', work / 'unused', '--tool-root', ROOT / '.tools'])
-    call(['verification/experiments/redis-result/replay.py', '--native-only',
-          '--source-base', ROOT, '--destination', work / 'redis-correct', '--tool-root', ROOT / '.tools'])
-    source = work / 'redis-correct/source'
-    command(['cargo','clippy','-p','sandproof-center-store','--all-targets','--features','redis-tests',
-             '--locked','--offline','--','-D','warnings'], source)
-    command(['cargo','test','-p','sandproof-center-store','--features','redis-tests','--locked','--offline'],
-            source, env=dict(os.environ, RUST_TEST_THREADS='1'))
-    from tools.tls_pin_reproduction import reproduce
-    reproduce(ROOT, ROOT / '.tools', work / 'tls', native_only=True)
-    return publish_suite(output, work, initial, started, scope=scope, builds=builds)
+    _archived_pre_qedup(scope)
 
 
 def run_capture_caller_native(work, *, scope='all'):
@@ -338,34 +276,19 @@ def run_source_live_native(work, *, scope='all'):
 
 
 def run_v3_slice_native(work, *, scope):
-    registered = load('stage1_registered_components',
-                      ROOT / 'verification/experiments/stage1-protocol/registered.py')
-    for label, driver, needs_archive in registered.V3_SLICE_NATIVE_DRIVERS:
-        if needs_archive:
-            raise ValueError('V3 native drivers capture their own reviewed source')
-        target = work / label
-
-        def original_component(driver=driver, target=target):
-            subprocess.run([sys.executable, driver, '--output', str(target)], cwd=ROOT, check=True)
-
-        native_case(label, ROOT, target, original_component, scope=scope)
+    del work
+    _archived_pre_qedup(scope)
 
 
 def run_stage1_native(work, *, scope='all'):
+    if scope != 'stage1-protocol':
+        _archived_pre_qedup(scope)
     target = work / 'stage1-protocol'
-    def retained():
-        subprocess.run([sys.executable,
-            'verification/experiments/stage1-protocol/component.py',
-            '--native-only', '--output', str(target)], cwd=ROOT, check=True)
-    registered = load('stage1_registered_components',
-                      ROOT / 'verification/experiments/stage1-protocol/registered.py')
-    profile = ('create-delivery' if scope == 'stage1-create-delivery' else
-               'protocol-convergence' if scope == 'stage1-protocol-convergence' else 'full')
-    if profile == 'protocol-convergence' and registered.native_scope(profile) != scope:
-        raise ValueError('native profile and scope do not match')
-    if profile == 'full':
-        native_case('stage1-protocol', ROOT, target, retained, scope=scope)
-    registered.run_native(ROOT, work / 'stage1-v3', profile=profile, scope=scope)
+    def active_checks():
+        subprocess.run(['bash', 'scripts/check-v03-core.sh'], cwd=ROOT, check=True)
+        subprocess.run([sys.executable, 'tools/check_external_tcb.py'], cwd=ROOT, check=True)
+        subprocess.run([sys.executable, 'tools/check_verified_roots_wired.py'], cwd=ROOT, check=True)
+    native_case('stage1-protocol', ROOT, target, active_checks, scope=scope)
 
 
 def publish_suite(output, work, initial, started, *, scope='all', builds=None):
@@ -394,15 +317,8 @@ def publish_suite(output, work, initial, started, *, scope='all', builds=None):
                   rust=initial['rust'], runtime=initial['runtime'], commands=commands,uses=uses,
                   contracts=initial['contracts'],source_archives=initial['source_archives'],
                   repository_sha256=digest(initial['repository']))
-    if scope == 'stage1-create-delivery':
-        registered = load('stage1_create_native_definition',
-            ROOT/'verification/experiments/stage1-protocol/registered.py')
-        result.update(profile='create-delivery', create_definition=registered.create_profile(ROOT))
-    elif scope == 'stage1-protocol-convergence':
-        registered = load('stage1_convergence_native_definition',
-            ROOT/'verification/experiments/stage1-protocol/registered.py')
-        result.update(profile='protocol-convergence',
-                      convergence_definition=registered.CONVERGENCE.definition(ROOT))
+    if scope in ('stage1-create-delivery', 'stage1-protocol-convergence'):
+        _archived_pre_qedup(scope)
     reused = convergence_reuse_publication(output, keys, scope=scope)
     if reused is not None:
         result['convergence_reuse'] = reused
@@ -435,9 +351,7 @@ def main(argv=None):
     sub = parser.add_subparsers(dest='mode', required=True)
     run = sub.add_parser('run'); run.add_argument('--output', type=Path, required=True)
     run.add_argument('--scope', choices=NATIVE_SCOPES, default='all')
-    registered = load('stage1_registered_components',
-                      ROOT / 'verification/experiments/stage1-protocol/registered.py')
-    req = sub.add_parser('require'); req.add_argument('case', choices=['functional','task','revocation','owned-message','notify','joinset','std-mutex','condvar','tokio-rwlock','sqlite-correct','schema-domains','loop-callbacks','sqlite-statements','child-observation','callback-state','bounded-writer','btree-set-binding','protected-directory','tokio-mutex','capture-caller','pause-publication','pause-stop','pause-dispatch','pause-receipt','source-live','stage1-protocol', *registered.native_labels()])
+    req = sub.add_parser('require'); req.add_argument('case', choices=['functional','task','revocation','owned-message','notify','joinset','std-mutex','condvar','tokio-rwlock','sqlite-correct','schema-domains','loop-callbacks','sqlite-statements','child-observation','callback-state','bounded-writer','btree-set-binding','protected-directory','tokio-mutex','capture-caller','pause-publication','pause-stop','pause-dispatch','pause-receipt','source-live','stage1-protocol'])
     req.add_argument('--scope', choices=NATIVE_SCOPES, default='all')
     cmd = sub.add_parser('command'); cmd.add_argument('command', nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)

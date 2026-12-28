@@ -103,9 +103,9 @@ def rust_inputs(root):
     names = subprocess.check_output(['git', 'ls-files', '-z'], cwd=root).decode().split('\0')
     selected = {name for name in names if name and (
         name.endswith(('.rs', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml'))
-        or name.startswith(('.cargo/','deploy/','references/','tests/','verification/extract-'))
+        or name.startswith(('.cargo/','deploy/','references/','tests/'))
         or name.startswith('crates/') or name.split('/')[0].startswith(('sandbox-','controller-')))}
-    for directory in [root / 'verification/extract-storage', root / 'crates', *root.glob('sandbox-*'),
+    for directory in [root / 'crates', *root.glob('sandbox-*'),
                       *root.glob('controller-*')]:
         if not directory.is_dir():
             continue
@@ -134,24 +134,16 @@ def repository_inputs(root):
 def rules(root=ROOT):
     names = subprocess.check_output(['git', 'ls-files', '-z'], cwd=root).decode().split('\0')
     return {n: sha(root / n) for n in names if n and (
-        n.startswith(('tools/', 'scripts/', '.github/', 'verification/experiments/',
-                      'verification/fixtures/')) and not n.endswith('.lean'))}
+        n.startswith(('tools/', 'scripts/', '.github/', 'proofs/')) and not n.endswith('.lean'))}
 
 
 def contract_inputs(root):
-    """Root JSON contracts affect native checkers as well as formal proofs.
-
-    Include newly prepared candidates; retain tracked names so deletion fails
-    closed rather than silently dropping an input. Proof-only Lean/manifests
-    stay in the formal closure, not this native execution configuration.
-    """
-    names = subprocess.check_output(['git', 'ls-files', '-z'], cwd=root).decode().split('\0')
-    selected = {n for n in names if n and Path(n).parent == Path('verification')
-                and Path(n).suffix == '.json'}
-    selected.update(str(p.relative_to(root)) for p in (root / 'verification').glob('*.json'))
+    """Active proof manifest files affect formal verification configuration."""
     result = {}
-    for name in sorted(selected):
+    for name in ('qedup.toml', 'proofs/lakefile.toml'):
         path = root / name
+        if not path.exists():
+            continue
         if path.is_symlink() or not path.is_file():
             raise ValueError('missing or non-regular native contract input: ' + name)
         result[name] = sha(path)
@@ -179,11 +171,10 @@ def check_native_scope(scope):
 
 
 def stage1_registration():
-    spec = importlib.util.spec_from_file_location('native_scope_registration',
-        ROOT/'verification/experiments/stage1-protocol/registered.py')
-    registered = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(registered)
-    return registered
+    raise RuntimeError(
+        'pre-qedup stage1 registration archived in tag archive/legacy-pre-qedup-20261227; '
+        'use qedup verify --full --pin'
+    )
 
 
 def stage1_native_labels(profile='full'):

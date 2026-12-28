@@ -6,7 +6,6 @@ from pathlib import Path
 import re
 import subprocess
 import time
-import tomllib
 
 from tools.pr_scope import RUST
 from tools.system_acceptance import digest, write_once
@@ -44,42 +43,42 @@ def compile_tests(package, target, log, env):
 
 
 def module_names(pages):
-    libs = tomllib.loads(Path('lakefile.toml').read_text())['lean_lib']
+    proofs_root = Path('proofs')
+    lakefile = proofs_root / 'lakefile.toml'
+    if not lakefile.is_file():
+        raise ValueError('missing proofs/lakefile.toml')
     names = []
     for page in map(Path, pages):
         subprocess.run(['git', 'ls-files', '--error-unmatch', '--', str(page)],
                        stdout=subprocess.DEVNULL, check=True)
         if page.resolve(strict=True) != Path.cwd()/page:
             raise ValueError(f'expected a tracked regular Lean source at {page}')
-        matches = []
-        for lib in libs:
-            root = Path(lib.get('srcDir', '.'))
-            if page.is_relative_to(root):
-                name = '.'.join(page.relative_to(root).with_suffix('').parts)
-                if name == lib['name'] or name.startswith(lib['name']+'.'):
-                    matches.append(name)
-        if len(matches) != 1:
-            raise ValueError(f'expected one Lake library for {page}; use the original driver for generated views')
-        names.extend(matches)
+        if not page.is_relative_to(proofs_root) or page.suffix != '.lean':
+            raise ValueError(f'expected a tracked Lean module under proofs/: {page}')
+        rel = page.relative_to(proofs_root).with_suffix('')
+        names.append('.'.join(('Proofs', *rel.parts)))
     return names
 
 
 def check_packages():
-    packages = Path('.lake/packages')
+    proofs_root = Path('proofs')
+    packages = proofs_root / '.lake/packages'
     fixed = Path(os.environ['SANDPROOF_FORMAL_PACKAGES']).resolve(strict=True)
-    if Path('.lake').is_symlink():
-        raise ValueError('use a private .lake in the candidate checkout')
+    if (proofs_root / '.lake').is_symlink():
+        raise ValueError('use a private proofs/.lake in the candidate checkout')
     packages.parent.mkdir(mode=0o700, exist_ok=True)
     if not os.path.lexists(packages):
         packages.symlink_to(fixed, target_is_directory=True)
     if packages.resolve(strict=True) != fixed:
         raise ValueError('unexpected Lake dependencies directory')
-    for pkg in json.loads(Path('lake-manifest.json').read_text())['packages']:
-        repo = packages/pkg['name']
-        head = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True).strip()
-        dirty = subprocess.check_output(['git', '-C', str(repo), 'status', '--porcelain'])
-        if head != pkg['rev'] or dirty:
-            raise ValueError(f'changed shared Lake dependency: {repo.name}')
+    manifest = proofs_root / 'lake-manifest.json'
+    if manifest.is_file():
+        for pkg in json.loads(manifest.read_text())['packages']:
+            repo = packages/pkg['name']
+            head = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True).strip()
+            dirty = subprocess.check_output(['git', '-C', str(repo), 'status', '--porcelain'])
+            if head != pkg['rev'] or dirty:
+                raise ValueError(f'changed shared Lake dependency: {repo.name}')
 
 
 def run_lane(kind, selections, run, env):

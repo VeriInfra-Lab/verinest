@@ -15,9 +15,9 @@ Instantiates all 12 external TCB boundary contracts with concrete, non-trivial m
   `wIntent.request.binding.expected = .Version 2#u64`).
 - `Mode2State (Nat → Nat)` writing `42` to branch `1` while isolating revoked branch `2` at `0`
   and rejecting a symlink `PromoteDiff` entry via `Mode2Step.promoteDiffEntryAttempt`.
-- Cross-layer `Promote` executed in steady state `Phase.Running` (`tw20`, `wRecRun2`), linking
-  `Promote`'s `dataDigest` (`42`) directly to `mode2_witness_trace`'s `sEnd` branch `1` and an
-  admitted `decide_promote_diff_entry` call.
+- Cross-layer `Promote` executed in steady state `Phase.Running` (`tw20`, `wRecRun2`) via
+  `promotePinWinner → promoteCommitMode1 → promoteSettle` alongside the separate
+  `mode2_witness_trace` branch/diff witness in `w_trace_part3`.
 -/
 
 namespace Proofs.Properties.ReachabilityWitness

@@ -89,77 +89,23 @@ with operator_lock(os.environ, 'SANDPROOF_PROOF_HEAVY_LOCK', 'SANDPROOF_PROOF_HE
                       patch.object(stage1_host, 'closeout_formal', side_effect=ValueError('live reference'))):
                     self.assertEqual(stage1_host.formal_worker('a' * 40, run), expected)
                 enroll.assert_called_once_with(run, candidate='a' * 40, observer=observer, targets=(target.name,))
-                execute.assert_called_once_with(run, ['bash', 'scripts/verify-stage1-protocol.sh'], pass_fds=(9,))
+                execute.assert_called_once_with(
+                    run, list(stage1_host.ci_promotion_acceptance.FORMAL_COMMAND), pass_fds=(9,))
                 self.assertTrue(target.is_dir())
 
 
 class IndependentReferenceTests(unittest.TestCase):
-    def test_resolves_sibling_helper_and_checks_original_inputs(self):
-        with tempfile.TemporaryDirectory() as temporary, chdir(temporary):
-            package = Path('verification/experiments/source-save-order/unload-parent-link')
-            package.mkdir(parents=True)
-            inputs = dict(source_commit='fixed-commit', source_tree='fixed-tree',
-                          source_archive_sha256='archive', fixture_sha256='fixture',
-                          entry_sha256='entry')
-            (package / 'prepare_source_save_order.py').write_text(f'INPUTS = {inputs!r}\n')
-            (package / 'verify.py').write_text(
-                'from prepare_source_save_order import INPUTS\n\ndef candidate():\n    return INPUTS\n')
-            subprocess.run(['git', 'init', '-q'], check=True)
-            subprocess.run(['git', 'add', 'verification'], check=True)
-            subprocess.run(['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.test',
-                            '-c', 'commit.gpgsign=false', 'commit', '-qm', 'proof fixture'], check=True)
-            head, tree = subprocess.check_output(['git', 'rev-parse', 'HEAD', 'HEAD^{tree}'],
-                                                 text=True).splitlines()
-            result = Path('result.json').resolve()
-            record = dict(inputs, kind='source-save-order-formal', complete=True,
-                          views=['factored', 'reordered'], review_commit=head, review_tree=tree)
-            with patch.dict(os.environ, {'SANDPROOF_STAGE1_SOURCE_SAVE_RESULT': str(result)}):
-                result.write_text(json.dumps(record))
-                self.assertEqual(stage1_host.independent_reference()['review_commit'], head)
-                record['source_tree'] = 'unrelated-tree'
-                result.write_text(json.dumps(record))
-                with self.assertRaisesRegex(ValueError, 'uses different inputs'):
-                    stage1_host.independent_reference()
-
-
-class RustSourceAdmissionTests(unittest.TestCase):
-    def test_two_pinned_toolchains_require_every_original_source_file(self):
+    def test_accepts_pinned_qedup_manifest_and_rejects_incomplete_result(self):
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            rustup_home = root / 'rustup'
-            target = 'x86_64-unknown-linux-gnu'
-            pin = root / stage1_host.SERDE_RUST_SOURCE_PIN
-            pin.parent.mkdir(parents=True)
-            expected_files = (
-                'std/src/io/mod.rs',
-                'std/src/io/impls.rs',
-                'core/src/convert/mod.rs',
-                'core/src/result.rs',
-            )
-            inputs = {
-                channel: {relative: '' for relative in expected_files}
-                for channel in ('1.97.0', 'nightly-2026-02-07')
-            }
-            sources = {}
-            for channel, files in inputs.items():
-                sysroot = rustup_home / 'toolchains' / f'{channel}-{target}'
-                compiler = sysroot / 'bin/rustc'
-                compiler.parent.mkdir(parents=True)
-                compiler.touch(mode=0o700)
-                for relative in files:
-                    path = sysroot / 'lib/rustlib/src/rust/library' / relative
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    material = f'fixture bytes for {channel}/{relative}'.encode()
-                    path.write_bytes(material)
-                    files[relative] = hashlib.sha256(material).hexdigest()
-                    sources[(channel, relative)] = path
-            pin.write_text(json.dumps({'library_inputs': {'standard_library': inputs}}))
-            complete = stage1_host.pinned_rust_sources(root, rustup_home, target)
-            self.assertEqual({channel: row['sources'] for channel, row in complete.items()}, inputs)
-            needed = sources[('nightly-2026-02-07', 'std/src/io/mod.rs')]
-            needed.unlink()
-            with self.assertRaisesRegex(ValueError, 'missing locally: nightly-2026-02-07/std/src/io/mod.rs'):
-                stage1_host.pinned_rust_sources(root, rustup_home, target)
-            needed.write_text('replacement Rust source')
-            with self.assertRaisesRegex(ValueError, 'differs from the serde binding: nightly-2026-02-07/std/src/io/mod.rs'):
-                stage1_host.pinned_rust_sources(root, rustup_home, target)
+            result = Path(temporary) / 'qedup-verify.json'
+            with patch.dict(os.environ, {'SANDPROOF_QEDUP_MANIFEST_RESULT': str(result)}):
+                result.write_text(json.dumps({
+                    'status': 'passed',
+                    'pinned': {'manifest': 'a' * 64},
+                }))
+                ref = stage1_host.independent_reference()
+                self.assertEqual(ref['manifest'], 'a' * 64)
+                self.assertEqual(ref['scope'], 'qedup-pinned-manifest')
+                result.write_text(json.dumps({'status': 'failed'}))
+                with self.assertRaisesRegex(ValueError, 'incomplete'):
+                    stage1_host.independent_reference()

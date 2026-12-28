@@ -309,7 +309,7 @@ class PromotionTest(unittest.TestCase):
         launch = formal_builds.execute
 
         def execute(output, command, *, cwd, env, pass_fds):
-            self.assertEqual(command, ['bash', 'scripts/verify-stage1-protocol.sh'])
+            self.assertEqual(command, gate.FORMAL_COMMAND)
             self.assertNotIn('GH_TOKEN', env)
             self.assertEqual(env['CARGO_TARGET_DIR'], str(output/'formal-cargo-target'))
             self.assertEqual(pass_fds[0], 9)
@@ -408,32 +408,29 @@ printf 'original formal executor log\n'
             with self.assertRaises(subprocess.CalledProcessError):
                 gate.run_stage(self.candidate, checkout, output)
         self.assertEqual([call.kwargs['log'].name for call in execute.call_args_list],
-                         ['stage1-freeze.log', 'stage1-registration.log'])
+                         ['stage1-tcb.log', 'stage1-wiring.log'])
         lock.assert_not_called()
         self.assertFalse((output/'native').exists())
         self.assertFalse((output/'complete.json').exists())
 
-    def test_stage1_registration_checks_original_reviewed_input_guards(self):
-        registration = Mock()
-        guards = {name: Mock() for name in ('pause-request', 'source-question',
-                                            'source-origin', 'lifetime-row')}
-
-        def load(_name, path):
-            if path.name == 'registered.py':
-                return registration
-            self.assertEqual(path.name, 'support.py')
-            return guards[path.parent.name]
-
-        with patch('tools.proof_native_suite.load', side_effect=load):
+    def test_stage1_registration_checks_active_proof_files_and_gates(self):
+        for rel in gate.REGISTRATION_FILES:
+            target = self.path / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text('# fixture\n')
+        with patch.object(gate.subprocess, 'run') as run:
             gate.check_stage1_registration(self.path)
-            registration.validate_registration.assert_called_once_with(self.path, profile='full')
-            for guard in guards.values():
-                guard.source_guard.assert_called_once_with()
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(run.call_args_list[0].args[0], [*gate.BINARY, 'tools/check_external_tcb.py'])
+            self.assertEqual(run.call_args_list[1].args[0], [*gate.BINARY, 'tools/check_verified_roots_wired.py'])
 
-            guards['pause-request'].source_guard.side_effect = ValueError(
-                'reviewed input changed: docs/proof-workflow.md')
-            with self.assertRaisesRegex(ValueError, r'pause-request: .*docs/proof-workflow\.md'):
+            run.side_effect = subprocess.CalledProcessError(1, ['check'])
+            with self.assertRaisesRegex(ValueError, 'check_external_tcb.py'):
                 gate.check_stage1_registration(self.path)
+
+        (self.path / 'qedup.toml').unlink()
+        with self.assertRaisesRegex(ValueError, 'missing active proof registration file: qedup.toml'):
+            gate.check_stage1_registration(self.path)
 
     def test_native_target_alias_cannot_hide_builds_in_candidate_or_evidence(self):
         checkout = self.path/'checkout'

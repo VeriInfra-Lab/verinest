@@ -917,6 +917,73 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
                     self.assertGreaterEqual(maint["max_checkpoint_bytes"], 37_446_396)
                     self.assertGreater(cap["max_sql_rows"], 20_000)
 
+    def test_max_transfers_per_vm_lower_bound_and_full_retention_sql_bytes(self):
+        from verinest.ops import (
+            MIN_MAX_TRANSFERS_PER_VM,
+            compute_host_capacity_budget,
+            host_inbox_required_bytes,
+        )
+
+        self.assertEqual(MIN_MAX_TRANSFERS_PER_VM, 2)
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="vn-lim-") as tmp:
+            root = Path(tmp)
+            for bad in (1, 0, -1, True):
+                with self.assertRaises(ValueError):
+                    build_host_config(
+                        state_dir=root / "st",
+                        capture_layout_parent=root / "cap",
+                        deployment_id="dep-lim",
+                        center_id="ctr-lim",
+                        max_transfers_per_vm=bad,  # type: ignore[arg-type]
+                    )
+            host_ok = build_host_config(
+                state_dir=root / "st-ok",
+                capture_layout_parent=root / "cap-ok",
+                deployment_id="dep-lim",
+                center_id="ctr-lim",
+                max_transfers_per_vm=2,
+            )
+            center_ok = build_center_config(
+                state_dir=root / "st-ok",
+                host_config=host_ok,
+                api_key="a" * 32,
+                redis_password="b" * 32,
+            )
+            validate_host_config(host_ok)
+            validate_center_config(center_ok)
+
+            bad_host = dict(host_ok)
+            bad_host["native"] = dict(host_ok["native"])
+            bad_host["native"]["data_transfer"] = dict(host_ok["native"]["data_transfer"])
+            bad_host["native"]["data_transfer"]["max_transfers_per_vm"] = 1
+            with self.assertRaises(OpsError):
+                validate_host_config(bad_host)
+
+            bad_center = dict(center_ok)
+            bad_center["data_transfer"] = dict(center_ok["data_transfer"])
+            bad_center["data_transfer"]["max_transfers_per_vm"] = 1
+            with self.assertRaises(OpsError):
+                validate_center_config(bad_center)
+
+            for ops, slots, ret in (
+                (8, 2, 4),
+                (16, 2, 4),
+                (32, 2, 4),
+                (40, 2, 4),
+                (45, 2, 4),
+                (128, 1, 1),
+            ):
+                b = compute_host_capacity_budget(ops, slots, ret)
+                expected_inbox = (
+                    host_inbox_required_bytes(max_sessions=ret, max_operations_per_session=ops) + 48
+                )
+                expected_sw_rows = ret * (ops - 2)
+                expected_sw_bytes = (8192 + 48) + expected_sw_rows * 352_336
+                self.assertEqual(b["inbox_sql_bytes"], expected_inbox)
+                self.assertEqual(b["source_work_sql_bytes"], expected_sw_bytes)
+                self.assertGreaterEqual(b["max_sql_bytes"], expected_inbox + expected_sw_bytes)
+                self.assertGreaterEqual(b["max_sql_rows"], expected_sw_rows + 2)
+
 
 if __name__ == "__main__":
     unittest.main()
