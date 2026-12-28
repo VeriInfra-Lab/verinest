@@ -716,6 +716,8 @@ impl SnapshotStage {
         }
         matches_entry(&self.parent, OsStr::new(&self.stage_name), &self.directory)?;
 
+        let timing_on = crate::timing_log_enabled();
+        let clone_t0 = timing_on.then(std::time::Instant::now);
         let mut prepared = Vec::with_capacity(sources.len());
         for (source, source_owner, artifact, max_length) in sources.iter_mut() {
             prepared.push(self.prepare_clone_for_artifact(
@@ -726,8 +728,22 @@ impl SnapshotStage {
                 &mut observe,
             )?);
         }
+        if let Some(t0) = clone_t0 {
+            eprintln!(
+                "[sandproof-timing] stage=clone_artifacts elapsed_ms={:.3}",
+                t0.elapsed().as_secs_f64() * 1_000.0
+            );
+        }
 
+        let measure_t0 = timing_on.then(std::time::Instant::now);
         let digests = measure_clones_concurrently(&mut prepared, self.digest_scheme, &mut observe)?;
+        if let Some(t0) = measure_t0 {
+            eprintln!(
+                "[sandproof-timing] stage=measure_clones scheme={} elapsed_ms={:.3}",
+                self.digest_scheme.as_str(),
+                t0.elapsed().as_secs_f64() * 1_000.0
+            );
+        }
 
         let defer_sync = observe.is_none() && prepared.len() > 1;
         let mut measurements = Vec::with_capacity(prepared.len());
@@ -903,7 +919,16 @@ impl SnapshotStage {
         matches_entry(&self.directory, OsStr::new("manifest.json"), &file)?;
         self.directory
             .set_permissions(Permissions::from_mode(0o500))?;
+        let timing_on = crate::timing_log_enabled();
+        let sync_t0 = timing_on.then(std::time::Instant::now);
         sync_stage_before_publish(&self.directory, &file, &self.copied)?;
+        if let Some(t0) = sync_t0 {
+            eprintln!(
+                "[sandproof-timing] stage=sync_stage_before_publish elapsed_ms={:.3}",
+                t0.elapsed().as_secs_f64() * 1_000.0
+            );
+        }
+        let pub_t0 = timing_on.then(std::time::Instant::now);
         matches_entry(&self.parent, OsStr::new(&self.stage_name), &self.directory)?;
         let final_name = key_name("capture-", &self.directory_key);
         renameat_with(
@@ -916,6 +941,12 @@ impl SnapshotStage {
         .map_err(os_error)?;
         self.parent.sync_all()?;
         matches_entry(&self.parent, OsStr::new(&final_name), &self.directory)?;
+        if let Some(t0) = pub_t0 {
+            eprintln!(
+                "[sandproof-timing] stage=publish_rename_sync elapsed_ms={:.3}",
+                t0.elapsed().as_secs_f64() * 1_000.0
+            );
+        }
         let files = self
             .copied
             .iter()

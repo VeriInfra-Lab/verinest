@@ -541,14 +541,18 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
     /// Shared authority/unknown CAS stops; one host's Busy keeps its original
     /// responsibility and allows the other bounded entries a turn.
     pub(crate) fn reconcile_lifecycle_once(&self) -> Result<usize, PortError> {
+        let timing_started = std::env::var_os("SANDPROOF_TIMING_LOG")
+            .is_some_and(|v| v == "1")
+            .then(Instant::now);
         let pending = self
             .authority
             .lock()
             .map_err(|_| PortError::OutcomeUnknown)?
             .lifecycle_dispatch_batch()
             .map_err(authority_error)?;
+        let pending_count = pending.len();
         let next = AtomicUsize::new(0);
-        std::thread::scope(|scope| {
+        let outcome = std::thread::scope(|scope| {
             let mut workers = Vec::new();
             let mut result = Ok(0usize);
             // No decision lock is held while obtaining a slot or performing
@@ -588,7 +592,17 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                 };
             }
             result
-        })
+        });
+        if let Some(t0) = timing_started {
+            if pending_count > 0 {
+                eprintln!(
+                    "[sandproof-timing] stage=center_reconcile_once pending_count={pending_count} completed={:?} elapsed_ms={:.3}",
+                    outcome.as_ref().ok().copied(),
+                    t0.elapsed().as_secs_f64() * 1_000.0
+                );
+            }
+        }
+        outcome
     }
 
     pub(crate) fn reconcile_lifecycle_intent(
@@ -596,6 +610,9 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         intent: &AcceptedLifecycleIntent,
         deadline: Instant,
     ) -> Result<bool, PortError> {
+        let total_started = std::env::var_os("SANDPROOF_TIMING_LOG")
+            .is_some_and(|v| v == "1")
+            .then(Instant::now);
         // Recheck immediately before detached dispatch. A fresh snapshot is
         // mandatory even when another worker has just fenced the authority.
         let (current, _) = match self.current_lifecycle_intent(
@@ -613,11 +630,13 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             return Ok(completed);
         }
         let budget = time_left(deadline)?;
+        let record_t0 = total_started.map(|_| Instant::now());
         let (record_ok, record_matches, record_current) =
             match self.hosts.record_lifecycle(intent, budget) {
                 Ok(received) => (true, received.matches(intent), received.current),
                 Err(_) => (false, false, false),
             };
+        let record_ms = record_t0.map_or(0.0, |t0| t0.elapsed().as_secs_f64() * 1_000.0);
         let op_kind = reconcile_op_kind(&intent.request.operation);
         let is_resumed_exec = if record_ok
             && record_matches
@@ -634,30 +653,43 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         } else {
             false
         };
-        match decide_reconcile_target(
+        let observe_t0 = total_started.map(|_| Instant::now());
+        let result = match decide_reconcile_target(
             record_ok,
             record_matches,
             record_current,
             op_kind,
             is_resumed_exec,
         ) {
-            ReconcileTarget::SkipNotCurrent => return Ok(false),
-            ReconcileTarget::Unload => return self.reconcile_unload(intent, deadline),
-            ReconcileTarget::Terminal => return self.reconcile_terminal(intent, deadline),
-            ReconcileTarget::Resume => return self.reconcile_resume(intent, deadline),
-            ReconcileTarget::CreateOrRenew => {}
-        }
-        let observation = match self.current_create_observation_before(intent, deadline) {
-            Ok(observation) => observation,
-            Err(CurrentObservationError::Shared(error)) => return Err(error),
-            Err(
-                CurrentObservationError::Host(_)
-                | CurrentObservationError::Pending
-                | CurrentObservationError::Superseded
-                | CurrentObservationError::Deadline,
-            ) => return Ok(false),
+            ReconcileTarget::SkipNotCurrent => Ok(false),
+            ReconcileTarget::Unload => self.reconcile_unload(intent, deadline),
+            ReconcileTarget::Terminal => self.reconcile_terminal(intent, deadline),
+            ReconcileTarget::Resume => self.reconcile_resume(intent, deadline),
+            ReconcileTarget::CreateOrRenew => {
+                match self.current_create_observation_before(intent, deadline) {
+                    Ok(observation) => {
+                        self.apply_create_observation(intent, &observation, deadline)
+                    }
+                    Err(CurrentObservationError::Shared(error)) => Err(error),
+                    Err(
+                        CurrentObservationError::Host(_)
+                        | CurrentObservationError::Pending
+                        | CurrentObservationError::Superseded
+                        | CurrentObservationError::Deadline,
+                    ) => Ok(false),
+                }
+            }
         };
-        self.apply_create_observation(intent, &observation, deadline)
+        if let Some(t0) = total_started {
+            let observe_ms =
+                observe_t0.map_or(0.0, |start| start.elapsed().as_secs_f64() * 1_000.0);
+            eprintln!(
+                "[sandproof-timing] stage=center_reconcile_intent op={op_kind:?} record_ms={record_ms:.3} observe_ms={observe_ms:.3} completed={:?} total_ms={:.3}",
+                result.as_ref().ok().copied(),
+                t0.elapsed().as_secs_f64() * 1_000.0
+            );
+        }
+        result
     }
 
     fn apply_create_observation(

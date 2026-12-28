@@ -1381,6 +1381,62 @@ def sql_lease(
     )
 
 
+def compute_host_metadata_envelope(
+    max_active: int,
+    max_transfers_per_vm: int,
+    *,
+    max_live_sandboxes: int | None = None,
+    max_identity_bytes: int = 4096,
+    max_lease_bytes: int = 1 * MIB,
+) -> dict[str, int]:
+    """Mirror ``HostMetadataEnvelope::derive()`` in ``crates/host/node/src/storage_envelope.rs``.
+
+    Computes exact conservative payload bytes and inode counts, plus padded
+    ``host_metadata_bytes`` and ``host_metadata_inodes`` suitable for ``host.json``.
+    """
+    positions = int(max_active)
+    if positions <= 0:
+        raise ValueError(f"max_active must be positive, got {max_active!r}")
+    routes_per_slot = int(max_transfers_per_vm)
+    if routes_per_slot <= 0:
+        raise ValueError(f"max_transfers_per_vm must be positive, got {max_transfers_per_vm!r}")
+    live_cap = positions if max_live_sandboxes is None else int(max_live_sandboxes)
+    if live_cap <= 0:
+        raise ValueError(f"max_live_sandboxes must be positive, got {max_live_sandboxes!r}")
+    live = min(positions, live_cap)
+    incarnation_targets = 5  # host_slots::retirement_paths().len()
+    claim_record_names = 16  # sandbox_runtime::CLAIM_RECORD_NAMES.len()
+    stage_files = 2  # node_staging::STAGE_FILES.len()
+    max_node_payload = 16 * MIB  # node_staging::MAX_PAYLOAD
+    max_claim_record_bytes = 1 * MIB  # sandbox_runtime::MAX_CLAIM_RECORD_BYTES
+    max_helper_marker_bytes = 16_384  # sandbox_runtime::MAX_HELPER_MARKER_BYTES
+    roots = 2 + 4 + 2  # state_dir, .claims, NODE_STATE_DIRECTORIES(4), BOUNDED_STATE_DIRECTORIES(2)
+
+    targets = 1 + 2 * positions + incarnation_targets * live
+    claim_files = 2 * claim_record_names * live
+    helper_files = 2 * positions * (1 + routes_per_slot)
+    node_payload = targets * (2 * max_node_payload + max_identity_bytes)
+    payload_bytes = (
+        node_payload
+        + max_lease_bytes
+        + claim_files * max_claim_record_bytes
+        + helper_files * max_helper_marker_bytes
+    )
+    file_count = targets * (1 + stage_files) + 1 + claim_files + helper_files
+    directory_count = roots + live + targets
+    inode_count = file_count + directory_count
+    host_metadata_bytes = max(HOST_METADATA_BYTES, _ceil_mib(payload_bytes) + 64 * MIB)
+    host_metadata_inodes = max(2048, ((inode_count + 512 + 255) // 256) * 256)
+    return {
+        "envelope_payload_bytes": payload_bytes,
+        "envelope_file_count": file_count,
+        "envelope_directory_count": directory_count,
+        "envelope_inode_count": inode_count,
+        "host_metadata_bytes": host_metadata_bytes,
+        "host_metadata_inodes": host_metadata_inodes,
+    }
+
+
 def compute_host_capacity_budget(
     operations_per_sandbox: int,
     max_active: int,
@@ -1395,6 +1451,7 @@ def compute_host_capacity_budget(
     max_manifest_bytes: int = 32768,
     max_work_bytes: int = 65536,
     max_configuration_bytes: int = 16384,
+    host_metadata_bytes: int = HOST_METADATA_BYTES,
 ) -> dict[str, int]:
     """Compute coupled controller maintenance, SQLite, WAL, SHM, and cleanup budgets."""
     g = graph(operations_per_sandbox)
@@ -1466,7 +1523,7 @@ def compute_host_capacity_budget(
     max_online_storage_bytes = (
         max_database_bytes + max_wal_bytes + max_shm_bytes + checkpoint_scratch_bytes
     )
-    cleanup_reserve_bytes = max_online_storage_bytes + HOST_METADATA_BYTES
+    cleanup_reserve_bytes = max_online_storage_bytes + host_metadata_bytes
     return {
         "max_retained_results": max_retained_results,
         "max_records": max_records,
@@ -1725,10 +1782,19 @@ def build_host_config(
 
     kernel_copy_bytes = max(kernel_bytes, 64 * MIB)
     runtime_copy_bytes = max(fc_size, 16 * MIB)
+    max_live_sandboxes = max(64, effective_retention * 2)
+    meta_env = compute_host_metadata_envelope(
+        max_active,
+        effective_max_transfers_per_vm,
+        max_live_sandboxes=max_live_sandboxes,
+    )
+    host_metadata_bytes = meta_env["host_metadata_bytes"]
+    host_metadata_inodes = meta_env["host_metadata_inodes"]
     cap_budget = compute_host_capacity_budget(
         effective_ops_per_sandbox,
         max_active,
         effective_retention,
+        host_metadata_bytes=host_metadata_bytes,
     )
     rootfs_budget_bytes = max(rootfs_bytes * max_active, 2 * GIB)
     host_mem_per_vm = memory_mib * MIB + 256 * MIB
@@ -1763,7 +1829,7 @@ def build_host_config(
     #   filesystem_overhead_inodes * fragment_bytes + marker_len <= filesystem_overhead_bytes.
     required_inodes = (
         1
-        + (2048 + 12 * max_active + 7)
+        + (host_metadata_inodes + 12 * max_active + 7)
         + 19
         + (4096 + 4096 + 1024 + material_hard_inodes)
     )
@@ -1860,8 +1926,8 @@ def build_host_config(
                             "kernel_copy_bytes": kernel_copy_bytes,
                             "runtime_copy_bytes": runtime_copy_bytes,
                             "cleanup_reserve_bytes": cleanup_reserve,
-                            "host_metadata_bytes": 768 * MIB,
-                            "host_metadata_inodes": 2048,
+                            "host_metadata_bytes": host_metadata_bytes,
+                            "host_metadata_inodes": host_metadata_inodes,
                             "jail_inodes_per_slot": 12,
                         }
                     ],
@@ -1911,7 +1977,7 @@ def build_host_config(
             },
             "maintenance": {
                 "capacity": {
-                    "max_live_sandboxes": max(64, effective_retention * 2),
+                    "max_live_sandboxes": max_live_sandboxes,
                     "max_sql_rows": cap_budget["max_sql_rows"],
                     "max_sql_bytes": cap_budget["max_sql_bytes"],
                     "max_sql_value_bytes": 16 * MIB,
@@ -2463,6 +2529,26 @@ def validate_host_config(config: dict[str, Any]) -> None:
     phys = native["bounded_host"]["physical_storage"]
     required_inodes = 1
     for pool in phys.get("pools", []):
+        meta_env = compute_host_metadata_envelope(
+            int(pool["max_host_slots"]),
+            int(dt["max_transfers_per_vm"]),
+            max_live_sandboxes=int(cap["max_live_sandboxes"]),
+        )
+        if int(pool["host_metadata_inodes"]) < meta_env["envelope_inode_count"]:
+            raise OpsError(
+                f"host.json pool.host_metadata_inodes ({pool['host_metadata_inodes']}) "
+                f"must be >= HostMetadataEnvelope::derive().inode_count ({meta_env['envelope_inode_count']})"
+            )
+        if int(pool["host_metadata_bytes"]) < meta_env["envelope_payload_bytes"]:
+            raise OpsError(
+                f"host.json pool.host_metadata_bytes ({pool['host_metadata_bytes']}) "
+                f"must be >= HostMetadataEnvelope::derive().payload_bytes ({meta_env['envelope_payload_bytes']})"
+            )
+        if int(pool["host_metadata_bytes"]) + cap_online > int(pool["cleanup_reserve_bytes"]):
+            raise OpsError(
+                "host.json pool.host_metadata_bytes + max_online_storage_bytes "
+                "must be <= pool.cleanup_reserve_bytes"
+            )
         required_inodes += (
             int(pool["host_metadata_inodes"])
             + int(pool["jail_inodes_per_slot"]) * int(pool["max_host_slots"])
@@ -2858,7 +2944,53 @@ def init_deployment(
     raw_kernel = kernel or (root / "host" / "control" / "bootstrap" / "kernel")
     raw_rootfs = rootfs or (root / "host" / "control" / "bootstrap" / "rootfs.ext4")
 
-    # Stage immutable 0o400 (st_nlink == 1) copies into center/assets (and host/control/bootstrap when needed).
+    effective_prewarm_template = (
+        (template_snapshot_dir is not None) if prewarm_template is None else bool(prewarm_template)
+    )
+    raw_capture_parent = root / "host" / "capture"
+    direct_budget = validate_sun_path(
+        raw_capture_parent / "v",
+        namespace=namespace,
+        firecracker_name=fc_path.name,
+    )
+    if direct_budget.valid:
+        alias = ShortPathAlias(
+            alias_path=raw_capture_parent,
+            target_path=raw_capture_parent,
+            mode="direct",
+        )
+        capture_layout_parent = alias.alias_path
+    else:
+        raw_alias_workspace = root / "host" / "x"
+        raw_alias_workspace.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(raw_alias_workspace, 0o700)
+        alias = allocate_short_alias(
+            raw_alias_workspace,
+            alias_root=alias_root,
+            namespace=namespace,
+            firecracker_name=fc_path.name,
+            prefer_bind_mount=prefer_bind_mount,
+            materialize=True,
+        )
+        # Keep capture_layout_parent (`c`) empty before SnapshotLayout::initialize,
+        # while placing sibling `t` (template-snapshot) and `b` (bootstrap rootfs)
+        # under the exact same bind-mount stx_mnt_id.
+        capture_layout_parent = alias.alias_path / "c"
+        capture_layout_parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(capture_layout_parent, 0o700)
+        _maybe_chown(capture_layout_parent, 0, 0)
+        alias_budget = validate_sun_path(
+            capture_layout_parent / "v",
+            namespace=namespace,
+            firecracker_name=fc_path.name,
+        )
+        if not alias_budget.valid:
+            raise OpsError(
+                f"aliased chroot_base {capture_layout_parent / 'v'} exceeds Linux sun_path limit "
+                f"({alias_budget.encoded_bytes} >= {UNIX_SUN_PATH_MAX} bytes)"
+            )
+
+    # Stage immutable 0o400 (st_nlink == 1) copies into center/assets (and host/control/bootstrap or alias/b when needed).
     host_kernel = raw_kernel
     host_rootfs = raw_rootfs
     if raw_kernel.is_file():
@@ -2885,36 +3017,21 @@ def init_deployment(
             gid=c_gid,
             mode=0o400,
         )
-        bootstrap_rootfs = root / "host" / "control" / "bootstrap" / "rootfs.ext4"
+        bootstrap_rootfs = (
+            (alias.alias_path / "b" / "rootfs.ext4")
+            if (alias.mode != "direct" and (effective_prewarm_template or alias.mode == "bind_mount"))
+            else (root / "host" / "control" / "bootstrap" / "rootfs.ext4")
+        )
         if raw_rootfs.resolve(strict=False) == bootstrap_rootfs.resolve(strict=False):
             _maybe_chown(bootstrap_rootfs, 0, 0)
             os.chmod(bootstrap_rootfs, 0o400)
             host_rootfs = bootstrap_rootfs
-        elif not _is_trusted_root_file(raw_rootfs):
+        elif (
+            not _is_trusted_root_file(raw_rootfs)
+            or (alias.mode != "direct" and (effective_prewarm_template or alias.mode == "bind_mount"))
+        ):
             host_rootfs = bootstrap_rootfs
             _stage_immutable_file(raw_rootfs, host_rootfs, uid=0, gid=0, mode=0o400)
-
-    raw_capture_parent = root / "host" / "capture"
-    direct_budget = validate_sun_path(
-        raw_capture_parent / "v",
-        namespace=namespace,
-        firecracker_name=fc_path.name,
-    )
-    if direct_budget.valid:
-        alias = ShortPathAlias(
-            alias_path=raw_capture_parent,
-            target_path=raw_capture_parent,
-            mode="direct",
-        )
-    else:
-        alias = allocate_short_alias(
-            raw_capture_parent,
-            alias_root=alias_root,
-            namespace=namespace,
-            firecracker_name=fc_path.name,
-            prefer_bind_mount=prefer_bind_mount,
-            materialize=True,
-        )
 
     tls_bundle = generate_tls_material(
         root,
@@ -2934,21 +3051,26 @@ def init_deployment(
     deployment_id = f"vn-{secrets.token_hex(8)}"
     center_id = "center-local"
 
-    effective_prewarm_template = (
-        (template_snapshot_dir is not None) if prewarm_template is None else bool(prewarm_template)
-    )
     resolved_snapshot_dir: Path | None = template_snapshot_dir
     if effective_prewarm_template and resolved_snapshot_dir is None:
-        resolved_snapshot_dir = root / "host" / "template-snapshot"
+        resolved_snapshot_dir = (
+            (root / "host" / "template-snapshot")
+            if alias.mode == "direct"
+            else (alias.alias_path / "t")
+        )
     if resolved_snapshot_dir is not None:
-        resolved_snapshot_dir = Path(resolved_snapshot_dir).resolve(strict=False)
+        resolved_snapshot_dir = (
+            resolved_snapshot_dir
+            if (alias.mode != "direct" and template_snapshot_dir is None)
+            else Path(resolved_snapshot_dir).resolve(strict=False)
+        )
         resolved_snapshot_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(resolved_snapshot_dir, 0o700)
         _maybe_chown(resolved_snapshot_dir, 0, 0)
 
     host_cfg = build_host_config(
         state_dir=root,
-        capture_layout_parent=alias.alias_path,
+        capture_layout_parent=capture_layout_parent,
         deployment_id=deployment_id,
         center_id=center_id,
         namespace=namespace,
@@ -3025,7 +3147,7 @@ def init_deployment(
         "cgroup_parent": str(cgroup_parent),
         "short_alias": alias.to_dict(),
         "sun_path": validate_sun_path(
-            alias.chroot_base,
+            capture_layout_parent / "v",
             namespace=namespace,
             firecracker_name=fc_path.name,
         ).to_dict(),
@@ -3387,6 +3509,9 @@ def up_deployment(
                     "prewarm_template=True requires native.template_snapshot_dir in host.json"
                 )
             snap_dir = Path(snap_dir_raw)
+            snap_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.chmod(snap_dir, 0o700)
+            _maybe_chown(snap_dir, 0, 0)
             if not _is_valid_sealed_template_snapshot(snap_dir, host_cfg):
                 _run_step(
                     [str(exec_host), "prewarm-template", "--config", str(host_cfg_path)],

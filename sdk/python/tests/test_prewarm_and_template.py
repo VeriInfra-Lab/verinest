@@ -207,7 +207,10 @@ class PrewarmAndTemplateConfigTests(unittest.TestCase):
 
             host_cfg = json.loads(Path(meta["host_config"]).read_text(encoding="utf-8"))
             snap_dir = Path(host_cfg["native"]["template_snapshot_dir"])
-            self.assertEqual(snap_dir, state_dir.resolve() / "host" / "template-snapshot")
+            if meta["short_alias"]["mode"] == "direct":
+                self.assertEqual(snap_dir, state_dir.resolve() / "host" / "template-snapshot")
+            else:
+                self.assertEqual(snap_dir, Path(meta["short_alias"]["alias_path"]) / "t")
             self.assertTrue(meta["prewarm_template"])
             self.assertTrue(host_cfg["native"]["enable_memory_diff"])
             self.assertEqual(host_cfg["native"]["prewarm_pool_size"], 2)
@@ -334,6 +337,53 @@ class PrewarmAndTemplateConfigTests(unittest.TestCase):
             )
             _run_up(prewarm_arg=None)
             self.assertEqual(run_calls, [])
+
+    def test_long_state_dir_prewarm_template_aligns_alias_mount_and_keeps_layout_empty(self):
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="vn-long-") as tmp:
+            tmp_path = Path(tmp)
+            tpl_dir = tmp_path / "tpl"
+            tpl_dir.mkdir()
+            (tpl_dir / "kernel").write_bytes(b"k" * 4096)
+            (tpl_dir / "rootfs.ext4").write_bytes(b"r" * 8192)
+            alias_root = tmp_path / "a"
+            long_state = (
+                tmp_path
+                / "very-long-operator-state-directory-exceeding-the-linux-sun-path-limit"
+            )
+
+            with mock.patch.dict(os.environ, {"VERINEST_ALIAS_ROOT": str(alias_root)}):
+                meta = init_deployment(
+                    long_state,
+                    template_dir=tpl_dir,
+                    firecracker=Path("/usr/bin/firecracker"),
+                    prefer_bind_mount=False,
+                    prewarm_template=True,
+                )
+
+            alias_path = Path(meta["short_alias"]["alias_path"])
+            self.assertNotEqual(meta["short_alias"]["mode"], "direct")
+            host_cfg = json.loads(Path(meta["host_config"]).read_text(encoding="utf-8"))
+            center_cfg = json.loads(Path(meta["center_config"]).read_text(encoding="utf-8"))
+            validate_host_config(host_cfg)
+            from verinest.ops import validate_center_config
+
+            validate_center_config(center_cfg)
+
+            layout_parent = Path(host_cfg["capture"]["layout_parent"])
+            chroot_base = Path(host_cfg["native"]["chroot_base"])
+            snap_dir = Path(host_cfg["native"]["template_snapshot_dir"])
+            rootfs_path = Path(host_cfg["native"]["rootfs"])
+
+            # capture_layout_parent stays empty under alias/c so SnapshotLayout::initialize succeeds.
+            self.assertEqual(layout_parent, alias_path / "c")
+            self.assertEqual(chroot_base, alias_path / "c" / "v")
+            self.assertEqual(list(layout_parent.iterdir()), [])
+            # template_snapshot_dir and bootstrap rootfs share the exact same alias mount root!
+            self.assertEqual(snap_dir, alias_path / "t")
+            self.assertEqual(rootfs_path, alias_path / "b" / "rootfs.ext4")
+            self.assertTrue(meta["sun_path"]["valid"])
+            self.assertTrue(snap_dir.is_dir())
+            self.assertTrue(rootfs_path.is_file())
 
 
 if __name__ == "__main__":

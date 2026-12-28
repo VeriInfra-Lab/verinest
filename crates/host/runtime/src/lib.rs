@@ -40,12 +40,13 @@ pub use linux::{
     RuntimeHelperGate, RuntimeHelperGuard, RuntimeHostSlot, RuntimeObservationConfig,
     RuntimePhysicalObserver, RuntimeProcessIdentity, RuntimeRouteSnapshot, RuntimeRouteState,
     SnapshotLayout, SnapshotRestoreOptions, SourceConfigurationLimits, TEMPLATE_MANIFEST_FILE,
-    TEMPLATE_SEAL_INSTANCE_ID, TEMPLATE_SEAL_ZERO_HASH, TemplateBundleInspection,
-    TemplateSnapshotManifest, VerifiedTemplateBundle, VmState, WORKCHECKPOINT_LEGACY_KERNEL_BYTES,
-    WORKCHECKPOINT_LEGACY_KERNEL_SHA256, WorkcheckpointKernel, accepts_jail_witness_record,
-    check_trusted_path, check_trusted_path_for_owner, decide_jailer_launch_limits,
-    decide_mmds_auth_config, inspect_template_snapshot_bundle,
-    open_and_inspect_template_snapshot_bundle, timing_log_enabled,
+    TEMPLATE_SEAL_INSTANCE_ID, TEMPLATE_SEAL_ZERO_HASH, TemplateBundleDigestCache,
+    TemplateBundleInspection, TemplateSnapshotManifest, VerifiedTemplateBundle, VmState,
+    WORKCHECKPOINT_LEGACY_KERNEL_BYTES, WORKCHECKPOINT_LEGACY_KERNEL_SHA256, WorkcheckpointKernel,
+    accepts_jail_witness_record, check_trusted_path, check_trusted_path_for_owner,
+    decide_jailer_launch_limits, decide_mmds_auth_config, inspect_template_snapshot_bundle,
+    open_and_inspect_template_snapshot_bundle, open_and_inspect_template_snapshot_bundle_cached,
+    timing_log_enabled,
 };
 #[cfg(all(target_os = "linux", feature = "experimental-uffd-balloon"))]
 pub use linux::{balloon, uffd};
