@@ -14,7 +14,7 @@ use crate::{
     snapshot_policy::{SnapshotFileFacts, accepts},
 };
 use rustix::fs::{
-    AtFlags, Mode, OFlags, RenameFlags, mkdirat, open, openat, renameat_with, statat, syncfs,
+    AtFlags, Mode, OFlags, RenameFlags, mkdirat, open, openat, renameat_with, statat,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -194,6 +194,60 @@ fn fadvise_dontneed(file: &File, start: u64, end: u64) {
     }
 }
 
+/// Parse `/proc/meminfo` text and return `true` iff `MemAvailable < 20% MemTotal`.
+///
+/// Fails safe to `false` on missing/malformed input or `MemTotal == 0` so healthy
+/// or non-Linux hosts retain page cache.
+pub(crate) fn parse_meminfo_low_available(meminfo: &str) -> bool {
+    let mut total_kb: Option<u64> = None;
+    let mut available_kb: Option<u64> = None;
+    for line in meminfo.lines() {
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let target = match key.trim() {
+            "MemTotal" => &mut total_kb,
+            "MemAvailable" => &mut available_kb,
+            _ => continue,
+        };
+        if target.is_some() {
+            return false;
+        }
+        let mut parts = rest.split_whitespace();
+        let Some(val_str) = parts.next() else {
+            return false;
+        };
+        let Ok(val) = val_str.parse::<u64>() else {
+            return false;
+        };
+        if let Some(unit) = parts.next()
+            && !unit.eq_ignore_ascii_case("kB")
+        {
+            return false;
+        }
+        if parts.next().is_some() {
+            return false;
+        }
+        *target = Some(val);
+    }
+    let (Some(total), Some(available)) = (total_kb, available_kb) else {
+        return false;
+    };
+    if total == 0 {
+        return false;
+    }
+    u128::from(available) * 5 < u128::from(total)
+}
+
+/// Return `true` only when host `/proc/meminfo` reports `MemAvailable < 20% MemTotal`.
+/// Fails safe to `false` if `/proc/meminfo` cannot be read or parsed.
+pub(crate) fn host_memory_low() -> bool {
+    match std::fs::read_to_string("/proc/meminfo") {
+        Ok(meminfo) => parse_meminfo_low_available(&meminfo),
+        Err(_) => false,
+    }
+}
+
 pub(super) fn hash_file_streaming(
     file: &mut File,
     expected_stamp: &FileStamp,
@@ -206,9 +260,10 @@ pub(super) fn hash_file_streaming(
         return Err(invalid(before_message));
     }
     file.seek(SeekFrom::Start(0))?;
-    // Best-effort hints to enable sequential readahead and avoid evicting host
-    // page cache while hashing multi-GiB snapshot artifacts; ignore unsupported FS errors.
+    // Best-effort sequential readahead hint; only drop page cache (`DontNeed`)
+    // on large artifacts when host memory is low (`MemAvailable < 20% MemTotal`).
     let _ = rustix::fs::fadvise(&*file, 0, None, rustix::fs::Advice::Sequential);
+    let drop_cache = expected_stamp.length >= FADVISE_DONTNEED_WINDOW_BYTES && host_memory_low();
     let mut digest = Sha256::new();
     let buffer_len = usize::try_from(expected_stamp.length.min(COPY_BUFFER_BYTES as u64))
         .map_err(|_| invalid("snapshot measurement block length"))?;
@@ -234,13 +289,13 @@ pub(super) fn hash_file_streaming(
         digest.update(&buffer[..count]);
         remaining -= count as u64;
         measured += count as u64;
-        if measured - window_start >= FADVISE_DONTNEED_WINDOW_BYTES {
+        if drop_cache && measured - window_start >= FADVISE_DONTNEED_WINDOW_BYTES {
             fadvise_dontneed(file, window_start, measured);
             window_start = measured;
         }
         on_chunk(measured)?;
     }
-    if expected_stamp.length >= FADVISE_DONTNEED_WINDOW_BYTES && measured > window_start {
+    if drop_cache && measured > window_start {
         fadvise_dontneed(file, window_start, measured);
     }
     let mut extra = [0_u8; 1];
@@ -620,18 +675,12 @@ fn sync_stage_before_publish(
     manifest: &File,
     copied: &[CopiedFile],
 ) -> Result<(), RuntimeError> {
-    match syncfs(directory) {
-        Ok(()) => Ok(()),
-        Err(rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP) => {
-            for entry in copied {
-                entry.file.sync_all()?;
-            }
-            manifest.sync_all()?;
-            directory.sync_all()?;
-            Ok(())
-        }
-        Err(error) => Err(os_error(error)),
+    for entry in copied {
+        entry.file.sync_data()?;
     }
+    manifest.sync_all()?;
+    directory.sync_all()?;
+    Ok(())
 }
 
 impl SnapshotStage {

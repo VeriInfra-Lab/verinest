@@ -194,15 +194,9 @@ fn require_snapshot_version(response: &[u8]) -> Result<(), RuntimeError> {
 }
 
 pub(super) fn sync_restore_staging(root: &File, backing: &File) -> Result<(), RuntimeError> {
-    match fs::syncfs(root) {
-        Ok(()) => Ok(()),
-        Err(rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP) => {
-            backing.sync_all()?;
-            root.sync_all()?;
-            Ok(())
-        }
-        Err(error) => Err(std::io::Error::from(error).into()),
-    }
+    backing.sync_all()?;
+    root.sync_all()?;
+    Ok(())
 }
 
 fn load_request_with_backend(
@@ -851,14 +845,88 @@ mod tests {
     }
 
     #[test]
-    fn sync_restore_staging_uses_syncfs_on_staged_jail_tree() {
+    fn sync_restore_staging_syncs_directories_without_syncfs() {
         let dir = tempfile::tempdir().unwrap();
         let sub = dir.path().join("restore");
         std::fs::create_dir(&sub).unwrap();
         std::fs::write(sub.join("restore-state.bin"), b"state").unwrap();
+        std::fs::write(sub.join("restore-memory.bin"), b"memory").unwrap();
+        std::fs::write(dir.path().join("rootfs.ext4"), b"disk").unwrap();
         let root_fd = File::open(dir.path()).unwrap();
         let backing_fd = File::open(&sub).unwrap();
         sync_restore_staging(&root_fd, &backing_fd).unwrap();
+
+        // Both backing and root descriptors must be synced (O_PATH fails fsync with EBADF).
+        let opath_backing = File::from(
+            fs::open(
+                &sub,
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .unwrap(),
+        );
+        assert!(sync_restore_staging(&root_fd, &opath_backing).is_err());
+        let opath_root = File::from(
+            fs::open(
+                dir.path(),
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .unwrap(),
+        );
+        assert!(sync_restore_staging(&opath_root, &backing_fd).is_err());
+
+        // Targeted fsync via write_new_record remains intact for restore-intent.json and restore-loaded.json.
+        let claim = dir.path().join("claim");
+        std::fs::create_dir(&claim).unwrap();
+        let intent = RestoreIntent {
+            version: 1,
+            resource_id: "vm-sync-test".into(),
+            config: RuntimeConfig {
+                workcheckpoint_legacy_mmio: false,
+                workcheckpoint_kernel: None,
+                guest_instance_id: "guest".into(),
+                console_policy: None,
+                host_slot: None,
+                jailer: "/usr/bin/true".into(),
+                firecracker: "/usr/bin/true".into(),
+                chroot_base: dir.path().to_path_buf(),
+                kernel: "/kernel".into(),
+                rootfs: "/rootfs".into(),
+                vm_uid: 10001,
+                vm_gid: 10001,
+                vcpu_count: 1,
+                memory_mib: 128,
+                host_resources: None,
+                private_netns: None,
+                access_token_hash: None,
+            },
+            directory_key: [1; 32],
+            manifest_sha256: [2; 32],
+            work_sha256: [3; 32],
+            protected_boot_plan: None,
+            track_dirty_pages: false,
+        };
+        let intent_path = claim.join("restore-intent.json");
+        crate::linux::write_new_record(&intent_path, &intent).unwrap();
+        let loaded = LoadedRecord {
+            intent_sha256: intent.digest().unwrap(),
+            process: RuntimeProcessIdentity {
+                pid: 42,
+                start_time_ticks: 99,
+                boot_id: "00000000-0000-0000-0000-000000000001".into(),
+            },
+            diff_parent: None,
+        };
+        let loaded_path = claim.join("restore-loaded.json");
+        crate::linux::write_new_record(&loaded_path, &loaded).unwrap();
+
+        let parsed_intent: RestoreIntent =
+            serde_json::from_slice(&std::fs::read(&intent_path).unwrap()).unwrap();
+        let parsed_loaded: LoadedRecord =
+            serde_json::from_slice(&std::fs::read(&loaded_path).unwrap()).unwrap();
+        assert_eq!(parsed_intent, intent);
+        assert_eq!(parsed_loaded, loaded);
     }
 
     #[test]

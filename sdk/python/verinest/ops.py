@@ -2583,26 +2583,78 @@ def validate_host_config(config: dict[str, Any]) -> None:
 # ----------------------------------------------------------------------
 
 
-def _detect_mount_info(target: Path) -> tuple[str, str] | None:
-    """Return ``(fstype, mount_options)`` for ``target`` on Linux via ``/proc/mounts``."""
-    mounts = Path("/proc/mounts")
-    if not mounts.is_file():
+def _decode_proc_mounts_field(value: str) -> str:
+    return (
+        value.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+    )
+
+
+def _best_mount_entry(
+    target: Path,
+    mounts_path: Path = Path("/proc/mounts"),
+) -> tuple[str, str, str] | None:
+    """Return ``(mount_source, fstype, mount_options)`` for ``target`` via ``/proc/mounts``."""
+    if not mounts_path.is_file():
         return None
     resolved = target.resolve(strict=False)
-    best: tuple[int, str, str] | None = None
-    for line in mounts.read_text(encoding="utf-8", errors="replace").splitlines():
+    best: tuple[int, str, str, str] | None = None
+    for line in mounts_path.read_text(encoding="utf-8", errors="replace").splitlines():
         parts = line.split()
         if len(parts) < 4:
             continue
-        mount_point, fstype, opts = parts[1], parts[2], parts[3]
+        source = _decode_proc_mounts_field(parts[0])
+        mount_point = _decode_proc_mounts_field(parts[1])
+        fstype, opts = parts[2], parts[3]
         mp = Path(mount_point)
         if resolved == mp or mp in resolved.parents:
             depth = len(mp.parts)
-            if best is None or depth > best[0]:
-                best = (depth, fstype, opts)
+            if best is None or depth >= best[0]:
+                best = (depth, source, fstype, opts)
     if best is None:
         return None
-    return best[1], best[2]
+    return best[1], best[2], best[3]
+
+
+def _detect_mount_info(target: Path) -> tuple[str, str] | None:
+    """Return ``(fstype, mount_options)`` for ``target`` on Linux via ``/proc/mounts``."""
+    entry = _best_mount_entry(target)
+    if entry is None:
+        return None
+    return entry[1], entry[2]
+
+
+def _detect_mount_source(target: Path) -> str | None:
+    """Return the backing mount source (e.g. ``/dev/loop8``) for ``target`` via ``/proc/mounts``."""
+    entry = _best_mount_entry(target)
+    if entry is None:
+        return None
+    return entry[0]
+
+
+def _extract_loop_device_name(mount_source: str | None) -> str | None:
+    """Extract ``loopN`` from a block device path like ``/dev/loop8`` or ``/dev/loop8p1``."""
+    if not mount_source:
+        return None
+    match = re.fullmatch(r"/dev/(loop\d+)(?:p\d+)?", mount_source.strip())
+    if not match:
+        return None
+    return match.group(1)
+
+
+def _read_loop_direct_io(
+    loop_name: str,
+    *,
+    sys_block_root: Path = Path("/sys/block"),
+) -> str | None:
+    """Read ``/sys/block/<loopN>/loop/dio``; return stripped text or ``None`` if unreadable."""
+    dio_path = sys_block_root / loop_name / "loop" / "dio"
+    try:
+        return dio_path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
 
 
 def run_doctor(
@@ -2735,6 +2787,47 @@ def run_doctor(
                         remediation="Mount capture storage on XFS with `-o prjquota`.",
                     )
                 )
+            if fstype == "xfs":
+                mount_source = _detect_mount_source(probe_dir)
+                loop_name = _extract_loop_device_name(mount_source)
+                if loop_name is not None:
+                    loop_dev = f"/dev/{loop_name}"
+                    dio = _read_loop_direct_io(loop_name)
+                    if dio == "1":
+                        checks.append(
+                            DoctorCheck(
+                                "loop_direct_io",
+                                "ok",
+                                f"{probe_dir} is on loopback XFS ({loop_dev}) with --direct-io=on enabled",
+                            )
+                        )
+                    elif dio == "0":
+                        checks.append(
+                            DoctorCheck(
+                                "loop_direct_io",
+                                "warn",
+                                f"{probe_dir} is on loopback XFS ({loop_dev}) with direct-io disabled (dio=0); "
+                                "double-buffered page cache can cause fsync stalls on ext4-backed loopback XFS",
+                                remediation=(
+                                    f"Enable direct I/O on {loop_dev} (`sudo losetup --direct-io=on {loop_dev}`) "
+                                    "or recreate the loop device with `sudo losetup -f --show --direct-io=on <image>`."
+                                ),
+                            )
+                        )
+                    else:
+                        reason = "unreadable" if dio is None else f"unexpected value {dio!r}"
+                        checks.append(
+                            DoctorCheck(
+                                "loop_direct_io",
+                                "warn",
+                                f"{probe_dir} is on loopback XFS ({loop_dev}) and /sys/block/{loop_name}/loop/dio "
+                                f"is {reason}; cannot confirm --direct-io=on",
+                                remediation=(
+                                    f"Enable direct I/O on {loop_dev} (`sudo losetup --direct-io=on {loop_dev}`) "
+                                    "or recreate the loop device with `sudo losetup -f --show --direct-io=on <image>`."
+                                ),
+                            )
+                        )
         cgroup_ctrl = Path("/sys/fs/cgroup/cgroup.controllers")
         if cgroup_ctrl.is_file():
             checks.append(DoctorCheck("cgroup_v2", "ok", "unified cgroup v2 hierarchy available"))

@@ -1535,3 +1535,200 @@ fn b10_stage_publish_does_not_clear_concurrent_failure_barrier() {
         "SnapshotStage::publish must not bypass a concurrent failure barrier"
     );
 }
+
+#[test]
+fn parse_meminfo_low_available_gates_at_20_percent_and_fails_safe() {
+    // Strictly below 20% -> true
+    assert!(parse_meminfo_low_available(
+        "MemTotal:        1000000 kB\nMemFree:          100000 kB\nMemAvailable:     199999 kB\n"
+    ));
+    assert!(parse_meminfo_low_available(
+        "MemTotal:        5 kB\nMemAvailable:    0 kB\n"
+    ));
+    assert!(parse_meminfo_low_available(
+        "MemTotal:       65798144 kB\nMemFree:          500000 kB\nMemAvailable:   10000000 kB\nBuffers:          123456 kB\n"
+    ));
+
+    // Exactly 20% -> false (healthy host keeps page cache)
+    assert!(!parse_meminfo_low_available(
+        "MemTotal:        1000000 kB\nMemAvailable:     200000 kB\n"
+    ));
+    assert!(!parse_meminfo_low_available(
+        "MemTotal:              5 kB\nMemAvailable:          1 kB\n"
+    ));
+
+    // Strictly above 20% -> false
+    assert!(!parse_meminfo_low_available(
+        "MemTotal:        1000000 kB\nMemAvailable:     200001 kB\n"
+    ));
+    assert!(!parse_meminfo_low_available(
+        "MemTotal:       65798144 kB\nMemFree:        48000000 kB\nMemAvailable:   52000000 kB\n"
+    ));
+
+    // Order-independent and case-insensitive kB
+    assert!(parse_meminfo_low_available(
+        "MemAvailable:     199999 kb\nMemTotal:        1000000 kB\n"
+    ));
+
+    // Overflow-safe boundary near u64::MAX
+    assert!(parse_meminfo_low_available(
+        "MemTotal:       18446744073709551615 kB\nMemAvailable:   3689348814741910322 kB\n"
+    ));
+    assert!(!parse_meminfo_low_available(
+        "MemTotal:       18446744073709551615 kB\nMemAvailable:   3689348814741910323 kB\n"
+    ));
+
+    // Missing or malformed inputs -> fail-safe false
+    for bad in [
+        "",
+        "MemTotal:        1000000 kB\n",
+        "MemAvailable:     100000 kB\n",
+        "MemTotal:              0 kB\nMemAvailable:          0 kB\n",
+        "MemTotal:        invalid kB\nMemAvailable:     100000 kB\n",
+        "MemTotal:        1000000 kB\nMemAvailable:    invalid kB\n",
+        "MemTotal:        \nMemAvailable:     100000 kB\n",
+        "MemTotal:        1000000 MB\nMemAvailable:     100000 kB\n",
+        "MemTotal:        1000000 kB extra\nMemAvailable: 100000 kB\n",
+        "MemTotal:        1000000 kB\nMemTotal:        1000000 kB\nMemAvailable: 100000 kB\n",
+        "MemTotal:        1000000 kB\nMemAvailable:     100000 kB\nMemAvailable: 100000 kB\n",
+    ] {
+        assert!(
+            !parse_meminfo_low_available(bad),
+            "expected fail-safe false for {bad:?}"
+        );
+    }
+
+    let _low: bool = host_memory_low();
+}
+
+#[test]
+fn targeted_stage_sync_before_publish_syncs_copied_artifacts_manifest_and_dir() {
+    let fixture = Fixture::new();
+    let key = [101; 32];
+    let mut stage = fixture.full_stage(key);
+    let stage_path = fixture.store.join(key_name("staging-", &key));
+
+    let mut manifest = File::from(
+        openat(
+            &stage.directory,
+            "manifest.json",
+            OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .unwrap(),
+    );
+    manifest.write_all(b"{\"targeted\":true}").unwrap();
+    manifest
+        .set_permissions(Permissions::from_mode(0o400))
+        .unwrap();
+
+    // Healthy targeted sync succeeds across all copied files, manifest, and stage directory.
+    sync_stage_before_publish(&stage.directory, &manifest, &stage.copied).unwrap();
+
+    // An O_PATH stage directory FD fails directory.sync_all() with EBADF.
+    let dir_opath = File::from(
+        open(
+            &stage_path,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap(),
+    );
+    let RuntimeError::Io(err) =
+        sync_stage_before_publish(&dir_opath, &manifest, &stage.copied).unwrap_err()
+    else {
+        panic!("expected EBADF from targeted directory sync_all");
+    };
+    assert_eq!(
+        err.raw_os_error(),
+        Some(rustix::io::Errno::BADF.raw_os_error())
+    );
+
+    // An O_PATH manifest FD fails manifest.sync_all() with EBADF.
+    let manifest_opath = File::from(
+        openat(
+            &stage.directory,
+            "manifest.json",
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap(),
+    );
+    let RuntimeError::Io(err) =
+        sync_stage_before_publish(&stage.directory, &manifest_opath, &stage.copied).unwrap_err()
+    else {
+        panic!("expected EBADF from targeted manifest sync_all");
+    };
+    assert_eq!(
+        err.raw_os_error(),
+        Some(rustix::io::Errno::BADF.raw_os_error())
+    );
+
+    // An O_PATH copied artifact FD fails entry.file.sync_data() with EBADF.
+    let artifact_name = stage.copied[0].measurement.artifact.relative_path();
+    stage.copied[0].file = File::from(
+        openat(
+            &stage.directory,
+            artifact_name.as_str(),
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap(),
+    );
+    let RuntimeError::Io(err) =
+        sync_stage_before_publish(&stage.directory, &manifest, &stage.copied).unwrap_err()
+    else {
+        panic!("expected EBADF from targeted artifact sync_data");
+    };
+    assert_eq!(
+        err.raw_os_error(),
+        Some(rustix::io::Errno::BADF.raw_os_error())
+    );
+}
+
+#[test]
+fn targeted_stage_publish_persists_deferred_batch_and_cold_reopens() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let key = [102; 32];
+    let mut state_src = fixture.source("targeted-state.bin", b"state-data");
+    let mut mem_src = fixture.source("targeted-mem.bin", &vec![0x33; 65_536]);
+    let mut disk_src = fixture.source("targeted-disk.img", &vec![0x77; 131_072]);
+
+    let mut stage = store.begin(key).unwrap();
+    let measured = stage
+        .copy_artifacts_observing(
+            &mut [
+                (&mut state_src, fixture.owner, SnapshotArtifact::State, 1024),
+                (
+                    &mut mem_src,
+                    fixture.owner,
+                    SnapshotArtifact::Memory,
+                    131_072,
+                ),
+                (
+                    &mut disk_src,
+                    fixture.owner,
+                    SnapshotArtifact::Disk(0),
+                    262_144,
+                ),
+            ],
+            None,
+        )
+        .unwrap();
+    stage.publish(b"targeted manifest", &measured).unwrap();
+
+    let cold = fixture.open();
+    let opened = cold
+        .open_bundle(
+            key,
+            BundleReadLimits {
+                state_bytes: 1024,
+                memory_bytes: 131_072,
+                disk_bytes: 262_144,
+            },
+        )
+        .unwrap();
+    assert_eq!(opened.manifest_bytes(), b"targeted manifest");
+    assert_eq!(opened.measurements(), measured);
+}

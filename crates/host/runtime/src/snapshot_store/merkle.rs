@@ -213,7 +213,7 @@ fn hash_worker_loop(
 ) -> Result<Vec<(usize, [u8; 32])>, RuntimeError> {
     let mut buffer = allocate_chunk_buffer(max_len)?;
     let mut results = Vec::new();
-    let drop_cache = file_len >= FADVISE_DONTNEED_WINDOW_BYTES;
+    let drop_cache = file_len >= FADVISE_DONTNEED_WINDOW_BYTES && super::host_memory_low();
     loop {
         if abort_outer.is_some_and(|flag| flag.load(Ordering::Relaxed))
             || abort_local.load(Ordering::Relaxed)
@@ -257,7 +257,7 @@ fn run_single_thread_chunks(
     mut on_progress: Option<&mut dyn FnMut(u64) -> Result<(), RuntimeError>>,
 ) -> Result<(), RuntimeError> {
     let mut buffer = allocate_chunk_buffer(max_len)?;
-    let drop_cache = file_len >= FADVISE_DONTNEED_WINDOW_BYTES;
+    let drop_cache = file_len >= FADVISE_DONTNEED_WINDOW_BYTES && super::host_memory_low();
     let mut reported = hole_bytes;
     for &item in work {
         if abort.is_some_and(|flag| flag.load(Ordering::Relaxed)) {

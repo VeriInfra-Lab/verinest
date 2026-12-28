@@ -1057,5 +1057,111 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
                 validate_host_config(bad_bytes)
 
 
+class DoctorLoopDirectIoTests(unittest.TestCase):
+    def test_mount_and_loop_dio_helpers_parse_proc_mounts_and_sysfs(self):
+        from verinest.ops import (
+            _best_mount_entry,
+            _extract_loop_device_name,
+            _read_loop_direct_io,
+        )
+
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="vn-mounts-") as tmp:
+            root = Path(tmp)
+            mounts_file = root / "mounts"
+            mounts_file.write_text(
+                "\n".join(
+                    [
+                        "/dev/nvme0n1p1 / ext4 rw,relatime 0 0",
+                        "/dev/loop7 /srv/verinest ext4 rw,relatime 0 0",
+                        "/dev/loop8 /srv/verinest xfs rw,relatime,prjquota 0 0",
+                        "/dev/loop12p1 /srv/part xfs rw,prjquota 0 0",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            # Deepest mount wins, and later overmount at same depth overrides earlier entry.
+            vn_entry = _best_mount_entry(Path("/srv/verinest/host/capture"), mounts_path=mounts_file)
+            self.assertEqual(vn_entry, ("/dev/loop8", "xfs", "rw,relatime,prjquota"))
+
+            part_entry = _best_mount_entry(Path("/srv/part/sub"), mounts_path=mounts_file)
+            self.assertEqual(part_entry, ("/dev/loop12p1", "xfs", "rw,prjquota"))
+
+            root_entry = _best_mount_entry(Path("/opt/other"), mounts_path=mounts_file)
+            self.assertEqual(root_entry, ("/dev/nvme0n1p1", "ext4", "rw,relatime"))
+
+            self.assertEqual(_extract_loop_device_name("/dev/loop8"), "loop8")
+            self.assertEqual(_extract_loop_device_name("/dev/loop12p1"), "loop12")
+            self.assertIsNone(_extract_loop_device_name("/dev/nvme0n1p1"))
+            self.assertIsNone(_extract_loop_device_name(None))
+
+            sys_block = root / "sys_block"
+            (sys_block / "loop8" / "loop").mkdir(parents=True)
+            (sys_block / "loop8" / "loop" / "dio").write_text("0\n", encoding="utf-8")
+            (sys_block / "loop12" / "loop").mkdir(parents=True)
+            (sys_block / "loop12" / "loop" / "dio").write_text("1\n", encoding="utf-8")
+
+            self.assertEqual(_read_loop_direct_io("loop8", sys_block_root=sys_block), "0")
+            self.assertEqual(_read_loop_direct_io("loop12", sys_block_root=sys_block), "1")
+            self.assertIsNone(_read_loop_direct_io("loop99", sys_block_root=sys_block))
+
+    def test_doctor_loop_direct_io_warns_when_zero_and_ok_when_one(self):
+        with (
+            mock.patch("verinest.ops.platform.system", return_value="Linux"),
+            mock.patch("verinest.ops.platform.release", return_value="6.8.0-test"),
+            mock.patch("verinest.ops._detect_mount_info", return_value=("xfs", "rw,relatime,prjquota")),
+            mock.patch("verinest.ops._detect_mount_source", return_value="/dev/loop8"),
+        ):
+            with mock.patch("verinest.ops._read_loop_direct_io", return_value="0"):
+                report_warn = run_doctor(chroot_base=Path("/run/vn/a1b2/v"))
+            xfs_chk = next(c for c in report_warn.checks if c.name == "xfs_prjquota")
+            self.assertEqual(xfs_chk.status, "ok")
+            dio_warn = next(c for c in report_warn.checks if c.name == "loop_direct_io")
+            self.assertEqual(dio_warn.status, "warn")
+            self.assertIn("/dev/loop8", dio_warn.detail)
+            self.assertIn("dio=0", dio_warn.detail)
+            self.assertIn("losetup --direct-io=on", dio_warn.remediation or "")
+            rendered = format_doctor_report(report_warn)
+            self.assertIn("[WARN] loop_direct_io:", rendered)
+            self.assertIn("losetup --direct-io=on", rendered)
+
+            with mock.patch("verinest.ops._read_loop_direct_io", return_value="1"):
+                report_ok = run_doctor(chroot_base=Path("/run/vn/a1b2/v"))
+            dio_ok = next(c for c in report_ok.checks if c.name == "loop_direct_io")
+            self.assertEqual(dio_ok.status, "ok")
+            self.assertIn("/dev/loop8", dio_ok.detail)
+            self.assertIn("--direct-io=on", dio_ok.detail)
+
+            with mock.patch("verinest.ops._read_loop_direct_io", return_value=None):
+                report_unreadable = run_doctor(chroot_base=Path("/run/vn/a1b2/v"))
+            dio_unreadable = next(c for c in report_unreadable.checks if c.name == "loop_direct_io")
+            self.assertEqual(dio_unreadable.status, "warn")
+            self.assertIn("losetup --direct-io=on", dio_unreadable.remediation or "")
+
+    def test_doctor_non_loop_xfs_and_non_xfs_emit_no_loop_direct_io_check(self):
+        with (
+            mock.patch("verinest.ops.platform.system", return_value="Linux"),
+            mock.patch("verinest.ops.platform.release", return_value="6.8.0-test"),
+            mock.patch("verinest.ops._detect_mount_info", return_value=("xfs", "rw,relatime,prjquota")),
+            mock.patch("verinest.ops._detect_mount_source", return_value="/dev/nvme0n1p1"),
+        ):
+            report_nvme = run_doctor(chroot_base=Path("/run/vn/a1b2/v"))
+        xfs_chk = next(c for c in report_nvme.checks if c.name == "xfs_prjquota")
+        self.assertEqual(xfs_chk.status, "ok")
+        self.assertFalse(any(c.name == "loop_direct_io" for c in report_nvme.checks))
+
+        with (
+            mock.patch("verinest.ops.platform.system", return_value="Linux"),
+            mock.patch("verinest.ops.platform.release", return_value="6.8.0-test"),
+            mock.patch("verinest.ops._detect_mount_info", return_value=("ext4", "rw,relatime")),
+            mock.patch("verinest.ops._detect_mount_source", return_value="/dev/loop8"),
+        ):
+            report_ext4 = run_doctor(chroot_base=Path("/run/vn/a1b2/v"))
+        ext4_chk = next(c for c in report_ext4.checks if c.name == "xfs_prjquota")
+        self.assertEqual(ext4_chk.status, "warn")
+        self.assertFalse(any(c.name == "loop_direct_io" for c in report_ext4.checks))
+
+
 if __name__ == "__main__":
     unittest.main()

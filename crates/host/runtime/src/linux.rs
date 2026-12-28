@@ -2188,11 +2188,50 @@ fn check_kvm(path: &Path) -> Result<(), RuntimeError> {
         .map_err(RuntimeError::KvmUnavailable)
 }
 
+fn try_ficlone_same_xfs_with(
+    input: &File,
+    output: &File,
+    check_same_xfs: impl FnOnce(&File, &File) -> Result<(), RuntimeError>,
+    ficlone: impl FnOnce(&File, &File) -> Result<(), rustix::io::Errno>,
+) -> Result<bool, RuntimeError> {
+    if check_same_xfs(input, output).is_err() {
+        return Ok(false);
+    }
+    match ficlone(output, input) {
+        Ok(()) => Ok(true),
+        Err(
+            rustix::io::Errno::XDEV
+            | rustix::io::Errno::OPNOTSUPP
+            | rustix::io::Errno::INVAL
+            | rustix::io::Errno::NOSYS,
+        ) => Ok(false),
+        Err(error) => Err(errno_to_io(error).into()),
+    }
+}
+
 fn copy_private_kernel(
     source: &Path,
     destination: &Path,
     user_id: u32,
     group_id: u32,
+) -> Result<File, RuntimeError> {
+    copy_private_kernel_with(
+        source,
+        destination,
+        user_id,
+        group_id,
+        require_same_xfs_mount,
+        |output, input| rustix::fs::ioctl_ficlone(output, input),
+    )
+}
+
+fn copy_private_kernel_with(
+    source: &Path,
+    destination: &Path,
+    user_id: u32,
+    group_id: u32,
+    check_same_xfs: impl FnOnce(&File, &File) -> Result<(), RuntimeError>,
+    ficlone: impl FnOnce(&File, &File) -> Result<(), rustix::io::Errno>,
 ) -> Result<File, RuntimeError> {
     let mut input = File::from(
         rustix::fs::open(
@@ -2218,26 +2257,18 @@ fn copy_private_kernel(
         .mode(0o600)
         .open(destination)?;
     let cloned = if original.len() > 0 {
-        match rustix::fs::ioctl_ficlone(&output, &input) {
-            Ok(()) => true,
-            Err(
-                rustix::io::Errno::XDEV
-                | rustix::io::Errno::OPNOTSUPP
-                | rustix::io::Errno::INVAL
-                | rustix::io::Errno::NOSYS,
-            ) => false,
-            Err(error) => return Err(errno_to_io(error).into()),
-        }
+        try_ficlone_same_xfs_with(&input, &output, check_same_xfs, ficlone)?
     } else {
         false
     };
     if cloned {
-        if output.metadata()?.len() != original.len()
-            || FileStamp::from_metadata(&original) != FileStamp::from_metadata(&input.metadata()?)
-        {
+        if output.metadata()?.len() != original.len() {
             return Err(RuntimeError::IdentityMismatch("kernel length changed"));
         }
     } else if io::copy(&mut input, &mut output)? != original.len() {
+        return Err(RuntimeError::IdentityMismatch("kernel length changed"));
+    }
+    if FileStamp::from_metadata(&original) != FileStamp::from_metadata(&input.metadata()?) {
         return Err(RuntimeError::IdentityMismatch("kernel length changed"));
     }
     // Jailer has already dropped Firecracker's credentials. Do not inherit the
@@ -2253,9 +2284,13 @@ fn copy_private_kernel(
     let copied = output.metadata()?;
     let current = fs::symlink_metadata(destination)?;
     if !current.is_file()
+        || !copied.is_file()
         || current.dev() != copied.dev()
         || current.ino() != copied.ino()
         || current.nlink() != 1
+        || copied.nlink() != 1
+        || current.len() != original.len()
+        || copied.len() != original.len()
         || current.uid() != user_id
         || current.gid() != group_id
         || current.mode() & 0o7777 != 0o400
@@ -3231,6 +3266,153 @@ mod tests {
         assert_eq!(fs::metadata(&source).unwrap().uid(), original.uid());
         assert_eq!(fs::metadata(&source).unwrap().mode(), original.mode());
         assert_eq!(fs::read(&source).unwrap(), b"cached kernel");
+    }
+
+    #[test]
+    fn private_kernel_ficlone_same_xfs_post_clone_and_cross_volume_fallback() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("template");
+        let payload = b"vmlinux-reflink-kernel-image";
+        fs::write(&source, payload).unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o400)).unwrap();
+        let original = fs::metadata(&source).unwrap();
+        let uid = rustix::process::geteuid().as_raw();
+        let gid = rustix::process::getegid().as_raw();
+
+        // 1. Same-XFS mount check passes and ficlone succeeds -> skips io::copy and enforces 0400/ownership/integrity.
+        let cloned_dest = directory.path().join("vmlinux-cloned");
+        let cloned_file = copy_private_kernel_with(
+            &source,
+            &cloned_dest,
+            uid,
+            gid,
+            |_, _| Ok(()),
+            |output, input| {
+                let mut src = input.try_clone().map_err(|_| Errno::IO)?;
+                let mut dst = output.try_clone().map_err(|_| Errno::IO)?;
+                io::copy(&mut src, &mut dst).map_err(|_| Errno::IO)?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        let cloned_meta = cloned_file.metadata().unwrap();
+        let disk_meta = fs::symlink_metadata(&cloned_dest).unwrap();
+        assert_eq!(cloned_meta.mode() & 0o7777, 0o400);
+        assert_eq!(disk_meta.mode() & 0o7777, 0o400);
+        assert_eq!((disk_meta.uid(), disk_meta.gid()), (uid, gid));
+        assert_eq!(disk_meta.nlink(), 1);
+        assert_eq!(disk_meta.len(), original.len());
+        assert_eq!(
+            (disk_meta.dev(), disk_meta.ino()),
+            (cloned_meta.dev(), cloned_meta.ino())
+        );
+        assert_ne!(
+            (disk_meta.dev(), disk_meta.ino()),
+            (original.dev(), original.ino())
+        );
+        assert_eq!(fs::read(&cloned_dest).unwrap(), payload);
+
+        // 2. Cross-mount / non-XFS check fails -> skips ficlone and falls back to io::copy.
+        let cross_mount_dest = directory.path().join("vmlinux-cross-mount");
+        copy_private_kernel_with(
+            &source,
+            &cross_mount_dest,
+            uid,
+            gid,
+            |_, _| Err(RuntimeError::IdentityMismatch("different mount")),
+            |_, _| panic!("ficlone must not be called when same-XFS mount check fails"),
+        )
+        .unwrap();
+        let cross_meta = fs::symlink_metadata(&cross_mount_dest).unwrap();
+        assert_eq!(cross_meta.mode() & 0o7777, 0o400);
+        assert_eq!((cross_meta.uid(), cross_meta.gid()), (uid, gid));
+        assert_eq!(cross_meta.nlink(), 1);
+        assert_eq!(fs::read(&cross_mount_dest).unwrap(), payload);
+
+        // 3. Same-XFS mount check passes, but ioctl_ficlone returns XDEV/OPNOTSUPP/INVAL/NOSYS -> falls back to io::copy.
+        for (idx, errno) in [Errno::XDEV, Errno::OPNOTSUPP, Errno::INVAL, Errno::NOSYS]
+            .into_iter()
+            .enumerate()
+        {
+            let fallback_dest = directory.path().join(format!("vmlinux-fallback-{idx}"));
+            copy_private_kernel_with(
+                &source,
+                &fallback_dest,
+                uid,
+                gid,
+                |_, _| Ok(()),
+                |_, _| Err(errno),
+            )
+            .unwrap();
+            let fb_meta = fs::symlink_metadata(&fallback_dest).unwrap();
+            assert_eq!(fb_meta.mode() & 0o7777, 0o400);
+            assert_eq!((fb_meta.uid(), fb_meta.gid()), (uid, gid));
+            assert_eq!(fb_meta.nlink(), 1);
+            assert_eq!(fs::read(&fallback_dest).unwrap(), payload);
+        }
+    }
+
+    #[test]
+    fn private_kernel_ficlone_rejects_non_fallback_errors_and_integrity_drift() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("template");
+        let payload = b"vmlinux-reflink-kernel-image";
+        fs::write(&source, payload).unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o400)).unwrap();
+        let uid = rustix::process::geteuid().as_raw();
+        let gid = rustix::process::getegid().as_raw();
+
+        // 1. Non-fallback ficlone error (e.g. ENOSPC) fails closed without io::copy fallback.
+        let nospc_dest = directory.path().join("vmlinux-nospc");
+        assert!(matches!(
+            copy_private_kernel_with(
+                &source,
+                &nospc_dest,
+                uid,
+                gid,
+                |_, _| Ok(()),
+                |_, _| Err(Errno::NOSPC),
+            ),
+            Err(RuntimeError::Io(_))
+        ));
+
+        // 2. Post-clone length mismatch is rejected by integrity verification.
+        let truncated_dest = directory.path().join("vmlinux-truncated");
+        assert!(matches!(
+            copy_private_kernel_with(
+                &source,
+                &truncated_dest,
+                uid,
+                gid,
+                |_, _| Ok(()),
+                |output, _| {
+                    let mut dst = output.try_clone().map_err(|_| Errno::IO)?;
+                    dst.write_all(b"short").map_err(|_| Errno::IO)?;
+                    Ok(())
+                },
+            ),
+            Err(RuntimeError::IdentityMismatch("kernel length changed"))
+        ));
+
+        // 3. Source FileStamp change during fallback io::copy is rejected by integrity verification.
+        let mutable_source = directory.path().join("mutable-template");
+        fs::write(&mutable_source, payload).unwrap();
+        let mutated_dest = directory.path().join("vmlinux-mutated-source");
+        assert!(matches!(
+            copy_private_kernel_with(
+                &mutable_source,
+                &mutated_dest,
+                uid,
+                gid,
+                |_, _| Ok(()),
+                |_, _| {
+                    fs::set_permissions(&mutable_source, fs::Permissions::from_mode(0o444))
+                        .map_err(|_| Errno::IO)?;
+                    Err(Errno::XDEV)
+                },
+            ),
+            Err(RuntimeError::IdentityMismatch("kernel length changed"))
+        ));
     }
 
     #[test]
