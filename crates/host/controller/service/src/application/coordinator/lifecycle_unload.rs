@@ -148,53 +148,10 @@ impl<H: ControllerHost> ControllerApplication<H> {
         };
         timing.mark_observe();
         if record.full_capture().is_none() {
-            let host = {
-                let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
-                std::sync::Arc::clone(&inner.host)
-            };
-            let full = match host.propose_lifecycle_full(
-                &record.work.pause_request().map_err(map_journal)?,
-                record.work.requirement(),
-                roster.is_some(),
-            ) {
-                Ok(full) => full,
-                Err(error) => return self.close_failed_unadmitted_unload(intent, &context, error),
-            };
-            timing.mark_propose();
-            let freeze = if let Some(roster) = roster {
-                Some(self.observe_or_dispatch_branch_freeze(
-                    &record,
-                    &context,
-                    &full,
-                    roster,
-                    host.as_ref(),
-                )?)
-            } else {
-                None
-            };
-            let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
-            let physical = Self::lifecycle_capture_admission(&inner)?;
-            let now = self.clock.now_ms()?;
-            let admitted = inner
-                .journal
-                .admit_lifecycle_frozen_full_capture::<H::Evidence>(
-                    &record.work,
-                    &context,
-                    (&full, physical, freeze.as_ref()),
-                    now,
-                    &mut NeverCrash,
-                )
-                .map_err(map_journal);
-            if admitted.is_ok() || matches!(admitted, Err(ApplicationError::OutcomeUnknown)) {
-                inner.revoke_data(record.source_sandbox());
-            }
-            drop(inner);
-            timing.mark_admit();
-            if let Err(error) = admitted {
-                if freeze.is_some() {
-                    return Err(error);
-                }
-                return self.close_failed_unadmitted_unload(intent, &context, error);
+            if let Some(early) =
+                self.admit_unload_full_capture(intent, &context, &record, roster, &mut timing)?
+            {
+                return Ok(early);
             }
         } else if let Some(roster) = roster
             && record
@@ -212,6 +169,71 @@ impl<H: ControllerHost> ControllerApplication<H> {
         let result = self.advance_current_workflow(sandbox);
         timing.emit();
         result
+    }
+
+    fn admit_unload_full_capture(
+        &self,
+        intent: &AcceptedLifecycleIntent,
+        context: &AuthenticatedCenterContext,
+        record: &SourceWorkRecord,
+        roster: Option<&crate::application::branching::BranchSnapshot>,
+        timing: &mut UnloadTiming,
+    ) -> Result<Option<bool>, ApplicationError> {
+        let host = {
+            let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+            std::sync::Arc::clone(&inner.host)
+        };
+        let full = match host.propose_lifecycle_full(
+            &record.work.pause_request().map_err(map_journal)?,
+            record.work.requirement(),
+            roster.is_some(),
+        ) {
+            Ok(full) => full,
+            Err(error) => {
+                return self
+                    .close_failed_unadmitted_unload(intent, context, error)
+                    .map(Some);
+            }
+        };
+        timing.mark_propose();
+        let freeze = if let Some(roster) = roster {
+            Some(self.observe_or_dispatch_branch_freeze(
+                record,
+                context,
+                &full,
+                roster,
+                host.as_ref(),
+            )?)
+        } else {
+            None
+        };
+        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let physical = Self::lifecycle_capture_admission(&inner)?;
+        let now = self.clock.now_ms()?;
+        let admitted = inner
+            .journal
+            .admit_lifecycle_frozen_full_capture::<H::Evidence>(
+                &record.work,
+                context,
+                (&full, physical, freeze.as_ref()),
+                now,
+                &mut NeverCrash,
+            )
+            .map_err(map_journal);
+        if admitted.is_ok() || matches!(admitted, Err(ApplicationError::OutcomeUnknown)) {
+            inner.revoke_data(record.source_sandbox());
+        }
+        drop(inner);
+        timing.mark_admit();
+        if let Err(error) = admitted {
+            if freeze.is_some() {
+                return Err(error);
+            }
+            return self
+                .close_failed_unadmitted_unload(intent, context, error)
+                .map(Some);
+        }
+        Ok(None)
     }
 
     fn unload_drive_context(
