@@ -427,6 +427,7 @@ pub struct LinuxWorker {
     cached_template_bundle: sandbox_runtime::TemplateBundleDigestCache,
     slot_namespace_locks: Mutex<BTreeMap<u64, Arc<guest_transport::SlotNamespaceLock>>>,
     seal_seq: AtomicU64,
+    snapshot_layout: Mutex<Option<Arc<sandbox_runtime::SnapshotLayout>>>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -638,9 +639,23 @@ impl LinuxWorker {
             cached_template_bundle: sandbox_runtime::TemplateBundleDigestCache::default(),
             slot_namespace_locks: Mutex::new(BTreeMap::new()),
             seal_seq: AtomicU64::new(0),
+            snapshot_layout: Mutex::new(None),
         };
         worker.initialize_host_slots()?;
         Ok(worker)
+    }
+
+    pub(crate) fn set_snapshot_layout(&self, layout: Arc<sandbox_runtime::SnapshotLayout>) {
+        if let Ok(mut guard) = self.snapshot_layout.lock() {
+            *guard = Some(layout);
+        }
+    }
+
+    pub(crate) fn snapshot_layout(&self) -> Option<Arc<sandbox_runtime::SnapshotLayout>> {
+        self.snapshot_layout
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(Arc::clone))
     }
 
     /// Snapshot of the prewarmed network shell pool state.

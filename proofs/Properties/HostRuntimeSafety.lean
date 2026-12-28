@@ -8,9 +8,10 @@ import Proofs.Units.SandboxRuntime.StopIdentity.Proof.StopIdentity
 
 Discharges the Rust decision-layer obligations of V6 (`sandbox-runtime`) at pure `L3:KernelProved`
 with zero custom axioms:
-1. **Bundle integrity & Merkle4M/LinearSha256 policy gate** (`BundleIntegrity`, 9 theorems):
-   rejects any symlink/hardlink/owner/mode/length/manifest/handoff/TOCTOU/cache-epoch violation
-   and proves 4 MiB sparse Merkle chunk spans stay strictly in-bounds without `u64` overflow.
+1. **Bundle integrity & Merkle4M/LinearSha256 policy gate** (`BundleIntegrity`, 13 theorems):
+   rejects any symlink/hardlink/owner/mode/length/manifest/handoff/TOCTOU/cache-epoch violation,
+   proves 4 MiB sparse Merkle chunk spans stay strictly in-bounds without `u64` overflow, and
+   characterizes incremental FIEMAP `Merkle4M` chunk leaf reuse (`ReuseParentLeaf` vs `RehashFromDisk`).
 2. **Restore intent, diff-parent lineage & single-activation gate** (`RestoreLineage`, 9 theorems):
    rejects mismatched restore intent, foreign `diff_parent` / backing memory, auto-resume load
    flags, or cross-mode `Diff`/`Full` capture reinterpretation.
@@ -36,6 +37,10 @@ open Proofs.Units.SandboxRuntime.StopIdentity
     "unit:sandbox_runtime::bundle_integrity#accepts_live_handoff_header_iff",
     "unit:sandbox_runtime::bundle_integrity#cache_epoch_permits_install_blocks_stale",
     "unit:sandbox_runtime::bundle_integrity#merkle_chunk_span_in_bounds",
+    "unit:sandbox_runtime::bundle_integrity#decide_fiemap_chunk_reuse_iff",
+    "unit:sandbox_runtime::bundle_integrity#decide_fiemap_chunk_rehash_iff",
+    "unit:sandbox_runtime::bundle_integrity#decide_fiemap_chunk_requires_synced_and_verified_iff",
+    "unit:sandbox_runtime::bundle_integrity#decide_fiemap_chunk_requires_immutable_0o400_and_bounds_iff",
     "unit:sandbox_runtime::restore_lineage#restore_intent_valid_iff",
     "unit:sandbox_runtime::restore_lineage#restore_boot_plan_valid_iff",
     "unit:sandbox_runtime::restore_lineage#loaded_record_matches_iff",
@@ -63,7 +68,11 @@ def V9HostRuntimeSafety : Prop :=
    AcceptsStampedMeasurementIff ∧
    AcceptsLiveHandoffHeaderIff ∧
    CacheEpochPermitsInstallBlocksStale ∧
-   MerkleChunkSpanInBounds) ∧
+   MerkleChunkSpanInBounds ∧
+   DecideFiemapChunkReuseIff ∧
+   DecideFiemapChunkRehashIff ∧
+   DecideFiemapChunkRequiresSyncedAndVerifiedIff ∧
+   DecideFiemapChunkRequiresImmutable0o400AndBoundsIff) ∧
   -- V6-b: Restore intent, diff-parent lineage, paused-only load & single-activation guards
   (RestoreIntentValidIff ∧
    RestoreBootPlanValidIff ∧
@@ -92,7 +101,11 @@ theorem v9_host_runtime_safety_ok : V9HostRuntimeSafety :=
     accepts_stamped_measurement_iff_ok,
     accepts_live_handoff_header_iff_ok,
     cache_epoch_permits_install_blocks_stale_ok,
-    merkle_chunk_span_in_bounds_ok⟩,
+    merkle_chunk_span_in_bounds_ok,
+    decide_fiemap_chunk_reuse_iff_ok,
+    decide_fiemap_chunk_rehash_iff_ok,
+    decide_fiemap_chunk_requires_synced_and_verified_iff_ok,
+    decide_fiemap_chunk_requires_immutable_0o400_and_bounds_iff_ok⟩,
    ⟨restore_intent_valid_iff_ok,
     restore_boot_plan_valid_iff_ok,
     loaded_record_matches_iff_ok,

@@ -55,6 +55,7 @@ impl LinuxWorker {
             cached_template_bundle: sandbox_runtime::TemplateBundleDigestCache::default(),
             slot_namespace_locks: Mutex::new(BTreeMap::new()),
             seal_seq: AtomicU64::new(0),
+            snapshot_layout: Mutex::new(None),
         };
         // The SAME original reader rejects Initializing and validates every
         // fixed position/gate and recognized stage, without completing it.

@@ -18,7 +18,7 @@ use std::{
 
 /// Fixed leaf chunk size for `Merkle4M` (`4 MiB`).
 pub const CHUNK_BYTES: usize = 4 * 1024 * 1024;
-const CHUNK_BYTES_U64: u64 = 4 * 1024 * 1024;
+pub(crate) const CHUNK_BYTES_U64: u64 = 4 * 1024 * 1024;
 const MERKLE_DOMAIN_PREFIX: &[u8] = b"sandproof-merkle-4m-v1\0";
 const MAX_MERKLE_THREADS: usize = 8;
 
@@ -446,22 +446,44 @@ fn run_parallel_chunks(
     Ok(())
 }
 
-/// Compute the sparse-aware parallel `4 MiB` Merkle SHA-256 root digest of `file`.
-///
-/// Root formula:
-/// `SHA-256("sandproof-merkle-4m-v1\0" || file_len_le_u64 || chunk_0_sha256 || ... || chunk_n_sha256)`.
+/// Verified parent snapshot source passed into incremental `Merkle4M` hashing.
+pub(crate) struct IncrementalParent<'a> {
+    pub(crate) file: &'a File,
+    pub(crate) expected_stamp: &'a FileStamp,
+    pub(crate) expected_digest: [u8; 32],
+    pub(crate) leaves: &'a [[u8; 32]],
+}
+
+/// Per-file chunk reuse counters from `Merkle4M` measurement.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MerkleMeasureStats {
+    pub(crate) reused_chunks: usize,
+    pub(crate) hashed_chunks: usize,
+}
+
+/// Recompute the `Merkle4M` root digest from `file_len` and precomputed 4 MiB chunk digests.
 ///
 /// # Errors
-/// Returns `RuntimeError` if seeking, reading, allocation, or sibling abort fails.
-pub fn hash_file_merkle_4m(
-    file: &File,
+/// Returns `RuntimeError` if `chunk_digests.len()` does not match `file_len.div_ceil(CHUNK_BYTES)`.
+pub fn merkle_root_from_leaves(
     file_len: u64,
-    abort: Option<&AtomicBool>,
-    on_progress: Option<&mut dyn FnMut(u64) -> Result<(), RuntimeError>>,
+    chunk_digests: &[[u8; 32]],
 ) -> Result<[u8; 32], RuntimeError> {
-    if abort.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-        return Err(invalid("snapshot measurement aborted by sibling failure"));
+    let expected_chunks = usize::try_from(file_len.div_ceil(CHUNK_BYTES_U64))
+        .map_err(|_| invalid("merkle chunk count overflow"))?;
+    if chunk_digests.len() != expected_chunks {
+        return Err(invalid("merkle leaf count mismatch"));
     }
+    let mut root = Sha256::new();
+    root.update(MERKLE_DOMAIN_PREFIX);
+    root.update(file_len.to_le_bytes());
+    for digest in chunk_digests {
+        root.update(digest);
+    }
+    Ok(root.finalize().into())
+}
+
+fn init_zero_chunk_digests(file_len: u64) -> Result<Vec<[u8; 32]>, RuntimeError> {
     let num_chunks = usize::try_from(file_len.div_ceil(CHUNK_BYTES_U64))
         .map_err(|_| invalid("merkle chunk count overflow"))?;
     let mut chunk_digests = Vec::new();
@@ -478,7 +500,24 @@ pub fn hash_file_merkle_4m(
             chunk_digests[num_chunks - 1] = zero_chunk_sha256(tail_len);
         }
     }
+    Ok(chunk_digests)
+}
 
+/// Compute the sparse-aware parallel `4 MiB` Merkle SHA-256 root digest of `file`
+/// and return `(root_digest, chunk_digests)`.
+///
+/// # Errors
+/// Returns `RuntimeError` if seeking, reading, allocation, or sibling abort fails.
+pub fn hash_file_merkle_4m_with_leaves(
+    file: &File,
+    file_len: u64,
+    abort: Option<&AtomicBool>,
+    on_progress: Option<&mut dyn FnMut(u64) -> Result<(), RuntimeError>>,
+) -> Result<([u8; 32], Vec<[u8; 32]>), RuntimeError> {
+    if abort.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err(invalid("snapshot measurement aborted by sibling failure"));
+    }
+    let mut chunk_digests = init_zero_chunk_digests(file_len)?;
     let extents = enumerate_data_extents(file, file_len)?;
     let (work, work_bytes) = build_work_chunks(&extents, file_len)?;
     let _ = rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::Sequential);
@@ -491,14 +530,41 @@ pub fn hash_file_merkle_4m(
         abort,
         on_progress,
     )?;
+    let root = merkle_root_from_leaves(file_len, &chunk_digests)?;
+    Ok((root, chunk_digests))
+}
 
-    let mut root = Sha256::new();
-    root.update(MERKLE_DOMAIN_PREFIX);
-    root.update(file_len.to_le_bytes());
-    for digest in &chunk_digests {
-        root.update(digest);
+/// Compute the sparse-aware parallel `4 MiB` Merkle SHA-256 root digest of `file`.
+///
+/// Root formula:
+/// `SHA-256("sandproof-merkle-4m-v1\0" || file_len_le_u64 || chunk_0_sha256 || ... || chunk_n_sha256)`.
+///
+/// # Errors
+/// Returns `RuntimeError` if seeking, reading, allocation, or sibling abort fails.
+pub fn hash_file_merkle_4m(
+    file: &File,
+    file_len: u64,
+    abort: Option<&AtomicBool>,
+    on_progress: Option<&mut dyn FnMut(u64) -> Result<(), RuntimeError>>,
+) -> Result<[u8; 32], RuntimeError> {
+    let (root, _) = hash_file_merkle_4m_with_leaves(file, file_len, abort, on_progress)?;
+    Ok(root)
+}
+
+fn check_stamped_bounds(
+    file: &File,
+    expected_stamp: &FileStamp,
+    message: &'static str,
+) -> Result<(), RuntimeError> {
+    let mut extra = [0_u8; 1];
+    let extra_read = file.read_at(&mut extra, expected_stamp.length)?;
+    if !crate::snapshot_policy::accepts_stamped_measurement(
+        *expected_stamp == FileStamp::from_metadata(&file.metadata()?),
+        extra_read,
+    ) {
+        return Err(invalid(message));
     }
-    Ok(root.finalize().into())
+    Ok(())
 }
 
 pub(crate) fn hash_file_merkle_stamped(
@@ -509,23 +575,127 @@ pub(crate) fn hash_file_merkle_stamped(
     abort: Option<&AtomicBool>,
     on_progress: Option<&mut dyn FnMut(u64) -> Result<(), RuntimeError>>,
 ) -> Result<[u8; 32], RuntimeError> {
-    let mut extra = [0_u8; 1];
-    let extra_before = file.read_at(&mut extra, expected_stamp.length)?;
-    if !crate::snapshot_policy::accepts_stamped_measurement(
-        *expected_stamp == FileStamp::from_metadata(&file.metadata()?),
-        extra_before,
-    ) {
-        return Err(invalid(before_message));
-    }
+    check_stamped_bounds(file, expected_stamp, before_message)?;
     let digest = hash_file_merkle_4m(file, expected_stamp.length, abort, on_progress)?;
-    let extra_after = file.read_at(&mut extra, expected_stamp.length)?;
-    if !crate::snapshot_policy::accepts_stamped_measurement(
-        *expected_stamp == FileStamp::from_metadata(&file.metadata()?),
-        extra_after,
-    ) {
-        return Err(invalid(during_message));
-    }
+    check_stamped_bounds(file, expected_stamp, during_message)?;
     Ok(digest)
+}
+
+fn build_incremental_work_chunks(
+    file: &File,
+    file_len: u64,
+    parent: &IncrementalParent<'_>,
+    chunk_digests: &mut [[u8; 32]],
+) -> Result<(Vec<ChunkWork>, u64, MerkleMeasureStats), RuntimeError> {
+    let num_chunks = chunk_digests.len();
+    let parent_sidecar_verified =
+        merkle_root_from_leaves(parent.expected_stamp.length, parent.leaves)
+            .is_ok_and(|computed| computed == parent.expected_digest);
+
+    let plan = super::fiemap::plan_incremental_chunks(
+        file,
+        file_len,
+        parent.file,
+        parent.expected_stamp,
+        parent_sidecar_verified,
+    )?;
+    let extents = enumerate_data_extents(file, file_len)?;
+    let mut seek_data_chunks = vec![false; num_chunks];
+    for &(start, end) in &extents {
+        if start >= end {
+            continue;
+        }
+        let first = usize::try_from(start / CHUNK_BYTES_U64)
+            .map_err(|_| invalid("merkle chunk index overflow"))?;
+        let last = usize::try_from((end - 1) / CHUNK_BYTES_U64)
+            .map_err(|_| invalid("merkle chunk index overflow"))?;
+        for flag in seek_data_chunks.iter_mut().take(last + 1).skip(first) {
+            *flag = true;
+        }
+    }
+
+    let mut work = Vec::new();
+    let mut work_bytes = 0_u64;
+    let mut stats = MerkleMeasureStats::default();
+    for idx in 0..num_chunks {
+        let idx_u64 = u64::try_from(idx).map_err(|_| invalid("merkle chunk offset overflow"))?;
+        let (offset, len_u64) = merkle_chunk_span(file_len, idx_u64)
+            .ok_or_else(|| invalid("merkle chunk offset overflow"))?;
+        let len = usize::try_from(len_u64).map_err(|_| invalid("merkle chunk length overflow"))?;
+        match plan.decisions[idx] {
+            crate::snapshot_policy::FiemapChunkDecision::ReuseParentLeaf => {
+                let leaf = parent
+                    .leaves
+                    .get(idx)
+                    .ok_or_else(|| invalid("merkle parent leaf index out of bounds"))?;
+                chunk_digests[idx] = *leaf;
+                stats.reused_chunks += 1;
+            }
+            crate::snapshot_policy::FiemapChunkDecision::RehashFromDisk => {
+                let needs_disk_hash = seek_data_chunks[idx]
+                    || (plan.fiemap_supported && plan.child_chunk_has_data[idx]);
+                if needs_disk_hash {
+                    work.push(ChunkWork {
+                        index: idx,
+                        offset,
+                        len,
+                    });
+                    work_bytes += len_u64;
+                    stats.hashed_chunks += 1;
+                }
+            }
+        }
+    }
+    Ok((work, work_bytes, stats))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn hash_file_merkle_stamped_incremental(
+    file: &File,
+    expected_stamp: &FileStamp,
+    parent: Option<IncrementalParent<'_>>,
+    stats_out: Option<&mut MerkleMeasureStats>,
+    before_message: &'static str,
+    during_message: &'static str,
+    abort: Option<&AtomicBool>,
+    on_progress: Option<&mut dyn FnMut(u64) -> Result<(), RuntimeError>>,
+) -> Result<([u8; 32], Vec<[u8; 32]>), RuntimeError> {
+    check_stamped_bounds(file, expected_stamp, before_message)?;
+    if abort.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err(invalid("snapshot measurement aborted by sibling failure"));
+    }
+
+    let file_len = expected_stamp.length;
+    let mut chunk_digests = init_zero_chunk_digests(file_len)?;
+    let (work, work_bytes, stats) = if let Some(parent) = parent {
+        build_incremental_work_chunks(file, file_len, &parent, &mut chunk_digests)?
+    } else {
+        let extents = enumerate_data_extents(file, file_len)?;
+        let (work, work_bytes) = build_work_chunks(&extents, file_len)?;
+        let stats = MerkleMeasureStats {
+            reused_chunks: 0,
+            hashed_chunks: work.len(),
+        };
+        (work, work_bytes, stats)
+    };
+
+    let _ = rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::Sequential);
+    run_parallel_chunks(
+        file,
+        file_len,
+        &work,
+        work_bytes,
+        &mut chunk_digests,
+        abort,
+        on_progress,
+    )?;
+    let root = merkle_root_from_leaves(file_len, &chunk_digests)?;
+
+    check_stamped_bounds(file, expected_stamp, during_message)?;
+    if let Some(out) = stats_out {
+        *out = stats;
+    }
+    Ok((root, chunk_digests))
 }
 
 #[cfg(test)]
@@ -761,5 +931,241 @@ mod tests {
         assert!(
             hash_file_merkle_stamped(&file, &exact_stamp, "before", "during", None, None).is_err()
         );
+    }
+
+    fn splitmix64(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    #[test]
+    fn merkle_root_from_leaves_verifies_count_and_matches_full_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("leaves.bin");
+        let len = 2 * CHUNK_BYTES_U64 + 999;
+        let mut file = File::options()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(len).unwrap();
+        file.seek(std::io::SeekFrom::Start(4096)).unwrap();
+        file.write_all(&[0x42; 8192]).unwrap();
+        file.seek(std::io::SeekFrom::Start(2 * CHUNK_BYTES_U64 + 10))
+            .unwrap();
+        file.write_all(&[0x77; 100]).unwrap();
+        file.sync_all().unwrap();
+
+        let (root, leaves) = hash_file_merkle_4m_with_leaves(&file, len, None, None).unwrap();
+        assert_eq!(leaves.len(), 3);
+        assert_eq!(merkle_root_from_leaves(len, &leaves).unwrap(), root);
+        assert!(merkle_root_from_leaves(len, &leaves[..2]).is_err());
+        assert_eq!(
+            merkle_root_from_leaves(0, &[]).unwrap(),
+            reference_merkle_from_bytes(&[])
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn incremental_merkle_randomized_dirty_blocks_and_tamper_cases_match_full_rehash() {
+        use std::fs::Permissions;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut rng = 0xDEAD_BEEF_CAFE_BABEu64;
+
+        for (case_idx, file_len) in [
+            6 * CHUNK_BYTES_U64,
+            7 * CHUNK_BYTES_U64 + 1337,
+            5 * CHUNK_BYTES_U64 + 1,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let parent_path = dir.path().join(format!("parent-{case_idx}.img"));
+            let mut parent = File::options()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(&parent_path)
+                .unwrap();
+            parent.set_len(file_len).unwrap();
+            // Seed deterministic sparse data in chunks [0, 2, 4] plus sparse tail (leaving chunk 1 & 3 as holes).
+            for offset in [
+                0_u64,
+                CHUNK_BYTES_U64 - 4096,
+                2 * CHUNK_BYTES_U64 + 12_345,
+                4 * CHUNK_BYTES_U64 + 4096,
+                file_len.saturating_sub(700),
+            ] {
+                if offset < file_len {
+                    let write_len = usize::try_from((file_len - offset).min(16_384)).unwrap();
+                    let mut buf = vec![0_u8; write_len];
+                    for byte in &mut buf {
+                        *byte = u8::try_from(splitmix64(&mut rng) & 0xFF).unwrap();
+                    }
+                    parent.seek(std::io::SeekFrom::Start(offset)).unwrap();
+                    parent.write_all(&buf).unwrap();
+                }
+            }
+            parent.sync_all().unwrap();
+            parent
+                .set_permissions(Permissions::from_mode(0o400))
+                .unwrap();
+            let parent_stamp = FileStamp::from_metadata(&parent.metadata().unwrap());
+            let (parent_root, parent_leaves) =
+                hash_file_merkle_4m_with_leaves(&parent, file_len, None, None).unwrap();
+
+            // Create child clone (using FICLONE on XFS if available, else sparse copy).
+            let child_path = dir.path().join(format!("child-{case_idx}.img"));
+            let mut child = File::options()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(&child_path)
+                .unwrap();
+            child
+                .set_permissions(Permissions::from_mode(0o600))
+                .unwrap();
+            let used_ficlone = super::super::clone_whole_file(&parent, &child).is_ok();
+            if !used_ficlone {
+                child.set_len(file_len).unwrap();
+                let mut raw = Vec::new();
+                parent.seek(std::io::SeekFrom::Start(0)).unwrap();
+                std::io::Read::read_to_end(&mut parent, &mut raw).unwrap();
+                child.seek(std::io::SeekFrom::Start(0)).unwrap();
+                child.write_all(&raw).unwrap();
+            }
+
+            // Apply randomized dirty writes strictly inside `0 .. 3 * CHUNK_BYTES_U64`
+            // so chunks `4..` remain clean XFS reflink-shared chunks.
+            let dirty_limit = 3 * CHUNK_BYTES_U64;
+            for _ in 0..8 {
+                let offset = splitmix64(&mut rng) % dirty_limit;
+                let max_span = (dirty_limit - offset).min(128 * 1024);
+                let len = usize::try_from((splitmix64(&mut rng) % max_span).max(1)).unwrap();
+                let mut payload = vec![0_u8; len];
+                for byte in &mut payload {
+                    *byte = u8::try_from(splitmix64(&mut rng) & 0xFF).unwrap();
+                }
+                child.seek(std::io::SeekFrom::Start(offset)).unwrap();
+                child.write_all(&payload).unwrap();
+            }
+            // Also force one write crossing a 4 MiB boundary inside `0 .. 3 * CHUNK_BYTES_U64`.
+            child
+                .seek(std::io::SeekFrom::Start(CHUNK_BYTES_U64 - 4096))
+                .unwrap();
+            child.write_all(&[0xEE; 8192]).unwrap();
+            // Punch a hole in chunk 2 if supported on Linux XFS/ext4.
+            let _ = rustix::fs::fallocate(
+                &child,
+                rustix::fs::FallocateFlags::PUNCH_HOLE | rustix::fs::FallocateFlags::KEEP_SIZE,
+                2 * CHUNK_BYTES_U64,
+                65_536,
+            );
+            child.sync_all().unwrap();
+            let child_stamp = FileStamp::from_metadata(&child.metadata().unwrap());
+
+            let (full_root, full_leaves) =
+                hash_file_merkle_4m_with_leaves(&child, file_len, None, None).unwrap();
+
+            // 1. Valid incremental run must match full recomputation bit-for-bit.
+            let mut stats = MerkleMeasureStats::default();
+            let (inc_root, inc_leaves) = hash_file_merkle_stamped_incremental(
+                &child,
+                &child_stamp,
+                Some(IncrementalParent {
+                    file: &parent,
+                    expected_stamp: &parent_stamp,
+                    expected_digest: parent_root,
+                    leaves: &parent_leaves,
+                }),
+                Some(&mut stats),
+                "before",
+                "during",
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(inc_root, full_root);
+            assert_eq!(inc_leaves, full_leaves);
+            if used_ficlone {
+                assert!(
+                    stats.reused_chunks > 0,
+                    "XFS FICLONE incremental run should reuse clean chunks"
+                );
+            }
+
+            // 2. Corrupted sidecar leaf fails self-verification -> falls back safely to exact root.
+            let mut bad_leaves = parent_leaves.clone();
+            bad_leaves[0][0] ^= 0xFF;
+            let (fallback_root, fallback_leaves) = hash_file_merkle_stamped_incremental(
+                &child,
+                &child_stamp,
+                Some(IncrementalParent {
+                    file: &parent,
+                    expected_stamp: &parent_stamp,
+                    expected_digest: parent_root,
+                    leaves: &bad_leaves,
+                }),
+                None,
+                "before",
+                "during",
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(fallback_root, full_root);
+            assert_eq!(fallback_leaves, full_leaves);
+
+            // 3. Mutated expected parent stamp fails closed -> exact root.
+            let mut bad_stamp = parent_stamp.clone();
+            bad_stamp.modified.0 = bad_stamp.modified.0.wrapping_add(1);
+            let (bad_stamp_root, _) = hash_file_merkle_stamped_incremental(
+                &child,
+                &child_stamp,
+                Some(IncrementalParent {
+                    file: &parent,
+                    expected_stamp: &bad_stamp,
+                    expected_digest: parent_root,
+                    leaves: &parent_leaves,
+                }),
+                None,
+                "before",
+                "during",
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(bad_stamp_root, full_root);
+
+            // 4. Tampered parent mode != 0o400 fails closed -> exact root.
+            parent
+                .set_permissions(Permissions::from_mode(0o600))
+                .unwrap();
+            let (bad_mode_root, _) = hash_file_merkle_stamped_incremental(
+                &child,
+                &child_stamp,
+                Some(IncrementalParent {
+                    file: &parent,
+                    expected_stamp: &parent_stamp,
+                    expected_digest: parent_root,
+                    leaves: &parent_leaves,
+                }),
+                None,
+                "before",
+                "during",
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(bad_mode_root, full_root);
+        }
     }
 }

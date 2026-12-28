@@ -352,6 +352,9 @@ impl LinuxWorker {
                         let bundle = verified_bundle
                             .ok_or("missing verified template bundle for fast create")?;
                         let started = Instant::now();
+                        if let Some(layout) = self.snapshot_layout() {
+                            runtime.ensure_template_merkle_leaves(&bundle, &layout)?;
+                        }
                         let claimed_shell = self.prewarm_pool.claim_prewarm_shell();
                         let handoff = claimed_shell.as_ref().map(|shell| {
                             sandbox_runtime::PrewarmedNetworkHandoff {

@@ -18,6 +18,118 @@ const DEFAULT_API_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const STABLE_POLL_LIMIT: u32 = 3;
 const BYTES_PER_MIB: u64 = 1_048_576;
+const DEFAULT_PREFREEZE_RECLAIM_PCT: u8 = 50;
+const DEFAULT_PREFREEZE_HEADROOM_MIB: u32 = 128;
+const DEFAULT_PREFREEZE_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Default-off configuration for gentle pre-freeze balloon memory trimming
+/// before pausing a VM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreFreezeBalloonTrimConfig {
+    /// Whether pre-freeze balloon trimming is enabled (default `false`).
+    pub enabled: bool,
+    /// Gentle fraction `[0..=100]` of safely reclaimable guest memory above
+    /// `min_guest_headroom_mib` to reclaim before pause (default `50`).
+    pub gentle_reclaim_pct: u8,
+    /// Minimum memory headroom (MiB) left un-ballooned in the guest (default `128`).
+    pub min_guest_headroom_mib: u32,
+    /// Maximum wait for the guest balloon driver to settle (default `250ms`).
+    pub timeout: Duration,
+}
+
+impl Default for PreFreezeBalloonTrimConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            gentle_reclaim_pct: DEFAULT_PREFREEZE_RECLAIM_PCT,
+            min_guest_headroom_mib: DEFAULT_PREFREEZE_HEADROOM_MIB,
+            timeout: DEFAULT_PREFREEZE_TIMEOUT,
+        }
+    }
+}
+
+impl PreFreezeBalloonTrimConfig {
+    /// Load pre-freeze balloon trim settings from environment variables.
+    ///
+    /// Reads optional `SANDPROOF_PREFREEZE_BALLOON_TRIM` (`"1"` / `"true"`
+    /// enables; unset / `"0"` keeps `enabled: false`) and optional
+    /// `SANDPROOF_PREFREEZE_BALLOON_PCT` (clamped `0..=100`; invalid values fall
+    /// back to the default `50`).
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self::parse_env(
+            std::env::var("SANDPROOF_PREFREEZE_BALLOON_TRIM")
+                .ok()
+                .as_deref(),
+            std::env::var("SANDPROOF_PREFREEZE_BALLOON_PCT")
+                .ok()
+                .as_deref(),
+        )
+    }
+
+    fn parse_env(trim: Option<&str>, pct: Option<&str>) -> Self {
+        let mut cfg = Self::default();
+        if let Some(raw) = trim {
+            let normalized = raw.trim().to_ascii_lowercase();
+            cfg.enabled = matches!(normalized.as_str(), "1" | "true");
+        }
+        if let Some(raw) = pct
+            && let Ok(parsed) = raw.trim().parse::<u32>()
+        {
+            cfg.gentle_reclaim_pct = u8::try_from(parsed.min(100)).unwrap_or(100);
+        }
+        cfg
+    }
+
+    /// Build a gentle [`BalloonReclaimRequest`] when enabled, or return `Ok(None)`
+    /// immediately when `!self.enabled`.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError::InvalidConfiguration`] when
+    /// `min_guest_headroom_mib` exceeds `vm_memory_mib`.
+    pub fn gentle_reclaim_request(
+        &self,
+        vm_memory_mib: u32,
+        stats: Option<&BalloonStats>,
+    ) -> Result<Option<BalloonReclaimRequest>, RuntimeError> {
+        if !self.enabled {
+            return Ok(None);
+        }
+        if self.min_guest_headroom_mib > vm_memory_mib {
+            return Err(RuntimeError::InvalidConfiguration(
+                "balloon headroom exceeds VM memory_mib",
+            ));
+        }
+        let max_balloon_mib = vm_memory_mib.saturating_sub(self.min_guest_headroom_mib);
+        let pct = u64::from(self.gentle_reclaim_pct.min(100));
+        let target_mib = stats.map(|stats| {
+            let reclaimable_bytes = stats.available_memory.or_else(|| {
+                stats
+                    .free_memory
+                    .map(|free| free.saturating_add(stats.disk_caches.unwrap_or(0)))
+            });
+            let Some(reclaimable_bytes) = reclaimable_bytes else {
+                return stats.actual_mib.min(max_balloon_mib);
+            };
+            let reclaimable_mib =
+                u32::try_from(reclaimable_bytes / BYTES_PER_MIB).unwrap_or(max_balloon_mib);
+            let extra_mib = reclaimable_mib.saturating_sub(self.min_guest_headroom_mib);
+            let gentle_extra_mib =
+                u32::try_from((u64::from(extra_mib) * pct) / 100).unwrap_or(max_balloon_mib);
+            stats
+                .actual_mib
+                .saturating_add(gentle_extra_mib)
+                .min(max_balloon_mib)
+        });
+        Ok(Some(BalloonReclaimRequest {
+            target_mib,
+            min_guest_headroom_mib: self.min_guest_headroom_mib,
+            vm_memory_mib,
+            timeout: self.timeout,
+            poll_interval: DEFAULT_POLL_INTERVAL,
+        }))
+    }
+}
 
 /// Firecracker 1.16.1 `Balloon` device configuration (`PUT /balloon` and
 /// `"balloon"` in `GET /vm/config`).
@@ -264,10 +376,19 @@ pub fn get_balloon_stats(api_socket: &Path) -> Result<BalloonStats, RuntimeError
 fn reclaim_with_ops(
     request: &BalloonReclaimRequest,
     mut get_stats: impl FnMut() -> Result<BalloonStats, RuntimeError>,
-    mut patch_target: impl FnMut(u32) -> Result<(), RuntimeError>,
+    patch_target: impl FnMut(u32) -> Result<(), RuntimeError>,
 ) -> Result<BalloonReclaimResult, RuntimeError> {
     let before = get_stats()?;
-    let target_mib = request.compute_target_mib(Some(&before))?;
+    reclaim_from_initial(&before, request, get_stats, patch_target)
+}
+
+fn reclaim_from_initial(
+    before: &BalloonStats,
+    request: &BalloonReclaimRequest,
+    mut get_stats: impl FnMut() -> Result<BalloonStats, RuntimeError>,
+    mut patch_target: impl FnMut(u32) -> Result<(), RuntimeError>,
+) -> Result<BalloonReclaimResult, RuntimeError> {
+    let target_mib = request.compute_target_mib(Some(before))?;
     if target_mib <= before.actual_mib {
         return Ok(BalloonReclaimResult {
             before_actual_mib: before.actual_mib,
@@ -414,6 +535,40 @@ impl Runtime {
         )?;
         Ok(result.reclaimed_mib)
     }
+
+    /// Gently trim guest memory via `virtio-balloon` before Pause when
+    /// `cfg.enabled` is true, returning `Ok(0)` immediately with zero VMM API
+    /// calls when disabled.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError`] if `cfg.min_guest_headroom_mib` exceeds
+    /// `memory_mib` or if communicating with the VM balloon API fails.
+    pub fn maybe_trim_balloon_before_pause(
+        &self,
+        id: &str,
+        cfg: &PreFreezeBalloonTrimConfig,
+    ) -> Result<u32, RuntimeError> {
+        if !cfg.enabled {
+            return Ok(0);
+        }
+        let _ = cfg.gentle_reclaim_request(self.config.memory_mib, None)?;
+        let before_bytes = self.api(id, "GET", "/balloon/statistics", None)?;
+        let before: BalloonStats = serde_json::from_slice(&before_bytes)?;
+        let Some(request) = cfg.gentle_reclaim_request(self.config.memory_mib, Some(&before))?
+        else {
+            return Ok(0);
+        };
+        let result = reclaim_from_initial(
+            &before,
+            &request,
+            || {
+                let bytes = self.api(id, "GET", "/balloon/statistics", None)?;
+                Ok(serde_json::from_slice(&bytes)?)
+            },
+            |target| self.patch_balloon(id, target),
+        )?;
+        Ok(result.reclaimed_mib)
+    }
 }
 
 #[cfg(test)]
@@ -497,6 +652,145 @@ mod tests {
             ..req
         };
         assert_eq!(clamped.compute_target_mib(Some(&stats)).unwrap(), 1792);
+    }
+
+    fn sample_stats(actual_mib: u32, available_mib: u64) -> BalloonStats {
+        BalloonStats {
+            target_pages: 0,
+            actual_pages: actual_mib * 256,
+            target_mib: actual_mib,
+            actual_mib,
+            swap_in: None,
+            swap_out: None,
+            major_faults: None,
+            minor_faults: None,
+            free_memory: Some(available_mib * BYTES_PER_MIB),
+            total_memory: Some(2048 * BYTES_PER_MIB),
+            available_memory: Some(available_mib * BYTES_PER_MIB),
+            disk_caches: None,
+            hugetlb_allocations: None,
+            hugetlb_failures: None,
+            oom_kill: None,
+        }
+    }
+
+    #[test]
+    fn prefreeze_trim_default_is_disabled_and_noop() {
+        let cfg = PreFreezeBalloonTrimConfig::default();
+        assert!(!cfg.enabled);
+        assert_eq!(cfg.gentle_reclaim_pct, 50);
+        assert_eq!(cfg.min_guest_headroom_mib, 128);
+        assert_eq!(cfg.timeout, Duration::from_millis(250));
+        let stats = sample_stats(128, 1536);
+        assert_eq!(
+            cfg.gentle_reclaim_request(2048, Some(&stats)).unwrap(),
+            None
+        );
+        assert_eq!(cfg.gentle_reclaim_request(64, None).unwrap(), None);
+
+        let runtime = Runtime {
+            config: super::super::super::RuntimeConfig {
+                workcheckpoint_legacy_mmio: false,
+                workcheckpoint_kernel: None,
+                guest_instance_id: "balloon-disabled-test".into(),
+                console_policy: None,
+                host_slot: None,
+                jailer: std::path::PathBuf::new(),
+                firecracker: std::path::PathBuf::new(),
+                chroot_base: std::path::PathBuf::from("/nonexistent-chroot-base"),
+                kernel: std::path::PathBuf::new(),
+                rootfs: std::path::PathBuf::new(),
+                vm_uid: 1000,
+                vm_gid: 1000,
+                vcpu_count: 1,
+                memory_mib: 2048,
+                host_resources: None,
+                private_netns: None,
+                access_token_hash: None,
+            },
+        };
+        assert_eq!(
+            runtime
+                .maybe_trim_balloon_before_pause("nonexistent-vm", &cfg)
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn prefreeze_trim_from_env_parses_and_clamps_safely() {
+        let unset = PreFreezeBalloonTrimConfig::parse_env(None, None);
+        assert!(!unset.enabled);
+        assert_eq!(unset.gentle_reclaim_pct, 50);
+
+        let zero = PreFreezeBalloonTrimConfig::parse_env(Some("0"), Some("30"));
+        assert!(!zero.enabled);
+        assert_eq!(zero.gentle_reclaim_pct, 30);
+
+        let enabled_true = PreFreezeBalloonTrimConfig::parse_env(Some("true"), Some("150"));
+        assert!(enabled_true.enabled);
+        assert_eq!(enabled_true.gentle_reclaim_pct, 100);
+
+        let enabled_one = PreFreezeBalloonTrimConfig::parse_env(Some(" 1 "), Some("invalid"));
+        assert!(enabled_one.enabled);
+        assert_eq!(enabled_one.gentle_reclaim_pct, 50);
+
+        let negative_pct = PreFreezeBalloonTrimConfig::parse_env(Some("TRUE"), Some("-10"));
+        assert!(negative_pct.enabled);
+        assert_eq!(negative_pct.gentle_reclaim_pct, 50);
+    }
+
+    #[test]
+    fn prefreeze_trim_gentle_reclaim_respects_pct_headroom_and_clamps() {
+        let stats = sample_stats(128, 1536);
+        let cfg = PreFreezeBalloonTrimConfig {
+            enabled: true,
+            gentle_reclaim_pct: 50,
+            min_guest_headroom_mib: 256,
+            timeout: Duration::from_millis(250),
+        };
+        // extra_mib = 1536 - 256 = 1280; 50% -> 640; target = 128 + 640 = 768.
+        let req = cfg
+            .gentle_reclaim_request(2048, Some(&stats))
+            .unwrap()
+            .unwrap();
+        assert_eq!(req.target_mib, Some(768));
+        assert_eq!(req.compute_target_mib(Some(&stats)).unwrap(), 768);
+
+        // > 100% clamps safely to 100% and still preserves min_guest_headroom_mib.
+        let over_pct = PreFreezeBalloonTrimConfig {
+            gentle_reclaim_pct: 200,
+            ..cfg
+        };
+        let req_full = over_pct
+            .gentle_reclaim_request(2048, Some(&stats))
+            .unwrap()
+            .unwrap();
+        // extra_mib = 1280; 100% -> 1280; 128 + 1280 = 1408 <= 2048 - 256 (1792).
+        assert_eq!(req_full.target_mib, Some(1408));
+
+        // Already near headroom limit: target clamps to vm_memory_mib - min_guest_headroom_mib.
+        let near_limit = sample_stats(1700, 1536);
+        let req_clamped = cfg
+            .gentle_reclaim_request(2048, Some(&near_limit))
+            .unwrap()
+            .unwrap();
+        assert_eq!(req_clamped.target_mib, Some(1792));
+
+        // min_guest_headroom_mib > vm_memory_mib returns InvalidConfiguration.
+        let bad = PreFreezeBalloonTrimConfig {
+            enabled: true,
+            min_guest_headroom_mib: 3000,
+            ..cfg
+        };
+        assert!(matches!(
+            bad.gentle_reclaim_request(2048, Some(&stats)),
+            Err(RuntimeError::InvalidConfiguration(_))
+        ));
+        assert!(matches!(
+            bad.gentle_reclaim_request(2048, None),
+            Err(RuntimeError::InvalidConfiguration(_))
+        ));
     }
 
     #[cfg(feature = "experimental-uffd-balloon")]

@@ -1509,6 +1509,39 @@ impl Runtime {
         )
     }
 
+    /// Ensure `<store>/.merkle-leaves/` has cached `Merkle4M` leaf sidecars and
+    /// `template-<binding_hex>.json` for a verified Base Template Snapshot bundle.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError`] if bundle validation, `FileStamp` verification,
+    /// store resolution, or leaf persistence fails.
+    pub fn ensure_template_merkle_leaves(
+        &self,
+        bundle: &VerifiedTemplateBundle,
+        layout: &SnapshotLayout,
+    ) -> Result<(), RuntimeError> {
+        validate_verified_bundle_for_launch(bundle)?;
+        if FileStamp::from_metadata(&bundle.base_state.metadata()?) != bundle.base_state_stamp
+            || FileStamp::from_metadata(&bundle.base_mem.metadata()?) != bundle.base_mem_stamp
+            || FileStamp::from_metadata(&bundle.base_rootfs.metadata()?) != bundle.base_rootfs_stamp
+        {
+            return Err(invalid(
+                "verified template bundle files mutated before leaf registration",
+            ));
+        }
+        let work_sha256 = template_binding_digest(bundle)?;
+        let store = layout.store_for_runtime(&self.config.chroot_base)?;
+        store.ensure_template_merkle_leaves(
+            work_sha256,
+            &bundle.template_dir.join(BASE_MEMORY_FILE),
+            &bundle.base_mem,
+            &bundle.base_mem_stamp,
+            &bundle.template_dir.join(BASE_ROOTFS_FILE),
+            &bundle.base_rootfs,
+            &bundle.base_rootfs_stamp,
+        )
+    }
+
     fn create_from_template_snapshot_with_bundle_inner(
         &self,
         id: &str,
@@ -1540,6 +1573,9 @@ impl Runtime {
 
         let start = Instant::now();
         let work_sha256 = template_binding_digest(bundle)?;
+        if let Some(layout) = layout {
+            self.ensure_template_merkle_leaves(bundle, layout)?;
+        }
         let claim = self.claim_resource(id)?;
         let intent = RestoreIntent {
             version: 1,
@@ -2092,6 +2128,33 @@ fn validate_verified_bundle_for_launch(
         return Err(invalid("verified template bundle failed inspection checks"));
     }
     Ok(())
+}
+
+pub(in crate::linux) enum RestoreParentKey {
+    Bundle([u8; 32]),
+    Template([u8; 32]),
+}
+
+pub(in crate::linux) fn read_restore_intent_parent_key(
+    chroot_base: &Path,
+    id: &str,
+) -> Option<RestoreParentKey> {
+    validate_id(id).ok()?;
+    let path = chroot_base
+        .join(".claims")
+        .join(id)
+        .join("restore-intent.json");
+    let intent: super::RestoreIntent = super::super::read_trusted_record(&path).ok()?;
+    if intent.version != 1 || intent.resource_id != id {
+        return None;
+    }
+    if intent.directory_key == TEMPLATE_SENTINEL_DIGEST
+        && intent.manifest_sha256 == TEMPLATE_SENTINEL_DIGEST
+    {
+        Some(RestoreParentKey::Template(intent.work_sha256))
+    } else {
+        Some(RestoreParentKey::Bundle(intent.directory_key))
+    }
 }
 
 fn verify_staged_diff_parent(outcome: &StagedLaunchOutcome) -> Result<(), RuntimeError> {

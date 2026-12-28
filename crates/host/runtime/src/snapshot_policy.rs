@@ -134,9 +134,49 @@ pub(crate) fn accepts_backing_memory_facts(
         && (mode & 0o7777) == 0o400
 }
 
+/// Decision returned by `decide_fiemap_chunk_reuse` for a single 4 MiB Merkle chunk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub(crate) enum FiemapChunkDecision {
+    ReuseParentLeaf,
+    RehashFromDisk,
+}
+
+/// Pure per-chunk incremental `Merkle4M` leaf reuse guard.
+///
+/// Reuses a pre-verified parent leaf ONLY when `FIEMAP_FLAG_SYNC` succeeded,
+/// the parent leaf sidecar passed `merkle_root(leaves) == parent_digest`,
+/// the parent `0o400` file stamp stayed unchanged across FIEMAP, both parent
+/// and child share clean aligned extents across `[chunk_start, chunk_end)`,
+/// and `child_length == parent_length` with `chunk_end <= parent_length`.
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+pub(crate) fn decide_fiemap_chunk_reuse(
+    fiemap_supported: bool,
+    parent_sidecar_verified: bool,
+    parent_stamp_unchanged: bool,
+    parent_sealed_0o400: bool,
+    chunk_extents_clean: bool,
+    child_length: u64,
+    parent_length: u64,
+    chunk_end: u64,
+) -> FiemapChunkDecision {
+    if fiemap_supported
+        && parent_sidecar_verified
+        && parent_stamp_unchanged
+        && parent_sealed_0o400
+        && chunk_extents_clean
+        && child_length == parent_length
+        && chunk_end <= parent_length
+    {
+        FiemapChunkDecision::ReuseParentLeaf
+    } else {
+        FiemapChunkDecision::RehashFromDisk
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::cache_epoch_permits_install;
+    use super::{FiemapChunkDecision, cache_epoch_permits_install, decide_fiemap_chunk_reuse};
 
     #[test]
     fn cache_epoch_barrier_blocks_unepoched_and_stale_installs() {
@@ -146,5 +186,41 @@ mod tests {
         assert!(cache_epoch_permits_install(Some(3), Some(2)));
         assert!(cache_epoch_permits_install(None, None));
         assert!(cache_epoch_permits_install(Some(0), None));
+    }
+
+    #[test]
+    fn decide_fiemap_chunk_reuse_requires_every_guard() {
+        assert_eq!(
+            decide_fiemap_chunk_reuse(true, true, true, true, true, 8192, 8192, 8192),
+            FiemapChunkDecision::ReuseParentLeaf
+        );
+        assert_eq!(
+            decide_fiemap_chunk_reuse(false, true, true, true, true, 8192, 8192, 8192),
+            FiemapChunkDecision::RehashFromDisk
+        );
+        assert_eq!(
+            decide_fiemap_chunk_reuse(true, false, true, true, true, 8192, 8192, 8192),
+            FiemapChunkDecision::RehashFromDisk
+        );
+        assert_eq!(
+            decide_fiemap_chunk_reuse(true, true, false, true, true, 8192, 8192, 8192),
+            FiemapChunkDecision::RehashFromDisk
+        );
+        assert_eq!(
+            decide_fiemap_chunk_reuse(true, true, true, false, true, 8192, 8192, 8192),
+            FiemapChunkDecision::RehashFromDisk
+        );
+        assert_eq!(
+            decide_fiemap_chunk_reuse(true, true, true, true, false, 8192, 8192, 8192),
+            FiemapChunkDecision::RehashFromDisk
+        );
+        assert_eq!(
+            decide_fiemap_chunk_reuse(true, true, true, true, true, 8192, 4096, 8192),
+            FiemapChunkDecision::RehashFromDisk
+        );
+        assert_eq!(
+            decide_fiemap_chunk_reuse(true, true, true, true, true, 4096, 4096, 8192),
+            FiemapChunkDecision::RehashFromDisk
+        );
     }
 }

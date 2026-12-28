@@ -67,6 +67,7 @@ fn worker(path: &Path) -> LinuxWorker {
         cached_template_bundle: sandbox_runtime::TemplateBundleDigestCache::default(),
         slot_namespace_locks: Mutex::default(),
         seal_seq: std::sync::atomic::AtomicU64::new(0),
+        snapshot_layout: Mutex::default(),
     }
 }
 

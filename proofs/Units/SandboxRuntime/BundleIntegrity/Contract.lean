@@ -120,4 +120,84 @@ def MerkleChunkSpanInBounds : Prop :=
     merkle_chunk_span file_len index = ok none ↔
       (Std.U64.max < index.val * 4194304 ∨ file_len.val ≤ index.val * 4194304))
 
+/-- Incremental `Merkle4M` chunk reuse (`ReuseParentLeaf`) is permitted iff `FIEMAP_FLAG_SYNC`
+is supported, the parent leaf sidecar passed Merkle verification, the parent `0o400` file
+stamp stayed unchanged, both parent and child share clean aligned extents, `child_length = parent_length`,
+and `chunk_end ≤ parent_length`. -/
+@[qedup.spec id := "decide_fiemap_chunk_reuse_iff", root := "sandbox_runtime::snapshot_policy::decide_fiemap_chunk_reuse"]
+def DecideFiemapChunkReuseIff : Prop :=
+  ∀ (fiemap_supported parent_sidecar_verified parent_stamp_unchanged
+     parent_sealed_0o400 chunk_extents_clean : Bool)
+    (child_length parent_length chunk_end : Std.U64),
+    decide_fiemap_chunk_reuse fiemap_supported parent_sidecar_verified
+        parent_stamp_unchanged parent_sealed_0o400 chunk_extents_clean
+        child_length parent_length chunk_end =
+        ok FiemapChunkDecision.ReuseParentLeaf ↔
+      (fiemap_supported = true ∧
+       parent_sidecar_verified = true ∧
+       parent_stamp_unchanged = true ∧
+       parent_sealed_0o400 = true ∧
+       chunk_extents_clean = true ∧
+       child_length = parent_length ∧
+       chunk_end.val ≤ parent_length.val)
+
+/-- Incremental `Merkle4M` falls back to `RehashFromDisk` iff any single guard fails:
+missing FIEMAP support, unverified parent sidecar, changed parent stamp, non-`0o400` parent,
+dirty/unaligned extents, `child_length ≠ parent_length`, or `parent_length < chunk_end`. -/
+@[qedup.spec id := "decide_fiemap_chunk_rehash_iff", root := "sandbox_runtime::snapshot_policy::decide_fiemap_chunk_reuse"]
+def DecideFiemapChunkRehashIff : Prop :=
+  ∀ (fiemap_supported parent_sidecar_verified parent_stamp_unchanged
+     parent_sealed_0o400 chunk_extents_clean : Bool)
+    (child_length parent_length chunk_end : Std.U64),
+    decide_fiemap_chunk_reuse fiemap_supported parent_sidecar_verified
+        parent_stamp_unchanged parent_sealed_0o400 chunk_extents_clean
+        child_length parent_length chunk_end =
+        ok FiemapChunkDecision.RehashFromDisk ↔
+      (fiemap_supported = false ∨
+       parent_sidecar_verified = false ∨
+       parent_stamp_unchanged = false ∨
+       parent_sealed_0o400 = false ∨
+       chunk_extents_clean = false ∨
+       child_length ≠ parent_length ∨
+       parent_length.val < chunk_end.val)
+
+/-- Specialization for `fiemap_supported` (`FIEMAP_FLAG_SYNC`) and `parent_sidecar_verified`:
+if either is `false`, `decide_fiemap_chunk_reuse` always returns `RehashFromDisk` regardless of
+the remaining guards; and when stamp, `0o400`, clean extents, and length/bounds guards hold,
+reuse is permitted iff both `fiemap_supported = true` and `parent_sidecar_verified = true`. -/
+@[qedup.spec id := "decide_fiemap_chunk_requires_synced_and_verified_iff", root := "sandbox_runtime::snapshot_policy::decide_fiemap_chunk_reuse"]
+def DecideFiemapChunkRequiresSyncedAndVerifiedIff : Prop :=
+  (∀ (fiemap_supported parent_sidecar_verified parent_stamp_unchanged
+      parent_sealed_0o400 chunk_extents_clean : Bool)
+     (child_length parent_length chunk_end : Std.U64),
+     (fiemap_supported = false ∨ parent_sidecar_verified = false) →
+     decide_fiemap_chunk_reuse fiemap_supported parent_sidecar_verified
+         parent_stamp_unchanged parent_sealed_0o400 chunk_extents_clean
+         child_length parent_length chunk_end =
+         ok FiemapChunkDecision.RehashFromDisk) ∧
+  (∀ (fiemap_supported parent_sidecar_verified : Bool)
+     (parent_length chunk_end : Std.U64),
+     chunk_end.val ≤ parent_length.val →
+     (decide_fiemap_chunk_reuse fiemap_supported parent_sidecar_verified
+         true true true parent_length parent_length chunk_end =
+         ok FiemapChunkDecision.ReuseParentLeaf ↔
+       (fiemap_supported = true ∧ parent_sidecar_verified = true)))
+
+/-- Specialization when `fiemap_supported = true` and `parent_sidecar_verified = true`:
+parent leaf reuse is permitted iff `parent_stamp_unchanged = true`, `parent_sealed_0o400 = true`,
+`chunk_extents_clean = true`, `child_length = parent_length`, and `chunk_end ≤ parent_length`. -/
+@[qedup.spec id := "decide_fiemap_chunk_requires_immutable_0o400_and_bounds_iff", root := "sandbox_runtime::snapshot_policy::decide_fiemap_chunk_reuse"]
+def DecideFiemapChunkRequiresImmutable0o400AndBoundsIff : Prop :=
+  ∀ (parent_stamp_unchanged parent_sealed_0o400 chunk_extents_clean : Bool)
+    (child_length parent_length chunk_end : Std.U64),
+    decide_fiemap_chunk_reuse true true parent_stamp_unchanged
+        parent_sealed_0o400 chunk_extents_clean
+        child_length parent_length chunk_end =
+        ok FiemapChunkDecision.ReuseParentLeaf ↔
+      (parent_stamp_unchanged = true ∧
+       parent_sealed_0o400 = true ∧
+       chunk_extents_clean = true ∧
+       child_length = parent_length ∧
+       chunk_end.val ≤ parent_length.val)
+
 end Proofs.Units.SandboxRuntime.BundleIntegrity

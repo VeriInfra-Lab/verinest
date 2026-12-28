@@ -284,12 +284,14 @@ impl NodeHost {
             .host_epoch_source
             .as_ref()
             .ok_or("missing original protected bootstrap source")?;
-        self.capture_profile = Some(Arc::new(crate::linux::ProtectedCaptureProfile::assemble(
+        let profile = Arc::new(crate::linux::ProtectedCaptureProfile::assemble(
             &self.worker,
             provider,
             settings,
             original,
-        )?));
+        )?);
+        self.worker.set_snapshot_layout(profile.layout());
+        self.capture_profile = Some(profile);
         Ok(self)
     }
 

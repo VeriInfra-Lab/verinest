@@ -39,6 +39,12 @@ pub(super) struct DiffTarget {
     output: File,
 }
 
+impl DiffTarget {
+    pub(super) fn parent_backing(&self) -> (&File, &FileStamp) {
+        (&self.parent.backing, &self.parent.stamp)
+    }
+}
+
 fn backing_memory(directory: &File, uid: u32, gid: u32, size: u64) -> Result<File, RuntimeError> {
     let file = File::from(
         fs::openat(
@@ -142,6 +148,10 @@ impl Runtime {
         // Firecracker 1.16.1 overlays its dirty pages directly into this
         // pre-sized file. The restore backing mapped by the VM stays private
         // and unchanged, including after errors or missing responses.
+        // Skip flushing this transient capture file before Firecracker writes
+        // dirty pages into it; `SnapshotStage::copy_artifacts_observing` and
+        // `publish` perform the authoritative `sync_data`/`sync_all` barriers
+        // on the final published `memory.bin`.
         clone_whole_file(&parent.backing, &output)?;
         fs::fchown(
             &output,
@@ -149,7 +159,6 @@ impl Runtime {
             Some(Gid::from_raw(self.config.vm_gid)),
         )
         .map_err(io::Error::from)?;
-        output.sync_all()?;
         let target = DiffTarget { parent, output };
         target.require_unchanged_lineage(&original.root, directory)?;
         Ok(Some(target))

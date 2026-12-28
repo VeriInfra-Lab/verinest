@@ -27,7 +27,7 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
 };
@@ -40,6 +40,9 @@ pub(crate) use file_clone::{clone_template_file, clone_whole_file, require_same_
 #[path = "snapshot_completion.rs"]
 mod completion;
 pub(crate) use completion::MAX_COMPLETION_BYTES;
+#[cfg(target_os = "linux")]
+#[path = "snapshot_store/fiemap.rs"]
+mod fiemap;
 #[path = "snapshot_material_retirement.rs"]
 pub mod material_retirement;
 #[path = "snapshot_store/merkle.rs"]
@@ -54,6 +57,9 @@ pub use material_retirement::CaptureStoreRetirement;
 const MAX_MANIFEST_BYTES: usize = 1_048_576;
 const COPY_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 const FADVISE_DONTNEED_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
+const MERKLE_LEAVES_DIR: &str = ".merkle-leaves";
+const MERKLE_LEAF_MAGIC: &[u8; 8] = b"VNMKLEAF";
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// A physical artifact role, not an authorization or logical manifest digest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,6 +137,33 @@ struct CopiedFile {
     file: File,
     stamp: FileStamp,
     measurement: SnapshotFileMeasurement,
+    leaves: Option<Vec<[u8; 32]>>,
+}
+
+/// Verified sealed parent artifact and its self-verified `Merkle4M` leaf sidecar.
+pub(crate) struct ParentArtifactSource {
+    pub(crate) file: File,
+    pub(crate) expected_stamp: FileStamp,
+    pub(crate) expected_digest: [u8; 32],
+    pub(crate) leaves: Vec<[u8; 32]>,
+}
+
+/// Optional verified parent hints for incremental `Merkle4M` capture.
+#[derive(Default)]
+pub(crate) struct ParentArtifacts {
+    pub(crate) memory: Option<ParentArtifactSource>,
+    pub(crate) disk0: Option<ParentArtifactSource>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TemplateMerkleRecord {
+    pub(crate) memory_path: PathBuf,
+    pub(crate) memory_stamp: FileStamp,
+    pub(crate) memory_root: [u8; 32],
+    pub(crate) disk_path: PathBuf,
+    pub(crate) disk_stamp: FileStamp,
+    pub(crate) disk_root: [u8; 32],
 }
 
 /// An already existing private store, separate from every reusable VM jail.
@@ -310,14 +343,21 @@ pub(super) fn hash_file_streaming(
     Ok(digest.finalize().into())
 }
 
+struct MeasuredArtifact {
+    digest: [u8; 32],
+    leaves: Option<Vec<[u8; 32]>>,
+    stats: merkle::MerkleMeasureStats,
+}
+
 fn measure_clone_observing(
     file: &mut File,
     cloned: &FileStamp,
     artifact: SnapshotArtifact,
     scheme: DigestScheme,
+    parent: Option<&ParentArtifactSource>,
     abort: Option<&AtomicBool>,
     observe: &mut impl FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>,
-) -> Result<[u8; 32], RuntimeError> {
+) -> Result<MeasuredArtifact, RuntimeError> {
     let mut on_chunk = |measured_bytes| {
         observe(
             artifact,
@@ -328,22 +368,50 @@ fn measure_clone_observing(
         )
     };
     match scheme {
-        DigestScheme::LinearSha256 => hash_file_streaming(
-            file,
-            cloned,
-            "snapshot clone changed before measurement",
-            "snapshot clone changed during measurement",
-            abort,
-            on_chunk,
-        ),
-        DigestScheme::Merkle4M => merkle::hash_file_merkle_stamped(
-            file,
-            cloned,
-            "snapshot clone changed before measurement",
-            "snapshot clone changed during measurement",
-            abort,
-            Some(&mut on_chunk),
-        ),
+        DigestScheme::LinearSha256 => {
+            let digest = hash_file_streaming(
+                file,
+                cloned,
+                "snapshot clone changed before measurement",
+                "snapshot clone changed during measurement",
+                abort,
+                on_chunk,
+            )?;
+            Ok(MeasuredArtifact {
+                digest,
+                leaves: None,
+                stats: merkle::MerkleMeasureStats::default(),
+            })
+        }
+        DigestScheme::Merkle4M => {
+            let parent_hint = parent.map(|p| merkle::IncrementalParent {
+                file: &p.file,
+                expected_stamp: &p.expected_stamp,
+                expected_digest: p.expected_digest,
+                leaves: &p.leaves,
+            });
+            let mut stats = merkle::MerkleMeasureStats::default();
+            let (digest, leaves) = merkle::hash_file_merkle_stamped_incremental(
+                file,
+                cloned,
+                parent_hint,
+                Some(&mut stats),
+                "snapshot clone changed before measurement",
+                "snapshot clone changed during measurement",
+                abort,
+                Some(&mut on_chunk),
+            )?;
+            let kept_leaves = matches!(
+                artifact,
+                SnapshotArtifact::Memory | SnapshotArtifact::Disk(0)
+            )
+            .then_some(leaves);
+            Ok(MeasuredArtifact {
+                digest,
+                leaves: kept_leaves,
+                stats,
+            })
+        }
     }
 }
 
@@ -536,6 +604,7 @@ struct PreparedClone<'a> {
     name: String,
     destination: File,
     cloned: FileStamp,
+    parent: Option<ParentArtifactSource>,
 }
 
 fn measure_clones_concurrently(
@@ -544,7 +613,7 @@ fn measure_clones_concurrently(
     observe: &mut Option<
         &mut dyn FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>,
     >,
-) -> Result<Vec<[u8; 32]>, RuntimeError> {
+) -> Result<Vec<MeasuredArtifact>, RuntimeError> {
     if prepared.len() <= 1 {
         return prepared
             .iter_mut()
@@ -554,6 +623,7 @@ fn measure_clones_concurrently(
                     &item.cloned,
                     item.artifact,
                     scheme,
+                    item.parent.as_ref(),
                     None,
                     &mut |artifact, event| {
                         if let Some(cb) = observe.as_deref_mut() {
@@ -576,8 +646,8 @@ fn measure_clones_unobserved(
     prepared: &mut [PreparedClone<'_>],
     scheme: DigestScheme,
     abort: &AtomicBool,
-) -> Result<Vec<[u8; 32]>, RuntimeError> {
-    let results: Vec<Result<[u8; 32], RuntimeError>> = std::thread::scope(|scope| {
+) -> Result<Vec<MeasuredArtifact>, RuntimeError> {
+    let results: Vec<Result<MeasuredArtifact, RuntimeError>> = std::thread::scope(|scope| {
         let handles: Vec<_> = prepared
             .iter_mut()
             .map(|item| {
@@ -587,6 +657,7 @@ fn measure_clones_unobserved(
                         &item.cloned,
                         item.artifact,
                         scheme,
+                        item.parent.as_ref(),
                         Some(abort),
                         &mut |_, _| Ok(()),
                     );
@@ -614,14 +685,14 @@ fn measure_clones_observed(
     scheme: DigestScheme,
     abort: &AtomicBool,
     cb: &mut dyn FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>,
-) -> Result<Vec<[u8; 32]>, RuntimeError> {
+) -> Result<Vec<MeasuredArtifact>, RuntimeError> {
     type EventMsg = (
         SnapshotArtifact,
         SnapshotArtifactEvent,
         mpsc::SyncSender<Result<(), RuntimeError>>,
     );
     let (event_tx, event_rx) = mpsc::channel::<EventMsg>();
-    let results: Vec<Result<[u8; 32], RuntimeError>> = std::thread::scope(|scope| {
+    let results: Vec<Result<MeasuredArtifact, RuntimeError>> = std::thread::scope(|scope| {
         let handles: Vec<_> = prepared
             .iter_mut()
             .map(|item| {
@@ -632,6 +703,7 @@ fn measure_clones_observed(
                         &item.cloned,
                         item.artifact,
                         scheme,
+                        item.parent.as_ref(),
                         Some(abort),
                         &mut |artifact, event| {
                             let (reply_tx, reply_rx) = mpsc::sync_channel(0);
@@ -747,18 +819,46 @@ impl SnapshotStage {
     pub(crate) fn copy_artifacts_observing(
         &mut self,
         sources: &mut [(&mut File, u32, SnapshotArtifact, u64)],
+        observe: Option<
+            &mut dyn FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>,
+        >,
+    ) -> Result<Vec<SnapshotFileMeasurement>, RuntimeError> {
+        let mut with_parents: Vec<(
+            &mut File,
+            u32,
+            SnapshotArtifact,
+            u64,
+            Option<ParentArtifactSource>,
+        )> = sources
+            .iter_mut()
+            .map(|(source, owner, artifact, max_length)| {
+                (&mut **source, *owner, *artifact, *max_length, None)
+            })
+            .collect();
+        self.copy_artifacts_observing_with_parents(&mut with_parents, observe)
+    }
+
+    pub(crate) fn copy_artifacts_observing_with_parents(
+        &mut self,
+        sources: &mut [(
+            &mut File,
+            u32,
+            SnapshotArtifact,
+            u64,
+            Option<ParentArtifactSource>,
+        )],
         mut observe: Option<
             &mut dyn FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>,
         >,
     ) -> Result<Vec<SnapshotFileMeasurement>, RuntimeError> {
-        for (index, (_, _, artifact, _)) in sources.iter().enumerate() {
+        for (index, (_, _, artifact, _, _)) in sources.iter().enumerate() {
             if self
                 .copied
                 .iter()
                 .any(|entry| entry.measurement.artifact == *artifact)
                 || sources[..index]
                     .iter()
-                    .any(|(_, _, previous, _)| previous == artifact)
+                    .any(|(_, _, previous, _, _)| previous == artifact)
             {
                 return Err(invalid("duplicate snapshot artifact"));
             }
@@ -768,12 +868,13 @@ impl SnapshotStage {
         let timing_on = crate::timing_log_enabled();
         let clone_t0 = timing_on.then(std::time::Instant::now);
         let mut prepared = Vec::with_capacity(sources.len());
-        for (source, source_owner, artifact, max_length) in sources.iter_mut() {
+        for (source, source_owner, artifact, max_length, parent) in sources.iter_mut() {
             prepared.push(self.prepare_clone_for_artifact(
                 source,
                 *source_owner,
                 *artifact,
                 *max_length,
+                parent.take(),
                 &mut observe,
             )?);
         }
@@ -785,20 +886,30 @@ impl SnapshotStage {
         }
 
         let measure_t0 = timing_on.then(std::time::Instant::now);
-        let digests = measure_clones_concurrently(&mut prepared, self.digest_scheme, &mut observe)?;
+        let measured =
+            measure_clones_concurrently(&mut prepared, self.digest_scheme, &mut observe)?;
         if let Some(t0) = measure_t0 {
+            let reused_chunks: usize = measured.iter().map(|item| item.stats.reused_chunks).sum();
+            let hashed_chunks: usize = measured.iter().map(|item| item.stats.hashed_chunks).sum();
             eprintln!(
-                "[sandproof-timing] stage=measure_clones scheme={} elapsed_ms={:.3}",
+                "[sandproof-timing] stage=measure_clones scheme={} reused_chunks={} hashed_chunks={} elapsed_ms={:.3}",
                 self.digest_scheme.as_str(),
+                reused_chunks,
+                hashed_chunks,
                 t0.elapsed().as_secs_f64() * 1_000.0
             );
         }
 
         let defer_sync = observe.is_none() && prepared.len() > 1;
         let mut measurements = Vec::with_capacity(prepared.len());
-        for (item, digest) in prepared.into_iter().zip(digests) {
-            let measurement =
-                self.finalize_cloned_artifact(item, digest, !defer_sync, &mut observe)?;
+        for (item, outcome) in prepared.into_iter().zip(measured) {
+            let measurement = self.finalize_cloned_artifact(
+                item,
+                outcome.digest,
+                outcome.leaves,
+                !defer_sync,
+                &mut observe,
+            )?;
             measurements.push(measurement);
         }
         Ok(measurements)
@@ -810,6 +921,7 @@ impl SnapshotStage {
         source_owner: u32,
         artifact: SnapshotArtifact,
         max_length: u64,
+        parent: Option<ParentArtifactSource>,
         observe: &mut Option<
             &mut dyn FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>,
         >,
@@ -855,6 +967,7 @@ impl SnapshotStage {
             name,
             destination,
             cloned,
+            parent,
         })
     }
 
@@ -862,6 +975,7 @@ impl SnapshotStage {
         &mut self,
         item: PreparedClone<'_>,
         digest: [u8; 32],
+        leaves: Option<Vec<[u8; 32]>>,
         sync_now: bool,
         observe: &mut Option<
             &mut dyn FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>,
@@ -906,6 +1020,7 @@ impl SnapshotStage {
             file: item.destination,
             stamp: FileStamp::from_metadata(&metadata),
             measurement: measurement.clone(),
+            leaves,
         });
         Ok(measurement)
     }
@@ -977,6 +1092,7 @@ impl SnapshotStage {
                 t0.elapsed().as_secs_f64() * 1_000.0
             );
         }
+        self.persist_published_merkle_leaves()?;
         let pub_t0 = timing_on.then(std::time::Instant::now);
         matches_entry(&self.parent, OsStr::new(&self.stage_name), &self.directory)?;
         let final_name = key_name("capture-", &self.directory_key);
@@ -1020,8 +1136,852 @@ impl SnapshotStage {
             manifest_sha256: Sha256::digest(manifest).into(),
         })
     }
+
+    fn persist_published_merkle_leaves(&self) -> Result<(), RuntimeError> {
+        if self.digest_scheme != DigestScheme::Merkle4M {
+            return Ok(());
+        }
+        for entry in &self.copied {
+            if matches!(
+                entry.measurement.artifact,
+                SnapshotArtifact::Memory | SnapshotArtifact::Disk(0)
+            ) && let Some(leaves) = &entry.leaves
+            {
+                save_merkle_leaves(
+                    &self.parent,
+                    self.owner,
+                    entry.measurement.sha256,
+                    entry.measurement.length,
+                    leaves,
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn hex_32(key: &[u8; 32]) -> String {
+    key_name("", key)
+}
+
+fn open_or_create_merkle_leaves_dir(store_dir: &File, owner: u32) -> Result<File, RuntimeError> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let dir = match openat(store_dir, MERKLE_LEAVES_DIR, flags, Mode::empty()) {
+        Ok(fd) => File::from(fd),
+        Err(rustix::io::Errno::NOENT) => {
+            match mkdirat(store_dir, MERKLE_LEAVES_DIR, Mode::RWXU) {
+                Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                Err(err) => return Err(os_error(err)),
+            }
+            store_dir.sync_all()?;
+            File::from(
+                openat(store_dir, MERKLE_LEAVES_DIR, flags, Mode::empty()).map_err(os_error)?,
+            )
+        }
+        Err(err) => return Err(os_error(err)),
+    };
+    let meta = dir.metadata()?;
+    if !trusted_directory(&meta, owner, true) || (meta.mode() & 0o7777) != 0o700 {
+        return Err(invalid("merkle leaves directory owner or mode"));
+    }
+    matches_entry(store_dir, OsStr::new(MERKLE_LEAVES_DIR), &dir)?;
+    Ok(dir)
+}
+
+fn open_merkle_leaves_dir_if_exists(store_dir: &File, owner: u32) -> Option<File> {
+    let dir = File::from(
+        openat(
+            store_dir,
+            MERKLE_LEAVES_DIR,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?,
+    );
+    let meta = dir.metadata().ok()?;
+    if !trusted_directory(&meta, owner, true) || (meta.mode() & 0o7777) != 0o700 {
+        return None;
+    }
+    matches_entry(store_dir, OsStr::new(MERKLE_LEAVES_DIR), &dir).ok()?;
+    Some(dir)
+}
+
+fn write_atomic_sealed_file(
+    dir: &File,
+    final_name: &str,
+    bytes: &[u8],
+) -> Result<(), RuntimeError> {
+    let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".tmp-{}-{seq}-{final_name}", std::process::id());
+    let mut file = File::from(
+        openat(
+            dir,
+            tmp_name.as_str(),
+            OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(os_error)?,
+    );
+    let write_res = (|| -> Result<(), RuntimeError> {
+        file.write_all(bytes)?;
+        file.sync_data()?;
+        file.set_permissions(Permissions::from_mode(0o400))?;
+        matches_entry(dir, OsStr::new(&tmp_name), &file)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = rustix::fs::unlinkat(dir, tmp_name.as_str(), AtFlags::empty());
+        return Err(err);
+    }
+    match renameat_with(
+        dir,
+        tmp_name.as_str(),
+        dir,
+        final_name,
+        RenameFlags::NOREPLACE,
+    ) {
+        Ok(()) => {
+            dir.sync_all()?;
+            Ok(())
+        }
+        Err(rustix::io::Errno::EXIST) => {
+            let _ = rustix::fs::unlinkat(dir, tmp_name.as_str(), AtFlags::empty());
+            Ok(())
+        }
+        Err(err) => {
+            let _ = rustix::fs::unlinkat(dir, tmp_name.as_str(), AtFlags::empty());
+            Err(os_error(err))
+        }
+    }
+}
+
+fn save_merkle_leaves_in_dir(
+    leaves_dir: &File,
+    root_digest: [u8; 32],
+    file_len: u64,
+    leaves: &[[u8; 32]],
+) -> Result<(), RuntimeError> {
+    if merkle::merkle_root_from_leaves(file_len, leaves)? != root_digest {
+        return Err(invalid("merkle leaves do not match root digest"));
+    }
+    let payload_len = 16usize
+        .checked_add(
+            leaves
+                .len()
+                .checked_mul(32)
+                .ok_or_else(|| invalid("merkle leaves byte count overflow"))?,
+        )
+        .ok_or_else(|| invalid("merkle leaves payload overflow"))?;
+    let mut payload = Vec::new();
+    payload
+        .try_reserve_exact(payload_len)
+        .map_err(|_| RuntimeError::Io(io::Error::other("merkle leaf sidecar allocation failed")))?;
+    payload.extend_from_slice(MERKLE_LEAF_MAGIC);
+    payload.extend_from_slice(&file_len.to_le_bytes());
+    for leaf in leaves {
+        payload.extend_from_slice(leaf);
+    }
+    let final_name = format!("{}.leaves", hex_32(&root_digest));
+    write_atomic_sealed_file(leaves_dir, &final_name, &payload)
+}
+
+fn save_merkle_leaves(
+    store_dir: &File,
+    owner: u32,
+    root_digest: [u8; 32],
+    file_len: u64,
+    leaves: &[[u8; 32]],
+) -> Result<(), RuntimeError> {
+    let leaves_dir = open_or_create_merkle_leaves_dir(store_dir, owner)?;
+    save_merkle_leaves_in_dir(&leaves_dir, root_digest, file_len, leaves)
+}
+
+fn load_merkle_leaves_from_dir(
+    leaves_dir: &File,
+    owner: u32,
+    expected_root: [u8; 32],
+    expected_file_len: u64,
+) -> Option<Vec<[u8; 32]>> {
+    let file_name = format!("{}.leaves", hex_32(&expected_root));
+    let file = File::from(
+        openat(
+            leaves_dir,
+            file_name.as_str(),
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?,
+    );
+    let meta = file.metadata().ok()?;
+    if !meta.is_file()
+        || meta.uid() != owner
+        || (meta.mode() & 0o7777) != 0o400
+        || meta.nlink() != 1
+    {
+        return None;
+    }
+    matches_entry(leaves_dir, OsStr::new(&file_name), &file).ok()?;
+
+    let num_chunks = usize::try_from(expected_file_len.div_ceil(merkle::CHUNK_BYTES_U64)).ok()?;
+    let expected_bytes = 16_u64.checked_add(u64::try_from(num_chunks).ok()?.checked_mul(32)?)?;
+    if meta.len() != expected_bytes {
+        return None;
+    }
+    let before_stamp = FileStamp::from_metadata(&meta);
+    let cap = usize::try_from(expected_bytes).ok()?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(cap).ok()?;
+    Read::by_ref(&mut (&file))
+        .take(expected_bytes + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 != expected_bytes
+        || FileStamp::from_metadata(&file.metadata().ok()?) != before_stamp
+    {
+        return None;
+    }
+    if &bytes[..8] != MERKLE_LEAF_MAGIC {
+        return None;
+    }
+    let stored_len = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+    if stored_len != expected_file_len {
+        return None;
+    }
+    let mut leaves = Vec::with_capacity(num_chunks);
+    for chunk in bytes[16..].chunks_exact(32) {
+        let mut arr = [0_u8; 32];
+        arr.copy_from_slice(chunk);
+        leaves.push(arr);
+    }
+    if merkle::merkle_root_from_leaves(expected_file_len, &leaves).ok()? != expected_root {
+        return None;
+    }
+    Some(leaves)
+}
+
+fn read_sealed_bounded_bytes(
+    dir: &File,
+    name: &str,
+    owner: u32,
+    max_bytes: u64,
+) -> Option<Vec<u8>> {
+    let file = File::from(
+        openat(
+            dir,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?,
+    );
+    let meta = file.metadata().ok()?;
+    if !crate::snapshot_policy::accepts_sealed_file(file_facts(&meta), owner, max_bytes) {
+        return None;
+    }
+    matches_entry(dir, OsStr::new(name), &file).ok()?;
+    let before_stamp = FileStamp::from_metadata(&meta);
+    let cap = usize::try_from(meta.len()).ok()?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(cap).ok()?;
+    Read::by_ref(&mut (&file))
+        .take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 != meta.len()
+        || FileStamp::from_metadata(&file.metadata().ok()?) != before_stamp
+    {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn open_trusted_sealed_file_at_path(
+    path: &Path,
+    owner: u32,
+    max_len: u64,
+) -> Option<(File, FileStamp)> {
+    if !path.is_absolute() || path.as_os_str().len() > 4096 {
+        return None;
+    }
+    let names: Vec<_> = path
+        .components()
+        .skip(1)
+        .map(|part| match part {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if names.is_empty() || names.len() > 128 {
+        return None;
+    }
+    let dir_flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut current = File::from(open("/", dir_flags, Mode::empty()).ok()?);
+    if !trusted_directory(&current.metadata().ok()?, owner, false) {
+        return None;
+    }
+    for &name in &names[..names.len() - 1] {
+        current = File::from(openat(&current, name, dir_flags, Mode::empty()).ok()?);
+        if !trusted_directory(&current.metadata().ok()?, owner, false) {
+            return None;
+        }
+    }
+    let file_name = names[names.len() - 1];
+    let file = File::from(
+        openat(
+            &current,
+            file_name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?,
+    );
+    let meta = file.metadata().ok()?;
+    if !crate::snapshot_policy::accepts_sealed_file(file_facts(&meta), owner, max_len) {
+        return None;
+    }
+    matches_entry(&current, file_name, &file).ok()?;
+    Some((file, FileStamp::from_metadata(&meta)))
+}
+
+fn load_bundle_parent_artifacts(
+    store_dir: &File,
+    owner: u32,
+    key: [u8; 32],
+    memory_bytes: u64,
+    disk_bytes_max: u64,
+) -> Option<ParentArtifacts> {
+    let leaves_dir = open_merkle_leaves_dir_if_exists(store_dir, owner)?;
+    let bundle_name = key_name("capture-", &key);
+    let bundle_dir = File::from(
+        openat(
+            store_dir,
+            bundle_name.as_str(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?,
+    );
+    let dir_meta = bundle_dir.metadata().ok()?;
+    if !crate::snapshot_policy::accepts_sealed_bundle_dir(dir_meta.uid(), dir_meta.mode(), owner) {
+        return None;
+    }
+    matches_entry(store_dir, OsStr::new(&bundle_name), &bundle_dir).ok()?;
+
+    let manifest_bytes = read_sealed_bounded_bytes(
+        &bundle_dir,
+        "manifest.json",
+        owner,
+        MAX_MANIFEST_BYTES as u64,
+    )?;
+    let manifest: sandproof_protocol::lifecycle::SnapshotManifest =
+        serde_json::from_slice(&manifest_bytes).ok()?;
+
+    let mut result = ParentArtifacts::default();
+    if let Some(mem_entry) = manifest.files.iter().find(|entry| {
+        matches!(
+            entry.kind,
+            sandproof_protocol::lifecycle::SnapshotFileKind::Memory {}
+        ) && entry.relative_path == "memory.bin"
+            && entry.length == memory_bytes
+    }) && let Ok(mem_file) =
+        bundle::original_file(&bundle_dir, "memory.bin", owner, memory_bytes)
+        && let Ok(mem_meta) = mem_file.metadata()
+        && mem_meta.len() == mem_entry.length
+    {
+        let digest = mem_entry.digest.into_bytes();
+        if let Some(leaves) =
+            load_merkle_leaves_from_dir(&leaves_dir, owner, digest, mem_entry.length)
+        {
+            result.memory = Some(ParentArtifactSource {
+                file: mem_file,
+                expected_stamp: FileStamp::from_metadata(&mem_meta),
+                expected_digest: digest,
+                leaves,
+            });
+        }
+    }
+
+    if let Some(disk_entry) = manifest.files.iter().find(|entry| {
+        matches!(
+            entry.kind,
+            sandproof_protocol::lifecycle::SnapshotFileKind::Disk { .. }
+        ) && entry.relative_path == "disk-0.img"
+            && entry.length <= disk_bytes_max
+    }) && let Ok(disk_file) =
+        bundle::original_file(&bundle_dir, "disk-0.img", owner, disk_bytes_max)
+        && let Ok(disk_meta) = disk_file.metadata()
+        && disk_meta.len() == disk_entry.length
+    {
+        let digest = disk_entry.digest.into_bytes();
+        if let Some(leaves) =
+            load_merkle_leaves_from_dir(&leaves_dir, owner, digest, disk_entry.length)
+        {
+            result.disk0 = Some(ParentArtifactSource {
+                file: disk_file,
+                expected_stamp: FileStamp::from_metadata(&disk_meta),
+                expected_digest: digest,
+                leaves,
+            });
+        }
+    }
+
+    Some(result)
+}
+
+fn load_template_parent_artifacts(
+    store_dir: &File,
+    owner: u32,
+    binding_key: [u8; 32],
+    memory_bytes: u64,
+    disk_bytes_max: u64,
+) -> ParentArtifacts {
+    let mut result = ParentArtifacts::default();
+    let Ok(store_meta) = store_dir.metadata() else {
+        return result;
+    };
+    let store_dev = store_meta.dev();
+    let Some(leaves_dir) = open_merkle_leaves_dir_if_exists(store_dir, owner) else {
+        return result;
+    };
+    let record_name = format!("template-{}.json", hex_32(&binding_key));
+    let Some(record_bytes) =
+        read_sealed_bounded_bytes(&leaves_dir, &record_name, owner, MAX_MANIFEST_BYTES as u64)
+    else {
+        return result;
+    };
+    let Ok(record) = serde_json::from_slice::<TemplateMerkleRecord>(&record_bytes) else {
+        return result;
+    };
+
+    if record.memory_stamp.length == memory_bytes
+        && record.memory_stamp.device == store_dev
+        && let Some((mem_file, mem_stamp)) =
+            open_trusted_sealed_file_at_path(&record.memory_path, owner, memory_bytes)
+        && mem_stamp == record.memory_stamp
+        && mem_file
+            .metadata()
+            .ok()
+            .is_some_and(|meta| meta.dev() == store_dev)
+        && let Some(leaves) = load_merkle_leaves_from_dir(
+            &leaves_dir,
+            owner,
+            record.memory_root,
+            record.memory_stamp.length,
+        )
+    {
+        result.memory = Some(ParentArtifactSource {
+            file: mem_file,
+            expected_stamp: mem_stamp,
+            expected_digest: record.memory_root,
+            leaves,
+        });
+    }
+
+    if record.disk_stamp.length <= disk_bytes_max
+        && record.disk_stamp.device == store_dev
+        && let Some((disk_file, disk_stamp)) =
+            open_trusted_sealed_file_at_path(&record.disk_path, owner, disk_bytes_max)
+        && disk_stamp == record.disk_stamp
+        && disk_file
+            .metadata()
+            .ok()
+            .is_some_and(|meta| meta.dev() == store_dev)
+        && let Some(leaves) = load_merkle_leaves_from_dir(
+            &leaves_dir,
+            owner,
+            record.disk_root,
+            record.disk_stamp.length,
+        )
+    {
+        result.disk0 = Some(ParentArtifactSource {
+            file: disk_file,
+            expected_stamp: disk_stamp,
+            expected_digest: record.disk_root,
+            leaves,
+        });
+    }
+
+    result
+}
+
+impl SnapshotStore {
+    /// Ensure `<store>/.merkle-leaves/` has `Merkle4M` leaf sidecars and
+    /// `template-<binding_hex>.json` for a verified Base Template Snapshot bundle.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ensure_template_merkle_leaves(
+        &self,
+        binding_key: [u8; 32],
+        memory_path: &Path,
+        memory_file: &File,
+        memory_stamp: &FileStamp,
+        disk_path: &Path,
+        disk_file: &File,
+        disk_stamp: &FileStamp,
+    ) -> Result<(), RuntimeError> {
+        let store_dev = self.directory.metadata()?.dev();
+        let mem_meta = memory_file.metadata()?;
+        let disk_meta = disk_file.metadata()?;
+        if mem_meta.dev() != store_dev || disk_meta.dev() != store_dev {
+            return Ok(());
+        }
+        if !crate::snapshot_policy::accepts_sealed_file(file_facts(&mem_meta), self.owner, u64::MAX)
+            || FileStamp::from_metadata(&mem_meta) != *memory_stamp
+        {
+            return Err(invalid("template base memory artifact invalid or unsealed"));
+        }
+        if !crate::snapshot_policy::accepts_sealed_file(
+            file_facts(&disk_meta),
+            self.owner,
+            u64::MAX,
+        ) || FileStamp::from_metadata(&disk_meta) != *disk_stamp
+        {
+            return Err(invalid("template base disk artifact invalid or unsealed"));
+        }
+
+        let leaves_dir = open_or_create_merkle_leaves_dir(&self.directory, self.owner)?;
+        let record_name = format!("template-{}.json", hex_32(&binding_key));
+        if let Some(bytes) = read_sealed_bounded_bytes(
+            &leaves_dir,
+            &record_name,
+            self.owner,
+            MAX_MANIFEST_BYTES as u64,
+        ) && let Ok(existing) = serde_json::from_slice::<TemplateMerkleRecord>(&bytes)
+            && existing.memory_path == memory_path
+            && existing.memory_stamp == *memory_stamp
+            && existing.disk_path == disk_path
+            && existing.disk_stamp == *disk_stamp
+            && load_merkle_leaves_from_dir(
+                &leaves_dir,
+                self.owner,
+                existing.memory_root,
+                memory_stamp.length,
+            )
+            .is_some()
+            && load_merkle_leaves_from_dir(
+                &leaves_dir,
+                self.owner,
+                existing.disk_root,
+                disk_stamp.length,
+            )
+            .is_some()
+        {
+            return Ok(());
+        }
+
+        let (memory_root, memory_leaves) = merkle::hash_file_merkle_stamped_incremental(
+            memory_file,
+            memory_stamp,
+            None,
+            None,
+            "template base memory changed before measurement",
+            "template base memory changed during measurement",
+            None,
+            None,
+        )?;
+        let (disk_root, disk_leaves) = merkle::hash_file_merkle_stamped_incremental(
+            disk_file,
+            disk_stamp,
+            None,
+            None,
+            "template base disk changed before measurement",
+            "template base disk changed during measurement",
+            None,
+            None,
+        )?;
+
+        save_merkle_leaves_in_dir(
+            &leaves_dir,
+            memory_root,
+            memory_stamp.length,
+            &memory_leaves,
+        )?;
+        save_merkle_leaves_in_dir(&leaves_dir, disk_root, disk_stamp.length, &disk_leaves)?;
+
+        let record = TemplateMerkleRecord {
+            memory_path: memory_path.to_path_buf(),
+            memory_stamp: memory_stamp.clone(),
+            memory_root,
+            disk_path: disk_path.to_path_buf(),
+            disk_stamp: disk_stamp.clone(),
+            disk_root,
+        };
+        let encoded = serde_json::to_vec(&record)?;
+        write_atomic_sealed_file(&leaves_dir, &record_name, &encoded)
+    }
+
+    /// Load and self-verify parent `Merkle4M` artifacts + leaves for incremental
+    /// capture hashing. Always fails closed to `None` per artifact.
+    pub(crate) fn load_parent_artifacts_for_merkle(
+        &self,
+        key: [u8; 32],
+        template_only: bool,
+        memory_bytes: u64,
+        disk_bytes_max: u64,
+    ) -> ParentArtifacts {
+        if !template_only
+            && let Some(bundle_parents) = load_bundle_parent_artifacts(
+                &self.directory,
+                self.owner,
+                key,
+                memory_bytes,
+                disk_bytes_max,
+            )
+        {
+            return bundle_parents;
+        }
+        load_template_parent_artifacts(
+            &self.directory,
+            self.owner,
+            key,
+            memory_bytes,
+            disk_bytes_max,
+        )
+    }
 }
 
 #[cfg(test)]
 #[path = "snapshot_store_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod incremental_tests {
+    use super::*;
+    use sandproof_protocol::internal::{NodeIdentity, PositiveCounter};
+    use sandproof_protocol::lifecycle::{
+        CaptureBinding, CaptureId, ContentDigest, ExpectedSession, IncarnationId,
+        MANIFEST_FORMAT_VERSION, OperationBinding, OperationKey, PROTOCOL_VERSION, RequestSequence,
+        RequestWindowId, SessionId, SnapshotFile, SnapshotFileKind, SnapshotManifest,
+        VmCompatibility, WritableDrive,
+    };
+    use sandproof_protocol::{DeploymentId, NodeId, ResourceId, TenantId};
+
+    fn test_manifest(
+        mem_len: u64,
+        mem_digest: [u8; 32],
+        disk_len: u64,
+        disk_digest: [u8; 32],
+    ) -> Vec<u8> {
+        let d = ContentDigest::from_sha256([0x11; 32]);
+        let drive_id = ResourceId::try_from("rootfs").unwrap();
+        let node = NodeIdentity {
+            deployment_id: DeploymentId::try_from("deployment").unwrap(),
+            node_id: NodeId::try_from("host").unwrap(),
+            node_generation: PositiveCounter::try_from(1).unwrap(),
+        };
+        let manifest = SnapshotManifest {
+            format_version: MANIFEST_FORMAT_VERSION,
+            binding: CaptureBinding {
+                operation: OperationBinding {
+                    protocol_version: PROTOCOL_VERSION,
+                    key: OperationKey {
+                        deployment: node.deployment_id.clone(),
+                        owner: TenantId::try_from("owner").unwrap(),
+                        window: RequestWindowId::try_from(1).unwrap(),
+                        sequence: RequestSequence::try_from(1).unwrap(),
+                    },
+                    node,
+                    session: SessionId::try_from("session-1").unwrap(),
+                    expected: ExpectedSession::Version(1),
+                },
+                source_incarnation: IncarnationId::try_from(1).unwrap(),
+                capture: CaptureId::try_from(1).unwrap(),
+            },
+            compatibility: VmCompatibility {
+                snapshot_format: 1,
+                tool: d,
+                cpu: d,
+                devices: d,
+                image_configuration: d,
+                writable_drives: vec![WritableDrive {
+                    drive_id: drive_id.clone(),
+                    jail_relative_path: "rootfs.ext4".into(),
+                }],
+            },
+            files: vec![
+                SnapshotFile {
+                    kind: SnapshotFileKind::State {},
+                    relative_path: "state.bin".into(),
+                    length: 16,
+                    digest: d,
+                },
+                SnapshotFile {
+                    kind: SnapshotFileKind::Memory {},
+                    relative_path: "memory.bin".into(),
+                    length: mem_len,
+                    digest: ContentDigest::from_sha256(mem_digest),
+                },
+                SnapshotFile {
+                    kind: SnapshotFileKind::Disk { drive_id },
+                    relative_path: "disk-0.img".into(),
+                    length: disk_len,
+                    digest: ContentDigest::from_sha256(disk_digest),
+                },
+            ],
+        };
+        serde_json::to_vec(&manifest).unwrap()
+    }
+
+    #[test]
+    fn leaf_sidecar_round_trip_and_tamper_rejection() {
+        let root_tmp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root_tmp.path(), Permissions::from_mode(0o700)).unwrap();
+        let store_path = root_tmp.path().join("store");
+        std::fs::create_dir(&store_path).unwrap();
+        std::fs::set_permissions(&store_path, Permissions::from_mode(0o700)).unwrap();
+        let owner = rustix::process::geteuid().as_raw();
+        let store = SnapshotStore::open_for_owner(&store_path, owner)
+            .unwrap()
+            .with_digest_scheme(DigestScheme::Merkle4M);
+
+        let file_len = 2 * merkle::CHUNK_BYTES_U64 + 77;
+        let leaves = vec![[0x11; 32], [0x22; 32], [0x33; 32]];
+        let root_digest = merkle::merkle_root_from_leaves(file_len, &leaves).unwrap();
+
+        save_merkle_leaves(&store.directory, owner, root_digest, file_len, &leaves).unwrap();
+        // Saving again with same digest ignores EEXIST cleanly.
+        save_merkle_leaves(&store.directory, owner, root_digest, file_len, &leaves).unwrap();
+
+        let leaves_dir = open_merkle_leaves_dir_if_exists(&store.directory, owner).unwrap();
+        assert_eq!(leaves_dir.metadata().unwrap().mode() & 0o7777, 0o700);
+        let sidecar_path = store_path
+            .join(MERKLE_LEAVES_DIR)
+            .join(format!("{}.leaves", hex_32(&root_digest)));
+        assert_eq!(sidecar_path.metadata().unwrap().mode() & 0o7777, 0o400);
+
+        let loaded =
+            load_merkle_leaves_from_dir(&leaves_dir, owner, root_digest, file_len).unwrap();
+        assert_eq!(loaded, leaves);
+
+        // Wrong expected file length fails closed.
+        assert!(
+            load_merkle_leaves_from_dir(&leaves_dir, owner, root_digest, file_len + 1).is_none()
+        );
+
+        // Mode != 0o400 fails closed.
+        std::fs::set_permissions(&sidecar_path, Permissions::from_mode(0o600)).unwrap();
+        assert!(load_merkle_leaves_from_dir(&leaves_dir, owner, root_digest, file_len).is_none());
+
+        // Corrupt leaf payload fails merkle_root_from_leaves check.
+        let mut raw = std::fs::read(&sidecar_path).unwrap();
+        raw[20] ^= 0x01;
+        std::fs::write(&sidecar_path, &raw).unwrap();
+        std::fs::set_permissions(&sidecar_path, Permissions::from_mode(0o400)).unwrap();
+        assert!(load_merkle_leaves_from_dir(&leaves_dir, owner, root_digest, file_len).is_none());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn stage_publish_persists_leaves_and_template_parent_lookup_self_verifies() {
+        let root_tmp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root_tmp.path(), Permissions::from_mode(0o700)).unwrap();
+        let store_path = root_tmp.path().join("store");
+        std::fs::create_dir(&store_path).unwrap();
+        std::fs::set_permissions(&store_path, Permissions::from_mode(0o700)).unwrap();
+        let owner = rustix::process::geteuid().as_raw();
+        let store = SnapshotStore::open_for_owner(&store_path, owner)
+            .unwrap()
+            .with_digest_scheme(DigestScheme::Merkle4M);
+
+        let state_path = root_tmp.path().join("state.bin");
+        let mem_path = root_tmp.path().join("memory.bin");
+        let disk_path = root_tmp.path().join("disk.img");
+        std::fs::write(&state_path, [0xAA; 16]).unwrap();
+        std::fs::write(&mem_path, vec![0xBB; 4096]).unwrap();
+        std::fs::write(&disk_path, vec![0xCC; 8192]).unwrap();
+        for p in [&state_path, &mem_path, &disk_path] {
+            std::fs::set_permissions(p, Permissions::from_mode(0o400)).unwrap();
+        }
+        let mut state_f = File::open(&state_path).unwrap();
+        let mut mem_f = File::open(&mem_path).unwrap();
+        let mut disk_f = File::open(&disk_path).unwrap();
+
+        let parent_key = [0x44; 32];
+        let mut stage = store.begin(parent_key).unwrap();
+        let measured = stage
+            .copy_artifacts_observing(
+                &mut [
+                    (&mut state_f, owner, SnapshotArtifact::State, 1024),
+                    (&mut mem_f, owner, SnapshotArtifact::Memory, 4096),
+                    (&mut disk_f, owner, SnapshotArtifact::Disk(0), 8192),
+                ],
+                None,
+            )
+            .unwrap();
+        let manifest_bytes = test_manifest(4096, measured[1].sha256, 8192, measured[2].sha256);
+        stage.publish(&manifest_bytes, &measured).unwrap();
+
+        // Bundle directory still contains ONLY the 4 frozen bundle entries.
+        let mut bundle_entries: Vec<_> =
+            std::fs::read_dir(store_path.join(key_name("capture-", &parent_key)))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+        bundle_entries.sort();
+        assert_eq!(
+            bundle_entries,
+            vec!["disk-0.img", "manifest.json", "memory.bin", "state.bin"]
+        );
+
+        let loaded = store.load_parent_artifacts_for_merkle(parent_key, false, 4096, 8192);
+        assert!(loaded.memory.is_some());
+        assert!(loaded.disk0.is_some());
+
+        // Also test template-<binding>.json registration & lookup.
+        let tmpl_key = [0x55; 32];
+        let mem_stamp = FileStamp::from_metadata(&mem_f.metadata().unwrap());
+        let disk_stamp = FileStamp::from_metadata(&disk_f.metadata().unwrap());
+        store
+            .ensure_template_merkle_leaves(
+                tmpl_key,
+                &mem_path,
+                &mem_f,
+                &mem_stamp,
+                &disk_path,
+                &disk_f,
+                &disk_stamp,
+            )
+            .unwrap();
+        // Second call hits template cache.
+        store
+            .ensure_template_merkle_leaves(
+                tmpl_key,
+                &mem_path,
+                &mem_f,
+                &mem_stamp,
+                &disk_path,
+                &disk_f,
+                &disk_stamp,
+            )
+            .unwrap();
+        let tmpl_loaded = store.load_parent_artifacts_for_merkle(tmpl_key, true, 4096, 8192);
+        assert!(tmpl_loaded.memory.is_some());
+        assert!(tmpl_loaded.disk0.is_some());
+
+        // Incremental child capture using loaded parent produces exact Merkle4M digests.
+        let child_key = [0x66; 32];
+        let mut child_stage = store.begin(child_key).unwrap();
+        let child_measured = child_stage
+            .copy_artifacts_observing_with_parents(
+                &mut [
+                    (&mut state_f, owner, SnapshotArtifact::State, 1024, None),
+                    (
+                        &mut mem_f,
+                        owner,
+                        SnapshotArtifact::Memory,
+                        4096,
+                        loaded.memory,
+                    ),
+                    (
+                        &mut disk_f,
+                        owner,
+                        SnapshotArtifact::Disk(0),
+                        8192,
+                        loaded.disk0,
+                    ),
+                ],
+                None,
+            )
+            .unwrap();
+        assert_eq!(child_measured, measured);
+    }
+}
