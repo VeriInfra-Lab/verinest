@@ -600,6 +600,9 @@ impl<H: ControllerHost> ControllerApplication<H> {
         sandbox: core::SandboxId,
         host: &H,
     ) -> Result<bool, ApplicationError> {
+        let total_started = std::env::var_os("SANDPROOF_TIMING_LOG")
+            .is_some_and(|v| v == "1")
+            .then(std::time::Instant::now);
         let candidate = {
             let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
             let world = inner.journal.world().map_err(map_journal)?;
@@ -645,11 +648,14 @@ impl<H: ControllerHost> ControllerApplication<H> {
             (context, known_exit)
         };
         let (context, known_exit) = candidate;
+        let drain_t0 = total_started.map(|_| std::time::Instant::now());
         let host_drained = if known_exit {
             false
         } else {
             super::recovery::host_routes_drained(host, &context)
         };
+        let drain_check_ms = drain_t0.map_or(0.0, |t0| t0.elapsed().as_secs_f64() * 1_000.0);
+        let begin_t0 = total_started.map(|_| std::time::Instant::now());
         {
             let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
             let world = inner.journal.world().map_err(map_journal)?;
@@ -690,6 +696,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 .begin_host_slot_release(context, &mut NeverCrash)
                 .map_err(map_journal)?;
         }
+        let begin_tx_ms = begin_t0.map_or(0.0, |t0| t0.elapsed().as_secs_f64() * 1_000.0);
         let unloaded = {
             let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
             let world = inner.journal.world().map_err(map_journal)?;
@@ -712,6 +719,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 None
             }
         };
+        let host_t0 = total_started.map(|_| std::time::Instant::now());
         let backing = if let Some((record, expected)) = &unloaded {
             host.release_lifecycle_host_slot(
                 &context,
@@ -725,6 +733,8 @@ impl<H: ControllerHost> ControllerApplication<H> {
         } else {
             host.release_host_slot_with_save_backing(&context)?
         };
+        let host_release_ms = host_t0.map_or(0.0, |t0| t0.elapsed().as_secs_f64() * 1_000.0);
+        let confirm_t0 = total_started.map(|_| std::time::Instant::now());
         let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
         if !local_routes_dropped(&inner, sandbox) {
             return Err(ApplicationError::OutcomeUnknown);
@@ -738,6 +748,14 @@ impl<H: ControllerHost> ControllerApplication<H> {
         inner.data_drains.remove(&sandbox.0);
         inner.original_data_drains.remove(&sandbox.0);
         inner.branch_data_pins.remove(&sandbox.0);
+        if let Some(t0) = total_started {
+            let confirm_tx_ms =
+                confirm_t0.map_or(0.0, |start| start.elapsed().as_secs_f64() * 1_000.0);
+            eprintln!(
+                "[sandproof-timing] stage=release_current_slot drain_check_ms={drain_check_ms:.3} begin_tx_ms={begin_tx_ms:.3} host_release_ms={host_release_ms:.3} confirm_tx_ms={confirm_tx_ms:.3} total_ms={:.3}",
+                t0.elapsed().as_secs_f64() * 1_000.0
+            );
+        }
         Ok(true)
     }
 }

@@ -984,6 +984,78 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
                 self.assertGreaterEqual(b["max_sql_bytes"], expected_inbox + expected_sw_bytes)
                 self.assertGreaterEqual(b["max_sql_rows"], expected_sw_rows + 2)
 
+    def test_host_metadata_envelope_scales_with_slots_and_transfers(self):
+        from verinest.ops import compute_host_metadata_envelope
+
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="vn-env-") as tmp:
+            root = Path(tmp)
+            # slots=1,4,8,16 fit within the 16 MiB center/inbox budget at ops=8.
+            for slots in (1, 4, 8, 16):
+                for transfers in (16, 64):
+                    cfg = build_host_config(
+                        state_dir=root / f"st-{slots}-{transfers}",
+                        capture_layout_parent=root / f"cap-{slots}-{transfers}",
+                        deployment_id="dep-env",
+                        center_id="ctr-env",
+                        max_active=slots,
+                        max_transfers_per_vm=transfers,
+                    )
+                    validate_host_config(cfg)
+                    pool = cfg["native"]["bounded_host"]["physical_storage"]["pools"][0]
+                    cap = cfg["native"]["maintenance"]["capacity"]
+                    env = compute_host_metadata_envelope(
+                        slots,
+                        transfers,
+                        max_live_sandboxes=cap["max_live_sandboxes"],
+                    )
+                    self.assertGreaterEqual(pool["host_metadata_inodes"], env["envelope_inode_count"])
+                    self.assertGreaterEqual(pool["host_metadata_bytes"], env["envelope_payload_bytes"])
+                    self.assertLessEqual(
+                        pool["host_metadata_bytes"] + cap["max_online_storage_bytes"],
+                        pool["cleanup_reserve_bytes"],
+                    )
+                    self.assertLess(
+                        cfg["native"]["cleanup_reserve_bytes"],
+                        cfg["native"]["max_disk_bytes_global"],
+                    )
+
+            # Verify envelope formula for slots=32 directly (exceeds 16 MiB center budget at ops=8).
+            env32 = compute_host_metadata_envelope(32, 16, max_live_sandboxes=64)
+            self.assertEqual(env32["envelope_inode_count"], 13 + 95 * 32)
+            self.assertGreater(env32["host_metadata_inodes"], 2048)
+            self.assertGreater(env32["host_metadata_bytes"], 768 * MIB)
+            with self.assertRaises(OpsError):
+                build_host_config(
+                    state_dir=root / "st-32-budget",
+                    capture_layout_parent=root / "cap-32-budget",
+                    deployment_id="dep-env",
+                    center_id="ctr-env",
+                    max_active=32,
+                )
+
+            # Artificially lowering host_metadata_inodes or host_metadata_bytes must fail closed.
+            cfg16 = build_host_config(
+                state_dir=root / "st-16-bad",
+                capture_layout_parent=root / "cap-16-bad",
+                deployment_id="dep-env",
+                center_id="ctr-env",
+                max_active=16,
+                max_transfers_per_vm=64,
+            )
+            bad_inodes = json.loads(json.dumps(cfg16))
+            bad_inodes["native"]["bounded_host"]["physical_storage"]["pools"][0][
+                "host_metadata_inodes"
+            ] = 2048
+            with self.assertRaises(OpsError):
+                validate_host_config(bad_inodes)
+
+            bad_bytes = json.loads(json.dumps(cfg16))
+            bad_bytes["native"]["bounded_host"]["physical_storage"]["pools"][0][
+                "host_metadata_bytes"
+            ] = 768 * MIB
+            with self.assertRaises(OpsError):
+                validate_host_config(bad_bytes)
+
 
 if __name__ == "__main__":
     unittest.main()

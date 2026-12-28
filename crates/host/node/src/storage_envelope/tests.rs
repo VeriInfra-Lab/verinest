@@ -273,3 +273,32 @@ fn admitted_options_bound_secret_startup_and_request_payloads() {
     options.env_vars.get_mut("VALUE").unwrap().push('x');
     assert!(options.validate().is_err());
 }
+
+#[test]
+fn envelope_scales_cleanly_for_slots_1_4_8_16_32_with_16_routes() {
+    for slots in [1_u64, 4, 8, 16, 32] {
+        let mut cfg = config();
+        cfg.bounded_host.maintenance.max_host_slots = slots;
+        cfg.bounded_host.max_data_routes_per_slot = 16;
+        cfg.bounded_host.max_data_routes_global = slots * 16 + 1;
+        cfg.bounded_host.physical_storage = Some(super::super::test_support::physical_profile(
+            &cfg.namespace,
+            &cfg.state_dir,
+            &cfg.chroot_base,
+            slots,
+        ));
+        let (identity, lease) = validate_configuration(&cfg).unwrap();
+        let live = slots.min(64);
+        let bounds = HostMetadataEnvelope::derive(&cfg, 64).unwrap();
+        let targets = 1 + 2 * slots + 5 * live;
+        let claim_files = 32 * live;
+        let helper_files = 2 * slots * 17;
+        let expected_inodes = (targets * 3 + 1 + claim_files + helper_files) + (8 + live + targets);
+        let expected_payload = targets * (2 * node_staging::MAX_PAYLOAD as u64 + identity)
+            + lease
+            + claim_files * MAX_CLAIM_RECORD_BYTES
+            + helper_files * MAX_HELPER_MARKER_BYTES;
+        assert_eq!(bounds.inode_count, expected_inodes);
+        assert_eq!(bounds.payload_bytes, expected_payload);
+    }
+}

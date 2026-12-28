@@ -50,8 +50,9 @@ mod snapshot;
 mod snapshot_restore;
 pub use snapshot_restore::template_create::{
     TEMPLATE_MANIFEST_FILE, TEMPLATE_SEAL_INSTANCE_ID, TEMPLATE_SEAL_ZERO_HASH,
-    TemplateBundleInspection, TemplateSnapshotManifest, VerifiedTemplateBundle,
-    inspect_template_snapshot_bundle, open_and_inspect_template_snapshot_bundle,
+    TemplateBundleDigestCache, TemplateBundleInspection, TemplateSnapshotManifest,
+    VerifiedTemplateBundle, inspect_template_snapshot_bundle,
+    open_and_inspect_template_snapshot_bundle, open_and_inspect_template_snapshot_bundle_cached,
 };
 pub use snapshot_restore::{
     LoadedSnapshotObservation, LoadedSnapshotState, SnapshotRestoreOptions,

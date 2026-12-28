@@ -318,13 +318,14 @@ impl LinuxWorker {
                 ) {
                     (false, Some(template_dir)) => {
                         let (kernel_sha256, rootfs_sha256) = self.image_sha256_digests()?;
-                        match sandbox_runtime::open_and_inspect_template_snapshot_bundle(
+                        match sandbox_runtime::open_and_inspect_template_snapshot_bundle_cached(
                             template_dir,
                             0,
                             self.config.vcpu_count,
                             self.config.memory_mib,
                             &kernel_sha256,
                             &rootfs_sha256,
+                            &self.cached_template_bundle,
                         ) {
                             Ok(bundle) => {
                                 let info = bundle.inspection();

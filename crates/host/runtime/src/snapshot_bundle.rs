@@ -419,6 +419,25 @@ fn measure_uncached_parallel_with_scheme(
     results.into_iter().collect()
 }
 
+fn log_open_bundle_timing(
+    started: Option<std::time::Instant>,
+    source: Measurements<'_>,
+    uncached_files: usize,
+) {
+    if let Some(t0) = started {
+        let source_name = match source {
+            Measurements::Cache => "cache",
+            Measurements::Fresh => "fresh",
+            Measurements::Live(_) => "live",
+        };
+        eprintln!(
+            "[sandproof-timing] stage=open_bundle source={source_name} cache_hit={} uncached_files={uncached_files} elapsed_ms={:.3}",
+            uncached_files == 0 && !matches!(source, Measurements::Fresh),
+            t0.elapsed().as_secs_f64() * 1_000.0
+        );
+    }
+}
+
 impl SnapshotStore {
     /// Reopen one existing original key; never creates, republishes or adopts a
     /// stage. The caller still establishes the original accepted work/pin.
@@ -624,6 +643,7 @@ impl SnapshotStore {
             (SnapshotArtifact::Memory, limits.memory_bytes),
             (SnapshotArtifact::Disk(0), limits.disk_bytes),
         ];
+        let started = crate::timing_log_enabled().then(std::time::Instant::now);
         let mut opened_files = Vec::with_capacity(specs.len());
         let mut resolved: Vec<Option<(SnapshotFileMeasurement, FileStamp)>> =
             Vec::with_capacity(specs.len());
@@ -651,8 +671,9 @@ impl SnapshotStore {
             opened_files.push((artifact, file));
             resolved.push(known);
         }
-
+        let uncached_files = resolved.iter().filter(|item| item.is_none()).count();
         measure_uncached_entries(&mut opened_files, &mut resolved, measure_batch)?;
+        log_open_bundle_timing(started, source, uncached_files);
 
         let files: Vec<OriginalFile> = opened_files
             .into_iter()

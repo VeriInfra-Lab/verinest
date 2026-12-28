@@ -31,6 +31,7 @@ use std::{
     os::unix::fs::{DirBuilderExt as _, MetadataExt, PermissionsExt},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
@@ -126,6 +127,53 @@ impl VerifiedTemplateBundle {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CachedTemplateBundle {
+    template_dir: PathBuf,
+    expected_owner: u32,
+    dir_stamp: FileStamp,
+    manifest_stamp: FileStamp,
+    manifest_sha256: [u8; 32],
+    state_stamp: FileStamp,
+    state_sha256: String,
+    mem_stamp: FileStamp,
+    mem_sha256: String,
+    rootfs_stamp: FileStamp,
+    rootfs_sha256: String,
+}
+
+/// Process-local cache of verified Base Template Snapshot file digests keyed by
+/// exact directory, manifest, and artifact `FileStamp`s plus manifest digest.
+///
+/// Every open still re-walks the trusted path with `O_NOFOLLOW`, re-opens all
+/// FDs, verifies permissions/owner/`nlink == 1`/`matches_entry`, and validates
+/// manifest invariants; only redundant SHA-256 reads are skipped on exact match.
+#[derive(Debug, Default)]
+pub struct TemplateBundleDigestCache {
+    entry: Mutex<Option<CachedTemplateBundle>>,
+}
+
+impl TemplateBundleDigestCache {
+    fn lookup(&self, expected: &CachedTemplateBundle) -> bool {
+        self.entry
+            .lock()
+            .ok()
+            .is_some_and(|guard| guard.as_ref() == Some(expected))
+    }
+
+    fn clear(&self) {
+        if let Ok(mut guard) = self.entry.lock() {
+            *guard = None;
+        }
+    }
+
+    fn install(&self, verified: CachedTemplateBundle) {
+        if let Ok(mut guard) = self.entry.lock() {
+            *guard = Some(verified);
+        }
+    }
+}
+
 /// Open, verify, and inspect a sealed Base Template Snapshot bundle without
 /// re-opening its directory or artifact paths during subsequent staging.
 ///
@@ -151,6 +199,40 @@ pub fn open_and_inspect_template_snapshot_bundle(
         expected_memory_mib,
         expected_kernel_sha256,
         expected_rootfs_sha256,
+        None,
+        sha256_bounded_file,
+    )
+}
+
+/// Open, verify, and inspect a sealed Base Template Snapshot bundle, skipping
+/// redundant SHA-256 reads of unchanged sealed artifacts when `cache` holds an
+/// exact `dir`/`manifest`/artifact `FileStamp` and manifest-digest match.
+///
+/// Any mismatch clears the cache entry and fails closed via full re-hashing.
+///
+/// # Errors
+/// Returns [`RuntimeError`] if path trust, permissions, `nlink == 1`, manifest
+/// invariants, lengths, stamps, or SHA-256 verification fail.
+pub fn open_and_inspect_template_snapshot_bundle_cached(
+    template_dir: &Path,
+    expected_owner: u32,
+    expected_vcpus: u8,
+    expected_memory_mib: u32,
+    expected_kernel_sha256: &str,
+    expected_rootfs_sha256: &str,
+    cache: &TemplateBundleDigestCache,
+) -> Result<VerifiedTemplateBundle, RuntimeError> {
+    let dir = open_verified_template_dir_trusted(template_dir, expected_owner)?;
+    open_and_inspect_template_snapshot_bundle_with_dir(
+        dir,
+        template_dir,
+        expected_owner,
+        expected_vcpus,
+        expected_memory_mib,
+        expected_kernel_sha256,
+        expected_rootfs_sha256,
+        Some(cache),
+        sha256_bounded_file,
     )
 }
 
@@ -172,9 +254,61 @@ fn open_and_inspect_template_snapshot_bundle_open(
         expected_memory_mib,
         expected_kernel_sha256,
         expected_rootfs_sha256,
+        None,
+        sha256_bounded_file,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn verify_or_lookup_template_bundle(
+    dir: &File,
+    dir_stamp: &FileStamp,
+    base_state: &mut File,
+    base_mem: &mut File,
+    base_rootfs: &mut File,
+    candidate: CachedTemplateBundle,
+    cache: Option<&TemplateBundleDigestCache>,
+    hash_artifact: &mut impl FnMut(&mut File, &FileStamp) -> Result<String, RuntimeError>,
+) -> Result<bool, RuntimeError> {
+    let cache_hit = cache.is_some_and(|c| c.lookup(&candidate))
+        && FileStamp::from_metadata(&dir.metadata()?) == *dir_stamp
+        && FileStamp::from_metadata(&base_state.metadata()?) == candidate.state_stamp
+        && FileStamp::from_metadata(&base_mem.metadata()?) == candidate.mem_stamp
+        && FileStamp::from_metadata(&base_rootfs.metadata()?) == candidate.rootfs_stamp;
+    if cache_hit {
+        return Ok(true);
+    }
+    if let Some(c) = cache {
+        c.clear();
+    }
+    verify_artifact_digest(
+        base_state,
+        &candidate.state_stamp,
+        &candidate.state_sha256,
+        hash_artifact,
+    )?;
+    verify_artifact_digest(
+        base_mem,
+        &candidate.mem_stamp,
+        &candidate.mem_sha256,
+        hash_artifact,
+    )?;
+    verify_artifact_digest(
+        base_rootfs,
+        &candidate.rootfs_stamp,
+        &candidate.rootfs_sha256,
+        hash_artifact,
+    )?;
+    if FileStamp::from_metadata(&dir.metadata()?) != *dir_stamp {
+        return Err(invalid("template directory changed during verification"));
+    }
+    if let Some(c) = cache {
+        c.install(candidate);
+    }
+    Ok(false)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn open_and_inspect_template_snapshot_bundle_with_dir(
     dir: File,
     template_dir_path: &Path,
@@ -183,30 +317,67 @@ fn open_and_inspect_template_snapshot_bundle_with_dir(
     expected_memory_mib: u32,
     expected_kernel_sha256: &str,
     expected_rootfs_sha256: &str,
+    cache: Option<&TemplateBundleDigestCache>,
+    mut hash_artifact: impl FnMut(&mut File, &FileStamp) -> Result<String, RuntimeError>,
 ) -> Result<VerifiedTemplateBundle, RuntimeError> {
-    let manifest = open_and_verify_manifest(&dir, expected_owner)?;
+    let started = timing_log_enabled().then(Instant::now);
+    let dir_stamp = FileStamp::from_metadata(&dir.metadata()?);
+    let (manifest, manifest_stamp, manifest_sha256) =
+        open_and_verify_manifest(&dir, expected_owner)?;
 
-    let (base_state, base_state_stamp, _state_len) = open_and_verify_sealed_artifact(
+    let expected_state_sha = valid_manifest_artifact_digest(manifest.state_sha256.as_deref())?;
+    let expected_mem_sha = valid_manifest_artifact_digest(manifest.memory_sha256.as_deref())?;
+    let expected_disk_sha = valid_manifest_artifact_digest(manifest.disk_sha256.as_deref())?;
+
+    let (mut base_state, base_state_stamp, _state_len) = open_verified_sealed_artifact_fd(
         &dir,
         BASE_STATE_FILE,
         expected_owner,
         manifest.state_bytes,
-        manifest.state_sha256.as_deref(),
     )?;
-    let (base_mem, base_mem_stamp, memory_bytes) = open_and_verify_sealed_artifact(
+    let (mut base_mem, base_mem_stamp, memory_bytes) = open_verified_sealed_artifact_fd(
         &dir,
         BASE_MEMORY_FILE,
         expected_owner,
         manifest.memory_bytes,
-        manifest.memory_sha256.as_deref(),
     )?;
-    let (base_rootfs, base_rootfs_stamp, _disk_len) = open_and_verify_sealed_artifact(
+    let (mut base_rootfs, base_rootfs_stamp, _disk_len) = open_verified_sealed_artifact_fd(
         &dir,
         BASE_ROOTFS_FILE,
         expected_owner,
         manifest.disk_bytes,
-        manifest.disk_sha256.as_deref(),
     )?;
+
+    let candidate = CachedTemplateBundle {
+        template_dir: template_dir_path.to_path_buf(),
+        expected_owner,
+        dir_stamp: dir_stamp.clone(),
+        manifest_stamp,
+        manifest_sha256,
+        state_stamp: base_state_stamp.clone(),
+        state_sha256: expected_state_sha.to_owned(),
+        mem_stamp: base_mem_stamp.clone(),
+        mem_sha256: expected_mem_sha.to_owned(),
+        rootfs_stamp: base_rootfs_stamp.clone(),
+        rootfs_sha256: expected_disk_sha.to_owned(),
+    };
+
+    let cache_hit = verify_or_lookup_template_bundle(
+        &dir,
+        &dir_stamp,
+        &mut base_state,
+        &mut base_mem,
+        &mut base_rootfs,
+        candidate,
+        cache,
+        &mut hash_artifact,
+    )?;
+    if let Some(t0) = started {
+        eprintln!(
+            "[sandproof-timing] stage=inspect_template_bundle cache_hit={cache_hit} elapsed_ms={:.3}",
+            t0.elapsed().as_secs_f64() * 1_000.0
+        );
+    }
 
     let expected_bytes = u64::from(expected_memory_mib).checked_mul(1_048_576);
     let inspection = TemplateBundleInspection {
@@ -626,7 +797,7 @@ fn open_verified_template_file(
 fn open_and_verify_manifest(
     dir: &File,
     expected_owner: u32,
-) -> Result<TemplateSnapshotManifest, RuntimeError> {
+) -> Result<(TemplateSnapshotManifest, FileStamp, [u8; 32]), RuntimeError> {
     let (manifest_file, manifest_stamp, manifest_len) = open_verified_template_file(
         dir,
         TEMPLATE_MANIFEST_FILE,
@@ -653,29 +824,41 @@ fn open_and_verify_manifest(
     {
         return Err(invalid("template manifest failed sealed v1 invariants"));
     }
-    Ok(manifest)
+    let manifest_sha256: [u8; 32] = Sha256::digest(&manifest_bytes).into();
+    Ok((manifest, manifest_stamp, manifest_sha256))
 }
 
-fn open_and_verify_sealed_artifact(
+fn valid_manifest_artifact_digest(digest: Option<&str>) -> Result<&str, RuntimeError> {
+    digest
+        .filter(|value| is_valid_sha256_hex(value))
+        .ok_or(invalid("template manifest missing valid artifact sha256"))
+}
+
+fn open_verified_sealed_artifact_fd(
     template_dir: &File,
     name: &str,
     expected_owner: u32,
     expected_bytes: u64,
-    expected_sha256: Option<&str>,
 ) -> Result<(File, FileStamp, u64), RuntimeError> {
-    let expected_sha256 = expected_sha256
-        .filter(|digest| is_valid_sha256_hex(digest))
-        .ok_or(invalid("template manifest missing valid artifact sha256"))?;
-    let (mut file, stamp, len) =
+    let (file, stamp, len) =
         open_verified_template_file(template_dir, name, expected_owner, u64::MAX)?;
     if len != expected_bytes {
         return Err(invalid("template artifact length differs from manifest"));
     }
-    let actual_sha256 = sha256_bounded_file(&mut file, &stamp)?;
+    Ok((file, stamp, len))
+}
+
+fn verify_artifact_digest(
+    file: &mut File,
+    stamp: &FileStamp,
+    expected_sha256: &str,
+    hash_artifact: &mut impl FnMut(&mut File, &FileStamp) -> Result<String, RuntimeError>,
+) -> Result<(), RuntimeError> {
+    let actual_sha256 = hash_artifact(file, stamp)?;
     if actual_sha256 != expected_sha256 {
         return Err(invalid("template artifact sha256 mismatch"));
     }
-    Ok((file, stamp, len))
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -3117,5 +3300,105 @@ mod tests {
         let writable_bundle = writable_parent.join("bundle");
         build_sealed_test_bundle(&writable_bundle, &manifest);
         assert!(open_verified_template_dir_trusted(&writable_bundle, uid).is_err());
+    }
+
+    #[test]
+    fn template_bundle_digest_cache_hits_on_matching_stamps_and_invalidates_on_mutation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let root_tmp = tempfile::tempdir().unwrap();
+        let uid = rustix::process::geteuid().as_raw();
+        let kernel_sha = "1".repeat(64);
+        let rootfs_sha = "2".repeat(64);
+        let mem_mib = 1_u32;
+        let mem_bytes = u64::from(mem_mib) * 1_048_576;
+        let manifest = TemplateSnapshotManifest {
+            version: 1,
+            vcpu_count: 2,
+            memory_mib: mem_mib,
+            kernel_sha256: kernel_sha.clone(),
+            rootfs_sha256: rootfs_sha.clone(),
+            state_bytes: 4096,
+            memory_bytes: mem_bytes,
+            disk_bytes: 8192,
+            tenant_free_sealed: true,
+            state_sha256: Some(String::new()),
+            memory_sha256: Some(String::new()),
+            disk_sha256: Some(String::new()),
+        };
+
+        let bundle_dir = root_tmp.path().join("cached-bundle");
+        build_sealed_test_bundle(&bundle_dir, &manifest);
+
+        let cache = TemplateBundleDigestCache::default();
+        let hash_calls = AtomicUsize::new(0);
+        let open_with_counter = |dir: &Path| {
+            let dir_fd = open_verified_template_dir(dir, uid)?;
+            open_and_inspect_template_snapshot_bundle_with_dir(
+                dir_fd,
+                dir,
+                uid,
+                2,
+                mem_mib,
+                &kernel_sha,
+                &rootfs_sha,
+                Some(&cache),
+                |file, stamp| {
+                    hash_calls.fetch_add(1, Ordering::Relaxed);
+                    sha256_bounded_file(file, stamp)
+                },
+            )
+        };
+
+        // First open computes SHA-256 on all 3 artifacts and populates cache.
+        let first = open_with_counter(&bundle_dir).unwrap();
+        assert!(first.inspection().stamps_valid);
+        assert_eq!(hash_calls.load(Ordering::Relaxed), 3);
+
+        // Second open with unchanged stamps hits cache (0 SHA-256 reads).
+        let second = open_with_counter(&bundle_dir).unwrap();
+        assert!(second.inspection().stamps_valid);
+        assert_eq!(hash_calls.load(Ordering::Relaxed), 3);
+
+        // Tampering with base-mem.bin changes its stamp -> cache miss -> full re-hash -> reject!
+        std::fs::set_permissions(&bundle_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        flip_first_byte_preserving_len(&bundle_dir, BASE_MEMORY_FILE, mem_bytes);
+        std::fs::set_permissions(&bundle_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(open_with_counter(&bundle_dir).is_err());
+        assert!(
+            hash_calls.load(Ordering::Relaxed) >= 4,
+            "mutated artifact must force re-hash"
+        );
+        assert!(
+            cache.entry.lock().unwrap().is_none(),
+            "failed verification must leave cache empty"
+        );
+
+        // Restoring a fresh valid bundle repopulates cache cleanly.
+        let bundle_dir2 = root_tmp.path().join("cached-bundle-2");
+        build_sealed_test_bundle(&bundle_dir2, &manifest);
+        let before_repopulate = hash_calls.load(Ordering::Relaxed);
+        assert!(open_with_counter(&bundle_dir2).is_ok());
+        assert_eq!(hash_calls.load(Ordering::Relaxed), before_repopulate + 3);
+        assert!(open_with_counter(&bundle_dir2).is_ok());
+        assert_eq!(hash_calls.load(Ordering::Relaxed), before_repopulate + 3);
+
+        // Updating template-manifest.json (even with identical digest fields) changes its stamp -> miss!
+        std::fs::set_permissions(&bundle_dir2, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let manifest_path = bundle_dir2.join(TEMPLATE_MANIFEST_FILE);
+        let mut raw = std::fs::read(&manifest_path).unwrap();
+        raw.push(b'\n');
+        std::fs::set_permissions(&manifest_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&manifest_path, raw).unwrap();
+        std::fs::set_permissions(&manifest_path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        std::fs::set_permissions(&bundle_dir2, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let before_manifest_change = hash_calls.load(Ordering::Relaxed);
+        assert!(open_with_counter(&bundle_dir2).is_ok());
+        assert_eq!(
+            hash_calls.load(Ordering::Relaxed),
+            before_manifest_change + 3,
+            "manifest stamp change must trigger fail-closed re-hash"
+        );
     }
 }

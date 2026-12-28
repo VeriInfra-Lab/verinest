@@ -394,12 +394,24 @@ impl Runtime {
         // fixed material project before ownership transfer or first VMM write.
         // Failure leaves the original paused VM and charged partial directory.
         layout.assign_new_capture_project(&directory)?;
+        let timing_on = super::timing_log_enabled();
+        let diff_t0 = timing_on.then(std::time::Instant::now);
         let diff = self.prepare_capture_memory(&paused.original, &directory, directory_key)?;
         let kind = if diff.is_some() {
             CaptureKind::Diff
         } else {
             CaptureKind::Full
         };
+        if let Some(t0) = diff_t0 {
+            let kind_name = match kind {
+                CaptureKind::Diff => "diff",
+                CaptureKind::Full => "full",
+            };
+            eprintln!(
+                "[sandproof-timing] stage=prepare_capture_memory kind={kind_name} elapsed_ms={:.3}",
+                t0.elapsed().as_secs_f64() * 1_000.0
+            );
+        }
         fs::fchown(
             &directory,
             Some(Uid::from_raw(self.config.vm_uid)),
@@ -409,7 +421,14 @@ impl Runtime {
         if let Some(diff) = &diff {
             diff.require_unchanged_lineage(&paused.original.root, &directory)?;
         }
+        let api_t0 = timing_on.then(std::time::Instant::now);
         self.send_snapshot_request(paused, layout, directory_key, limits, kind)?;
+        if let Some(t0) = api_t0 {
+            eprintln!(
+                "[sandproof-timing] stage=snapshot_create_api elapsed_ms={:.3}",
+                t0.elapsed().as_secs_f64() * 1_000.0
+            );
+        }
         self.verify_original_capture(paused, true)?;
         if let Some(diff) = &diff {
             diff.require_unchanged_lineage(&paused.original.root, &directory)?;

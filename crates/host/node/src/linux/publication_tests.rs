@@ -64,6 +64,8 @@ fn worker(path: &Path) -> LinuxWorker {
         validated_artifacts: Mutex::default(),
         prewarm_pool,
         cached_image_digests: Mutex::default(),
+        cached_template_bundle: sandbox_runtime::TemplateBundleDigestCache::default(),
+        slot_namespace_locks: Mutex::default(),
         seal_seq: std::sync::atomic::AtomicU64::new(0),
     }
 }

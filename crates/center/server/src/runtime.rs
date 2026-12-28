@@ -341,6 +341,25 @@ fn should_refresh_observation(
     last_refresh.is_none_or(|prev| now.saturating_duration_since(prev) >= interval)
 }
 
+fn next_fast_until_after_outcome(
+    current: Option<tokio::time::Instant>,
+    outcome: RoundOutcome,
+    has_pending: bool,
+    now: tokio::time::Instant,
+) -> Option<tokio::time::Instant> {
+    match outcome {
+        RoundOutcome::Shutdown => None,
+        RoundOutcome::Woken => Some(now + FAST_RECONCILE_WINDOW),
+        RoundOutcome::Timer => {
+            if has_pending {
+                Some(current.unwrap_or(now + FAST_RECONCILE_WINDOW))
+            } else {
+                None
+            }
+        }
+    }
+}
+
 async fn coordinate(
     application: Arc<Application>,
     observation: ObservationWork,
@@ -369,7 +388,6 @@ async fn coordinate(
         let observation = observation.clone();
         let has_pending = Arc::new(AtomicBool::new(false));
         let has_pending_flag = Arc::clone(&has_pending);
-        let check_pending = fast_until.is_some();
         let outcome = observation_round_outcome(
             &admission,
             round_interval,
@@ -377,28 +395,15 @@ async fn coordinate(
             Some(&wakeup),
             move || {
                 let pending = if do_refresh {
-                    if check_pending {
-                        app.lifecycle_background_round_has_pending(|| {
-                            observation::refresh(
-                                &app,
-                                &observation.authority,
-                                &observation.hosts,
-                                observation.policy,
-                                &observation.handle,
-                            )
-                        })
-                    } else {
-                        app.lifecycle_background_round(|| {
-                            observation::refresh(
-                                &app,
-                                &observation.authority,
-                                &observation.hosts,
-                                observation.policy,
-                                &observation.handle,
-                            )
-                        });
-                        false
-                    }
+                    app.lifecycle_background_round_has_pending(|| {
+                        observation::refresh(
+                            &app,
+                            &observation.authority,
+                            &observation.hosts,
+                            observation.policy,
+                            &observation.handle,
+                        )
+                    })
                 } else {
                     app.lifecycle_background_round_has_pending(|| Ok(()))
                 };
@@ -406,17 +411,15 @@ async fn coordinate(
             },
         )
         .await?;
-        match outcome {
-            RoundOutcome::Shutdown => break,
-            RoundOutcome::Woken => {
-                fast_until = Some(tokio::time::Instant::now() + FAST_RECONCILE_WINDOW);
-            }
-            RoundOutcome::Timer => {
-                if !has_pending.load(Ordering::Relaxed) {
-                    fast_until = None;
-                }
-            }
+        if outcome == RoundOutcome::Shutdown {
+            break;
         }
+        fast_until = next_fast_until_after_outcome(
+            fast_until,
+            outcome,
+            has_pending.load(Ordering::Relaxed),
+            tokio::time::Instant::now(),
+        );
     }
     Ok(())
 }
@@ -723,5 +726,41 @@ mod tests {
         .await
         .unwrap();
         assert!(timer_outcome == RoundOutcome::Timer);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn next_fast_until_after_outcome_arms_and_clears_properly() {
+        let now = tokio::time::Instant::now();
+        let existing = now + Duration::from_secs(3);
+        let expected_window = now + FAST_RECONCILE_WINDOW;
+
+        assert_eq!(
+            next_fast_until_after_outcome(None, RoundOutcome::Woken, false, now),
+            Some(expected_window)
+        );
+        assert_eq!(
+            next_fast_until_after_outcome(Some(existing), RoundOutcome::Woken, false, now),
+            Some(expected_window)
+        );
+        assert_eq!(
+            next_fast_until_after_outcome(None, RoundOutcome::Timer, true, now),
+            Some(expected_window)
+        );
+        assert_eq!(
+            next_fast_until_after_outcome(Some(existing), RoundOutcome::Timer, true, now),
+            Some(existing)
+        );
+        assert_eq!(
+            next_fast_until_after_outcome(None, RoundOutcome::Timer, false, now),
+            None
+        );
+        assert_eq!(
+            next_fast_until_after_outcome(Some(existing), RoundOutcome::Timer, false, now),
+            None
+        );
+        assert_eq!(
+            next_fast_until_after_outcome(Some(existing), RoundOutcome::Shutdown, true, now),
+            None
+        );
     }
 }

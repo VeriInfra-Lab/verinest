@@ -588,8 +588,18 @@ impl WorkExecution for NodeHost {
         has_frozen_roster: bool,
     ) -> Result<sandproof_controller_service::capture::FullCaptureWorkRequest, ApplicationError>
     {
-        self.prepare_full_capture(pause, source, has_frozen_roster)
-            .map_err(|_| ApplicationError::Busy)
+        let started = sandbox_runtime::timing_log_enabled().then(Instant::now);
+        let result = self
+            .prepare_full_capture(pause, source, has_frozen_roster)
+            .map_err(|_| ApplicationError::Busy);
+        if let Some(t0) = started {
+            eprintln!(
+                "[sandproof-timing] stage=propose_lifecycle_full ok={} elapsed_ms={:.3}",
+                result.is_ok(),
+                t0.elapsed().as_secs_f64() * 1_000.0
+            );
+        }
+        result
     }
 
     fn prepare_lifecycle_capture_worker(
@@ -601,6 +611,7 @@ impl WorkExecution for NodeHost {
         Box<dyn sandproof_controller_service::capture::PreparedFullCapture<Self::Evidence>>,
         ApplicationError,
     > {
+        let started = sandbox_runtime::timing_log_enabled().then(Instant::now);
         let prepared = self
             .prepare_capture_worker(action, full, source)
             .map_err(|error| {
@@ -610,6 +621,12 @@ impl WorkExecution for NodeHost {
                     FaultContext::action(action),
                 )
             })?;
+        if let Some(t0) = started {
+            eprintln!(
+                "[sandproof-timing] stage=prepare_capture_worker elapsed_ms={:.3}",
+                t0.elapsed().as_secs_f64() * 1_000.0
+            );
+        }
         let binding = prepared
             .worker_binding()
             .map_err(|_| ApplicationError::Busy)?;
@@ -1013,6 +1030,7 @@ impl HostSlots for NodeHost {
         source: &sandproof_controller_service::capture::SourceObservationRequirement,
         committed: &sandproof_controller_service::capture::CommittedCaptureExpectation,
     ) -> Result<(), ApplicationError> {
+        let total_started = sandbox_runtime::timing_log_enabled().then(Instant::now);
         if committed.work() != full {
             return Err(ApplicationError::Busy);
         }
@@ -1027,11 +1045,15 @@ impl HostSlots for NodeHost {
                 self.worker.host_bootstrap_inputs(),
             )
             .map_err(|_| ApplicationError::Busy)?;
+        let observe_started = total_started.map(|_| Instant::now());
         self.observe_committed_capture(committed)
             .map_err(|_| ApplicationError::Busy)?;
+        let observe_ms = observe_started.map_or(0.0, |t0| t0.elapsed().as_secs_f64() * 1_000.0);
         #[cfg(debug_assertions)]
         faults::before_host_slot_release();
-        self.worker
+        let release_started = total_started.map(|_| Instant::now());
+        let release_res = self
+            .worker
             .release_unload_host_slot(context, full, source, committed.seal_action())
             .map_err(|error| {
                 busy(
@@ -1039,7 +1061,16 @@ impl HostSlots for NodeHost {
                     FaultStage::ReleaseSlot,
                     FaultContext::slot(context),
                 )
-            })?;
+            });
+        let release_ms = release_started.map_or(0.0, |t0| t0.elapsed().as_secs_f64() * 1_000.0);
+        if let Some(t0) = total_started {
+            eprintln!(
+                "[sandproof-timing] stage=release_lifecycle_host_slot ok={} observe_ms={observe_ms:.3} release_ms={release_ms:.3} total_ms={:.3}",
+                release_res.is_ok(),
+                t0.elapsed().as_secs_f64() * 1_000.0
+            );
+        }
+        release_res?;
         #[cfg(debug_assertions)]
         faults::after_host_slot_release();
         Ok(())
@@ -1264,7 +1295,8 @@ impl HostCapacity for NodeHost {
         requirement: &sandproof_controller_service::capture::SourceObservationRequirement,
     ) -> Result<sandproof_controller_service::capture::RawSourceObservation, WorkerTransportError>
     {
-        crate::source_observation::observe(
+        let started = sandbox_runtime::timing_log_enabled().then(Instant::now);
+        let result = crate::source_observation::observe(
             &self.worker,
             self.host_epoch_source.as_ref(),
             requirement,
@@ -1272,7 +1304,15 @@ impl HostCapacity for NodeHost {
         .map_err(|error| {
             project(FaultStage::Observe, FaultContext::default(), error.as_ref()).emit();
             WorkerTransportError::ConnectionLost
-        })
+        });
+        if let Some(t0) = started {
+            eprintln!(
+                "[sandproof-timing] stage=observe_lifecycle_source ok={} elapsed_ms={:.3}",
+                result.is_ok(),
+                t0.elapsed().as_secs_f64() * 1_000.0
+            );
+        }
+        result
     }
     fn available_compute(&self) -> Result<(u64, u64), ApplicationError> {
         crate::host_capacity::available_compute().map_err(|error| {

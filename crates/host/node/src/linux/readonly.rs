@@ -52,6 +52,8 @@ impl LinuxWorker {
             validated_artifacts: Mutex::new(BTreeMap::new()),
             prewarm_pool,
             cached_image_digests: Mutex::new(None),
+            cached_template_bundle: sandbox_runtime::TemplateBundleDigestCache::default(),
+            slot_namespace_locks: Mutex::new(BTreeMap::new()),
             seal_seq: AtomicU64::new(0),
         };
         // The SAME original reader rejects Initializing and validates every

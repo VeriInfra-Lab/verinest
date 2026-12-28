@@ -25,8 +25,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -424,6 +424,8 @@ pub struct LinuxWorker {
     validated_artifacts: Mutex<BTreeMap<PathBuf, ArtifactStamp>>,
     prewarm_pool: prewarm_pool::PrewarmPool,
     cached_image_digests: Mutex<Option<CachedImageDigests>>,
+    cached_template_bundle: sandbox_runtime::TemplateBundleDigestCache,
+    slot_namespace_locks: Mutex<BTreeMap<u64, Arc<guest_transport::SlotNamespaceLock>>>,
     seal_seq: AtomicU64,
 }
 
@@ -633,6 +635,8 @@ impl LinuxWorker {
             validated_artifacts: Mutex::new(BTreeMap::new()),
             prewarm_pool,
             cached_image_digests: Mutex::new(None),
+            cached_template_bundle: sandbox_runtime::TemplateBundleDigestCache::default(),
+            slot_namespace_locks: Mutex::new(BTreeMap::new()),
             seal_seq: AtomicU64::new(0),
         };
         worker.initialize_host_slots()?;
