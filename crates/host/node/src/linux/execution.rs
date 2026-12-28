@@ -355,43 +355,47 @@ impl LinuxWorker {
                         if let Some(layout) = self.snapshot_layout() {
                             runtime.ensure_template_merkle_leaves(&bundle, &layout)?;
                         }
-                        let claimed_shell = self.prewarm_pool.claim_prewarm_shell();
-                        let handoff = claimed_shell.as_ref().map(|shell| {
-                            sandbox_runtime::PrewarmedNetworkHandoff {
-                                source_netns: shell.netns_name.clone(),
-                                expected_inode: shell.netns_inode,
-                                expected_device: shell.netns_device,
-                            }
-                        });
-                        let result = runtime.create_from_verified_template_snapshot_with_handoff(
-                            &name,
-                            &bundle,
-                            None,
-                            track_dirty_pages,
-                            true,
-                            Duration::from_secs(30),
-                            handoff.as_ref(),
-                        );
+                        let claimed_shell = std::cell::RefCell::new(None);
+                        let prewarmed = std::cell::Cell::new(false);
+                        let result = runtime
+                            .create_from_verified_template_snapshot_with_lazy_handoff(
+                                &name,
+                                &bundle,
+                                None,
+                                track_dirty_pages,
+                                true,
+                                Duration::from_secs(30),
+                                || {
+                                    let shell = self.prewarm_pool.claim_prewarm_shell();
+                                    let handoff = shell.as_ref().map(|shell| {
+                                        sandbox_runtime::PrewarmedNetworkHandoff {
+                                            source_netns: shell.netns_name.clone(),
+                                            expected_inode: shell.netns_inode,
+                                            expected_device: shell.netns_device,
+                                        }
+                                    });
+                                    if handoff.is_some() {
+                                        prewarmed.set(true);
+                                    }
+                                    *claimed_shell.borrow_mut() = shell;
+                                    handoff
+                                },
+                            );
+                        if let Some(shell) = claimed_shell.borrow().as_ref() {
+                            self.prewarm_pool.retire_claimed_shell(shell);
+                        }
                         match result {
                             Ok(loaded) => {
-                                if let Some(shell) = claimed_shell.as_ref() {
-                                    self.prewarm_pool.retire_claimed_shell(shell);
-                                }
                                 if sandbox_runtime::timing_log_enabled() {
                                     eprintln!(
                                         "[sandproof-timing] stage=prepare_template vm={name} prewarmed={} elapsed_ms={:.3}",
-                                        handoff.is_some(),
+                                        prewarmed.get(),
                                         started.elapsed().as_secs_f64() * 1_000.0
                                     );
                                 }
                                 Ok(loaded)
                             }
-                            Err(err) => {
-                                if let Some(shell) = claimed_shell.as_ref() {
-                                    self.prewarm_pool.retire_claimed_shell(shell);
-                                }
-                                Err(err.into())
-                            }
+                            Err(err) => Err(err.into()),
                         }
                     },
                     || {

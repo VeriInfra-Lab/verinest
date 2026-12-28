@@ -301,4 +301,64 @@ impl<H: ControllerHost> ControllerApplication<H> {
             Ok(_) | Err(_) => Ok(None),
         }
     }
+
+    // Called only by the owner of ActiveSandbox, after a readonly observation
+    // did not recover a result for an unlaunched Resume PrepareVm whose
+    // MayHaveExecuted marker is still unset.
+    pub(super) fn continue_unlaunched_restore_prepare(
+        &self,
+        host: &H,
+        action: &WorkAction<core::EffectId>,
+    ) -> Result<Option<sandproof_protocol::WorkReceipt<H::Evidence>>, ApplicationError> {
+        let core::Command::PrepareVm {
+            sandbox,
+            epoch,
+            generation,
+            vm,
+            slot,
+            source: Some(_),
+        } = *action.command.command()
+        else {
+            return Ok(None);
+        };
+        {
+            let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+            let world = inner.journal.world().map_err(map_journal)?;
+            if world.sandbox_record(sandbox).is_none_or(|row| {
+                row.terminal
+                    || row.phase != core::Phase::Starting
+                    || row.epoch != epoch
+                    || row.generation != generation
+                    || row
+                        .current_operation
+                        .is_none_or(|operation| operation.kind != core::OperationKind::Resume)
+            }) {
+                return Ok(None);
+            }
+            if world.vm_record(vm).is_some() || world.slot_record(slot).is_some() {
+                return Ok(None);
+            }
+            if !inner
+                .journal
+                .lifecycle_restore_pre_activation_unmarked(action)
+                .map_err(map_journal)?
+            {
+                return Ok(None);
+            }
+        }
+        let Some((work, None)) = self.restore_execution_context(action)? else {
+            return Ok(None);
+        };
+        match host.continue_unlaunched_restore_prepare(action, &work)? {
+            Some(receipt)
+                if matches!(
+                    &receipt.outcome,
+                    sandproof_protocol::WorkOutcome::ObservedSuccess(_)
+                ) =>
+            {
+                Ok(Some(receipt))
+            }
+            Some(_) | None => Ok(None),
+        }
+    }
 }

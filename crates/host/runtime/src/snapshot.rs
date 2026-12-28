@@ -589,3 +589,4 @@ pub use source_configuration::{OriginalConfigurationObservation, SourceConfigura
 #[path = "paused_observation.rs"]
 mod paused_observation;
 pub use paused_observation::OriginalPauseObservation;
+pub(crate) use paused_observation::RestoreStartupProcessState;

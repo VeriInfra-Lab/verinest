@@ -181,8 +181,8 @@ impl ControllerJournal {
         &self.journal.connection
     }
 
-    /// Require an uncertain prepare to belong to the exact current create
-    /// operation and its saved resource plan, not just a matching VM number.
+    /// Require an uncertain prepare to belong to the exact current create or
+    /// resume operation and its saved resource plan, not just a matching VM number.
     /// # Errors
     /// Rejects an invalid projected operation identity.
     pub fn matches_current_prepare(
@@ -195,6 +195,7 @@ impl ControllerJournal {
             generation,
             vm,
             slot,
+            source,
             ..
         } = action.command.command()
         else {
@@ -213,7 +214,11 @@ impl ControllerJournal {
         let Some(plan) = world.operation_plan(key) else {
             return Ok(false);
         };
-        Ok(operation.kind == core::OperationKind::Create
+        Ok(matches!(
+            operation.kind,
+            core::OperationKind::Create | core::OperationKind::Resume
+        ) && ((operation.kind == core::OperationKind::Create) == source.is_none())
+            && plan.restore_from == *source
             && action.identity.owner == identity::owner_id(record.owner)?
             && action.identity.sandbox == identity::sandbox_id(&self.namespace, *sandbox)?
             && action.identity.operation == identity::operation_id(&self.namespace, key)?

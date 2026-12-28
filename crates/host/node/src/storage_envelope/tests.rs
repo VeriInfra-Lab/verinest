@@ -52,7 +52,7 @@ fn exact_closed_layout_caps_include_free_cells_stages_and_idle_routes() {
     let (identity, lease) = validate_configuration(&config).unwrap();
     let bounds = HostMetadataEnvelope::derive(&config, 1).unwrap();
     // Guard the audited layout. Additions must update the derived expectation.
-    assert_eq!(CLAIM_RECORD_NAMES.len(), 16);
+    assert_eq!(CLAIM_RECORD_NAMES.len(), 17);
     assert_eq!(
         host_slots::retirement_paths(&config, host_slots::maximum_binding()).len(),
         5
@@ -63,16 +63,16 @@ fn exact_closed_layout_caps_include_free_cells_stages_and_idle_routes() {
         bounds.payload_bytes,
         10 * (2 * node_staging::MAX_PAYLOAD as u64 + identity)
             + lease
-            + 32 * MAX_CLAIM_RECORD_BYTES
+            + 34 * MAX_CLAIM_RECORD_BYTES
             + 20 * MAX_HELPER_MARKER_BYTES
     );
-    assert_eq!(bounds.file_count, 83);
+    assert_eq!(bounds.file_count, 85);
     assert_eq!(bounds.directory_count, 19);
-    assert_eq!(bounds.inode_count, 102);
+    assert_eq!(bounds.inode_count, 104);
     let all_live = HostMetadataEnvelope::derive(&config, u64::MAX).unwrap();
-    assert_eq!(all_live.file_count, 130);
+    assert_eq!(all_live.file_count, 134);
     assert_eq!(all_live.directory_count, 25);
-    assert_eq!(all_live.inode_count, 155);
+    assert_eq!(all_live.inode_count, 159);
 }
 
 #[test]
@@ -291,7 +291,7 @@ fn envelope_scales_cleanly_for_slots_1_4_8_16_32_with_16_routes() {
         let live = slots.min(64);
         let bounds = HostMetadataEnvelope::derive(&cfg, 64).unwrap();
         let targets = 1 + 2 * slots + 5 * live;
-        let claim_files = 32 * live;
+        let claim_files = 34 * live;
         let helper_files = 2 * slots * 17;
         let expected_inodes = (targets * 3 + 1 + claim_files + helper_files) + (8 + live + targets);
         let expected_payload = targets * (2 * node_staging::MAX_PAYLOAD as u64 + identity)

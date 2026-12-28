@@ -57,7 +57,7 @@ pub use snapshot_restore::template_create::{
     open_and_inspect_template_snapshot_bundle, open_and_inspect_template_snapshot_bundle_cached,
 };
 pub use snapshot_restore::{
-    LoadedSnapshotObservation, LoadedSnapshotState, SnapshotRestoreOptions,
+    LoadedSnapshotObservation, LoadedSnapshotState, SnapshotRestoreOptions, UnloadedRestoreCleanup,
 };
 #[cfg(feature = "experimental-uffd-balloon")]
 pub use snapshot_restore::{balloon, uffd};
@@ -988,17 +988,32 @@ impl Runtime {
         let record = self.read_record(id)?;
         let state = if let Some(_pidfd) = verified_process(&record)? {
             self.require_launch_jail(id, 0)?;
-            self.verify_cgroup(id, Some(record.pid))?;
-            match self.api(id, "GET", "/", None) {
-                Ok(body) => {
-                    let status: serde_json::Value = serde_json::from_slice(&body)?;
-                    if status.get("state").and_then(serde_json::Value::as_str) == Some("Running") {
-                        VmState::VmmRunning
+            match self.verify_cgroup(id, Some(record.pid)) {
+                Ok(()) => match self.api(id, "GET", "/", None) {
+                    Ok(body) => {
+                        let status: serde_json::Value = serde_json::from_slice(&body)?;
+                        if status.get("state").and_then(serde_json::Value::as_str)
+                            == Some("Running")
+                        {
+                            VmState::VmmRunning
+                        } else {
+                            VmState::Starting
+                        }
+                    }
+                    Err(_) => VmState::ApiUnavailable,
+                },
+                Err(RuntimeError::Io(io_err))
+                    if io_err.kind() == io::ErrorKind::NotFound
+                        || io_err.raw_os_error()
+                            == Some(rustix::io::Errno::SRCH.raw_os_error()) =>
+                {
+                    if verified_process(&record)?.is_none() {
+                        VmState::Stopped
                     } else {
-                        VmState::Starting
+                        return Err(RuntimeError::Io(io_err));
                     }
                 }
-                Err(_) => VmState::ApiUnavailable,
+                Err(error) => return Err(error),
             }
         } else {
             VmState::Stopped
@@ -1088,6 +1103,7 @@ impl Runtime {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn adopt_prewarmed_network(
         &self,
         id: &str,
@@ -1117,6 +1133,7 @@ impl Runtime {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn adopt_prewarmed_network_with(
         &self,
@@ -1130,7 +1147,6 @@ impl Runtime {
         mount_bind: fn(&Path, &Path) -> Result<(), RuntimeError>,
         umount: fn(&Path) -> Result<(), RuntimeError>,
     ) -> Result<(), RuntimeError> {
-        let timing_start = timing_log_enabled().then(Instant::now);
         validate_id(id)?;
         handoff.validate()?;
         self.validate_network_id(id)?;
@@ -1146,6 +1162,33 @@ impl Runtime {
                 resource_id: id.to_owned(),
             },
         )?;
+        self.adopt_prewarmed_network_after_intent_with(
+            netns_root,
+            namespace,
+            id,
+            claim,
+            handoff,
+            expected_uid,
+            check_path,
+            mount_bind,
+            umount,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn adopt_prewarmed_network_after_intent_with(
+        &self,
+        netns_root: &Path,
+        namespace: &Path,
+        id: &str,
+        claim: &Path,
+        handoff: &PrewarmedNetworkHandoff,
+        expected_uid: u32,
+        check_path: fn(&Path) -> Result<(), RuntimeError>,
+        mount_bind: fn(&Path, &Path) -> Result<(), RuntimeError>,
+        umount: fn(&Path) -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        let timing_start = timing_log_enabled().then(Instant::now);
         let source_path = netns_root.join(&handoff.source_netns);
         check_path(&source_path)?;
         verify_netns_handle(
@@ -1197,6 +1240,23 @@ impl Runtime {
             return Err(err);
         }
 
+        // Remove the .prewarm/<shell_id> marker immediately once the source
+        // netns handle is unmounted/unlinked, BEFORE persisting network.json,
+        // minimizing the Claimed marker window across crashes.
+        let prewarm_dir = self
+            .config
+            .chroot_base
+            .join(".prewarm")
+            .join(&handoff.source_netns);
+        if let Ok(meta) = fs::symlink_metadata(&prewarm_dir)
+            && meta.is_dir()
+            && !meta.file_type().is_symlink()
+            && meta.uid() == expected_uid
+            && meta.mode().trailing_zeros() >= 6
+        {
+            let _ = fs::remove_dir_all(&prewarm_dir);
+        }
+
         let final_meta = verify_netns_handle(
             namespace,
             expected_uid,
@@ -1215,6 +1275,51 @@ impl Runtime {
             log_timing("netns_adopt", id, start.elapsed());
         }
         Ok(())
+    }
+
+    pub(crate) fn prepare_network_with_lazy_handoff(
+        &self,
+        id: &str,
+        claim: &Path,
+        claim_prewarm: impl FnOnce() -> Option<PrewarmedNetworkHandoff>,
+    ) -> Result<(), RuntimeError> {
+        let Some(namespace) = self.config.private_netns.as_ref() else {
+            return Ok(());
+        };
+        validate_id(id)?;
+        self.validate_network_id(id)?;
+        match fs::symlink_metadata(namespace) {
+            Ok(_) => return Err(RuntimeError::AlreadyClaimed),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        // Write network-intent.json BEFORE claiming a prewarmed shell so a
+        // crash during jail/cgroup setup never leaves a Claimed shell behind.
+        self.write_new_record(
+            &claim.join("network-intent.json"),
+            &ResourceMarker {
+                resource_id: id.to_owned(),
+            },
+        )?;
+        if let Some(handoff) = claim_prewarm() {
+            handoff.validate()?;
+            check_trusted_path(Path::new("/run/netns"))?;
+            check_trusted_path(Path::new("/usr/bin/mount"))?;
+            check_trusted_path(Path::new("/usr/bin/umount"))?;
+            self.adopt_prewarmed_network_after_intent_with(
+                Path::new("/run/netns"),
+                namespace,
+                id,
+                claim,
+                &handoff,
+                0,
+                check_trusted_path,
+                run_mount_bind,
+                run_umount,
+            )
+        } else {
+            self.prepare_private_network_after_intent(id, claim, namespace)
+        }
     }
 
     fn prepare_private_network(&self, id: &str, claim: &Path) -> Result<(), RuntimeError> {
@@ -1239,6 +1344,15 @@ impl Runtime {
                 resource_id: id.to_owned(),
             },
         )?;
+        self.prepare_private_network_after_intent(id, claim, namespace)
+    }
+
+    fn prepare_private_network_after_intent(
+        &self,
+        id: &str,
+        claim: &Path,
+        namespace: &Path,
+    ) -> Result<(), RuntimeError> {
         self.run_ip("create namespace", &["netns", "add", id])?;
         check_trusted_path(namespace)?;
         let metadata = fs::symlink_metadata(namespace)?;
@@ -4085,6 +4199,33 @@ mod p3_cleanup_tests {
             "rollback must unlink target_ns on umount failure"
         );
         assert!(!claim_umount.join("network.json").exists());
+
+        // 6. Successful adoption removes <chroot_base>/.prewarm/<source_netns> immediately.
+        let prewarm_dir = dir.path().join(".prewarm").join("sp-prewarm-slot-1");
+        fs::create_dir_all(&prewarm_dir).unwrap();
+        fs::set_permissions(&prewarm_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(prewarm_dir.join("meta.json"), b"{}").unwrap();
+        let claim_ok = dir.path().join("claim-ok");
+        fs::create_dir_all(&claim_ok).unwrap();
+        runtime
+            .adopt_prewarmed_network_with(
+                &netns_root,
+                &target_ns,
+                id,
+                &claim_ok,
+                &handoff,
+                uid,
+                allow_path,
+                link_bind,
+                noop_ok,
+            )
+            .unwrap();
+        assert!(claim_ok.join("network.json").exists());
+        assert!(!source_ns.exists());
+        assert!(
+            !prewarm_dir.exists(),
+            "adopted prewarm shell directory must be removed immediately after network.json commit"
+        );
     }
 
     #[test]

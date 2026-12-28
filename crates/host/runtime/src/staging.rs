@@ -17,6 +17,7 @@ pub const CLAIM_RECORD_NAMES: &[&str] = &[
     "restore-intent.json",
     "restore-loaded.json",
     super::snapshot::diff::USED_RECORD,
+    "jail-intent.json",
     "jail.json",
     super::save_backing::REGISTERED,
     super::save_backing::REMOVED,

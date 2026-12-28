@@ -1333,6 +1333,44 @@ impl Runtime {
             bundle,
             layout,
             prewarm_net,
+            || prewarm_net.cloned(),
+            |_, _| Ok(()),
+        )
+    }
+
+    /// Fast-create a sandbox from an already-opened, already-verified
+    /// [`VerifiedTemplateBundle`], claiming a prewarmed network shell lazily
+    /// only after claim, jail, cgroup, and `network-intent.json` are durable.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError`] if validation, bundle inspection checks,
+    /// network adoption, cloning, jail launch, or `/snapshot/load` fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_from_verified_template_snapshot_with_lazy_handoff(
+        &self,
+        id: &str,
+        bundle: &VerifiedTemplateBundle,
+        layout: Option<&SnapshotLayout>,
+        track_dirty_pages: bool,
+        resume_vm: bool,
+        timeout: Duration,
+        claim_prewarm: impl FnOnce() -> Option<PrewarmedNetworkHandoff>,
+    ) -> Result<LoadedSnapshotObservation, RuntimeError> {
+        let mut spec = TemplateSnapshotSpec::for_fast_create(
+            &bundle.template_dir,
+            self.config.memory_mib,
+            timeout,
+        );
+        spec.track_dirty_pages = track_dirty_pages;
+        spec.resume_vm = resume_vm;
+        self.validate_template_launch_preconditions(id, &spec, layout, None)?;
+        self.create_from_template_snapshot_with_bundle_inner(
+            id,
+            &spec,
+            bundle,
+            layout,
+            None,
+            claim_prewarm,
             |_, _| Ok(()),
         )
     }
@@ -1385,18 +1423,12 @@ impl Runtime {
         layout: Option<&SnapshotLayout>,
         spec: &TemplateSnapshotSpec,
         start: Instant,
-        prewarm_net: Option<&PrewarmedNetworkHandoff>,
+        claim_prewarm: impl FnOnce() -> Option<PrewarmedNetworkHandoff>,
         prepare_uffd: impl FnOnce(&Path, &Path) -> Result<(), RuntimeError>,
     ) -> Result<(Option<crate::RuntimeHelperGuard>, StagedLaunchOutcome), RuntimeError> {
         self.reserve_jail(id, 0)?;
         self.prepare_cgroup(id)?;
-        if self.config.private_netns.is_some() {
-            if let Some(handoff) = prewarm_net {
-                self.adopt_prewarmed_network(id, claim, handoff)?;
-            } else {
-                self.prepare_private_network(id, claim)?;
-            }
-        }
+        self.prepare_network_with_lazy_handoff(id, claim, claim_prewarm)?;
         let gate = self.acquire_helper_gate()?;
         let record = self.spawn_jailer(id, claim)?;
         self.wait_api_socket(id, record.pid)?;
@@ -1505,6 +1537,7 @@ impl Runtime {
             &bundle,
             layout,
             prewarm_net,
+            || prewarm_net.cloned(),
             prepare_uffd,
         )
     }
@@ -1542,13 +1575,15 @@ impl Runtime {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_from_template_snapshot_with_bundle_inner(
         &self,
         id: &str,
         spec: &TemplateSnapshotSpec,
         bundle: &VerifiedTemplateBundle,
         layout: Option<&SnapshotLayout>,
-        prewarm_net: Option<&PrewarmedNetworkHandoff>,
+        _prewarm_net: Option<&PrewarmedNetworkHandoff>,
+        claim_prewarm: impl FnOnce() -> Option<PrewarmedNetworkHandoff>,
         prepare_uffd: impl FnOnce(&Path, &Path) -> Result<(), RuntimeError>,
     ) -> Result<LoadedSnapshotObservation, RuntimeError> {
         let creator = TemplateSnapshotCreate::new(spec.clone())?;
@@ -1590,6 +1625,7 @@ impl Runtime {
 
         let mut _gate = None;
         let mut prepare_uffd = Some(prepare_uffd);
+        let mut claim_prewarm = Some(claim_prewarm);
 
         execute_template_restore_flow(
             &creator,
@@ -1604,15 +1640,11 @@ impl Runtime {
                     let cb = prepare_uffd
                         .take()
                         .ok_or(invalid("duplicate template UFFD setup"))?;
+                    let claim_cb = claim_prewarm
+                        .take()
+                        .ok_or(invalid("duplicate prewarm claim setup"))?;
                     let (gate, outcome) = self.launch_and_stage_template_vm(
-                        id,
-                        &claim,
-                        bundle,
-                        layout,
-                        spec,
-                        start,
-                        prewarm_net,
-                        cb,
+                        id, &claim, bundle, layout, spec, start, claim_cb, cb,
                     )?;
                     _gate = gate;
                     Ok(outcome)

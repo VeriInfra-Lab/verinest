@@ -41,6 +41,14 @@ pub struct LoadedSnapshotObservation {
     pub state: LoadedSnapshotState,
 }
 
+/// Result of inspecting and cleaning partial `Resume` `PrepareVm` staging
+/// before `MayHaveExecuted` is set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnloadedRestoreCleanup {
+    ReadyToLoad,
+    AlreadyLoaded,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RestoreIntent {
@@ -396,6 +404,41 @@ impl Runtime {
         options: SnapshotRestoreOptions,
         prewarm_net: Option<&PrewarmedNetworkHandoff>,
     ) -> Result<LoadedSnapshotObservation, RuntimeError> {
+        self.validate_restore_preconditions(
+            id,
+            bundle,
+            layout,
+            manifest_sha256,
+            options,
+            prewarm_net,
+            &uffd::MemBackend::default_restore_file(),
+        )?;
+        self.load_paused_snapshot_with_lazy_handoff(
+            id,
+            bundle,
+            layout,
+            manifest_sha256,
+            work_sha256,
+            options,
+            || prewarm_net.cloned(),
+        )
+    }
+
+    /// Issue the only load for a fresh candidate, invoking `claim_prewarm` lazily
+    /// only after claim, jail, cgroup, and `network-intent.json` are durable.
+    /// # Errors
+    /// Every error preserves the claim, source and partial private materials.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_paused_snapshot_with_lazy_handoff(
+        &self,
+        id: &str,
+        bundle: &SnapshotBundle,
+        layout: &SnapshotLayout,
+        manifest_sha256: [u8; 32],
+        work_sha256: [u8; 32],
+        options: SnapshotRestoreOptions,
+        claim_prewarm: impl FnOnce() -> Option<PrewarmedNetworkHandoff>,
+    ) -> Result<LoadedSnapshotObservation, RuntimeError> {
         self.load_paused_snapshot_inner(
             id,
             bundle,
@@ -403,7 +446,8 @@ impl Runtime {
             manifest_sha256,
             work_sha256,
             options,
-            prewarm_net,
+            None,
+            claim_prewarm,
             &uffd::MemBackend::default_restore_file(),
             |_, _| Ok(()),
         )
@@ -446,6 +490,7 @@ impl Runtime {
             work_sha256,
             options,
             None,
+            || None,
             &mem_backend,
             prepare_uffd,
         )
@@ -494,22 +539,6 @@ impl Runtime {
         Ok(())
     }
 
-    fn prepare_restore_network(
-        &self,
-        id: &str,
-        claim: &Path,
-        prewarm_net: Option<&PrewarmedNetworkHandoff>,
-    ) -> Result<(), RuntimeError> {
-        if self.config.private_netns.is_some() {
-            if let Some(handoff) = prewarm_net {
-                self.adopt_prewarmed_network(id, claim, handoff)?;
-            } else {
-                self.prepare_private_network(id, claim)?;
-            }
-        }
-        Ok(())
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn load_paused_snapshot_inner(
         &self,
@@ -520,6 +549,7 @@ impl Runtime {
         work_sha256: [u8; 32],
         options: SnapshotRestoreOptions,
         prewarm_net: Option<&PrewarmedNetworkHandoff>,
+        claim_prewarm: impl FnOnce() -> Option<PrewarmedNetworkHandoff>,
         mem_backend: &uffd::MemBackend,
         prepare_uffd: impl FnOnce(&Path, &Path) -> Result<(), RuntimeError>,
     ) -> Result<LoadedSnapshotObservation, RuntimeError> {
@@ -551,7 +581,7 @@ impl Runtime {
         self.write_new_record(&claim.join("restore-intent.json"), &intent)?;
         self.reserve_jail(id, 0)?;
         self.prepare_cgroup(id)?;
-        self.prepare_restore_network(id, &claim, prewarm_net)?;
+        self.prepare_network_with_lazy_handoff(id, &claim, claim_prewarm)?;
         // Network helpers have completed; hold the original exclusive gate
         // across process launch, private clones and the load API exchange.
         let _gate = self.acquire_helper_gate()?;
@@ -616,6 +646,133 @@ impl Runtime {
         };
         self.write_new_record(&claim.join("restore-loaded.json"), &loaded)?;
         Ok(observed)
+    }
+
+    /// Verify and clean partial staging from a `Resume` `PrepareVm` interrupted
+    /// before `PUT /snapshot/load` completed (`MayHaveExecuted` must still be unset).
+    ///
+    /// - Window W1 (no `.claims/<id>`): verifies jail, netns, cgroup, and uplink are absent.
+    /// - Window W2 (`.claims/<id>` without `record.json`): verifies no loaded/abort/failed
+    ///   marker, validates any `restore-intent.json`, cleans jail/netns/cgroup, and removes
+    ///   only known claim files before removing the claim directory.
+    /// - Window W3 (`record.json` present): requires matching `restore-intent.json`; returns
+    ///   `AlreadyLoaded` if Firecracker reports `"Paused"` or `"Running"`; stops and cleans
+    ///   only if definitively `"Exited"` or `"Not started"`. Any ambiguous state fails closed.
+    /// # Errors
+    /// Refuses loaded/aborted/failed markers, foreign files, mismatched intents, or ambiguous VMM state.
+    pub fn reset_unloaded_restore_staging(
+        &self,
+        id: &str,
+        manifest_sha256: [u8; 32],
+        work_sha256: [u8; 32],
+    ) -> Result<UnloadedRestoreCleanup, RuntimeError> {
+        self.reset_unloaded_restore_staging_for_owner(id, manifest_sha256, work_sha256, 0)
+    }
+
+    fn reset_unloaded_restore_staging_for_owner(
+        &self,
+        id: &str,
+        manifest_sha256: [u8; 32],
+        work_sha256: [u8; 32],
+        owner: u32,
+    ) -> Result<UnloadedRestoreCleanup, RuntimeError> {
+        validate_id(id)?;
+        self.validate_network_id(id)?;
+        let claims_dir = self.config.chroot_base.join(".claims");
+        let claim = claims_dir.join(id);
+        let jail = self
+            .config
+            .chroot_base
+            .join(self.firecracker_name())
+            .join(id);
+        if !super::path_present(&claim)? {
+            if super::path_present(&jail)? {
+                return Err(invalid("restore jail exists without claim directory"));
+            }
+            if let Some(namespace) = &self.config.private_netns
+                && super::path_present(namespace)?
+            {
+                return Err(invalid("restore netns exists without claim directory"));
+            }
+            self.require_cgroup_absent(id)?;
+            if self.config.private_netns.is_some() && !self.uplink_resources_absent(id)? {
+                return Err(invalid("restore uplink exists without claim directory"));
+            }
+            return Ok(UnloadedRestoreCleanup::ReadyToLoad);
+        }
+        super::check_trusted_path_for_owner(&claim, owner)?;
+        let claim_meta = std::fs::symlink_metadata(&claim)?;
+        if !claim_meta.is_dir() || claim_meta.permissions().mode() & 0o077 != 0 {
+            return Err(invalid("restore claim directory permissions"));
+        }
+        for forbidden in ["restore-loaded.json", "aborted.json", "failed-prepare.json"] {
+            if super::path_present(&claim.join(forbidden))? {
+                return Err(RuntimeError::InvalidConfiguration(
+                    "restore claim already has loaded or terminal marker",
+                ));
+            }
+        }
+        let has_intent = super::path_present(&claim.join("restore-intent.json"))?;
+        if has_intent {
+            let intent_path = claim.join("restore-intent.json");
+            super::check_trusted_path_for_owner(&intent_path, owner)?;
+            let intent: RestoreIntent = super::read_bounded_record_fd(&intent_path, Some(owner))?;
+            intent.require(self, id, manifest_sha256, work_sha256)?;
+        }
+        if super::path_present(&claim.join("record.json"))? {
+            if !has_intent {
+                return Err(RuntimeError::InvalidConfiguration(
+                    "restore process record exists without restore-intent.json",
+                ));
+            }
+            let record = self.read_record(id)?;
+            let process = record.source_identity()?;
+            match self.observe_restore_startup_process_state(id, &process)? {
+                super::snapshot::RestoreStartupProcessState::Paused
+                | super::snapshot::RestoreStartupProcessState::Running => {
+                    return Ok(UnloadedRestoreCleanup::AlreadyLoaded);
+                }
+                super::snapshot::RestoreStartupProcessState::NotStarted => {
+                    if self.stop(id)?.state != super::VmState::Stopped {
+                        return Err(invalid("unloaded restore VMM did not stop"));
+                    }
+                }
+                super::snapshot::RestoreStartupProcessState::Exited => {}
+            }
+            self.cleanup_for_owner(id, owner)?;
+        } else {
+            self.cleanup_jail(id, owner, true)?;
+            self.reclaim_unlaunched_network(id, &claim)?;
+            self.cleanup_cgroup(id, true)?;
+        }
+        let mut to_remove = Vec::new();
+        for entry in std::fs::read_dir(&claim)? {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                return Err(invalid("restore claim contains non-UTF-8 entry"));
+            };
+            if !file_type.is_file() || !super::staging::known_claim_file(name_str) {
+                return Err(invalid("restore claim contains unexpected entry"));
+            }
+            to_remove.push(entry.path());
+        }
+        for path in to_remove {
+            std::fs::remove_file(path)?;
+        }
+        std::fs::remove_dir(&claim)?;
+        File::open(&claims_dir)?.sync_all()?;
+        if super::path_present(&claim)? || super::path_present(&jail)? {
+            return Err(invalid("restore staging still present after cleanup"));
+        }
+        self.require_cgroup_absent(id)?;
+        if let Some(namespace) = &self.config.private_netns
+            && super::path_present(namespace)?
+        {
+            return Err(invalid("restore netns still present after cleanup"));
+        }
+        Ok(UnloadedRestoreCleanup::ReadyToLoad)
     }
 
     fn stage_restore_kernel(
@@ -1290,5 +1447,141 @@ mod tests {
         let empty_dir = tempfile::tempdir().unwrap();
         let empty_fd = File::open(empty_dir.path()).unwrap();
         prefetch_restore_working_set(&empty_fd, &empty_fd, None);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn reset_unloaded_restore_staging_handles_w1_w2_and_rejects_unsafe_markers() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let owner = rustix::process::geteuid().as_raw();
+        let chroot = temp.path().join("chroot");
+        let claims = chroot.join(".claims");
+        std::fs::create_dir_all(&claims).unwrap();
+        std::fs::set_permissions(&chroot, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&claims, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let runtime = Runtime {
+            config: RuntimeConfig {
+                workcheckpoint_legacy_mmio: false,
+                workcheckpoint_kernel: None,
+                guest_instance_id: "guest".into(),
+                console_policy: None,
+                host_slot: None,
+                jailer: "/usr/bin/true".into(),
+                firecracker: "/usr/bin/firecracker".into(),
+                chroot_base: chroot.clone(),
+                kernel: "/kernel".into(),
+                rootfs: "/rootfs".into(),
+                vm_uid: owner,
+                vm_gid: rustix::process::getegid().as_raw(),
+                vcpu_count: 1,
+                memory_mib: 128,
+                host_resources: None,
+                private_netns: None,
+                access_token_hash: None,
+            },
+        };
+        let manifest = [0x11_u8; 32];
+        let work = [0x22_u8; 32];
+        let make_intent = |id: &str, m: [u8; 32], w: [u8; 32]| RestoreIntent {
+            version: 1,
+            resource_id: id.into(),
+            config: runtime.config.clone(),
+            directory_key: [0x33_u8; 32],
+            manifest_sha256: m,
+            work_sha256: w,
+            protected_boot_plan: None,
+            track_dirty_pages: false,
+        };
+        let write_json = |path: &Path, val: &serde_json::Value| {
+            std::fs::write(path, serde_json::to_vec(val).unwrap()).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        };
+
+        // W1: absent claim dir with no jail/netns/cgroup returns ReadyToLoad.
+        assert_eq!(
+            runtime
+                .reset_unloaded_restore_staging_for_owner("vm-w1", manifest, work, owner)
+                .unwrap(),
+            UnloadedRestoreCleanup::ReadyToLoad
+        );
+
+        // W2: valid restore-intent.json without record.json is cleaned and returns ReadyToLoad.
+        let w2 = claims.join("vm-w2");
+        std::fs::create_dir(&w2).unwrap();
+        std::fs::set_permissions(&w2, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_json(
+            &w2.join("restore-intent.json"),
+            &serde_json::to_value(make_intent("vm-w2", manifest, work)).unwrap(),
+        );
+        assert_eq!(
+            runtime
+                .reset_unloaded_restore_staging_for_owner("vm-w2", manifest, work, owner)
+                .unwrap(),
+            UnloadedRestoreCleanup::ReadyToLoad
+        );
+        assert!(!w2.exists());
+
+        // Forbidden markers must refuse and preserve the claim directory intact.
+        for forbidden in ["restore-loaded.json", "aborted.json", "failed-prepare.json"] {
+            let id = format!("vm-forbid-{}", forbidden.replace('.', "-"));
+            let dir = claims.join(&id);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            write_json(
+                &dir.join(forbidden),
+                &serde_json::json!({"resource_id": id}),
+            );
+            assert!(
+                runtime
+                    .reset_unloaded_restore_staging_for_owner(&id, manifest, work, owner)
+                    .is_err(),
+                "expected refusal for {forbidden}"
+            );
+            assert!(dir.exists());
+        }
+
+        // Mismatched manifest or work digest must refuse and preserve claim dir.
+        let bad_dig = claims.join("vm-bad-dig");
+        std::fs::create_dir(&bad_dig).unwrap();
+        std::fs::set_permissions(&bad_dig, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_json(
+            &bad_dig.join("restore-intent.json"),
+            &serde_json::to_value(make_intent("vm-bad-dig", [0x99; 32], work)).unwrap(),
+        );
+        assert!(
+            runtime
+                .reset_unloaded_restore_staging_for_owner("vm-bad-dig", manifest, work, owner)
+                .is_err()
+        );
+        assert!(bad_dig.exists());
+
+        // record.json without restore-intent.json must refuse.
+        let no_intent = claims.join("vm-no-intent");
+        std::fs::create_dir(&no_intent).unwrap();
+        std::fs::set_permissions(&no_intent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_json(&no_intent.join("record.json"), &serde_json::json!({}));
+        assert!(
+            runtime
+                .reset_unloaded_restore_staging_for_owner("vm-no-intent", manifest, work, owner)
+                .is_err()
+        );
+        assert!(no_intent.exists());
+
+        // Unexpected foreign file inside claim directory must refuse.
+        let foreign = claims.join("vm-foreign");
+        std::fs::create_dir(&foreign).unwrap();
+        std::fs::set_permissions(&foreign, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_json(
+            &foreign.join("restore-intent.json"),
+            &serde_json::to_value(make_intent("vm-foreign", manifest, work)).unwrap(),
+        );
+        write_json(&foreign.join("mystery.tmp"), &serde_json::json!({}));
+        assert!(
+            runtime
+                .reset_unloaded_restore_staging_for_owner("vm-foreign", manifest, work, owner)
+                .is_err()
+        );
+        assert!(foreign.exists());
     }
 }

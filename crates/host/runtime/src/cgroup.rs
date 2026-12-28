@@ -247,6 +247,20 @@ impl Runtime {
         if !path_present(&path)? {
             return Ok(None);
         }
+        let claim = self.cgroup_claim(id);
+        if !path_present(&claim.join("cgroup.json"))?
+            && !path_present(&claim.join("record.json"))?
+            && path_present(&claim.join("cgroup-intent.json"))?
+        {
+            let intent: Intent = read_trusted_record(&claim.join("cgroup-intent.json"))?;
+            if intent != self.cgroup_intent(id, settings)? {
+                return Err(RuntimeError::IdentityMismatch("unlaunched cgroup intent"));
+            }
+            return Ok(Some(validate_unlaunched_cgroup_dir(
+                &path,
+                check_trusted_path,
+            )?));
+        }
         let record = self.checked_cgroup_record(id, settings)?;
         Ok(Some(record.inode))
     }
@@ -558,6 +572,29 @@ fn limits(intent: &Intent) -> [(&'static str, String); 5] {
         ("memory.swap.max", "0".into()),
         ("memory.oom.group", "1".into()),
     ]
+}
+
+fn validate_unlaunched_cgroup_dir(
+    path: &Path,
+    check_path: impl FnOnce(&Path) -> Result<(), RuntimeError>,
+) -> Result<u64, RuntimeError> {
+    check_path(path)?;
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_dir() || metadata.mode() & 0o077 != 0 {
+        return Err(RuntimeError::IdentityMismatch(
+            "unlaunched cgroup permissions",
+        ));
+    }
+    if !fs::read_to_string(path.join("cgroup.procs"))?
+        .trim()
+        .is_empty()
+        || !cgroup_events_populated_zero(&fs::read_to_string(path.join("cgroup.events"))?)
+    {
+        return Err(RuntimeError::IdentityMismatch(
+            "cgroup still contains tasks",
+        ));
+    }
+    Ok(metadata.ino())
 }
 
 fn validate_intent_settings(
@@ -1079,6 +1116,52 @@ mod tests {
         let result = kill_cgroup_path_and_wait_empty(&leaf, Duration::from_millis(15));
         assert!(matches!(result, Err(RuntimeError::TimedOut(_))));
         assert_eq!(fs::read(leaf.join("cgroup.kill")).unwrap(), b"1");
+    }
+
+    #[test]
+    fn validate_unlaunched_cgroup_dir_enforces_mode_and_emptiness() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let leaf = dir.path().join("leaf");
+        fs::create_dir(&leaf).unwrap();
+        fs::set_permissions(&leaf, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(leaf.join("cgroup.procs"), b"").unwrap();
+        fs::write(leaf.join("cgroup.events"), b"populated 0\nfrozen 0\n").unwrap();
+        let expected_ino = fs::symlink_metadata(&leaf).unwrap().ino();
+        assert_eq!(
+            validate_unlaunched_cgroup_dir(&leaf, |_| Ok(())).unwrap(),
+            expected_ino
+        );
+
+        // Non-empty cgroup.procs must fail closed.
+        fs::write(leaf.join("cgroup.procs"), b"42\n").unwrap();
+        assert!(matches!(
+            validate_unlaunched_cgroup_dir(&leaf, |_| Ok(())),
+            Err(RuntimeError::IdentityMismatch(
+                "cgroup still contains tasks"
+            ))
+        ));
+        fs::write(leaf.join("cgroup.procs"), b"").unwrap();
+
+        // populated 1 must fail closed.
+        fs::write(leaf.join("cgroup.events"), b"populated 1\nfrozen 0\n").unwrap();
+        assert!(matches!(
+            validate_unlaunched_cgroup_dir(&leaf, |_| Ok(())),
+            Err(RuntimeError::IdentityMismatch(
+                "cgroup still contains tasks"
+            ))
+        ));
+        fs::write(leaf.join("cgroup.events"), b"populated 0\nfrozen 0\n").unwrap();
+
+        // Group/world-accessible mode must fail closed.
+        fs::set_permissions(&leaf, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            validate_unlaunched_cgroup_dir(&leaf, |_| Ok(())),
+            Err(RuntimeError::IdentityMismatch(
+                "unlaunched cgroup permissions"
+            ))
+        ));
     }
 
     #[test]

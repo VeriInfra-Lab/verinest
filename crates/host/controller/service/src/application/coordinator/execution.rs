@@ -538,7 +538,10 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 }
                 super::crash_dispatch::CrashDispatchRoute::SafeCompensateFailLive => {
                     match action.command.command() {
-                        core::Command::PrepareVm { .. } => {
+                        core::Command::PrepareVm {
+                            source: Some(_), ..
+                        } => self.continue_unlaunched_restore_prepare(host, &action)?,
+                        core::Command::PrepareVm { source: None, .. } => {
                             host.reclaim_incomplete_prepare(&action)?;
                             self.observe_capture_action(host, &action)?
                         }

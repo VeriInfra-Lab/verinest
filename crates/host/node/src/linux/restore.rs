@@ -359,17 +359,25 @@ fn prewarm_handoff_from_claimed(
 fn load_restore_with_prewarm<T>(
     pool: &super::prewarm_pool::PrewarmPool,
     load: impl FnOnce(
-        Option<&sandbox_runtime::PrewarmedNetworkHandoff>,
+        &dyn Fn() -> Option<sandbox_runtime::PrewarmedNetworkHandoff>,
     ) -> Result<T, sandbox_runtime::RuntimeError>,
 ) -> NodeResult<(T, bool)> {
-    let claimed_shell = pool.claim_prewarm_shell();
-    let handoff = claimed_shell.as_ref().map(prewarm_handoff_from_claimed);
-    let prewarmed = handoff.is_some();
-    let result = load(handoff.as_ref());
-    if let Some(shell) = claimed_shell.as_ref() {
+    let claimed_shell = std::cell::RefCell::new(None);
+    let prewarmed = std::cell::Cell::new(false);
+    let claim = || {
+        let shell = pool.claim_prewarm_shell();
+        let handoff = shell.as_ref().map(prewarm_handoff_from_claimed);
+        if handoff.is_some() {
+            prewarmed.set(true);
+        }
+        *claimed_shell.borrow_mut() = shell;
+        handoff
+    };
+    let result = load(&claim);
+    if let Some(shell) = claimed_shell.borrow().as_ref() {
         pool.retire_claimed_shell(shell);
     }
-    Ok((result?, prewarmed))
+    Ok((result?, prewarmed.get()))
 }
 
 impl LinuxWorker {
@@ -575,6 +583,104 @@ impl LinuxWorker {
         }))
     }
 
+    pub(crate) fn continue_unlaunched_restore_prepare(
+        &self,
+        provider: &ProtectedHostEpochSource,
+        profile: &ProtectedCaptureProfile,
+        action: &WorkAction<core::EffectId>,
+        work: &RestoreWorkRequest,
+    ) -> NodeResult<HostObservation> {
+        let core::Command::PrepareVm {
+            slot,
+            source: Some(_),
+            ..
+        } = *action.command.command()
+        else {
+            return Err("unlaunched restore continue requires PrepareVm with source".into());
+        };
+        self.validate_action(action)?;
+        let (sandbox, epoch, generation, vm) = scope(action, work, &self.config.namespace, None)?;
+        super::capture::require_source_binding(&work.committed().work().pause, work.source())?;
+        profile.require_original_source(work.source())?;
+        provider.observe_original(
+            &work.source().node,
+            &work.source().host_bootstrap,
+            self.host_bootstrap_inputs(),
+        )?;
+        self.require_fence(sandbox, epoch, false)?;
+        let (runtime, protected_boot_plan) =
+            self.restore_runtime(provider, work, sandbox, generation, vm)?;
+        let context = RestoreContext {
+            runtime,
+            name: self.vm_name(vm),
+            sandbox,
+            generation,
+            vm,
+            manifest: *work.committed().manifest_digest().as_bytes(),
+            protected_boot_plan,
+            work_digest: work.binding_digest()?,
+            action,
+            work,
+            provider,
+            profile,
+        };
+        let slot_path = self.slot_path(slot);
+        let slot_existed = match std::fs::symlink_metadata(&slot_path) {
+            Ok(_) => {
+                self.sync_node_record(&slot_path)?;
+                self.require_slot(sandbox, generation, vm, slot)?;
+                if self.slot(slot)?.owner != action.identity.owner {
+                    return Err("restore prepare slot owner mismatch".into());
+                }
+                true
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let inventory = self.inventory()?;
+                if !inventory.unbound_claims.is_empty()
+                    || !inventory.unbound_networks.is_empty()
+                    || !inventory.unbound_cgroups.is_empty()
+                    || inventory
+                        .slots
+                        .iter()
+                        .any(|known| known.vm == vm || known.slot == slot)
+                {
+                    return Err("missing restore slot has an ambiguous host resource".into());
+                }
+                false
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let result = match context.runtime.reset_unloaded_restore_staging(
+            &context.name,
+            context.manifest,
+            *context.work_digest.as_bytes(),
+        )? {
+            sandbox_runtime::UnloadedRestoreCleanup::AlreadyLoaded => {
+                self.restore_prepare(&context, slot, true)?
+            }
+            sandbox_runtime::UnloadedRestoreCleanup::ReadyToLoad => {
+                if slot_existed {
+                    std::fs::remove_file(&slot_path)?;
+                    std::fs::File::open(slot_path.parent().ok_or("slot parent")?)?.sync_all()?;
+                }
+                self.require_fence(sandbox, epoch, false)?;
+                self.restore_prepare(&context, slot, false)?
+            }
+        };
+        self.require_fence(sandbox, epoch, false)?;
+        self.validate_action(action)?;
+        provider.observe_original(
+            &work.source().node,
+            &work.source().host_bootstrap,
+            self.host_bootstrap_inputs(),
+        )?;
+        Ok(HostObservation {
+            resource: action.identity.resource.clone(),
+            command: action.command.command().clone(),
+            result,
+        })
+    }
+
     pub(crate) fn restore_action(
         &self,
         provider: &ProtectedHostEpochSource,
@@ -692,8 +798,8 @@ impl LinuxWorker {
                 },
             )?;
             let started = std::time::Instant::now();
-            let (loaded, prewarmed) = load_restore_with_prewarm(&self.prewarm_pool, |handoff| {
-                context.runtime.load_paused_snapshot_with_handoff(
+            let (loaded, prewarmed) = load_restore_with_prewarm(&self.prewarm_pool, |claim| {
+                context.runtime.load_paused_snapshot_with_lazy_handoff(
                     &context.name,
                     stored.bundle(),
                     &context.profile.layout,
@@ -704,7 +810,7 @@ impl LinuxWorker {
                         track_dirty_pages: self.config.enable_memory_diff,
                         protected_boot_plan: context.protected_boot_plan,
                     },
-                    handoff,
+                    claim,
                 )
             })?;
             if sandbox_runtime::timing_log_enabled() {
@@ -1028,16 +1134,15 @@ mod restore_perf_tests {
                 .is_err()
         );
 
-        let (ok_val, prewarmed_ok) = load_restore_with_prewarm(&pool, |handoff| {
-            assert!(handoff.is_none());
+        let (ok_val, prewarmed_ok) = load_restore_with_prewarm(&pool, |claim| {
+            assert!(claim().is_none());
             Ok(42_u32)
         })
         .unwrap();
         assert_eq!(ok_val, 42);
         assert!(!prewarmed_ok);
 
-        let err = load_restore_with_prewarm(&pool, |handoff| -> Result<(), _> {
-            assert!(handoff.is_none());
+        let err = load_restore_with_prewarm(&pool, |_claim| -> Result<(), _> {
             Err(sandbox_runtime::RuntimeError::InvalidConfiguration(
                 "simulated restore failure",
             ))

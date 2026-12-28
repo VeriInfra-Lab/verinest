@@ -277,6 +277,21 @@ pub trait WorkRecovery: WorkEvidence {
         None
     }
 
+    /// Safely clean any verified unlaunched/unloaded partial staging and run
+    /// the exact original `PrepareVm { source: Some(_) }` load once when
+    /// `MayHaveExecuted` is still unset and the opening fence is non-terminal.
+    /// Never reloads an already-loaded, activated, or terminal candidate.
+    /// # Errors
+    /// Returns an error if the host cannot access its protected bootstrap/profile
+    /// configuration needed to validate or continue the original restore action.
+    fn continue_unlaunched_restore_prepare(
+        &self,
+        _action: &WorkAction<core::EffectId>,
+        _work: &crate::capture::RestoreWorkRequest,
+    ) -> Result<Option<WorkReceipt<Self::Evidence>>, ApplicationError> {
+        Ok(None)
+    }
+
     /// Positively observe the exact original activated candidate's exit.
     /// The provider must bind the full action and work digest to the same
     /// PID/start/boot and recheck the original protected identities. This may

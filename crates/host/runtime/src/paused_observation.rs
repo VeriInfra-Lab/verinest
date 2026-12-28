@@ -27,8 +27,17 @@ pub enum OriginalPauseObservation {
 
 #[derive(Debug, PartialEq, Eq)]
 enum State {
+    NotStarted,
     Paused,
     Running,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RestoreStartupProcessState {
+    NotStarted,
+    Paused,
+    Running,
+    Exited,
 }
 
 impl Runtime {
@@ -63,6 +72,41 @@ impl Runtime {
             Ok(false)
         })
     }
+
+    /// Observe whether a spawned Firecracker process during `Resume` startup
+    /// has definitively exited, is still `"Not started"`, or has already loaded
+    /// a snapshot (`"Paused"` / `"Running"`). Any ambiguous/error reply fails closed.
+    pub(crate) fn observe_restore_startup_process_state(
+        &self,
+        id: &str,
+        expected: &RuntimeProcessIdentity,
+    ) -> Result<RestoreStartupProcessState, RuntimeError> {
+        validate_id(id)?;
+        require_record(&self.read_record(id)?, id, expected)?;
+        super::super::uid_retirement::require_host_namespaces(Path::new("/proc"))?;
+        if source_exited(self, id, expected)? {
+            if !source_exited(self, id, expected)? {
+                return Err(mismatch(
+                    "restore startup process changed during exit observation",
+                ));
+            }
+            return Ok(RestoreStartupProcessState::Exited);
+        }
+        let original = self.open_original_source(id, expected)?;
+        if source_exited(self, id, expected)? {
+            return Ok(RestoreStartupProcessState::Exited);
+        }
+        self.verify_original_source(&original, false)?;
+        let state = query_startup(&original, self.config.vm_uid, self.config.vm_gid)?;
+        if source_exited(self, id, expected)? {
+            return Ok(RestoreStartupProcessState::Exited);
+        }
+        Ok(match state {
+            State::NotStarted => RestoreStartupProcessState::NotStarted,
+            State::Paused => RestoreStartupProcessState::Paused,
+            State::Running => RestoreStartupProcessState::Running,
+        })
+    }
 }
 
 fn inspect(
@@ -81,6 +125,9 @@ fn inspect(
     Ok(match state {
         State::Paused => OriginalPauseObservation::Paused(PausedOriginalVm { original }),
         State::Running => OriginalPauseObservation::Running,
+        State::NotStarted => {
+            return Err(RuntimeError::Protocol("original source state is unknown"));
+        }
     })
 }
 
@@ -152,7 +199,7 @@ fn known_exit(
     Ok(exited)
 }
 
-fn query(source: &OriginalVmSource, uid: u32, gid: u32) -> Result<State, RuntimeError> {
+fn query_raw(source: &OriginalVmSource, uid: u32, gid: u32) -> Result<Vec<u8>, RuntimeError> {
     source.identity.validate_fields()?;
     // Resolve through this held directory, even if its pathname was renamed.
     // Check the actual connected endpoint; never inspect one socket then use
@@ -175,7 +222,15 @@ fn query(source: &OriginalVmSource, uid: u32, gid: u32) -> Result<State, Runtime
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     stream.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
-    decode(&read_reply(&mut stream)?, &source.resource_id)
+    read_reply(&mut stream)
+}
+
+fn query(source: &OriginalVmSource, uid: u32, gid: u32) -> Result<State, RuntimeError> {
+    decode(&query_raw(source, uid, gid)?, &source.resource_id)
+}
+
+fn query_startup(source: &OriginalVmSource, uid: u32, gid: u32) -> Result<State, RuntimeError> {
+    decode_startup(&query_raw(source, uid, gid)?, &source.resource_id)
 }
 
 fn read_reply(stream: &mut UnixStream) -> Result<Vec<u8>, RuntimeError> {
@@ -271,6 +326,19 @@ fn decode(bytes: &[u8], id: &str) -> Result<State, RuntimeError> {
         "Paused" => Ok(State::Paused),
         "Running" => Ok(State::Running),
         _ => Err(RuntimeError::Protocol("original source state is unknown")),
+    }
+}
+
+fn decode_startup(bytes: &[u8], id: &str) -> Result<State, RuntimeError> {
+    let reply: Reply = serde_json::from_slice(bytes)?;
+    if reply.id != id || reply.app_name != "Firecracker" || reply.vmm_version != "1.16.1" {
+        return Err(mismatch("restore startup instance differs"));
+    }
+    match reply.state.as_str() {
+        "Not started" => Ok(State::NotStarted),
+        "Paused" => Ok(State::Paused),
+        "Running" => Ok(State::Running),
+        _ => Err(RuntimeError::Protocol("restore startup state is unknown")),
     }
 }
 

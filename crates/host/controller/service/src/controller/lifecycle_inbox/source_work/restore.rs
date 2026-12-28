@@ -943,6 +943,55 @@ impl ControllerJournal {
         tx.commit()?;
         Ok(result)
     }
+
+    /// Returns `Ok(true)` iff the persisted `RestoreClaim` for `action` exists,
+    /// still holds `material_use == true`, and has NOT set `MayHaveExecuted` (`activation.is_none()`).
+    pub(crate) fn lifecycle_restore_pre_activation_unmarked(
+        &self,
+        action: &WorkAction<core::EffectId>,
+    ) -> Result<bool, JournalError> {
+        if !matches!(
+            action.command.command(),
+            core::Command::PrepareVm {
+                source: Some(_),
+                ..
+            }
+        ) {
+            return Err(JournalError::UnsupportedInput);
+        }
+        let world = self.world()?;
+        let tx = self.journal.connection.unchecked_transaction()?;
+        self.committed_world.check_identity(&tx)?;
+        let sources = codec::load(&tx)?;
+        let record = sources.as_ref().and_then(|sources| {
+            sources.records.iter().find(|r| {
+                r.restore.as_ref().is_some_and(|claim| {
+                    world
+                        .logical_effect(&action.command.logical)
+                        .is_some_and(|effect| {
+                            effect.origin
+                                == core::EffectOrigin::Operation(core::OperationKey {
+                                    sandbox: claim.local.sandbox,
+                                    operation: claim.local.operation,
+                                })
+                        })
+                })
+            })
+        });
+        let unmarked = match record {
+            Some(record) => {
+                validate_record(record, &world)?;
+                record
+                    .restore
+                    .as_ref()
+                    .is_some_and(|claim| claim.material_use && claim.activation.is_none())
+            }
+            None => false,
+        };
+        self.committed_world.check_identity(&tx)?;
+        tx.commit()?;
+        Ok(unmarked)
+    }
 }
 
 /// Pure mutual-exclusion & lineage admission guard for creating a new restore claim.
