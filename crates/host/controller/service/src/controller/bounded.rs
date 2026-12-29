@@ -190,6 +190,58 @@ pub(super) fn available_positions(
     .map_err(|_| JournalError::CorruptStore)
 }
 
+pub(super) fn begin_host_slot_release_in_tx(
+    tx: &WorldTransaction<'_>,
+    context: HostSlotContext,
+) -> Result<(), JournalError> {
+    transition_host_release_in_tx(tx, context, false, None)
+}
+
+fn transition_host_release_in_tx(
+    tx: &WorldTransaction<'_>,
+    context: HostSlotContext,
+    confirmed: bool,
+    backing: Option<&crate::HostSaveBacking>,
+) -> Result<(), JournalError> {
+    let config = config(tx)?.ok_or(JournalError::UnsupportedInput)?;
+    let world = tx.world();
+    if !validate_contexts(tx, &world, &config)?.contains(&context) {
+        return Err(JournalError::Conflict);
+    }
+    let row = world
+        .maintenance_state()
+        .and_then(|state| state.host_slot(context.position))
+        .ok_or(JournalError::CorruptStore)?;
+    if row.phase != HostSlotPhase::Free {
+        storage::apply_maintenance(
+            tx,
+            MaintenanceInput::Slot(if confirmed {
+                SlotInput::ConfirmRelease {
+                    position: context.position,
+                    binding: context.binding,
+                }
+            } else {
+                SlotInput::BeginRelease {
+                    position: context.position,
+                    binding: context.binding,
+                }
+            }),
+        )?;
+    }
+    if confirmed {
+        super::checkpoint::record_release_witness(tx, context, row.phase != HostSlotPhase::Free)?;
+    }
+    match super::deltabox_guard::decide_bounded_save_exit_hook(confirmed, backing.is_some()) {
+        super::deltabox_guard::BoundedSaveExitHookDecision::NoOp => {}
+        super::deltabox_guard::BoundedSaveExitHookDecision::ConfirmSaveExit => {
+            if let Some(backing) = backing {
+                super::checkpoint_material::save_exit::confirm(tx, context, backing)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 impl ControllerJournal {
     /// Immutable deployment identity used to select a shared physical pool.
     #[must_use]
@@ -330,46 +382,7 @@ impl ControllerJournal {
         crashes: &mut impl CrashInjector,
     ) -> Result<(), JournalError> {
         let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
-        let config = config(&tx)?.ok_or(JournalError::UnsupportedInput)?;
-        let world = tx.world();
-        if !validate_contexts(&tx, &world, &config)?.contains(&context) {
-            return Err(JournalError::Conflict);
-        }
-        let row = world
-            .maintenance_state()
-            .and_then(|state| state.host_slot(context.position))
-            .ok_or(JournalError::CorruptStore)?;
-        if row.phase != HostSlotPhase::Free {
-            storage::apply_maintenance(
-                &tx,
-                MaintenanceInput::Slot(if confirmed {
-                    SlotInput::ConfirmRelease {
-                        position: context.position,
-                        binding: context.binding,
-                    }
-                } else {
-                    SlotInput::BeginRelease {
-                        position: context.position,
-                        binding: context.binding,
-                    }
-                }),
-            )?;
-        }
-        if confirmed {
-            super::checkpoint::record_release_witness(
-                &tx,
-                context,
-                row.phase != HostSlotPhase::Free,
-            )?;
-        }
-        match super::deltabox_guard::decide_bounded_save_exit_hook(confirmed, backing.is_some()) {
-            super::deltabox_guard::BoundedSaveExitHookDecision::NoOp => {}
-            super::deltabox_guard::BoundedSaveExitHookDecision::ConfirmSaveExit => {
-                if let Some(backing) = backing {
-                    super::checkpoint_material::save_exit::confirm(&tx, context, backing)?;
-                }
-            }
-        }
+        transition_host_release_in_tx(&tx, context, confirmed, backing)?;
         crashes.hit(CrashPoint::BeforeCommit)?;
         tx.commit()?;
         crashes.hit(CrashPoint::AfterCommit)

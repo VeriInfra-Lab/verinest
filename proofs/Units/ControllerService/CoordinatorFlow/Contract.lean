@@ -12,6 +12,7 @@ open Extracted.SandproofControllerService.sandbox_controller_core.ids
 open Extracted.SandproofControllerService.application.coordinator.lifecycle_unload
 open Extracted.SandproofControllerService.application.coordinator.recovery
 open Extracted.SandproofControllerService.application.coordinator.execution
+open Extracted.SandproofControllerService.application.coordinator.stuttering
 
 /-- Exact exhaustive classification of `decide_branch_freeze_action`:
 requires `Running` or `Pausing` phase, waits for drain when local routes/branch pins are
@@ -246,5 +247,89 @@ def ClassifyPendingWorkflowCleanupIff : Prop :=
         has_current_vm = false ∧
         has_durable_snapshot = true ∧
         (is_reclaimed = false ∨ is_pending_release = true)))
+
+/-- Exact exhaustive 3-way classification of `classify_command_barrier`:
+partitions all 12 `core::Command` variants (including all 3 `NetworkPolicy` variants and both
+`InstallFence.terminal` values) into `MustCommitBeforeExecute`, `CoalesceStutteringStep`, and
+`RejectInvalid` with exact `↔` conditions. -/
+@[qedup.spec id := "classify_command_barrier_exhaustive", root := "sandproof_controller_service::application::coordinator::stuttering::classify_command_barrier"]
+def ClassifyCommandBarrierExhaustive : Prop :=
+  ∀ (cmd : Command) (phase : Phase) (sandbox_terminal : Bool)
+    (capture_commit : Option sandbox_controller_core.capture.CaptureCommit),
+    let must_commit :=
+      match cmd with
+      | Command.InstallFence _ _ false =>
+          sandbox_terminal = true ∧ phase = Phase.Revoking
+      | Command.PrepareVm _ _ _ _ _ _ =>
+          sandbox_terminal = false ∧ phase = Phase.Starting
+      | Command.ConfigureNetwork _ _ _ _ _ (NetworkPolicy.Ipv4 _ _ _) =>
+          sandbox_terminal = false ∧ phase = Phase.Starting
+      | Command.ActivateVm _ _ _ _ =>
+          sandbox_terminal = false ∧ (phase = Phase.Starting ∨ phase = Phase.Pausing)
+      | Command.SealSnapshot _ _ _ _ _ _ _
+      | Command.CommitSnapshot _ _ _ _ _ =>
+          sandbox_terminal = false ∧ phase = Phase.Pausing ∧
+          capture_commit ≠ some sandbox_controller_core.capture.CaptureCommit.Registered
+      | Command.StopVm _ _ _ _ =>
+          (sandbox_terminal = true ∧ phase = Phase.Revoking) ∨
+          (sandbox_terminal = false ∧ phase = Phase.Pausing ∧
+           capture_commit = some sandbox_controller_core.capture.CaptureCommit.Registered)
+      | Command.AbortPrepare _ _ _ _ _ =>
+          sandbox_terminal = true ∧ phase = Phase.Revoking
+      | _ => False
+    let coalesce :=
+      match cmd with
+      | Command.InstallFence _ _ false =>
+          sandbox_terminal = false ∧ phase = Phase.Starting
+      | Command.InstallFence _ _ true =>
+          sandbox_terminal = true ∧ phase = Phase.Revoking
+      | Command.ConfigureNetwork _ _ _ _ _ NetworkPolicy.DenyAll
+      | Command.ApplyFilePolicy _ _ _ _ _ =>
+          sandbox_terminal = false ∧ phase = Phase.Starting
+      | Command.FreezeVm _ _ _ _ =>
+          sandbox_terminal = false ∧ phase = Phase.Pausing ∧
+          capture_commit ≠ some sandbox_controller_core.capture.CaptureCommit.Registered
+      | Command.CleanupVm _ _ _
+      | Command.CleanupSlot _ _ _ =>
+          (sandbox_terminal = false ∧ phase = Phase.Paused ∧
+           capture_commit = some sandbox_controller_core.capture.CaptureCommit.Registered) ∨
+          (sandbox_terminal = true ∧ (phase = Phase.Revoking ∨ phase = Phase.Destroyed))
+      | _ => False
+    (classify_command_barrier cmd phase sandbox_terminal capture_commit =
+        ok CommandBarrierClass.MustCommitBeforeExecute ↔ must_commit) ∧
+    (classify_command_barrier cmd phase sandbox_terminal capture_commit =
+        ok CommandBarrierClass.CoalesceStutteringStep ↔ coalesce) ∧
+    (classify_command_barrier cmd phase sandbox_terminal capture_commit =
+        ok CommandBarrierClass.RejectInvalid ↔ (¬must_commit ∧ ¬coalesce))
+
+/-- Exact bidirectional classification of `decide_stutter_batch_flush`:
+accumulates into the open stuttering batch iff `barrier = CoalesceStutteringStep`,
+`is_publication_or_end = false`, `has_branch_freeze = false`, and the exact mathematical sum
+`pending_inputs.val + next_input_cost.val ≤ max_transaction_inputs.val` (which simultaneously
+excludes `U64` overflow since `max_transaction_inputs.val ≤ Std.U64.max`). Every other case
+returns `FlushAndCommitBarrier`. -/
+@[qedup.spec id := "decide_stutter_batch_flush_iff", root := "sandproof_controller_service::application::coordinator::stuttering::decide_stutter_batch_flush"]
+def DecideStutterBatchFlushIff : Prop :=
+  ∀ (barrier : CommandBarrierClass) (is_publication_or_end has_branch_freeze : Bool)
+    (pending_inputs next_input_cost max_transaction_inputs : Std.U64),
+    let can_accumulate :=
+      barrier = CommandBarrierClass.CoalesceStutteringStep ∧
+      is_publication_or_end = false ∧
+      has_branch_freeze = false ∧
+      pending_inputs.val + next_input_cost.val ≤ max_transaction_inputs.val
+    (decide_stutter_batch_flush barrier is_publication_or_end has_branch_freeze
+        pending_inputs next_input_cost max_transaction_inputs =
+        ok StutterBatchFlushDecision.AccumulateInBatch ↔ can_accumulate) ∧
+    (decide_stutter_batch_flush barrier is_publication_or_end has_branch_freeze
+        pending_inputs next_input_cost max_transaction_inputs =
+        ok StutterBatchFlushDecision.FlushAndCommitBarrier ↔ ¬can_accumulate)
+
+/-- Exact `↔` for `should_poll_capture_ends`: polls capture-end notifications iff the sandbox
+is non-terminal and currently in `Phase.Pausing`. -/
+@[qedup.spec id := "should_poll_capture_ends_iff", root := "sandproof_controller_service::application::coordinator::stuttering::should_poll_capture_ends"]
+def ShouldPollCaptureEndsIff : Prop :=
+  ∀ (phase : Phase) (sandbox_terminal : Bool),
+    should_poll_capture_ends phase sandbox_terminal = ok true ↔
+      (sandbox_terminal = false ∧ phase = Phase.Pausing)
 
 end Proofs.Units.ControllerService.CoordinatorFlow

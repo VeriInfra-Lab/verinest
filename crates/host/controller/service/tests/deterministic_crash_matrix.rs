@@ -1638,3 +1638,566 @@ fn rapid_pause_then_immediate_resume_on_multi_slot_drains_reclaim_without_collis
     assert_eq!(occupied[0].0.binding.sandbox, sandbox);
     assert_eq!(occupied[0].1, HostSlotPhase::Occupied);
 }
+
+fn maintenance_with_tx_inputs(
+    max_tx_inputs: u64,
+) -> sandproof_controller_service::MaintenanceConfig {
+    let mut cfg = local::maintenance();
+    let mut cap = cfg.capacity.expect("capacity config");
+    cap.max_transaction_inputs = max_tx_inputs;
+    cap.max_transaction_bytes = max_tx_inputs * cfg.max_input_bytes;
+    cfg.capacity = Some(cap);
+    cfg
+}
+
+fn open_app_with_tx_inputs(
+    db: &Path,
+    base: Arc<Mutex<State>>,
+    matrix: Arc<Mutex<MatrixState>>,
+    provision: bool,
+    terminal_mode: bool,
+    slots: u64,
+    max_tx_inputs: u64,
+) -> ControllerApplication<MatrixHost> {
+    let reserve = local::CLEANUP_BYTES + 1000;
+    let host_cfg =
+        local::fixture::complete_fixture::host(db, NAMESPACE, slots, 2 * 1024 * 1024, reserve);
+    let mut journal = ControllerJournal::open_complete(
+        db,
+        NAMESPACE,
+        host_cfg,
+        maintenance_with_tx_inputs(max_tx_inputs),
+        0,
+    )
+    .unwrap();
+    if provision {
+        journal
+            .initialize_lifecycle_inbox(local::config(), local::source_limits(), &mut NeverCrash)
+            .unwrap();
+    }
+    let app_config = ApplicationConfig {
+        public_ipv4_enabled: false,
+        limits: sandproof_controller_service::AdmissionLimits {
+            max_active_global: slots,
+            max_active_per_tenant: slots,
+            max_disk_bytes_global: reserve + 2 * 1024 * 1024,
+            max_disk_bytes_per_tenant: 2 * 1024 * 1024,
+            cleanup_reserve_bytes: reserve,
+            max_timeout_secs: 300,
+            max_lifetime_secs: 300,
+            startup_timeout_secs: 300,
+        },
+        disk_bytes: 4096,
+        file_policy_digest: core::PolicyDigest(1),
+        cpu_count: 1,
+        memory_mb: 128,
+        disk_size_mb: 1,
+        envd_version: "fixed-envd".into(),
+        domain: "example.invalid".into(),
+    };
+    ControllerApplication::new(
+        journal,
+        MatrixHost {
+            base: TestHost(base),
+            matrix,
+            terminal_mode,
+        },
+        app_config,
+    )
+    .with_clock(Arc::new(TestClock(AtomicI64::new(10))) as Arc<dyn Clock>)
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn transaction_fusion_commit_counts_at_16_and_legacy_4() {
+    let mut counts_16 = None;
+    let mut counts_4 = None;
+    for max_tx_inputs in [16_u64, 4_u64] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("controller.db");
+        let base = base_state();
+        let matrix = Arc::new(Mutex::new(MatrixState {
+            user_payload_bytes: PAYLOAD.to_vec(),
+            ..MatrixState::default()
+        }));
+        let context = local::context();
+        let create = local::request();
+        let app = open_app_with_tx_inputs(
+            &db,
+            Arc::clone(&base),
+            Arc::clone(&matrix),
+            true,
+            false,
+            4,
+            max_tx_inputs,
+        );
+        app.record_lifecycle_intent(&create, &context).unwrap();
+        app.establish_lifecycle_host_epoch().unwrap();
+        let sandbox = app
+            .advance_lifecycle_create_with_verification(
+                &create,
+                &context,
+                Some(local::fixture::template()),
+                local::fixture::compute(),
+                None,
+            )
+            .unwrap()
+            .local
+            .unwrap()
+            .sandbox;
+        let create_commits = app.last_advance_sqlite_commits();
+
+        let unload = prepare_unload(&app, &base, &create);
+        assert!(
+            app.advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
+                .unwrap()
+        );
+        let pause_commits = app.last_advance_sqlite_commits();
+        assert!(
+            app.observe_lifecycle_unloaded(&unload, &context)
+                .unwrap()
+                .outcome
+                .unloaded()
+                .is_some()
+        );
+
+        let mut resume = create.clone();
+        resume.accepted_version = 3;
+        resume.request.binding.expected = ExpectedSession::Version(2);
+        resume.request.binding.key.sequence = 3.try_into().unwrap();
+        resume.request.operation = LifecycleOperation::Resume {
+            source_incarnation: 101.try_into().unwrap(),
+            capture: 1.try_into().unwrap(),
+            manifest_digest: ContentDigest::from_sha256(MANIFEST_DIGEST),
+            target_incarnation: 102.try_into().unwrap(),
+        };
+        app.record_lifecycle_intent(&resume, &context).unwrap();
+        let mut resume_commits = 0_u64;
+        for _ in 0..8 {
+            app.advance_recorded_lifecycle_resume(
+                &resume,
+                &resume.request.binding.node,
+                local::fixture::compute(),
+            )
+            .unwrap();
+            resume_commits = resume_commits.saturating_add(app.last_advance_sqlite_commits());
+            if app
+                .lifecycle_pending_resumes(&resume.request.binding.node)
+                .unwrap()
+                .is_empty()
+            {
+                break;
+            }
+        }
+        assert!(
+            app.lifecycle_pending_resumes(&resume.request.binding.node)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Fresh sandbox for Destroy measurement (single-operation budget fits max_operations=3).
+        let destroy_dir = tempfile::tempdir().unwrap();
+        let ddb = destroy_dir.path().join("controller.db");
+        let dbase = base_state();
+        let dmatrix = Arc::new(Mutex::new(MatrixState {
+            user_payload_bytes: PAYLOAD.to_vec(),
+            ..MatrixState::default()
+        }));
+        let dapp = open_app_with_tx_inputs(
+            &ddb,
+            Arc::clone(&dbase),
+            Arc::clone(&dmatrix),
+            true,
+            false,
+            4,
+            max_tx_inputs,
+        );
+        dapp.record_lifecycle_intent(&create, &context).unwrap();
+        dapp.establish_lifecycle_host_epoch().unwrap();
+        let dsandbox = dapp
+            .advance_lifecycle_create_with_verification(
+                &create,
+                &context,
+                Some(local::fixture::template()),
+                local::fixture::compute(),
+                None,
+            )
+            .unwrap()
+            .local
+            .unwrap()
+            .sandbox;
+        drop(dapp);
+        let term_app = open_app_with_tx_inputs(
+            &ddb,
+            Arc::clone(&dbase),
+            Arc::clone(&dmatrix),
+            false,
+            true,
+            4,
+            max_tx_inputs,
+        );
+        let mut destroy = create;
+        destroy.accepted_version = 2;
+        destroy.request.binding.expected = ExpectedSession::Version(1);
+        destroy.request.binding.key.sequence = 2.try_into().unwrap();
+        destroy.request.operation = LifecycleOperation::Destroy {};
+        term_app
+            .record_lifecycle_intent(&destroy, &context)
+            .unwrap();
+        assert!(term_app.accept_due_work().is_ok());
+        assert!(term_app.advance_current_workflow(dsandbox).unwrap());
+        let destroy_commits = term_app.last_advance_sqlite_commits();
+        assert!(
+            term_app
+                .lifecycle_destroy_cleaned(&destroy, &context)
+                .unwrap()
+        );
+        eprintln!(
+            "PR-7 commit counts (max_tx_inputs={max_tx_inputs}): create={create_commits} pause_fg={pause_commits} resume={resume_commits} destroy={destroy_commits} sandbox={sandbox:?}"
+        );
+        if max_tx_inputs == 16 {
+            assert!(create_commits <= 4, "create_commits={create_commits}");
+            assert!(resume_commits <= 4, "resume_commits={resume_commits}");
+            assert!(pause_commits <= 6, "pause_commits={pause_commits}");
+            assert!(destroy_commits <= 6, "destroy_commits={destroy_commits}");
+            counts_16 = Some((
+                create_commits,
+                pause_commits,
+                resume_commits,
+                destroy_commits,
+            ));
+        } else {
+            counts_4 = Some((
+                create_commits,
+                pause_commits,
+                resume_commits,
+                destroy_commits,
+            ));
+        }
+    }
+    let (c16, p16, r16, d16) = counts_16.unwrap();
+    let (c4, p4, r4, d4) = counts_4.unwrap();
+    assert!(c16 < c4, "expected create commits {c16} < {c4}");
+    assert!(p16 < p4, "expected pause commits {p16} < {p4}");
+    assert!(r16 < r4, "expected resume commits {r16} < {r4}");
+    assert!(d16 < d4, "expected destroy commits {d16} < {d4}");
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn mid_batch_stuttering_crash_cuts_recover_cleanly_at_16() {
+    for cmd in [
+        CommandCut::OpenFence,
+        CommandCut::ConfigureNetwork,
+        CommandCut::ApplyFilePolicy,
+    ] {
+        for cut in [CutPoint::BeforeCommand(cmd), CutPoint::AfterCommand(cmd)] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("controller.db");
+            let base = base_state();
+            let matrix = Arc::new(Mutex::new(MatrixState::new(cut)));
+            let create = local::request();
+            let context = local::context();
+            {
+                let app = open_app_with_tx_inputs(
+                    &db,
+                    Arc::clone(&base),
+                    Arc::clone(&matrix),
+                    true,
+                    false,
+                    4,
+                    16,
+                );
+                app.record_lifecycle_intent(&create, &context).unwrap();
+                app.establish_lifecycle_host_epoch().unwrap();
+                let _ = app.advance_lifecycle_create_with_verification(
+                    &create,
+                    &context,
+                    Some(local::fixture::template()),
+                    local::fixture::compute(),
+                    None,
+                );
+            }
+            assert!(
+                matrix.lock().unwrap().cut_fired,
+                "{cut:?} (16): fault cut must fire"
+            );
+            let reopened = open_app_with_tx_inputs(
+                &db,
+                Arc::clone(&base),
+                Arc::clone(&matrix),
+                false,
+                false,
+                4,
+                16,
+            );
+            reopened.establish_lifecycle_host_epoch().unwrap();
+            let _ = reopened.recover_on_startup();
+            for _ in 0..4 {
+                let _ = reopened.advance_lifecycle_create_with_verification(
+                    &create,
+                    &context,
+                    Some(local::fixture::template()),
+                    local::fixture::compute(),
+                    None,
+                );
+                if let Ok(work) = reopened.lifecycle_work_state(&create, &context)
+                    && let Some(local_binding) = work.local
+                {
+                    let _ = reopened.advance_current_workflow(local_binding.sandbox);
+                }
+            }
+            let work = reopened.lifecycle_work_state(&create, &context).unwrap();
+            let sandbox = work.local.unwrap().sandbox;
+            drop(reopened);
+            let reserve = local::CLEANUP_BYTES + 1000;
+            let host_cfg =
+                local::fixture::complete_fixture::host(&db, NAMESPACE, 4, 2 * 1024 * 1024, reserve);
+            let journal = ControllerJournal::open_complete(
+                &db,
+                NAMESPACE,
+                host_cfg,
+                maintenance_with_tx_inputs(16),
+                0,
+            )
+            .unwrap();
+            let phase = journal
+                .world()
+                .unwrap()
+                .sandbox_record(sandbox)
+                .unwrap()
+                .phase;
+            assert_eq!(
+                phase,
+                core::Phase::Running,
+                "{cut:?} (16): must recover to Running"
+            );
+            assert!(journal.uncertain_actions().unwrap().is_empty());
+        }
+    }
+
+    for cmd in [
+        CommandCut::FreezeVm,
+        CommandCut::PostCommitCleanupVm,
+        CommandCut::PostCommitCleanupSlot,
+    ] {
+        for cut in [CutPoint::BeforeCommand(cmd), CutPoint::AfterCommand(cmd)] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("controller.db");
+            let base = base_state();
+            let matrix = Arc::new(Mutex::new(MatrixState::new(cut)));
+            let create = local::request();
+            let context = local::context();
+            let unload;
+            {
+                let app = open_app_with_tx_inputs(
+                    &db,
+                    Arc::clone(&base),
+                    Arc::clone(&matrix),
+                    true,
+                    false,
+                    4,
+                    16,
+                );
+                app.record_lifecycle_intent(&create, &context).unwrap();
+                app.establish_lifecycle_host_epoch().unwrap();
+                let sandbox = app
+                    .advance_lifecycle_create_with_verification(
+                        &create,
+                        &context,
+                        Some(local::fixture::template()),
+                        local::fixture::compute(),
+                        None,
+                    )
+                    .unwrap()
+                    .local
+                    .unwrap()
+                    .sandbox;
+                unload = prepare_unload(&app, &base, &create);
+                let _ =
+                    app.advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node);
+                for _ in 0..4 {
+                    if matrix.lock().unwrap().cut_fired {
+                        break;
+                    }
+                    let _ = app.advance_current_workflow(sandbox);
+                }
+            }
+            assert!(
+                matrix.lock().unwrap().cut_fired,
+                "{cut:?} (16): pause stuttering cut must fire"
+            );
+            let reopened = open_app_with_tx_inputs(
+                &db,
+                Arc::clone(&base),
+                Arc::clone(&matrix),
+                false,
+                false,
+                4,
+                16,
+            );
+            let _ = reopened.recover_on_startup();
+            for _ in 0..4 {
+                if matches!(
+                    reopened
+                        .advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node),
+                    Ok(true)
+                ) {
+                    break;
+                }
+            }
+            if let Ok(work) = reopened.lifecycle_work_state(&unload, &context)
+                && let Some(local_binding) = work.local
+            {
+                for _ in 0..8 {
+                    if reopened.pending_workflows().unwrap().is_empty() {
+                        break;
+                    }
+                    let _ = reopened.advance_current_workflow(local_binding.sandbox);
+                }
+            }
+            let obs = reopened
+                .observe_lifecycle_unloaded(&unload, &context)
+                .unwrap();
+            let facts = obs.outcome.unloaded().expect("unloaded outcome");
+            assert_eq!(
+                facts.manifest_digest,
+                ContentDigest::from_sha256(MANIFEST_DIGEST)
+            );
+            assert_eq!(facts.material_bytes, PAYLOAD.len() as u64);
+            let st = matrix.lock().unwrap();
+            assert_eq!(st.committed_payload_bytes.as_deref(), Some(PAYLOAD));
+            drop(st);
+            drop(reopened);
+            let reserve = local::CLEANUP_BYTES + 1000;
+            let host_cfg =
+                local::fixture::complete_fixture::host(&db, NAMESPACE, 4, 2 * 1024 * 1024, reserve);
+            let journal = ControllerJournal::open_complete(
+                &db,
+                NAMESPACE,
+                host_cfg,
+                maintenance_with_tx_inputs(16),
+                0,
+            )
+            .unwrap();
+            assert!(journal.uncertain_actions().unwrap().is_empty());
+            assert!(
+                journal
+                    .host_slot_inventory()
+                    .unwrap()
+                    .iter()
+                    .all(|(_, p)| *p == HostSlotPhase::Free)
+            );
+        }
+    }
+
+    for cmd in [
+        CommandCut::TerminalFence,
+        CommandCut::TerminalCleanupVm,
+        CommandCut::TerminalCleanupSlot,
+    ] {
+        for cut in [CutPoint::BeforeCommand(cmd), CutPoint::AfterCommand(cmd)] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("controller.db");
+            let base = base_state();
+            let matrix = Arc::new(Mutex::new(MatrixState::new(cut)));
+            let create = local::request();
+            let context = local::context();
+            let mut destroy = create.clone();
+            destroy.accepted_version = 2;
+            destroy.request.binding.expected = ExpectedSession::Version(1);
+            destroy.request.binding.key.sequence = 2.try_into().unwrap();
+            destroy.request.operation = LifecycleOperation::Destroy {};
+            let sandbox;
+            {
+                let app = open_app_with_tx_inputs(
+                    &db,
+                    Arc::clone(&base),
+                    Arc::clone(&matrix),
+                    true,
+                    false,
+                    4,
+                    16,
+                );
+                app.record_lifecycle_intent(&create, &context).unwrap();
+                app.establish_lifecycle_host_epoch().unwrap();
+                sandbox = app
+                    .advance_lifecycle_create_with_verification(
+                        &create,
+                        &context,
+                        Some(local::fixture::template()),
+                        local::fixture::compute(),
+                        None,
+                    )
+                    .unwrap()
+                    .local
+                    .unwrap()
+                    .sandbox;
+                drop(app);
+                let term_app = open_app_with_tx_inputs(
+                    &db,
+                    Arc::clone(&base),
+                    Arc::clone(&matrix),
+                    false,
+                    true,
+                    4,
+                    16,
+                );
+                term_app
+                    .record_lifecycle_intent(&destroy, &context)
+                    .unwrap();
+                let _ = term_app.accept_due_work();
+                let _ = term_app.advance_current_workflow(sandbox);
+            }
+            assert!(
+                matrix.lock().unwrap().cut_fired,
+                "{cut:?} (16): terminal stuttering cut must fire"
+            );
+            let reopened = open_app_with_tx_inputs(
+                &db,
+                Arc::clone(&base),
+                Arc::clone(&matrix),
+                false,
+                true,
+                4,
+                16,
+            );
+            let _ = reopened.recover_on_startup();
+            for _ in 0..8 {
+                if reopened
+                    .lifecycle_destroy_cleaned(&destroy, &context)
+                    .unwrap()
+                {
+                    break;
+                }
+                let _ = reopened.advance_current_workflow(sandbox);
+            }
+            assert!(
+                reopened
+                    .lifecycle_destroy_cleaned(&destroy, &context)
+                    .unwrap(),
+                "{cut:?} (16): must converge to Destroy Cleaned"
+            );
+            drop(reopened);
+            let reserve = local::CLEANUP_BYTES + 1000;
+            let host_cfg =
+                local::fixture::complete_fixture::host(&db, NAMESPACE, 4, 2 * 1024 * 1024, reserve);
+            let journal = ControllerJournal::open_complete(
+                &db,
+                NAMESPACE,
+                host_cfg,
+                maintenance_with_tx_inputs(16),
+                0,
+            )
+            .unwrap();
+            assert!(journal.uncertain_actions().unwrap().is_empty());
+            assert!(
+                journal
+                    .host_slot_inventory()
+                    .unwrap()
+                    .iter()
+                    .all(|(_, p)| *p == HostSlotPhase::Free)
+            );
+        }
+    }
+}

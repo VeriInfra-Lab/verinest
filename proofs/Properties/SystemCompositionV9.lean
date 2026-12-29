@@ -4,6 +4,7 @@ import Proofs.Properties.PauseContinueSafety
 import Proofs.Properties.ResumeLineageSafety
 import Proofs.Properties.MaterialRetentionSafety
 import Proofs.Properties.FastCommitLazyReclaim.FastCommitLazyReclaim
+import Proofs.Properties.StutteringCoalescing.StutteringCoalescing
 import Proofs.Properties.CrossServiceLiveness.CrossServiceLiveness
 import Proofs.Properties.HostRuntimeSafety
 import Proofs.Properties.Mode2BranchdIsolationSafety
@@ -75,6 +76,7 @@ open Proofs.Properties.PauseContinueSafety
 open Proofs.Properties.ResumeLineageSafety
 open Proofs.Properties.MaterialRetentionSafety
 open Proofs.Properties.FastCommitLazyReclaim
+open Proofs.Properties.StutteringCoalescing
 open Proofs.Properties.CrossServiceLiveness
 open Proofs.Properties.HostRuntimeSafety
 open Proofs.Properties.Mode2BranchdIsolationSafety
@@ -750,7 +752,10 @@ and recovery identity guards (`L3:KernelProved`, 0 external axioms). -/
     "unit:controller_service::coordinator_flow#permits_workflow_resource_reclaimed_iff",
     "unit:controller_service::coordinator_flow#reconcile_dispatched_post_commit_action_exhaustive",
     "unit:controller_service::coordinator_flow#host_slot_requires_launch_options_iff",
-    "unit:controller_service::coordinator_flow#classify_pending_workflow_cleanup_iff"
+    "unit:controller_service::coordinator_flow#classify_pending_workflow_cleanup_iff",
+    "unit:controller_service::coordinator_flow#classify_command_barrier_exhaustive",
+    "unit:controller_service::coordinator_flow#decide_stutter_batch_flush_iff",
+    "unit:controller_service::coordinator_flow#should_poll_capture_ends_iff"
   ],
   stack := "pure_lean"]
 def V9ControllerCoordinatorFlowSafety : Prop :=
@@ -764,7 +769,10 @@ def V9ControllerCoordinatorFlowSafety : Prop :=
   PermitsWorkflowResourceReclaimedIff ∧
   ReconcileDispatchedPostCommitActionExhaustive ∧
   HostSlotRequiresLaunchOptionsIff ∧
-  ClassifyPendingWorkflowCleanupIff
+  ClassifyPendingWorkflowCleanupIff ∧
+  ClassifyCommandBarrierExhaustive ∧
+  DecideStutterBatchFlushIff ∧
+  ShouldPollCaptureEndsIff
 
 @[qedup.proof of := V9ControllerCoordinatorFlowSafety]
 theorem v9_controller_coordinator_flow_safety_ok : V9ControllerCoordinatorFlowSafety :=
@@ -778,7 +786,10 @@ theorem v9_controller_coordinator_flow_safety_ok : V9ControllerCoordinatorFlowSa
    permits_workflow_resource_reclaimed_iff_ok,
    reconcile_dispatched_post_commit_action_exhaustive_ok,
    host_slot_requires_launch_options_iff_ok,
-   classify_pending_workflow_cleanup_iff_ok⟩
+   classify_pending_workflow_cleanup_iff_ok,
+   classify_command_barrier_exhaustive_ok,
+   decide_stutter_batch_flush_iff_ok,
+   should_poll_capture_ends_iff_ok⟩
 
 /-- Cold-start host-slot inventory completeness across `sandproof-controller-service`
 (`startup_inventory`) and `sandproof-node` (`linux::inventory`), proving exact admission
@@ -1292,12 +1303,29 @@ theorem v9_fast_commit_lazy_reclaim_bundle_ok : V9FastCommitLazyReclaimBundle :=
   ⟨fast_commit_lazy_reclaim_master_ok,
    cross_service_fast_commit_unload_convergence_ok⟩
 
+/-- PR-6 + PR-7 Phase-2 decouplings bundle uniting `V9FastCommitLazyReclaimBundle` and
+`StutteringCoalescingMaster` (`L3:KernelProved`, 0 external axioms). -/
+@[qedup.property id := "v9_phase2_decouplings_bundle",
+  uses := [
+    "prop:system_composition_v9#v9_fast_commit_lazy_reclaim_bundle",
+    "prop:stuttering_coalescing::stuttering_coalescing#stuttering_coalescing_master"
+  ],
+  stack := "pure_lean"]
+def V9Phase2DecouplingsBundle : Prop :=
+  V9FastCommitLazyReclaimBundle ∧
+  StutteringCoalescingMaster
+
+@[qedup.proof of := V9Phase2DecouplingsBundle]
+theorem v9_phase2_decouplings_bundle_ok : V9Phase2DecouplingsBundle :=
+  ⟨v9_fast_commit_lazy_reclaim_bundle_ok,
+   stuttering_coalescing_master_ok⟩
+
 /-- Safety Class 1: Crash-Safe Lifecycle Persistence (`L3:KernelProved`, 0 external axioms).
 Assembles `LifecycleKernel` (`LC-G1..G4`, bounded transition-state liveness & convergence),
 M1–M3 counterexample rejections, `SystemRefinement`, `CrossServiceLiveness`,
-`FastCommitLazyReclaim`, and all verified center/protocol/controller/runtime/host lifecycle
-persistence modules (32 `uses` entries, within Lean 4.31's 32-element literal limit; each
-property conjoined once). -/
+`V9Phase2DecouplingsBundle` (`FastCommitLazyReclaim` + `StutteringCoalescing`), and all verified
+center/protocol/controller/runtime/host lifecycle persistence modules (32 `uses` entries, within
+Lean 4.31's 32-element literal limit; each property conjoined once). -/
 @[qedup.property id := "v9_crash_safe_lifecycle_persistence",
   uses := [
     "model:lifecycle_kernel#lc_bounded_convergence_step",
@@ -1331,7 +1359,7 @@ property conjoined once). -/
     "prop:system_composition_v9#v9_host_scheduler_safety",
     "prop:system_composition_v9#v9_host_prewarm_pool_safety",
     "prop:system_composition_v9#v9_idle_auto_pause_and_auto_resume_safety",
-    "prop:system_composition_v9#v9_fast_commit_lazy_reclaim_bundle"
+    "prop:system_composition_v9#v9_phase2_decouplings_bundle"
   ],
   stack := "pure_lean"]
 def V9CrashSafeLifecyclePersistence : Prop :=
@@ -1368,7 +1396,7 @@ def V9CrashSafeLifecyclePersistence : Prop :=
   V9HostSchedulerSafety ∧
   V9HostPrewarmPoolSafety ∧
   V9IdleAutoPauseAndAutoResumeSafety ∧
-  V9FastCommitLazyReclaimBundle
+  V9Phase2DecouplingsBundle
 
 @[qedup.proof of := V9CrashSafeLifecyclePersistence]
 theorem v9_crash_safe_lifecycle_persistence_ok : V9CrashSafeLifecyclePersistence :=
@@ -1405,7 +1433,7 @@ theorem v9_crash_safe_lifecycle_persistence_ok : V9CrashSafeLifecyclePersistence
    v9_host_scheduler_safety_ok,
    v9_host_prewarm_pool_safety_ok,
    v9_idle_auto_pause_and_auto_resume_safety_ok,
-   v9_fast_commit_lazy_reclaim_bundle_ok⟩
+   v9_phase2_decouplings_bundle_ok⟩
 
 /-- Safety Class 2: Isolation and Access Containment (`L3:KernelProved`, 0 external axioms).
 Assembles multi-tenant `AccessGate` (14 unique specs) + canonical `StateMachine.AuthorizedIff`,

@@ -2355,7 +2355,10 @@ fn terminal_destroy_dispatched_cleanup_vm_and_cleanup_slot_reopen_and_release_sl
             assert!(st.physical_slot_closed);
             match target {
                 CrashInjectionTarget::TerminalCleanupVm => {
-                    assert!(st.reclaimed_terminal_cleanups >= 1);
+                    // Under PR-7 stuttering coalescing, CleanupVm stays 'ready' if
+                    // execution fails before batch flush, so reopen safely re-executes it
+                    // (explicitly Dispatched CleanupVm recovery is covered below).
+                    assert!(st.physical_vm_cleaned);
                 }
                 CrashInjectionTarget::TerminalCleanupSlot => {
                     assert!(st.executed_terminal_slots >= 1);
@@ -2376,6 +2379,123 @@ fn terminal_destroy_dispatched_cleanup_vm_and_cleanup_slot_reopen_and_release_sl
             "host_slot must be released to Free after terminal {target:?} recovery"
         );
     }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn terminal_destroy_explicitly_dispatched_cleanup_vm_reclaims_on_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("controller.db");
+    let base_state = running_state();
+    let capture_state = Arc::new(Mutex::new(CrashCaptureState::default()));
+    let context = fixture::context();
+    let create = fixture::request();
+    let mut destroy = create.clone();
+    destroy.accepted_version = 2;
+    destroy.request.binding.expected = ExpectedSession::Version(1);
+    destroy.request.binding.key.sequence = 2.try_into().unwrap();
+    destroy.request.operation = LifecycleOperation::Destroy {};
+    let sandbox;
+    {
+        let app = open_crash_recovery_app(
+            &db,
+            Arc::clone(&base_state),
+            Arc::clone(&capture_state),
+            true,
+        );
+        app.record_lifecycle_intent(&create, &context).unwrap();
+        app.establish_lifecycle_host_epoch().unwrap();
+        sandbox = app
+            .advance_lifecycle_create_with_verification(
+                &create,
+                &context,
+                Some(fixture::fixture::template()),
+                fixture::fixture::compute(),
+                None,
+            )
+            .unwrap()
+            .local
+            .unwrap()
+            .sandbox;
+        app.record_lifecycle_intent(&destroy, &context).unwrap();
+        let host = Arc::clone(&app.inner.lock().unwrap().host);
+        let mut dispatched_cleanup_vm = false;
+        for _ in 0..32 {
+            let step = {
+                let inner = app.inner.lock().unwrap();
+                let world = inner.journal.world().unwrap();
+                core::workflow::next_step(&world, sandbox)
+            };
+            match step {
+                core::workflow::WorkflowStep::Apply(input) => {
+                    app.inner
+                        .lock()
+                        .unwrap()
+                        .journal
+                        .apply(*input, &mut NeverCrash)
+                        .unwrap();
+                }
+                core::workflow::WorkflowStep::Claim => {
+                    let action = app
+                        .inner
+                        .lock()
+                        .unwrap()
+                        .journal
+                        .claim_next(Some(sandbox), &mut NeverCrash)
+                        .unwrap()
+                        .unwrap();
+                    if matches!(action.command.command(), core::Command::CleanupVm { .. }) {
+                        // Simulate SIGKILL immediately after CleanupVm is durably Dispatched.
+                        dispatched_cleanup_vm = true;
+                        break;
+                    }
+                    let receipt = app
+                        .execute_capture_action(host.as_ref(), &action)
+                        .unwrap()
+                        .unwrap();
+                    app.inner
+                        .lock()
+                        .unwrap()
+                        .journal
+                        .complete(&receipt, &mut NeverCrash)
+                        .unwrap();
+                }
+                other => panic!("unexpected step before Dispatched CleanupVm: {other:?}"),
+            }
+        }
+        assert!(dispatched_cleanup_vm, "CleanupVm must reach Dispatched");
+    }
+
+    let reopened = open_crash_recovery_app(
+        &db,
+        Arc::clone(&base_state),
+        Arc::clone(&capture_state),
+        false,
+    );
+    let progressed = reopened.advance_current_workflow(sandbox).unwrap();
+    assert!(progressed);
+    assert!(
+        reopened
+            .lifecycle_destroy_cleaned(&destroy, &context)
+            .unwrap()
+    );
+    {
+        let st = capture_state.lock().unwrap();
+        assert!(st.reclaimed_terminal_cleanups >= 1);
+        assert!(st.physical_vm_cleaned);
+        assert!(st.physical_slot_closed);
+    }
+    assert!(
+        reopened
+            .inner
+            .lock()
+            .unwrap()
+            .journal
+            .host_slot_inventory()
+            .unwrap()
+            .iter()
+            .all(|(_, phase)| *phase == core::maintenance::slots::HostSlotPhase::Free)
+    );
 }
 
 #[test]

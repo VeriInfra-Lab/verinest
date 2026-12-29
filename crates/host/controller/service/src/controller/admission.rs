@@ -325,6 +325,45 @@ fn running_lifetime(
     })
 }
 
+pub(super) fn publish_running_in_tx(
+    tx: &WorldTransaction<'_>,
+    namespace: &str,
+    sandbox: core::SandboxId,
+    started_at_ms: i64,
+) -> Result<core::World, JournalError> {
+    if started_at_ms < 0 {
+        return Err(JournalError::UnsupportedInput);
+    }
+    let world = tx.world();
+    if storage::unresolved(&world, sandbox) {
+        return Err(JournalError::UnresolvedAction);
+    }
+    let record = world
+        .sandbox_record(sandbox)
+        .ok_or(JournalError::UnsupportedInput)?;
+    let lifetime = read_lifetime(tx, namespace, sandbox, record.owner)
+        .map_err(|_| JournalError::CorruptStore)?
+        .ok_or(JournalError::CorruptStore)?;
+    let kind = record
+        .current_operation
+        .ok_or(JournalError::CorruptStore)?
+        .kind;
+    let update = running_lifetime(kind, lifetime, started_at_ms)?;
+    let decision = storage::apply(
+        tx,
+        namespace,
+        core::ControllerInput::Publication(core::PublicationInput::Running(sandbox)),
+    )?;
+    if let Some(lifetime) = update {
+        let id = identity::sandbox_id(namespace, sandbox)?;
+        tx.execute(
+            "UPDATE sandbox_lifetimes SET started_at_ms=?1, deadline_ms=?2, max_deadline_ms=?3 WHERE sandbox_id=?4",
+            params![lifetime.started_at_ms, lifetime.deadline_ms, lifetime.max_deadline_ms, id.as_str()],
+        )?;
+    }
+    Ok(decision.next)
+}
+
 impl ControllerJournal {
     /// Bind the visible lifetime origin to the first Running publication.
     /// Admission reserves time and disk before host work, but E2B starts the
@@ -342,37 +381,11 @@ impl ControllerJournal {
             return Err(JournalError::UnsupportedInput);
         }
         let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
-        let world = tx.world();
-        if storage::unresolved(&world, sandbox) {
-            return Err(JournalError::UnresolvedAction);
-        }
-        let record = world
-            .sandbox_record(sandbox)
-            .ok_or(JournalError::UnsupportedInput)?;
-        let lifetime = read_lifetime(&tx, &self.namespace, sandbox, record.owner)
-            .map_err(|_| JournalError::CorruptStore)?
-            .ok_or(JournalError::CorruptStore)?;
-        let kind = record
-            .current_operation
-            .ok_or(JournalError::CorruptStore)?
-            .kind;
-        let update = running_lifetime(kind, lifetime, started_at_ms)?;
-        let decision = storage::apply(
-            &tx,
-            &self.namespace,
-            core::ControllerInput::Publication(core::PublicationInput::Running(sandbox)),
-        )?;
-        if let Some(lifetime) = update {
-            let id = identity::sandbox_id(&self.namespace, sandbox)?;
-            tx.execute(
-                "UPDATE sandbox_lifetimes SET started_at_ms=?1, deadline_ms=?2, max_deadline_ms=?3 WHERE sandbox_id=?4",
-                params![lifetime.started_at_ms, lifetime.deadline_ms, lifetime.max_deadline_ms, id.as_str()],
-            )?;
-        }
+        let next = publish_running_in_tx(&tx, &self.namespace, sandbox, started_at_ms)?;
         crashes.hit(CrashPoint::BeforeCommit)?;
         tx.commit()?;
         crashes.hit(CrashPoint::AfterCommit)?;
-        Ok(decision.next)
+        Ok(next)
     }
 
     /// Accept a create and its lease/physical-disk budget in the same `SQLite`
@@ -876,6 +889,48 @@ impl ControllerJournal {
     ) -> Result<usize, AdmissionError> {
         if now_ms < 0 {
             return Err(AdmissionError::InvalidClock);
+        }
+        // Fast read-only early return: avoid BEGIN IMMEDIATE on Pause/Destroy/Running
+        // turns or when no Starting (Create | Resume) sandbox has reached its deadline.
+        {
+            let world = self.world()?;
+            let mut any_due = false;
+            for (sandbox, record) in world.sandbox_records() {
+                let Some(operation) = record.current_operation else {
+                    continue;
+                };
+                if record.phase != core::Phase::Starting
+                    || !matches!(
+                        operation.kind,
+                        core::OperationKind::Create | core::OperationKind::Resume
+                    )
+                    || !matches!(
+                        operation.status,
+                        core::OperationStatus::Pending | core::OperationStatus::OutcomeUnknown
+                    )
+                {
+                    continue;
+                }
+                let lifetime = read_lifetime(
+                    &self.journal.connection,
+                    &self.namespace,
+                    *sandbox,
+                    record.owner,
+                )?
+                .ok_or(AdmissionError::UnmanagedActive)?;
+                let deadline = if operation.kind == core::OperationKind::Resume {
+                    lifetime.deadline_ms.min(lifetime.max_deadline_ms)
+                } else {
+                    lifetime.startup_deadline_ms
+                };
+                if deadline <= now_ms {
+                    any_due = true;
+                    break;
+                }
+            }
+            if !any_due {
+                return Ok(0);
+            }
         }
         let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
         let world = tx.world();

@@ -81,6 +81,7 @@ mod promote;
 pub(super) mod recovery;
 #[cfg(test)]
 mod regression_tests;
+mod stuttering;
 mod template_commands;
 pub use maintenance::MaintenanceReport;
 
@@ -211,6 +212,7 @@ pub struct ControllerApplication<H: ControllerHost> {
     internal_build_vms: bool,
     _evidence: PhantomData<fn() -> H::Evidence>,
     clock: Arc<dyn Clock>,
+    last_advance_sqlite_commits: std::sync::atomic::AtomicU64,
 }
 
 fn token() -> Result<String, ApplicationError> {
@@ -375,7 +377,15 @@ impl<H: ControllerHost> ControllerApplication<H> {
             internal_build_vms: false,
             _evidence: PhantomData,
             clock: Arc::new(SystemClock),
+            last_advance_sqlite_commits: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn last_advance_sqlite_commits(&self) -> u64 {
+        self.last_advance_sqlite_commits
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Inject a trusted deployment clock; never exposed through HTTP.

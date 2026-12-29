@@ -11,6 +11,7 @@ open Extracted.SandproofControllerService.sandbox_controller_core.ids
 open Extracted.SandproofControllerService.application.coordinator.lifecycle_unload
 open Extracted.SandproofControllerService.application.coordinator.recovery
 open Extracted.SandproofControllerService.application.coordinator.execution
+open Extracted.SandproofControllerService.application.coordinator.stuttering
 
 @[qedup.proof of := DecideBranchFreezeActionExhaustive]
 theorem decide_branch_freeze_action_exhaustive_ok :
@@ -246,5 +247,87 @@ theorem classify_pending_workflow_cleanup_iff_ok : ClassifyPendingWorkflowCleanu
         cases is_reclaimed <;> cases is_pending_release <;> simp
     all_goals simp
   · simp
+
+@[qedup.proof of := ClassifyCommandBarrierExhaustive]
+theorem classify_command_barrier_exhaustive_ok : ClassifyCommandBarrierExhaustive := by
+  intro cmd phase sandbox_terminal capture_commit
+  unfold classify_command_barrier
+  cases cmd with
+  | InstallFence s e term =>
+    cases term <;> cases sandbox_terminal <;> cases phase <;> simp
+  | PrepareVm s e g v sl src =>
+    cases sandbox_terminal <;> cases phase <;> simp
+  | ConfigureNetwork s e g v sl np =>
+    cases np <;> cases sandbox_terminal <;> cases phase <;> simp
+  | ActivateVm s e g v =>
+    cases sandbox_terminal <;> cases phase <;> simp
+  | FreezeVm s e g v =>
+    cases capture_commit with
+    | none => cases sandbox_terminal <;> cases phase <;> simp
+    | some cc => cases cc <;> cases sandbox_terminal <;> cases phase <;> simp
+  | ApplyFilePolicy s e g ws fp =>
+    cases sandbox_terminal <;> cases phase <;> simp
+  | SealSnapshot s e g v ws snap m =>
+    cases capture_commit with
+    | none => cases sandbox_terminal <;> cases phase <;> simp
+    | some cc => cases cc <;> cases sandbox_terminal <;> cases phase <;> simp
+  | CommitSnapshot s e g snap m =>
+    cases capture_commit with
+    | none => cases sandbox_terminal <;> cases phase <;> simp
+    | some cc => cases cc <;> cases sandbox_terminal <;> cases phase <;> simp
+  | StopVm s e g v =>
+    cases capture_commit with
+    | none => cases sandbox_terminal <;> cases phase <;> simp
+    | some cc => cases cc <;> cases sandbox_terminal <;> cases phase <;> simp
+  | AbortPrepare s e g v sl =>
+    cases sandbox_terminal <;> cases phase <;> simp
+  | CleanupVm s g v =>
+    cases capture_commit with
+    | none => cases sandbox_terminal <;> cases phase <;> simp
+    | some cc => cases cc <;> cases sandbox_terminal <;> cases phase <;> simp
+  | CleanupSlot s g sl =>
+    cases capture_commit with
+    | none => cases sandbox_terminal <;> cases phase <;> simp
+    | some cc => cases cc <;> cases sandbox_terminal <;> cases phase <;> simp
+
+@[qedup.proof of := DecideStutterBatchFlushIff]
+theorem decide_stutter_batch_flush_iff_ok : DecideStutterBatchFlushIff := by
+  intro barrier is_publication_or_end has_branch_freeze
+    pending_inputs next_input_cost max_transaction_inputs
+  unfold decide_stutter_batch_flush
+  cases barrier with
+  | MustCommitBeforeExecute => simp
+  | RejectInvalid => simp
+  | CoalesceStutteringStep =>
+    cases is_publication_or_end
+    · cases has_branch_freeze
+      · have hSpec := U64.checked_add_bv_spec pending_inputs next_input_cost
+        cases hAdd : U64.checked_add pending_inputs next_input_cost with
+        | none =>
+          rw [hAdd] at hSpec
+          have hNotLe :
+              ¬(pending_inputs.val + next_input_cost.val ≤ max_transaction_inputs.val) := by
+            scalar_tac
+          simp [lift, bind_tc_ok, hNotLe]
+        | some total =>
+          rw [hAdd] at hSpec
+          rcases hSpec with ⟨_, hEq, _⟩
+          by_cases hLe : total.val ≤ max_transaction_inputs.val
+          · have hValLe :
+                pending_inputs.val + next_input_cost.val ≤ max_transaction_inputs.val := by
+              rw [← hEq]; exact hLe
+            simp [lift, bind_tc_ok, hLe, hValLe]
+          · have hGt : max_transaction_inputs.val < total.val := Nat.lt_of_not_ge hLe
+            have hNotValLe :
+                ¬(pending_inputs.val + next_input_cost.val ≤ max_transaction_inputs.val) := by
+              rw [← hEq]; exact hLe
+            simp [lift, bind_tc_ok, hGt, hNotValLe]
+      · simp
+    · simp
+
+@[qedup.proof of := ShouldPollCaptureEndsIff]
+theorem should_poll_capture_ends_iff_ok : ShouldPollCaptureEndsIff := by
+  intro phase sandbox_terminal
+  cases sandbox_terminal <;> cases phase <;> simp [should_poll_capture_ends]
 
 end Proofs.Units.ControllerService.CoordinatorFlow

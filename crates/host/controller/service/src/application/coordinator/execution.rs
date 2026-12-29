@@ -2,9 +2,11 @@
 //! shared host calls outside the application lock. The outbox remains durable.
 use super::{
     ApplicationError, ControllerApplication, ControllerHost, DataLease, Inner, NeverCrash, core,
-    data_credentials, map_admission, map_journal, same_secret, token,
+    data_credentials, map_admission, map_journal, same_secret, stuttering, token,
 };
-use std::sync::Arc;
+use crate::controller::{FlushStutterRequest, StutterReceipt, WorkflowBatchOutcome};
+use sandproof_protocol::{WorkAction, WorkOutcome, WorkReceipt};
+use std::sync::{Arc, atomic::Ordering};
 
 pub(super) struct ActiveSandbox<'a, H: ControllerHost> {
     application: &'a ControllerApplication<H>,
@@ -322,114 +324,463 @@ impl<H: ControllerHost> ControllerApplication<H> {
     /// # Errors
     /// Active, uncertain and conflicting responsibility stays durable; no
     /// absent in-process worker is interpreted as absence of physical effects.
+    #[allow(clippy::too_many_lines)]
     pub fn advance_current_workflow(
         &self,
         sandbox: core::SandboxId,
     ) -> Result<bool, ApplicationError> {
         let _active = self.acquire_sandbox(sandbox)?;
         let host = self.prepare_workflow_turn(sandbox)?;
+        let timing_enabled = std::env::var_os("SANDPROOF_TIMING_LOG").is_some_and(|v| v == "1");
+        let mut sqlite_commits = 0_u64;
+        let mut steps = 0_u64;
         let mut progressed = false;
-        for _ in 0..128 {
-            self.observe_capture_ends(sandbox, host.as_ref())?;
-            // The failed Pause can have no reserved snapshot. Publish its exact
-            // acknowledged continuation before the ordinary Pause scheduler
-            // considers reserving one on the already closed plan.
-            if let Some(published) =
-                self.publish_original_continue_if_ready(sandbox, host.as_ref())?
-            {
-                return Ok(published);
+
+        // Check startup deadlines once per turn instead of on every loop iteration.
+        {
+            let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+            let now = self.clock.now_ms()?;
+            let aborted = inner
+                .journal
+                .abort_due_startups(now, &mut NeverCrash)
+                .map_err(map_admission)?;
+            if aborted > 0 {
+                sqlite_commits = sqlite_commits.saturating_add(1);
             }
-            let action = {
-                let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
-                inner
-                    .journal
-                    .abort_due_startups(self.clock.now_ms()?, &mut NeverCrash)
-                    .map_err(map_admission)?;
-                let world = inner.journal.world().map_err(map_journal)?;
-                match core::workflow::next_step(&world, sandbox) {
-                    core::workflow::WorkflowStep::Apply(input) => {
-                        let is_paused_pub = matches!(
-                            input.as_ref(),
-                            core::ControllerInput::Publication(core::PublicationInput::Paused(..))
-                        );
-                        inner
-                            .journal
-                            .apply(*input, &mut NeverCrash)
-                            .map_err(map_journal)?;
-                        if is_paused_pub {
-                            return Ok(true);
+        }
+
+        let mut pending_barrier_receipt: Option<(
+            WorkAction<core::EffectId>,
+            WorkReceipt<H::Evidence>,
+        )> = None;
+
+        let result = (|| -> Result<bool, ApplicationError> {
+            for _ in 0..128 {
+                steps = steps.saturating_add(1);
+                let (phase, terminal, max_tx_inputs, base_world) = {
+                    let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+                    let world = inner.journal.world().map_err(map_journal)?;
+                    let max_tx_inputs = inner
+                        .journal
+                        .max_transaction_inputs_limit()
+                        .map_err(map_journal)?;
+                    let (phase, terminal) = world
+                        .sandbox_record(sandbox)
+                        .map_or((core::Phase::Destroyed, true), |r| (r.phase, r.terminal));
+                    (phase, terminal, max_tx_inputs, world)
+                };
+
+                if pending_barrier_receipt.is_none()
+                    && stuttering::should_poll_capture_ends(phase, terminal)
+                {
+                    self.observe_capture_ends(sandbox, host.as_ref())?;
+                    // The failed Pause can have no reserved snapshot. Publish its exact
+                    // acknowledged continuation before the ordinary Pause scheduler
+                    // considers reserving one on the already closed plan.
+                    if let Some(published) =
+                        self.publish_original_continue_if_ready(sandbox, host.as_ref())?
+                    {
+                        if published {
+                            sqlite_commits = sqlite_commits.saturating_add(1);
                         }
-                        progressed = true;
-                        continue;
+                        return Ok(published);
                     }
-                    core::workflow::WorkflowStep::Claim => {
-                        let Some(action) = inner
-                            .journal
-                            .claim_next(Some(sandbox), &mut NeverCrash)
-                            .map_err(map_journal)?
-                        else {
-                            // Epoch/unresolved guards in the authoritative claim
-                            // may veto the preview. Yield instead of busy-spinning.
-                            return Ok(false);
+                }
+
+                let mut sim_world = base_world;
+                let mut pending_inputs = 0_u64;
+                let mut allow_accumulate = true;
+                let mut preceding_receipt_ref: Option<WorkReceipt<H::Evidence>> = None;
+
+                let mut pending_capture_poll_before_stop = false;
+                if let Some((barrier_action, barrier_receipt)) = pending_barrier_receipt.take() {
+                    let is_seal = matches!(
+                        barrier_action.command.command(),
+                        core::Command::SealSnapshot { .. }
+                    );
+                    let is_commit = matches!(
+                        barrier_action.command.command(),
+                        core::Command::CommitSnapshot { .. }
+                    );
+                    // After `SealSnapshot` completes in `Phase::Pausing`, poll
+                    // `observe_capture_ends` before the next barrier so `capture.end`
+                    // is recorded in time for `StopVm`. If polling fails, flush the
+                    // already-received barrier receipt before propagating the error.
+                    if is_seal
+                        && stuttering::should_poll_capture_ends(phase, terminal)
+                        && let Err(error) = self.observe_capture_ends(sandbox, host.as_ref())
+                    {
+                        self.flush_preceding_barrier_receipt(
+                            sandbox,
+                            &barrier_receipt,
+                            &mut sqlite_commits,
+                            &mut progressed,
+                        )?;
+                        return Err(error);
+                    }
+                    // If `CommitSnapshot` just completed and `capture.end` is still absent,
+                    // flush `CommitSnapshot` before attempting to claim `StopVm`.
+                    let needs_poll =
+                        is_commit && stuttering::should_poll_capture_ends(phase, terminal) && {
+                            let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+                            inner
+                                .journal
+                                .lifecycle_capture_record(sandbox)
+                                .map_err(map_journal)?
+                                .is_some_and(|r| !r.capture_has_end())
                         };
-                        action
+                    pending_capture_poll_before_stop = needs_poll;
+                    let cost = crate::controller::receipt_input_cost(
+                        &sim_world,
+                        &barrier_receipt,
+                        barrier_action.command.command(),
+                    );
+                    if !pending_capture_poll_before_stop
+                        && let Some(next_sim) =
+                            simulate_complete_receipt(&sim_world, &barrier_action, &barrier_receipt)
+                    {
+                        sim_world = next_sim;
+                        pending_inputs = pending_inputs.saturating_add(cost);
+                    } else {
+                        allow_accumulate = false;
                     }
-                    core::workflow::WorkflowStep::PublishRunning => {
-                        inner
-                            .journal
-                            .publish_running_at(
+                    preceding_receipt_ref = Some(barrier_receipt);
+                }
+
+                let mut batch: Vec<StutterReceipt<H::Evidence>> = Vec::new();
+                let mut excluded_outbox_ids: Vec<i64> = Vec::new();
+                let mut sim_hit_complete = false;
+
+                if allow_accumulate {
+                    loop {
+                        match core::workflow::next_step(&sim_world, sandbox) {
+                            core::workflow::WorkflowStep::Apply(input) => {
+                                let is_paused_pub = matches!(
+                                    input.as_ref(),
+                                    core::ControllerInput::Publication(
+                                        core::PublicationInput::Paused(..)
+                                    )
+                                );
+                                let flush = stuttering::decide_stutter_batch_flush(
+                                    stuttering::CommandBarrierClass::CoalesceStutteringStep,
+                                    is_paused_pub,
+                                    false,
+                                    pending_inputs,
+                                    1,
+                                    max_tx_inputs,
+                                );
+                                match flush {
+                                    stuttering::StutterBatchFlushDecision::AccumulateInBatch => {}
+                                    stuttering::StutterBatchFlushDecision::FlushAndCommitBarrier => {
+                                        break;
+                                    }
+                                }
+                                let Ok(decision) = core::handle_controller(&sim_world, *input)
+                                else {
+                                    break;
+                                };
+                                sim_world = decision.next;
+                                pending_inputs = pending_inputs.saturating_add(1);
+                            }
+                            core::workflow::WorkflowStep::Claim => {
+                                let preview = {
+                                    let inner =
+                                        self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+                                    inner
+                                        .journal
+                                        .preview_ready_stutter_action(
+                                            sandbox,
+                                            &sim_world,
+                                            &excluded_outbox_ids,
+                                        )
+                                        .map_err(map_journal)?
+                                };
+                                let Some((outbox_id, action, has_branch_freeze)) = preview else {
+                                    break;
+                                };
+                                let Some(row) = sim_world.sandbox_record(sandbox) else {
+                                    break;
+                                };
+                                let barrier = stuttering::classify_command_barrier(
+                                    action.command.command(),
+                                    row.phase,
+                                    row.terminal,
+                                    capture_commit_for(&sim_world, sandbox),
+                                );
+                                let complete_cost =
+                                    if core::capture::continuation::continuation_activation_pending(
+                                        &sim_world,
+                                        action.command.command(),
+                                    ) || !core::effect::command_result_present(
+                                        &sim_world,
+                                        action.command.command(),
+                                    ) {
+                                        2
+                                    } else {
+                                        1
+                                    };
+                                let next_cost = 1_u64.saturating_add(complete_cost);
+                                let decision = stuttering::decide_stutter_batch_flush(
+                                    barrier,
+                                    false,
+                                    has_branch_freeze,
+                                    pending_inputs,
+                                    next_cost,
+                                    max_tx_inputs,
+                                );
+                                match decision {
+                                    stuttering::StutterBatchFlushDecision::AccumulateInBatch => {}
+                                    stuttering::StutterBatchFlushDecision::FlushAndCommitBarrier => {
+                                        break;
+                                    }
+                                }
+                                // Execute ready stuttering command outside `inner.mutex` and with
+                                // no SQLite transaction open.
+                                let exec_result =
+                                    match self.execute_capture_action(host.as_ref(), &action) {
+                                        Ok(result) => result,
+                                        Err(error) => {
+                                            // Discard uncommitted stuttering batch on host error,
+                                            // while preserving any already-received barrier receipt.
+                                            batch.clear();
+                                            if let Some(receipt) = preceding_receipt_ref.take() {
+                                                self.flush_preceding_barrier_receipt(
+                                                    sandbox,
+                                                    &receipt,
+                                                    &mut sqlite_commits,
+                                                    &mut progressed,
+                                                )?;
+                                            }
+                                            if self.prepare_original_continue_if_ended(
+                                                sandbox,
+                                                host.as_ref(),
+                                            )? {
+                                                progressed = true;
+                                                break;
+                                            }
+                                            return Err(error);
+                                        }
+                                    };
+                                let Ok(stutter_receipt) = exec_result else {
+                                    // Transport error: discard uncommitted batch so failed
+                                    // stuttering commands are never committed, while preserving
+                                    // any already-received barrier receipt.
+                                    batch.clear();
+                                    if let Some(receipt) = preceding_receipt_ref.take() {
+                                        self.flush_preceding_barrier_receipt(
+                                            sandbox,
+                                            &receipt,
+                                            &mut sqlite_commits,
+                                            &mut progressed,
+                                        )?;
+                                    }
+                                    if self.prepare_original_continue_if_ended(
+                                        sandbox,
+                                        host.as_ref(),
+                                    )? {
+                                        progressed = true;
+                                        break;
+                                    }
+                                    return Ok(false);
+                                };
+                                let is_success = matches!(
+                                    stutter_receipt.outcome,
+                                    WorkOutcome::ObservedSuccess(_)
+                                );
+                                let next_sim = if is_success {
+                                    simulate_dispatch_and_complete(
+                                        &sim_world,
+                                        &action,
+                                        &stutter_receipt,
+                                        outbox_id,
+                                    )
+                                } else {
+                                    None
+                                };
+                                excluded_outbox_ids.push(outbox_id);
+                                batch.push(StutterReceipt {
+                                    outbox_id,
+                                    action,
+                                    receipt: stutter_receipt,
+                                });
+                                if let Some(next_sim) = next_sim {
+                                    sim_world = next_sim;
+                                    pending_inputs = pending_inputs.saturating_add(next_cost);
+                                } else {
+                                    break;
+                                }
+                            }
+                            core::workflow::WorkflowStep::Complete => {
+                                sim_hit_complete = true;
+                                break;
+                            }
+                            core::workflow::WorkflowStep::PublishRunning
+                            | core::workflow::WorkflowStep::Blocked => break,
+                        }
+                    }
+                }
+
+                let pub_ms = if matches!(
+                    core::workflow::next_step(&sim_world, sandbox),
+                    core::workflow::WorkflowStep::PublishRunning
+                ) {
+                    Some(self.clock.publication_ms().map_err(map_journal)?)
+                } else {
+                    None
+                };
+
+                let (outcome, fused_slot_ctx) = {
+                    let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+                    let slot_release_ctx =
+                        if sim_hit_complete && runtime_resources_reclaimed(&sim_world, sandbox) {
+                            Self::known_exit_slot_release_candidate(&mut inner, sandbox)?
+                        } else {
+                            None
+                        };
+                    let outcome = inner
+                        .journal
+                        .flush_stutter_batch_and_advance(
+                            &FlushStutterRequest {
                                 sandbox,
-                                self.clock.publication_ms().map_err(map_journal)?,
-                                &mut NeverCrash,
-                            )
-                            .map_err(map_journal)?;
-                        progressed = true;
-                        continue;
+                                preceding_receipt: preceding_receipt_ref.as_ref(),
+                                batch: &batch,
+                                publish_running_ms: pub_ms,
+                                slot_release_ctx,
+                                allow_claim_next: allow_accumulate,
+                            },
+                            &mut NeverCrash,
+                        )
+                        .map_err(map_journal)?;
+                    if outcome.committed() {
+                        sqlite_commits = sqlite_commits.saturating_add(1);
                     }
-                    core::workflow::WorkflowStep::Complete => {
-                        drop(inner);
-                        return Ok(self.release_current_slot(sandbox, host.as_ref())? || progressed);
+                    (outcome, slot_release_ctx)
+                };
+
+                if pending_capture_poll_before_stop
+                    && matches!(outcome, WorkflowBatchOutcome::FlushedMidBatch { .. })
+                {
+                    self.observe_capture_ends(sandbox, host.as_ref())?;
+                }
+
+                match outcome {
+                    WorkflowBatchOutcome::PausedCommitted { .. } => return Ok(true),
+                    WorkflowBatchOutcome::FlushedMidBatch { progressed: p, .. } => {
+                        progressed = progressed || p;
                     }
-                    core::workflow::WorkflowStep::Blocked => {
-                        drop(inner);
+                    WorkflowBatchOutcome::Complete {
+                        progressed: p,
+                        slot_release_began,
+                        ..
+                    } => {
+                        progressed = progressed || p;
+                        let released = if slot_release_began {
+                            if let Some(ctx) = fused_slot_ctx {
+                                self.finish_release_current_slot_after_begin(
+                                    sandbox,
+                                    host.as_ref(),
+                                    ctx,
+                                    &mut sqlite_commits,
+                                )?
+                            } else {
+                                self.release_current_slot_counted(
+                                    sandbox,
+                                    host.as_ref(),
+                                    &mut sqlite_commits,
+                                )?
+                            }
+                        } else {
+                            self.release_current_slot_counted(
+                                sandbox,
+                                host.as_ref(),
+                                &mut sqlite_commits,
+                            )?
+                        };
+                        return Ok(released || progressed);
+                    }
+                    WorkflowBatchOutcome::Blocked { progressed: p, .. } => {
+                        progressed = progressed || p;
+                        if stuttering::should_poll_capture_ends(phase, terminal) {
+                            self.observe_capture_ends(sandbox, host.as_ref())?;
+                        } else if terminal {
+                            // A terminal sandbox may still have an unfinished original
+                            // capture writer whose end must be observed before cleanup.
+                            let had_end = {
+                                let inner =
+                                    self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+                                inner
+                                    .journal
+                                    .lifecycle_capture_record(sandbox)
+                                    .map_err(map_journal)?
+                                    .map(|r| r.capture_has_end())
+                            };
+                            if had_end == Some(false) {
+                                self.observe_capture_ends(sandbox, host.as_ref())?;
+                                let has_end_now = {
+                                    let inner =
+                                        self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+                                    inner
+                                        .journal
+                                        .lifecycle_capture_record(sandbox)
+                                        .map_err(map_journal)?
+                                        .is_some_and(|r| r.capture_has_end())
+                                };
+                                if has_end_now {
+                                    progressed = true;
+                                    continue;
+                                }
+                            }
+                        }
                         if self.prepare_original_continue_if_ended(sandbox, host.as_ref())? {
                             progressed = true;
+                            continue;
+                        }
+                        if p && stuttering::should_poll_capture_ends(phase, terminal) {
                             continue;
                         }
                         return Ok(self
                             .publish_original_continue_if_ready(sandbox, host.as_ref())?
                             .unwrap_or(false));
                     }
-                }
-            };
-            let result = match self.execute_capture_action(host.as_ref(), &action) {
-                Ok(result) => result,
-                Err(error) => {
-                    if self.prepare_original_continue_if_ended(sandbox, host.as_ref())? {
+                    WorkflowBatchOutcome::Claimed { action, .. } => {
                         progressed = true;
-                        continue;
+                        let result = match self.execute_capture_action(host.as_ref(), &action) {
+                            Ok(result) => result,
+                            Err(error) => {
+                                if self
+                                    .prepare_original_continue_if_ended(sandbox, host.as_ref())?
+                                {
+                                    progressed = true;
+                                    continue;
+                                }
+                                return Err(error);
+                            }
+                        };
+                        if let Ok(receipt) = result {
+                            pending_barrier_receipt = Some((*action, receipt));
+                        } else {
+                            if self.prepare_original_continue_if_ended(sandbox, host.as_ref())? {
+                                progressed = true;
+                                continue;
+                            }
+                            return Ok(false);
+                        }
                     }
-                    return Err(error);
                 }
-            };
-            let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
-            if let Ok(receipt) = result {
-                inner
-                    .journal
-                    .complete(&receipt, &mut NeverCrash)
-                    .map_err(map_journal)?;
-                progressed = true;
-            } else {
-                drop(inner);
-                if self.prepare_original_continue_if_ended(sandbox, host.as_ref())? {
-                    progressed = true;
-                    continue;
-                }
-                return Ok(false);
             }
+            // A finite turn is a fairness bound, not a failure or a new job queue.
+            Ok(false)
+        })();
+
+        self.last_advance_sqlite_commits
+            .store(sqlite_commits, Ordering::Relaxed);
+        if timing_enabled {
+            eprintln!(
+                "[sandproof-timing] stage=advance_current_workflow sandbox={} sqlite_commits={sqlite_commits} steps={steps}",
+                sandbox.0
+            );
         }
-        // A finite turn is a fairness bound, not a failure or a new job queue.
-        Ok(false)
+        result
     }
 
     // The caller owns ActiveSandbox; host observations remain outside the lock.
@@ -606,13 +957,85 @@ impl<H: ControllerHost> ControllerApplication<H> {
         Ok(())
     }
 
+    fn flush_preceding_barrier_receipt(
+        &self,
+        sandbox: core::SandboxId,
+        receipt: &sandproof_protocol::WorkReceipt<H::Evidence>,
+        sqlite_commits: &mut u64,
+        progressed: &mut bool,
+    ) -> Result<(), ApplicationError> {
+        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let outcome = inner
+            .journal
+            .flush_stutter_batch_and_advance(
+                &FlushStutterRequest {
+                    sandbox,
+                    preceding_receipt: Some(receipt),
+                    batch: &[],
+                    publish_running_ms: None,
+                    slot_release_ctx: None,
+                    allow_claim_next: false,
+                },
+                &mut NeverCrash,
+            )
+            .map_err(map_journal)?;
+        if outcome.committed() {
+            *sqlite_commits = sqlite_commits.saturating_add(1);
+            *progressed = true;
+        }
+        Ok(())
+    }
+
     // The caller owns ActiveSandbox. All checks remain against original state;
     // no local boolean is accepted as proof of physical release.
+    fn known_exit_slot_release_candidate(
+        inner: &mut Inner<H>,
+        sandbox: core::SandboxId,
+    ) -> Result<Option<crate::HostSlotContext>, ApplicationError> {
+        let Some((context, _)) = inner
+            .journal
+            .host_slot_inventory()
+            .map_err(map_journal)?
+            .into_iter()
+            .find(|(c, p)| {
+                c.binding.sandbox == sandbox && *p != core::maintenance::slots::HostSlotPhase::Free
+            })
+        else {
+            return Ok(None);
+        };
+        let watches_dropped = watches_revoked_and_empty(inner, sandbox);
+        let lease_sc = inner
+            .data_drains
+            .get(&sandbox.0)
+            .map(DataLease::strong_count);
+        let lease_unk = inner
+            .data_drains
+            .get(&sandbox.0)
+            .is_some_and(DataLease::is_unknown);
+        let release_pinned = inner
+            .journal
+            .host_slot_release_pinned(sandbox)
+            .map_err(map_journal)?;
+        if permits_slot_release_drain(
+            true,
+            watches_dropped,
+            lease_sc,
+            lease_unk,
+            false,
+            release_pinned,
+        ) {
+            Ok(Some(context))
+        } else {
+            Ok(None)
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
-    fn release_current_slot(
+    fn release_current_slot_counted(
         &self,
         sandbox: core::SandboxId,
         host: &H,
+        sqlite_commits: &mut u64,
     ) -> Result<bool, ApplicationError> {
         let total_started = std::env::var_os("SANDPROOF_TIMING_LOG")
             .is_some_and(|v| v == "1")
@@ -709,8 +1132,52 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 .journal
                 .begin_host_slot_release(context, &mut NeverCrash)
                 .map_err(map_journal)?;
+            *sqlite_commits = sqlite_commits.saturating_add(1);
         }
         let begin_tx_ms = begin_t0.map_or(0.0, |t0| t0.elapsed().as_secs_f64() * 1_000.0);
+        self.finish_release_current_slot_with_timing(
+            sandbox,
+            host,
+            context,
+            total_started,
+            drain_check_ms,
+            begin_tx_ms,
+            sqlite_commits,
+        )
+    }
+
+    fn finish_release_current_slot_after_begin(
+        &self,
+        sandbox: core::SandboxId,
+        host: &H,
+        context: crate::HostSlotContext,
+        sqlite_commits: &mut u64,
+    ) -> Result<bool, ApplicationError> {
+        let total_started = std::env::var_os("SANDPROOF_TIMING_LOG")
+            .is_some_and(|v| v == "1")
+            .then(std::time::Instant::now);
+        self.finish_release_current_slot_with_timing(
+            sandbox,
+            host,
+            context,
+            total_started,
+            0.0,
+            0.0,
+            sqlite_commits,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_release_current_slot_with_timing(
+        &self,
+        sandbox: core::SandboxId,
+        host: &H,
+        context: crate::HostSlotContext,
+        total_started: Option<std::time::Instant>,
+        drain_check_ms: f64,
+        begin_tx_ms: f64,
+        sqlite_commits: &mut u64,
+    ) -> Result<bool, ApplicationError> {
         let unloaded = {
             let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
             let world = inner.journal.world().map_err(map_journal)?;
@@ -757,6 +1224,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .journal
             .confirm_host_slot_release(context, backing.as_ref(), &mut NeverCrash)
             .map_err(map_journal)?;
+        *sqlite_commits = sqlite_commits.saturating_add(1);
         inner.data_revocations.remove(&sandbox.0);
         inner.restored_data_revocations.remove(&sandbox.0);
         inner.data_drains.remove(&sandbox.0);
@@ -772,6 +1240,89 @@ impl<H: ControllerHost> ControllerApplication<H> {
         }
         Ok(true)
     }
+}
+
+fn capture_commit_for(
+    world: &core::World,
+    sandbox: core::SandboxId,
+) -> Option<core::capture::CaptureCommit> {
+    let record = world.sandbox_record(sandbox)?;
+    let operation = record.current_operation?;
+    let plan = world.operation_plan(core::OperationKey {
+        sandbox,
+        operation: operation.id,
+    })?;
+    plan.capture.map(core::capture::CaptureHandoff::commit)
+}
+
+fn simulate_complete_receipt<E: crate::HostEvidence>(
+    world: &core::World,
+    action: &WorkAction<core::EffectId>,
+    receipt: &WorkReceipt<E>,
+) -> Option<core::World> {
+    let WorkOutcome::ObservedSuccess(evidence) = &receipt.outcome else {
+        return None;
+    };
+    if !evidence.validates(action.command.command()) {
+        return None;
+    }
+    let mut sim = world.clone();
+    if core::capture::continuation::continuation_activation_pending(&sim, action.command.command())
+        || !core::effect::command_result_present(&sim, action.command.command())
+    {
+        sim = core::handle_controller(&sim, core::ControllerInput::Worker(action.command.clone()))
+            .ok()?
+            .next;
+    }
+    // Simulation uses a placeholder digest (never persisted or used as a SQLite ID).
+    sim = core::handle_controller(
+        &sim,
+        core::ControllerInput::Effect(core::EffectInput::Receipt(
+            action.command.clone(),
+            core::EffectOutcome::Succeeded(core::ResultDigest(0)),
+        )),
+    )
+    .ok()?
+    .next;
+    Some(sim)
+}
+
+fn simulate_dispatch_and_complete<E: crate::HostEvidence>(
+    world: &core::World,
+    action: &WorkAction<core::EffectId>,
+    receipt: &WorkReceipt<E>,
+    outbox_id: i64,
+) -> Option<core::World> {
+    let WorkOutcome::ObservedSuccess(evidence) = &receipt.outcome else {
+        return None;
+    };
+    if !evidence.validates(action.command.command()) {
+        return None;
+    }
+    let digest = u64::try_from(outbox_id).ok()?;
+    let mut sim = core::handle_controller(
+        world,
+        core::ControllerInput::Effect(core::EffectInput::Dispatch(action.command.clone())),
+    )
+    .ok()?
+    .next;
+    if core::capture::continuation::continuation_activation_pending(&sim, action.command.command())
+        || !core::effect::command_result_present(&sim, action.command.command())
+    {
+        sim = core::handle_controller(&sim, core::ControllerInput::Worker(action.command.clone()))
+            .ok()?
+            .next;
+    }
+    sim = core::handle_controller(
+        &sim,
+        core::ControllerInput::Effect(core::EffectInput::Receipt(
+            action.command.clone(),
+            core::EffectOutcome::Succeeded(core::ResultDigest(digest)),
+        )),
+    )
+    .ok()?
+    .next;
+    Some(sim)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

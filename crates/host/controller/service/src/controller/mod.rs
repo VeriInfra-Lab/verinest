@@ -48,6 +48,11 @@ mod registry;
 mod storage;
 mod transaction;
 mod unlaunched;
+mod workflow_tx;
+
+pub(crate) use workflow_tx::{
+    FlushStutterRequest, StutterReceipt, WorkflowBatchOutcome, receipt_input_cost,
+};
 
 pub use private_build::{BuildAnchor, BuildRetryConfig};
 
@@ -759,77 +764,12 @@ impl ControllerJournal {
         input: core::ControllerInput,
         crashes: &mut impl CrashInjector,
     ) -> Result<core::ControllerDecision, JournalError> {
-        if matches!(
-            input,
-            core::ControllerInput::Worker(_)
-                | core::ControllerInput::Effect(
-                    core::EffectInput::Dispatch(_)
-                        | core::EffectInput::Receipt(..)
-                        | core::EffectInput::Timeout(_)
-                )
-        ) {
-            return Err(JournalError::UnsupportedInput);
-        }
-        if matches!(
-            input,
-            core::ControllerInput::Capture(_)
-                | core::ControllerInput::Maintenance(
-                    core::maintenance::MaintenanceInput::CloseReleasedExecution(_)
-                )
-                | core::ControllerInput::Request(
-                    core::Request::Create(_) | core::Request::Pause(_) | core::Request::Resume(_)
-                )
-        ) {
-            // Recovery schema support alone does not admit physical work.
-            // Create uses its existing admission; pause needs the separately
-            // committed original source/bundle work before public enablement.
-            return Err(JournalError::UnsupportedInput);
-        }
-        let sandbox = identity::input_sandbox(&input)?;
+        validate_apply_input(&input)?;
         let transaction = transaction::WorldTransaction::begin(
             &mut self.journal.connection,
             &self.committed_world,
         )?;
-        let world = transaction.world();
-        let terminal_prepare_abort =
-            core::scheduler::only_uncertain_prepare_for_abort(&world, sandbox)
-                && matches!(
-                    input,
-                    core::ControllerInput::Scheduler(core::SchedulerInput::AbortPrepare(..))
-                        | core::ControllerInput::Publication(core::PublicationInput::Failed(..))
-                );
-        let terminal_activation_abort =
-            core::terminal::only_uncertain_activation_for_abort(&world, sandbox)
-                && match &input {
-                    core::ControllerInput::Scheduler(core::SchedulerInput::StopVm(
-                        sandbox,
-                        generation,
-                        vm,
-                    )) => world.sandbox_record(*sandbox).is_some_and(|record| {
-                        core::scheduler::dispatch_allowed_during_abort(
-                            &world,
-                            &core::Command::StopVm {
-                                sandbox: *sandbox,
-                                epoch: record.epoch,
-                                generation: *generation,
-                                vm: *vm,
-                            },
-                        )
-                    }),
-                    core::ControllerInput::Effect(core::EffectInput::RetireActivation {
-                        activation,
-                        ..
-                    }) => core::terminal::activation_in_current_abort(&world, activation),
-                    _ => false,
-                };
-        if storage::unresolved(&world, sandbox)
-            && !terminal_prepare_abort
-            && !terminal_activation_abort
-            && !terminal_capture_stop_input(&world, &input)
-        {
-            return Err(JournalError::UnresolvedAction);
-        }
-        let decision = storage::apply(&transaction, &self.namespace, input)?;
+        let decision = apply_in_tx(&transaction, &self.namespace, input)?;
         crashes.hit(CrashPoint::BeforeCommit)?;
         transaction.commit()?;
         crashes.hit(CrashPoint::AfterCommit)?;
@@ -919,73 +859,26 @@ impl ControllerJournal {
             &mut self.journal.connection,
             &self.committed_world,
         )?;
-        let world = transaction.world();
-        let rows = {
-            let mut query = transaction.prepare(
-                "SELECT id, action_json FROM outbox WHERE dispatch_state='ready' ORDER BY id",
-            )?;
-            query
-                .query_map([], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
-                })?
-                .collect::<Result<Vec<_>, _>>()?
+        let Some((id, action, input)) = select_claimable_in_conn(
+            &transaction,
+            self.active_host_epoch.as_ref(),
+            &transaction.world(),
+            selected,
+            true,
+        )?
+        else {
+            return Ok(None);
         };
-        for (id, json) in rows {
-            let action: WorkAction<core::EffectId> = serde_json::from_slice(&json)?;
-            action.identity.validate_version()?;
-            if selected.is_some_and(|sandbox| action.command.command().sandbox() != sandbox) {
-                continue;
-            }
-            if !lifecycle_inbox::dispatch_epoch_allows(
-                &transaction,
-                self.active_host_epoch.as_ref(),
-                action.command.command(),
-            )? {
-                continue;
-            }
-            if storage::unresolved(&world, action.command.command().sandbox())
-                && !core::scheduler::dispatch_allowed_during_abort(&world, action.command.command())
-                && !core::capture::drain::terminal_capture_drain_allowed(
-                    &world,
-                    action.command.command(),
-                )
-            {
-                continue;
-            }
-            let input =
-                core::ControllerInput::Effect(core::EffectInput::Dispatch(action.command.clone()));
-            let Ok(dispatched) = core::handle_controller(&world, input.clone()) else {
-                continue;
-            };
-            // Preview eligibility under the same exclusive service lease. Do
-            // not call the host for a stale or not-yet-executable action.
-            if core::handle_controller(
-                &dispatched.next,
-                core::ControllerInput::Worker(action.command.clone()),
-            )
-            .is_err()
-            {
-                continue;
-            }
-            if !lifecycle_inbox::source_work::full::claim(&transaction, &world, &action)? {
-                continue;
-            }
-            if !lifecycle_inbox::source_work::restore::claim_activation(
-                &transaction,
-                &world,
-                &action,
-            )? {
-                continue;
-            }
-            crashes.hit(CrashPoint::BeforeDispatchClaim)?;
-            storage::apply(&transaction, &self.namespace, input)?;
-            transaction.execute("UPDATE outbox SET dispatch_state='dispatched' WHERE id=?1 AND dispatch_state='ready'", [id])?;
-            crashes.hit(CrashPoint::BeforeCommit)?;
-            transaction.commit()?;
-            crashes.hit(CrashPoint::AfterDispatchClaim)?;
-            return Ok(Some(action));
-        }
-        Ok(None)
+        crashes.hit(CrashPoint::BeforeDispatchClaim)?;
+        storage::apply(&transaction, &self.namespace, input)?;
+        transaction.execute(
+            "UPDATE outbox SET dispatch_state='dispatched' WHERE id=?1 AND dispatch_state='ready'",
+            [id],
+        )?;
+        crashes.hit(CrashPoint::BeforeCommit)?;
+        transaction.commit()?;
+        crashes.hit(CrashPoint::AfterDispatchClaim)?;
+        Ok(Some(action))
     }
 
     /// Apply a trusted host observation and its resource update in one commit.
@@ -1007,70 +900,10 @@ impl ControllerJournal {
             &mut self.journal.connection,
             &self.committed_world,
         )?;
-        let attempt =
-            i64::try_from(receipt.identity.attempt).map_err(|_| JournalError::Conflict)?;
-        let row: Option<ReceiptRow> = transaction.query_row(
-            "SELECT id, action_json, dispatch_state, receipt_json FROM outbox WHERE sandbox_id=?1 AND logical_action_id=?2 AND attempt=?3",
-            params![receipt.identity.sandbox.as_str(), receipt.identity.logical_action.as_str(), attempt],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        ).optional()?;
-        let (id, json, state, previous) = row.ok_or(JournalError::Conflict)?;
-        let action: WorkAction<core::EffectId> = serde_json::from_slice(&json)?;
-        receipt.validate_for(&action)?;
-        if state == "ready" {
-            return Err(JournalError::ReceiptBeforeDispatch);
+        let (next, changed) = complete_in_tx(&transaction, &self.namespace, receipt)?;
+        if !changed {
+            return Ok(next);
         }
-        if let Some(previous) = previous {
-            let previous: WorkReceipt<E> = serde_json::from_slice(&previous)?;
-            if previous == *receipt {
-                return Ok(transaction.world());
-            }
-            if !uncertain(&previous.outcome) || uncertain(&receipt.outcome) {
-                return Err(JournalError::ConflictingReceipt);
-            }
-        }
-        // An identical confirmed receipt was handled above. A new activation
-        // observation cannot change an already terminal instance, even after
-        // exact Stop retired the original uncertain activation.
-        if matches!(action.command.command(), core::Command::ActivateVm { .. })
-            && transaction
-                .world()
-                .sandbox_record(action.command.command().sandbox())
-                .is_some_and(|record| record.terminal)
-        {
-            return Err(JournalError::ObsoleteReceipt);
-        }
-        let capacity = capacity::config(&transaction)?.ok_or(JournalError::UnsupportedStore)?;
-        let serialized = checkpoint::encode_limited(receipt, capacity.max_receipt_bytes)?;
-        lifecycle_inbox::source_work::full::validate_continue_receipt(
-            &transaction,
-            &transaction.world(),
-            &action,
-            receipt,
-        )?;
-        lifecycle_inbox::source_work::full::save_receipt(
-            &transaction,
-            &transaction.world(),
-            &action,
-            receipt,
-        )?;
-        lifecycle_inbox::source_work::restore::save_branch_install(&transaction, &action, receipt)?;
-        let next = apply_outcome(&transaction, &self.namespace, &action, receipt, id)?;
-        let before_receipt = capacity::cursors(&transaction)?;
-        let receipt_sequence = allocators::next_sql(&transaction, allocators::SqlId::Receipt)?;
-        transaction.execute(
-            "INSERT INTO controller_receipt_history(sequence,outbox_id,receipt_json) VALUES (?1,?2,?3)",
-            params![receipt_sequence, id, &serialized],
-        )?;
-        transaction.execute(
-            "UPDATE outbox SET dispatch_state='receipted',receipt_json=?1 WHERE id=?2",
-            params![serialized, id],
-        )?;
-        capacity::spend(
-            &transaction,
-            action.command.command().sandbox(),
-            before_receipt,
-        )?;
         crashes.hit(CrashPoint::BeforeCommit)?;
         transaction.commit()?;
         crashes.hit(CrashPoint::AfterCommit)?;
@@ -1144,6 +977,320 @@ impl ControllerJournal {
         self.complete(receipt, &mut crate::NeverCrash)?;
         Ok(true)
     }
+}
+
+fn validate_apply_input(input: &core::ControllerInput) -> Result<(), JournalError> {
+    if matches!(
+        input,
+        core::ControllerInput::Worker(_)
+            | core::ControllerInput::Effect(
+                core::EffectInput::Dispatch(_)
+                    | core::EffectInput::Receipt(..)
+                    | core::EffectInput::Timeout(_)
+            )
+    ) {
+        return Err(JournalError::UnsupportedInput);
+    }
+    if matches!(
+        input,
+        core::ControllerInput::Capture(_)
+            | core::ControllerInput::Maintenance(
+                core::maintenance::MaintenanceInput::CloseReleasedExecution(_)
+            )
+            | core::ControllerInput::Request(
+                core::Request::Create(_) | core::Request::Pause(_) | core::Request::Resume(_)
+            )
+    ) {
+        // Recovery schema support alone does not admit physical work.
+        // Create uses its existing admission; pause needs the separately
+        // committed original source/bundle work before public enablement.
+        return Err(JournalError::UnsupportedInput);
+    }
+    Ok(())
+}
+
+pub(in crate::controller) fn apply_in_tx(
+    transaction: &transaction::WorldTransaction<'_>,
+    namespace: &str,
+    input: core::ControllerInput,
+) -> Result<core::ControllerDecision, JournalError> {
+    validate_apply_input(&input)?;
+    let sandbox = identity::input_sandbox(&input)?;
+    let world = transaction.world();
+    let terminal_prepare_abort = core::scheduler::only_uncertain_prepare_for_abort(&world, sandbox)
+        && matches!(
+            input,
+            core::ControllerInput::Scheduler(core::SchedulerInput::AbortPrepare(..))
+                | core::ControllerInput::Publication(core::PublicationInput::Failed(..))
+        );
+    let terminal_activation_abort =
+        core::terminal::only_uncertain_activation_for_abort(&world, sandbox)
+            && match &input {
+                core::ControllerInput::Scheduler(core::SchedulerInput::StopVm(
+                    sandbox,
+                    generation,
+                    vm,
+                )) => world.sandbox_record(*sandbox).is_some_and(|record| {
+                    core::scheduler::dispatch_allowed_during_abort(
+                        &world,
+                        &core::Command::StopVm {
+                            sandbox: *sandbox,
+                            epoch: record.epoch,
+                            generation: *generation,
+                            vm: *vm,
+                        },
+                    )
+                }),
+                core::ControllerInput::Effect(core::EffectInput::RetireActivation {
+                    activation,
+                    ..
+                }) => core::terminal::activation_in_current_abort(&world, activation),
+                _ => false,
+            };
+    if storage::unresolved(&world, sandbox)
+        && !terminal_prepare_abort
+        && !terminal_activation_abort
+        && !terminal_capture_stop_input(&world, &input)
+    {
+        return Err(JournalError::UnresolvedAction);
+    }
+    storage::apply(transaction, namespace, input)
+}
+
+pub(super) fn select_claimable_in_conn(
+    connection: &rusqlite::Connection,
+    active_host_epoch: Option<&crate::capture::HostEpochObservation>,
+    world: &core::World,
+    selected: Option<core::SandboxId>,
+    allow_mutating_claim_hooks: bool,
+) -> Result<Option<(i64, WorkAction<core::EffectId>, core::ControllerInput)>, JournalError> {
+    let rows = {
+        let mut query = connection.prepare(
+            "SELECT id, action_json FROM outbox WHERE dispatch_state='ready' ORDER BY id",
+        )?;
+        query
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    for (id, json) in rows {
+        let action: WorkAction<core::EffectId> = serde_json::from_slice(&json)?;
+        action.identity.validate_version()?;
+        if selected.is_some_and(|sandbox| action.command.command().sandbox() != sandbox) {
+            continue;
+        }
+        let Some(input) = check_action_claimable(
+            connection,
+            active_host_epoch,
+            world,
+            &action,
+            allow_mutating_claim_hooks,
+        )?
+        else {
+            continue;
+        };
+        return Ok(Some((id, action, input)));
+    }
+    Ok(None)
+}
+
+pub(super) fn check_action_claimable(
+    connection: &rusqlite::Connection,
+    active_host_epoch: Option<&crate::capture::HostEpochObservation>,
+    world: &core::World,
+    action: &WorkAction<core::EffectId>,
+    allow_mutating_claim_hooks: bool,
+) -> Result<Option<core::ControllerInput>, JournalError> {
+    if !lifecycle_inbox::dispatch_epoch_allows(
+        connection,
+        active_host_epoch,
+        action.command.command(),
+    )? {
+        return Ok(None);
+    }
+    if storage::unresolved(world, action.command.command().sandbox())
+        && !core::scheduler::dispatch_allowed_during_abort(world, action.command.command())
+        && !core::capture::drain::terminal_capture_drain_allowed(world, action.command.command())
+    {
+        return Ok(None);
+    }
+    let input = core::ControllerInput::Effect(core::EffectInput::Dispatch(action.command.clone()));
+    let Ok(dispatched) = core::handle_controller(world, input.clone()) else {
+        return Ok(None);
+    };
+    // Preview eligibility under the same exclusive service lease. Do
+    // not call the host for a stale or not-yet-executable action.
+    if core::handle_controller(
+        &dispatched.next,
+        core::ControllerInput::Worker(action.command.clone()),
+    )
+    .is_err()
+    {
+        return Ok(None);
+    }
+    // `source_work::full::claim` writes only on `SealSnapshot` and
+    // `source_work::restore::claim_activation` writes only on `ActivateVm`.
+    // Read-only previews skip those two mutating hooks and still return the
+    // action so the caller classifies them as MustCommitBeforeExecute.
+    let mutating_hook_cmd = matches!(
+        action.command.command(),
+        core::Command::SealSnapshot { .. } | core::Command::ActivateVm { .. }
+    );
+    if allow_mutating_claim_hooks || !mutating_hook_cmd {
+        if !lifecycle_inbox::source_work::full::claim(connection, world, action)? {
+            return Ok(None);
+        }
+        if !lifecycle_inbox::source_work::restore::claim_activation(connection, world, action)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(input))
+}
+
+pub(in crate::controller) fn claim_next_in_tx(
+    transaction: &transaction::WorldTransaction<'_>,
+    namespace: &str,
+    active_host_epoch: Option<&crate::capture::HostEpochObservation>,
+    selected: Option<core::SandboxId>,
+) -> Result<Option<WorkAction<core::EffectId>>, JournalError> {
+    let world = transaction.world();
+    let Some((id, action, input)) =
+        select_claimable_in_conn(transaction, active_host_epoch, &world, selected, true)?
+    else {
+        return Ok(None);
+    };
+    storage::apply(transaction, namespace, input)?;
+    let changed = transaction.execute(
+        "UPDATE outbox SET dispatch_state='dispatched' WHERE id=?1 AND dispatch_state='ready'",
+        [id],
+    )?;
+    if changed != 1 {
+        return Err(JournalError::Conflict);
+    }
+    Ok(Some(action))
+}
+
+pub(in crate::controller) fn claim_exact_in_tx(
+    transaction: &transaction::WorldTransaction<'_>,
+    namespace: &str,
+    active_host_epoch: Option<&crate::capture::HostEpochObservation>,
+    outbox_id: i64,
+    expected_action: &WorkAction<core::EffectId>,
+) -> Result<bool, JournalError> {
+    let row: Option<(Vec<u8>, String)> = transaction
+        .query_row(
+            "SELECT action_json, dispatch_state FROM outbox WHERE id=?1",
+            [outbox_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((json, state)) = row else {
+        return Ok(false);
+    };
+    if state != "ready" {
+        return Ok(false);
+    }
+    let action: WorkAction<core::EffectId> = serde_json::from_slice(&json)?;
+    action.identity.validate_version()?;
+    if action != *expected_action {
+        return Ok(false);
+    }
+    let world = transaction.world();
+    let Some(input) =
+        check_action_claimable(transaction, active_host_epoch, &world, &action, true)?
+    else {
+        return Ok(false);
+    };
+    storage::apply(transaction, namespace, input)?;
+    let changed = transaction.execute(
+        "UPDATE outbox SET dispatch_state='dispatched' WHERE id=?1 AND dispatch_state='ready'",
+        [outbox_id],
+    )?;
+    if changed != 1 {
+        return Err(JournalError::Conflict);
+    }
+    Ok(true)
+}
+
+pub(in crate::controller) fn complete_in_tx<E>(
+    transaction: &transaction::WorldTransaction<'_>,
+    namespace: &str,
+    receipt: &WorkReceipt<E>,
+) -> Result<(core::World, bool), JournalError>
+where
+    E: HostEvidence + Serialize + DeserializeOwned + PartialEq,
+{
+    let attempt = i64::try_from(receipt.identity.attempt).map_err(|_| JournalError::Conflict)?;
+    let row: Option<ReceiptRow> = transaction
+        .query_row(
+            "SELECT id, action_json, dispatch_state, receipt_json FROM outbox WHERE sandbox_id=?1 AND logical_action_id=?2 AND attempt=?3",
+            params![
+                receipt.identity.sandbox.as_str(),
+                receipt.identity.logical_action.as_str(),
+                attempt
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    let (id, json, state, previous) = row.ok_or(JournalError::Conflict)?;
+    let action: WorkAction<core::EffectId> = serde_json::from_slice(&json)?;
+    receipt.validate_for(&action)?;
+    if state == "ready" {
+        return Err(JournalError::ReceiptBeforeDispatch);
+    }
+    if let Some(previous) = previous {
+        let previous: WorkReceipt<E> = serde_json::from_slice(&previous)?;
+        if previous == *receipt {
+            return Ok((transaction.world(), false));
+        }
+        if !uncertain(&previous.outcome) || uncertain(&receipt.outcome) {
+            return Err(JournalError::ConflictingReceipt);
+        }
+    }
+    // An identical confirmed receipt was handled above. A new activation
+    // observation cannot change an already terminal instance, even after
+    // exact Stop retired the original uncertain activation.
+    if matches!(action.command.command(), core::Command::ActivateVm { .. })
+        && transaction
+            .world()
+            .sandbox_record(action.command.command().sandbox())
+            .is_some_and(|record| record.terminal)
+    {
+        return Err(JournalError::ObsoleteReceipt);
+    }
+    let capacity = capacity::config(transaction)?.ok_or(JournalError::UnsupportedStore)?;
+    let serialized = checkpoint::encode_limited(receipt, capacity.max_receipt_bytes)?;
+    lifecycle_inbox::source_work::full::validate_continue_receipt(
+        transaction,
+        &transaction.world(),
+        &action,
+        receipt,
+    )?;
+    lifecycle_inbox::source_work::full::save_receipt(
+        transaction,
+        &transaction.world(),
+        &action,
+        receipt,
+    )?;
+    lifecycle_inbox::source_work::restore::save_branch_install(transaction, &action, receipt)?;
+    let next = apply_outcome(transaction, namespace, &action, receipt, id)?;
+    let before_receipt = capacity::cursors(transaction)?;
+    let receipt_sequence = allocators::next_sql(transaction, allocators::SqlId::Receipt)?;
+    transaction.execute(
+        "INSERT INTO controller_receipt_history(sequence,outbox_id,receipt_json) VALUES (?1,?2,?3)",
+        params![receipt_sequence, id, &serialized],
+    )?;
+    transaction.execute(
+        "UPDATE outbox SET dispatch_state='receipted',receipt_json=?1 WHERE id=?2",
+        params![serialized, id],
+    )?;
+    capacity::spend(
+        transaction,
+        action.command.command().sandbox(),
+        before_receipt,
+    )?;
+    Ok((next, true))
 }
 
 fn uncertain<E>(outcome: &WorkOutcome<E>) -> bool {
