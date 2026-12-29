@@ -2017,7 +2017,7 @@ def build_host_config(
                 "max_tail_inputs": 1000,
                 "max_tail_bytes": 4 * MIB,
                 "max_input_bytes": 8192,
-                "prune_batch_rows": 7,
+                "prune_batch_rows": 500,
             },
             "vcpu_count": vcpu_count,
             "memory_mib": memory_mib,

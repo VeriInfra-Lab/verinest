@@ -314,3 +314,163 @@ fn exclusive_gate_survives_the_durable_free_write() {
         .unwrap();
     assert_eq!(replay, 17);
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+#[ignore = "requires isolated root Linux and SANDPROOF_NODE_AUDIT_TEST_PARENT"]
+fn slot_position_hint_hits_validates_gate_and_falls_back_after_release_and_reuse() {
+    let (_dir, config) = root_layout_fixture();
+    let state = Release::prepare(config);
+    let original = state.occupied.context;
+    let orig_key = (original.binding.sandbox.0, original.binding.generation);
+
+    // Fast path hits for an occupied incarnation and serves credential/data gate paths.
+    let fast = state
+        .worker
+        .read_occupied_position_fast(
+            original.binding.sandbox,
+            original.binding.generation,
+            Some(original.binding.vm),
+        )
+        .unwrap()
+        .expect("occupied hint should hit");
+    assert_eq!(fast.context, original);
+    assert_eq!(
+        state
+            .worker
+            .credential_context(original.binding.sandbox, original.binding.generation)
+            .unwrap(),
+        original
+    );
+    drop(
+        state
+            .worker
+            .acquire_data_gate(
+                original.binding.sandbox,
+                original.binding.vm,
+                original.binding.generation,
+            )
+            .unwrap(),
+    );
+
+    // Tampered helper gate bytes reject fast path, evict hint, and fail closed via full scan.
+    let gate_path = state.worker.gate_path(original.position);
+    let original_gate_bytes = fs::read(&gate_path).unwrap();
+    let mut tampered = original_gate_bytes.clone();
+    tampered.push(b'!');
+    fs::write(&gate_path, &tampered).unwrap();
+    assert!(
+        state
+            .worker
+            .read_occupied_position_fast(
+                original.binding.sandbox,
+                original.binding.generation,
+                Some(original.binding.vm),
+            )
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !state
+            .worker
+            .slot_position_hints
+            .lock()
+            .unwrap()
+            .contains_key(&orig_key)
+    );
+    assert!(
+        state
+            .worker
+            .credential_context(original.binding.sandbox, original.binding.generation)
+            .is_err()
+    );
+    assert!(
+        state
+            .worker
+            .acquire_data_gate(
+                original.binding.sandbox,
+                original.binding.vm,
+                original.binding.generation,
+            )
+            .is_err()
+    );
+
+    // Restore original gate bytes in place (same dev/inode/mode) and repopulate hint.
+    fs::write(&gate_path, &original_gate_bytes).unwrap();
+    assert_eq!(
+        state
+            .worker
+            .credential_context(original.binding.sandbox, original.binding.generation)
+            .unwrap(),
+        original
+    );
+
+    // Release evicts hint; reusing the same position must reject a stale hint and hit the successor.
+    state.check(NodeRetirement::remove_original_files).unwrap();
+    assert!(
+        !state
+            .worker
+            .slot_position_hints
+            .lock()
+            .unwrap()
+            .contains_key(&orig_key)
+    );
+    assert!(
+        state
+            .worker
+            .read_occupied_position_fast(
+                original.binding.sandbox,
+                original.binding.generation,
+                Some(original.binding.vm),
+            )
+            .unwrap()
+            .is_none()
+    );
+    let successor = super::tests::context(2, Some(1));
+    state.worker.bind_host_slot(&successor, true).unwrap();
+    assert_eq!(
+        state
+            .worker
+            .read_occupied_position_fast(
+                successor.binding.sandbox,
+                successor.binding.generation,
+                Some(successor.binding.vm),
+            )
+            .unwrap()
+            .expect("successor hint should hit")
+            .context,
+        successor
+    );
+    // Manually inject a stale hint for the released generation pointing at the reused slot.
+    state
+        .worker
+        .slot_position_hints
+        .lock()
+        .unwrap()
+        .insert(orig_key, successor.position);
+    assert!(
+        state
+            .worker
+            .read_occupied_position_fast(
+                original.binding.sandbox,
+                original.binding.generation,
+                Some(original.binding.vm),
+            )
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !state
+            .worker
+            .slot_position_hints
+            .lock()
+            .unwrap()
+            .contains_key(&orig_key)
+    );
+    assert!(
+        state
+            .worker
+            .credential_context(original.binding.sandbox, original.binding.generation)
+            .is_err()
+    );
+}

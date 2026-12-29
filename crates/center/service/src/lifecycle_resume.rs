@@ -151,7 +151,11 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                 return Err(not_running(diagnostics::Stage::ResumeObservationNotCurrent));
             }
             CurrentResumeReadiness::NotRunning => {
-                return Err(not_running(diagnostics::Stage::ResumeObservationNotRunning));
+                diagnostics::emit(
+                    diagnostics::Stage::ResumeObservationNotRunning,
+                    diagnostics::Failure::Port(PortError::Busy),
+                );
+                return Err(CurrentObservationError::Pending);
             }
             CurrentResumeReadiness::Expired => {
                 return Err(not_running(diagnostics::Stage::ResumeObservationExpired));

@@ -70,6 +70,12 @@ NotFound（HTTP 404）。这些都是本次拒绝，不表示历史请求从未�
 精确完整 Cleaned stamp 完成；较新高水位、行缺失或不同结果均不足。回复期限已过或 stamp 已被后继替换时
 结果仍未知；该等待不延长结果保留期，不续期也不生成新工作。
 
+### Mode 1 单层活体 Fork 合同（PR-10 / Phase 2.5）
+
+- `POST /sandproof/lifecycle/sessions/{session}/fork` 仅允许从处于已提交 `Unloaded` 且非终态、持有完整持久化快照的父沙箱派生单层子沙箱；经 `permits_fork_snapshot_admission` 纯决策守卫依次核验 owner、期望父版本、父阶段与快照、目标节点可达、容量及新会话唯一性。
+- 接纳时中心写入 `ForkSnapshotPin` 保护父快照引用，直到子沙箱进入 `Running`、记录 `CreateRefusal` 或终态 `Cleaned`；宿主机在同设备 XFS CoW 克隆基底上加载快照并轮换子沙箱来宾凭据与令牌（跳过冷启动模板初始化），确保跨分支磁盘与内存状态隔离。
+- 已暂停（`Unloaded`）的父沙箱释放执行槽位、CPU 与内存预留，但仍保留 `1 × rootfs_bytes` 磁盘配额；因此单租户同时保留 `1` 个暂停父沙箱与 `K` 个活体子沙箱时，需要 `max_disk_bytes_per_tenant >= (K + 1) × rootfs_bytes`（例如 `K=64` 扇出配置 `max_active >= 65`）。
+
 ### 可观察状态和持久事实
 
 稳定阶段为 Running、Unloaded、Terminal；Pausing、Resuming、Terminating 表示持久进行中操作。`Frozen` 是原 VMM 的物理观察，不等于已卸载；`LoadedPaused` 不是成功恢复。失败结果带原操作和保留责任；明确暴露 StateLost / 不可恢复，不伪造连续性。
@@ -105,9 +111,9 @@ NotFound（HTTP 404）。这些都是本次拒绝，不表示历史请求从未�
 5. 提交前普通失败保留原唯一 live/frozen 状态。恢复原运行前必须先解决提交未知，持久撤销本次 capture 的恢复资格，并使旧捕获工作结束/失效，保证迟到结果不会成为恢复来源。原 VMM 再运行后，该旧捕获只能被清理。不能套用“失败就 kill”的通用补偿。
 6. 提交后失败保留已接管责任的材料，继续原卸载或获授权的终止；不无条件擦除它。destroy/寿命到期明确允许丢弃用户状态，但仍须关闭未来执行、保留已产生资源的收尾责任。
 
-#### 执行已卸载与物理槽位已回收的分界（PR-6 目标合同）
+#### 执行已卸载与物理槽位已回收的分界（PR-6 已验证合同）
 
-为避免在暂停热路径上同步阻塞物理资源回收，合同明确区分两个独立状态（证明与 Rust 实现待集成 `qedup sync` 并在 `ning` `slot-1` 完成内核编译验收）：
+为避免在暂停热路径上同步阻塞物理资源回收，合同明确区分两个独立状态（已在 Phase 2 PR-6 及 Phase 2.5 完成 Lean 4 证明与 `msra` 真机 KVM 验收）：
 
 | 状态层级 | 判定条件 | 允许的语义与限制 |
 | --- | --- | --- |

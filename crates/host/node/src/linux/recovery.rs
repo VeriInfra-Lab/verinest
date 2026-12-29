@@ -4,6 +4,28 @@ use super::{
     TenantId, VmState, WorkAction, core, fs, require_absent,
 };
 
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CreatePrepareReclaim {
+    ReclaimUnlaunched,
+    ReclaimStopped,
+    StopAndReclaimStopped,
+    KeepForObserve,
+    PropagateError,
+}
+
+fn classify_create_prepare_reclaim(
+    observed: Result<&VmState, bool /* is_missing_record */>,
+) -> CreatePrepareReclaim {
+    match observed {
+        Err(true) => CreatePrepareReclaim::ReclaimUnlaunched,
+        Err(false) => CreatePrepareReclaim::PropagateError,
+        Ok(VmState::Stopped) => CreatePrepareReclaim::ReclaimStopped,
+        Ok(VmState::Starting) => CreatePrepareReclaim::StopAndReclaimStopped,
+        Ok(VmState::VmmRunning | VmState::ApiUnavailable) => CreatePrepareReclaim::KeepForObserve,
+    }
+}
+
 impl LinuxWorker {
     /// Read-only check used by `observe_lifecycle_restore_action` after
     /// `reclaim_incomplete_prepare` tombstones an unlaunched restore candidate.
@@ -69,9 +91,13 @@ impl LinuxWorker {
     }
 
     /// Recover only an already-dispatched `PrepareVm` selected by the
-    /// controller's durable plan. This never launches or signals a VM. An
-    /// absent first slot can be tombstoned only when its claim, jail and
-    /// namespace are all absent; otherwise identity remains unknown.
+    /// controller's durable plan. This never launches a VM. For a non-restore
+    /// `Create`, it stops (via pidfd-verified `Runtime::stop`) and reclaims
+    /// only a VMM proven by `GET /` to be stuck in `VmState::Starting` before
+    /// guest execution; `VmmRunning` and `ApiUnavailable` are left for
+    /// observation. An absent first slot can be tombstoned only when its
+    /// claim, jail and namespace are all absent; otherwise identity remains
+    /// unknown.
     /// # Errors
     /// Rejects mismatched ownership or any ambiguous physical resource.
     pub fn reclaim_incomplete_prepare(
@@ -127,16 +153,30 @@ impl LinuxWorker {
                 Err(error) => Err(error.into()),
             };
         }
-        match runtime.observe(&name) {
-            Err(RuntimeError::MissingRecord) => {
+        let observed = runtime.observe(&name);
+        let action_kind = classify_create_prepare_reclaim(match &observed {
+            Ok(obs) => Ok(&obs.state),
+            Err(RuntimeError::MissingRecord) => Err(true),
+            Err(_) => Err(false),
+        });
+        match action_kind {
+            CreatePrepareReclaim::ReclaimUnlaunched => {
                 self.reclaim_aborted_prepare(*sandbox, *generation, *vm, *slot)
             }
-            Ok(Observation {
-                state: VmState::Stopped,
-                ..
-            }) => self.reclaim_stopped_prepare(*sandbox, *generation, *vm, *slot),
-            Ok(_) => Ok(()),
-            Err(error) => Err(error.into()),
+            CreatePrepareReclaim::ReclaimStopped => {
+                self.reclaim_stopped_prepare(*sandbox, *generation, *vm, *slot)
+            }
+            CreatePrepareReclaim::StopAndReclaimStopped => {
+                if runtime.stop(&name)?.state != VmState::Stopped {
+                    return Err("exact VM exit not observed".into());
+                }
+                self.reclaim_stopped_prepare(*sandbox, *generation, *vm, *slot)
+            }
+            CreatePrepareReclaim::KeepForObserve => Ok(()),
+            CreatePrepareReclaim::PropagateError => match observed {
+                Err(error) => Err(error.into()),
+                Ok(_) => Err("unexpected prepare observation state".into()),
+            },
         }
     }
 
@@ -389,5 +429,38 @@ impl LinuxWorker {
             return Err("exact VM stop not observed".into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CreatePrepareReclaim, VmState, classify_create_prepare_reclaim};
+
+    #[test]
+    fn classify_create_prepare_reclaim_covers_all_five_outcomes() {
+        assert_eq!(
+            classify_create_prepare_reclaim(Err(true)),
+            CreatePrepareReclaim::ReclaimUnlaunched
+        );
+        assert_eq!(
+            classify_create_prepare_reclaim(Err(false)),
+            CreatePrepareReclaim::PropagateError
+        );
+        assert_eq!(
+            classify_create_prepare_reclaim(Ok(&VmState::Stopped)),
+            CreatePrepareReclaim::ReclaimStopped
+        );
+        assert_eq!(
+            classify_create_prepare_reclaim(Ok(&VmState::Starting)),
+            CreatePrepareReclaim::StopAndReclaimStopped
+        );
+        assert_eq!(
+            classify_create_prepare_reclaim(Ok(&VmState::VmmRunning)),
+            CreatePrepareReclaim::KeepForObserve
+        );
+        assert_eq!(
+            classify_create_prepare_reclaim(Ok(&VmState::ApiUnavailable)),
+            CreatePrepareReclaim::KeepForObserve
+        );
     }
 }

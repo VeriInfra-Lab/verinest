@@ -98,6 +98,9 @@ pub(crate) static PROCESS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::ne
 
 const HOT_FANOUT_VSOCK: &str = "fanout.vsock";
 const API_SOCKET: &str = "api.socket";
+/// Fixed host-side TAP MAC address mirroring guest `eth0` (`06:00:ac:10:00:02`).
+/// Safe because every VM runs inside its own private network namespace.
+pub const HOST_TAP_MAC: &str = "06:00:ac:10:00:01";
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const LAUNCH_GATE_SCRIPT: &str =
@@ -1483,19 +1486,7 @@ impl Runtime {
                 "tap0",
             ],
         )?;
-        self.run_ip(
-            "raise TAP",
-            &[
-                "netns",
-                "exec",
-                id,
-                "/usr/bin/ip",
-                "link",
-                "set",
-                "tap0",
-                "up",
-            ],
-        )?;
+        self.run_ip("raise TAP", &raise_tap_args(id))?;
         Ok(network)
     }
 
@@ -4492,6 +4483,43 @@ mod p3_cleanup_tests {
                 .unwrap()
         );
     }
+
+    #[test]
+    fn raise_tap_args_sets_fixed_host_mac_atomically_with_up() {
+        assert_eq!(HOST_TAP_MAC, "06:00:ac:10:00:01");
+        assert_eq!(
+            raise_tap_args("vm-test-1"),
+            [
+                "netns",
+                "exec",
+                "vm-test-1",
+                "/usr/bin/ip",
+                "link",
+                "set",
+                "dev",
+                "tap0",
+                "address",
+                "06:00:ac:10:00:01",
+                "up",
+            ]
+        );
+    }
+}
+
+fn raise_tap_args(id: &str) -> [&str; 11] {
+    [
+        "netns",
+        "exec",
+        id,
+        "/usr/bin/ip",
+        "link",
+        "set",
+        "dev",
+        "tap0",
+        "address",
+        HOST_TAP_MAC,
+        "up",
+    ]
 }
 
 #[cfg(test)]

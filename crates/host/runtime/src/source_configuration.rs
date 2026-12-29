@@ -127,9 +127,44 @@ fn readonly_root_digest_cache() -> &'static Mutex<HashMap<FileStamp, [u8; 32]>> 
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+#[cfg(test)]
+fn is_cache_eligible(uid: u32, mode: u32, allow_owner_write_executable: bool) -> bool {
+    is_cache_eligible_for_owner(uid, 0, mode, allow_owner_write_executable)
+}
+
+fn is_cache_eligible_for_owner(
+    uid: u32,
+    required_uid: u32,
+    mode: u32,
+    allow_owner_write_executable: bool,
+) -> bool {
+    if allow_owner_write_executable {
+        uid == required_uid && (mode & 0o022) == 0 && (mode & 0o111) != 0
+    } else {
+        uid == required_uid && (mode & 0o222) == 0
+    }
+}
+
 fn measure_cached_readonly_root(
     file: &mut File,
     maximum: u64,
+    allow_owner_write_executable: bool,
+) -> Result<([u8; 32], FileStamp), RuntimeError> {
+    measure_cached_in(
+        file,
+        maximum,
+        allow_owner_write_executable,
+        0,
+        readonly_root_digest_cache(),
+    )
+}
+
+fn measure_cached_in(
+    file: &mut File,
+    maximum: u64,
+    allow_owner_write_executable: bool,
+    required_uid: u32,
+    cache: &Mutex<HashMap<FileStamp, [u8; 32]>>,
 ) -> Result<([u8; 32], FileStamp), RuntimeError> {
     let metadata = file.metadata()?;
     if !metadata.is_file()
@@ -140,9 +175,14 @@ fn measure_cached_readonly_root(
         return Err(error("source profile file type, links or budget"));
     }
     let stamp = FileStamp::from_metadata(&metadata);
-    let cache_eligible = metadata.uid() == 0 && (metadata.mode() & 0o222) == 0;
+    let cache_eligible = is_cache_eligible_for_owner(
+        metadata.uid(),
+        required_uid,
+        metadata.mode(),
+        allow_owner_write_executable,
+    );
     if cache_eligible {
-        let cached = readonly_root_digest_cache()
+        let cached = cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&stamp)
@@ -156,7 +196,7 @@ fn measure_cached_readonly_root(
     }
     let (digest, measured_stamp) = measure(file, maximum)?;
     if cache_eligible && measured_stamp == stamp {
-        let mut cache = readonly_root_digest_cache()
+        let mut cache = cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if cache.len() >= 64 {
@@ -185,9 +225,11 @@ fn measure_with(
         return Err(error("source profile file type, links or budget"));
     }
     let stamp = FileStamp::from_metadata(&metadata);
+    let _ = rustix::fs::fadvise(&*file, 0, None, rustix::fs::Advice::Sequential);
     let mut count = 0_u64;
     let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 16 * 1024];
+    let buf_len = usize::try_from(metadata.len().clamp(1, 1024 * 1024)).unwrap_or(64 * 1024);
+    let mut buffer = vec![0_u8; buf_len];
     loop {
         let capacity = usize::try_from((metadata.len() - count + 1).min(buffer.len() as u64))
             .map_err(|_| error("source profile read size"))?;
@@ -292,7 +334,7 @@ impl Runtime {
             .check_full_configuration(&configuration, tracked_restore)?;
         let mut actual_executable = executable(expected.pid)?;
         let (executable_sha256, executable_stamp) =
-            measure_cached_readonly_root(&mut actual_executable, limits.executable_bytes)?;
+            measure_cached_readonly_root(&mut actual_executable, limits.executable_bytes, true)?;
         let mut kernel = original_file(&original, "vmlinux")?;
         let kernel_meta = kernel.metadata()?;
         let (kernel_sha256, kernel_stamp) = if kernel_meta.uid() == 0
@@ -306,7 +348,7 @@ impl Runtime {
                 0o440,
                 limits.kernel_bytes,
             )?;
-            measure_cached_readonly_root(&mut kernel, limits.kernel_bytes)?
+            measure_cached_readonly_root(&mut kernel, limits.kernel_bytes, false)?
         } else {
             private_metadata(
                 &kernel_meta,

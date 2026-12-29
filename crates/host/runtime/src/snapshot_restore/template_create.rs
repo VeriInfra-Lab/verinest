@@ -2131,8 +2131,9 @@ fn sha256_bounded_file(
         return Err(invalid("source image changed before hashing"));
     }
     file.rewind()?;
+    let _ = rustix::fs::fadvise(&*file, 0, None, rustix::fs::Advice::Sequential);
     let expected_len = before.len();
-    let buf_len = usize::try_from(expected_len.clamp(1, 1024 * 1024)).unwrap_or(64 * 1024);
+    let buf_len = usize::try_from(expected_len.clamp(1, 4 * 1024 * 1024)).unwrap_or(64 * 1024);
     let mut reader = file.take(expected_len);
     let mut hasher = Sha256::new();
     let mut buf = vec![0_u8; buf_len];

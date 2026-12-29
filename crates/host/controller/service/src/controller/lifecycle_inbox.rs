@@ -27,8 +27,11 @@ use crate::{
     AdmissionError, CrashInjector, CrashPoint, CreateAdmission, InternalAdmission,
     InternalLocalBinding, JournalError,
 };
-pub(super) use codec::{charged_bytes, validate};
-use model::{Inbox, Owner};
+#[cfg(test)]
+pub(super) use codec::charged_bytes;
+pub(super) use codec::{charged_bytes_from_sizes, validate, validate_and_load};
+pub(super) use model::Inbox;
+use model::Owner;
 pub use model::{LifecycleInboxConfig, LifecycleRetentionLane, LifecycleWorkState};
 pub use readiness::{
     CreateReadiness, CreateReadinessPending, LifecycleCreateObservation, LifecycleReadyBasis,
@@ -185,6 +188,14 @@ impl ControllerJournal {
         FAIL_NEXT_WORK_STATE_READ.set(true);
     }
 
+    pub(super) fn verified_lifecycle_inbox(
+        &self,
+        world: &core::World,
+    ) -> Result<Option<Inbox>, JournalError> {
+        self.committed_world
+            .verified_inbox(&self.journal.connection, world)
+    }
+
     /// Returns `true` when `sandbox` is managed by `controller_lifecycle_inbox`
     /// and its current/terminal lifecycle state has already recorded `Unload`
     /// (without `OriginalContinued` resolution) or `Destroy`, so public data
@@ -193,14 +204,11 @@ impl ControllerJournal {
         &self,
         sandbox: core::SandboxId,
     ) -> Result<bool, JournalError> {
-        self.world()?;
-        let tx = self.journal.connection.unchecked_transaction()?;
-        self.committed_world.check_identity(&tx)?;
-        let Some(inbox) = codec::load(&tx)? else {
-            tx.commit()?;
+        let world = self.world()?;
+        let Some(inbox) = self.verified_lifecycle_inbox(&world)? else {
             return Ok(false);
         };
-        let blocked = inbox.sessions.iter().any(|session| {
+        Ok(inbox.sessions.iter().any(|session| {
             if session.local.is_none_or(|local| local.sandbox != sandbox) {
                 return false;
             }
@@ -218,9 +226,7 @@ impl ControllerJournal {
                         _ => false,
                     }
             })
-        });
-        tx.commit()?;
-        Ok(blocked)
+        }))
     }
 
     pub(crate) fn startup_epoch_ready(&self) -> Result<bool, JournalError> {

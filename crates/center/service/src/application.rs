@@ -56,6 +56,37 @@ impl RecordedIntentKey {
 pub(crate) mod diagnostics;
 use diagnostics::{Failure as DiagnosticFailure, Stage as DiagnosticStage};
 
+pub(crate) struct ForegroundReconcileGuard {
+    session_key: String,
+    active: Arc<Mutex<HashMap<String, usize>>>,
+    lifecycle_wakeup: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for ForegroundReconcileGuard {
+    fn drop(&mut self) {
+        let became_idle = if let Ok(mut map) = self.active.lock() {
+            if let Some(count) = map.get_mut(&self.session_key) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    map.remove(&self.session_key);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            // Fail-safe: wake lifecycle even if the mutex is poisoned so the
+            // background reconciler cannot stall.
+            true
+        };
+        if became_idle {
+            self.lifecycle_wakeup.notify_one();
+        }
+    }
+}
+
 pub struct CenterApplication<A: AuthorityPort, H: HostPort, T: TemplateProvider> {
     pub(crate) authority: Mutex<A>,
     pub(crate) hosts: H,
@@ -72,6 +103,7 @@ pub struct CenterApplication<A: AuthorityPort, H: HostPort, T: TemplateProvider>
     lifecycle_state_changed: Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
     lifecycle_state_notify: Arc<tokio::sync::Notify>,
     lifecycle_session_notifiers: Arc<Mutex<HashMap<String, Weak<tokio::sync::Notify>>>>,
+    foreground_reconciling: Arc<Mutex<HashMap<String, usize>>>,
     recorded_lifecycle_intents: Mutex<HashSet<RecordedIntentKey>>,
     observer_active: Arc<AtomicBool>,
     force_observation_refresh: Arc<AtomicBool>,
@@ -107,6 +139,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             lifecycle_state_changed: Arc::new((Mutex::new(0), std::sync::Condvar::new())),
             lifecycle_state_notify: Arc::new(tokio::sync::Notify::new()),
             lifecycle_session_notifiers: Arc::new(Mutex::new(HashMap::new())),
+            foreground_reconciling: Arc::new(Mutex::new(HashMap::new())),
             recorded_lifecycle_intents: Mutex::new(HashSet::new()),
             observer_active: Arc::new(AtomicBool::new(false)),
             force_observation_refresh: Arc::new(AtomicBool::new(false)),
@@ -196,6 +229,33 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         for notify in targets {
             notify.notify_waiters();
         }
+    }
+
+    pub(crate) fn begin_foreground_reconcile(
+        &self,
+        session: &sandproof_protocol::lifecycle::SessionId,
+    ) -> ForegroundReconcileGuard {
+        let session_key = session.as_protocol_id().as_str().to_owned();
+        if let Ok(mut map) = self.foreground_reconciling.lock() {
+            let entry = map.entry(session_key.clone()).or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
+        ForegroundReconcileGuard {
+            session_key,
+            active: Arc::clone(&self.foreground_reconciling),
+            lifecycle_wakeup: Arc::clone(&self.lifecycle_wakeup),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn is_foreground_reconciling(
+        &self,
+        session: &sandproof_protocol::lifecycle::SessionId,
+    ) -> bool {
+        let key = session.as_protocol_id().as_str();
+        self.foreground_reconciling
+            .lock()
+            .is_ok_and(|map| map.get(key).is_some_and(|&count| count > 0))
     }
 
     pub(crate) fn is_lifecycle_intent_recorded(

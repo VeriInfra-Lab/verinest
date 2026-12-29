@@ -126,10 +126,9 @@ impl ControllerJournal {
             .validate(context)
             .map_err(|_| JournalError::Conflict)?;
         let world = self.world()?;
-        let tx = self.journal.connection.unchecked_transaction()?;
-        self.committed_world.check_identity(&tx)?;
-        codec::validate(&tx, &world)?;
-        let inbox = codec::load(&tx)?.ok_or(JournalError::UnsupportedStore)?;
+        let inbox = self
+            .verified_lifecycle_inbox(&world)?
+            .ok_or(JournalError::UnsupportedStore)?;
         inbox.verify_context(context)?;
         let session = inbox
             .sessions
@@ -171,7 +170,6 @@ impl ControllerJournal {
             LocalAccessDecision::RejectConflict => return Err(JournalError::Conflict),
             LocalAccessDecision::CorruptMissingRecord => return Err(JournalError::CorruptStore),
         }
-        tx.commit()?;
         Ok(local)
     }
 

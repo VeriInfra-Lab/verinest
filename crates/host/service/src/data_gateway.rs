@@ -597,7 +597,38 @@ const MAX_RELAY_MUX_PATH_BYTES: usize = 100;
 /// Persistent per-VM netns relay multiplexer. Binds a `0o600` Unix domain socket
 /// inside the VM netns, prints `READY\n` to stdout, and relays each concurrent
 /// accepted Unix connection bidirectionally to `ENVD_ADDRESS` using pure safe
-/// Tokio (zero `unsafe`). Unlinks `sock_path` on exit.
+#[cfg(unix)]
+fn watch_reader_eof_to_shutdown<R: io::Read + Send + 'static>(
+    mut reader: R,
+) -> tokio::sync::oneshot::Receiver<()> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    // Use a dedicated OS thread rather than tokio::io::stdin()/spawn_blocking
+    // so runtime shutdown never hangs if relay_mux exits early on an error.
+    // On spawn failure the closure (and `tx`) drop immediately, closing `rx`
+    // so the caller fails closed.
+    let _ = std::thread::Builder::new()
+        .name("relay-mux-stdin-eof".into())
+        .spawn(move || {
+            let mut buf = [0_u8; 64];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+            let _ = tx.send(());
+        });
+    rx
+}
+
+/// Persistent per-VM netns TCP multiplexer (`sandproof-host relay-mux <sock_path>`).
+///
+/// Binds a `0o600` Unix domain socket at `sock_path`, prints `READY\n` to stdout,
+/// and forwards each accepted Unix stream to `172.16.0.2:49983` inside pure
+/// Tokio (zero `unsafe`). Exits cleanly when stdin hits EOF (parent death or
+/// explicit teardown) and unlinks `sock_path` only if it still owns the inode.
 ///
 /// # Errors
 /// Fails if `sock_path` is invalid, binding/chmod fails, or stdout write fails.
@@ -607,7 +638,8 @@ pub async fn relay_mux(sock_path: std::path::PathBuf) -> Result<(), Box<dyn std:
     let target = std::net::SocketAddr::from(ENVD_ADDRESS);
     #[cfg(not(target_os = "linux"))]
     let target = std::net::SocketAddr::from(([172, 16, 0, 2], 49_983));
-    relay_mux_to(sock_path, target, MAX_RELAY_MUX_CONNECTIONS, None)
+    let shutdown = watch_reader_eof_to_shutdown(io::stdin());
+    relay_mux_to(sock_path, target, MAX_RELAY_MUX_CONNECTIONS, Some(shutdown))
         .await
         .map_err(|err| err as Box<dyn std::error::Error>)
 }
@@ -624,12 +656,23 @@ pub(crate) fn connect_relay_mux_stream(
 }
 
 #[cfg(unix)]
-struct SocketUnlinkGuard(std::path::PathBuf);
+struct SocketUnlinkGuard {
+    path: std::path::PathBuf,
+    dev: u64,
+    ino: u64,
+}
 
 #[cfg(unix)]
 impl Drop for SocketUnlinkGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        use std::os::unix::fs::MetadataExt as _;
+
+        if let Ok(cur) = std::fs::symlink_metadata(&self.path)
+            && cur.dev() == self.dev
+            && cur.ino() == self.ino
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -677,6 +720,15 @@ async fn relay_mux_to(
         }
         Err(err) => return Err(err.into()),
     }
+    let mut shutdown = shutdown;
+    if shutdown.as_mut().is_some_and(|rx| {
+        !matches!(
+            rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        )
+    }) {
+        return Ok(());
+    }
     match std::fs::symlink_metadata(&sock_path) {
         Ok(meta) if meta.is_dir() => {
             return Err("relay-mux socket path is a directory".into());
@@ -688,7 +740,15 @@ async fn relay_mux_to(
         Err(err) => return Err(err.into()),
     }
     let listener = tokio::net::UnixListener::bind(&sock_path)?;
-    let _unlink = SocketUnlinkGuard(sock_path.clone());
+    let sock_meta = std::fs::symlink_metadata(&sock_path)?;
+    let _unlink = {
+        use std::os::unix::fs::MetadataExt as _;
+        SocketUnlinkGuard {
+            path: sock_path.clone(),
+            dev: sock_meta.dev(),
+            ino: sock_meta.ino(),
+        }
+    };
     std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))?;
     {
         let mut stdout = io::stdout().lock();
@@ -696,10 +756,10 @@ async fn relay_mux_to(
         stdout.flush()?;
     }
     let semaphore = Arc::new(tokio::sync::Semaphore::new(max_connections.max(1)));
-    let mut shutdown = shutdown;
     loop {
         let accepted = match shutdown.as_mut() {
             Some(rx) => tokio::select! {
+                biased;
                 _ = rx => break,
                 res = listener.accept() => res?,
             },
@@ -718,6 +778,7 @@ async fn relay_mux_to(
             }
         });
     }
+    drop(listener);
     Ok(())
 }
 
@@ -814,6 +875,111 @@ mod relay_mux_tests {
             .await
             .expect_err("symlink parent dir must fail closed");
         assert!(err.to_string().contains("not a directory"), "got {err}");
+    }
+
+    #[tokio::test]
+    async fn watch_reader_eof_triggers_relay_mux_shutdown_and_unlinks_socket() {
+        let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_listener.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            let (mut socket, _) = echo_listener.accept().await.unwrap();
+            let mut buf = [0_u8; 32];
+            let n = socket.read(&mut buf).await.unwrap();
+            socket.write_all(&buf[..n]).await.unwrap();
+            let _ = socket.shutdown().await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock_path = dir.path().join("eof.s");
+
+        let (read_half, write_half) = std::os::unix::net::UnixStream::pair().unwrap();
+        let shutdown_rx = watch_reader_eof_to_shutdown(read_half);
+
+        let server_path = sock_path.clone();
+        let server_task = tokio::spawn(async move {
+            relay_mux_to(server_path, echo_addr, 4, Some(shutdown_rx)).await
+        });
+
+        for _ in 0..100 {
+            if sock_path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(sock_path.exists(), "relay-mux socket was not created");
+
+        let mut stream = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+        stream.write_all(b"alive").await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut out = String::new();
+        stream.read_to_string(&mut out).await.unwrap();
+        assert_eq!(out, "alive");
+        echo_task.await.unwrap();
+
+        // Closing the parent stdin writer triggers EOF -> clean exit + unlink.
+        drop(write_half);
+        tokio::time::timeout(Duration::from_secs(3), server_task)
+            .await
+            .expect("relay_mux_to did not exit promptly after reader EOF")
+            .unwrap()
+            .unwrap();
+        assert!(
+            !sock_path.exists(),
+            "relay-mux socket must unlink on EOF exit"
+        );
+    }
+
+    #[test]
+    fn socket_unlink_guard_preserves_replaced_inode_and_unlinks_own_inode() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("guard.s");
+        std::fs::write(&path, b"first").unwrap();
+        let first_meta = std::fs::symlink_metadata(&path).unwrap();
+
+        let guard = SocketUnlinkGuard {
+            path: path.clone(),
+            dev: first_meta.dev(),
+            ino: first_meta.ino(),
+        };
+        drop(guard);
+        assert!(!path.exists(), "guard must unlink its own inode");
+
+        std::fs::write(&path, b"old").unwrap();
+        let old_meta = std::fs::symlink_metadata(&path).unwrap();
+        let guard_stale = SocketUnlinkGuard {
+            path: path.clone(),
+            dev: old_meta.dev(),
+            ino: old_meta.ino(),
+        };
+        let replacement = dir.path().join("new.s");
+        std::fs::write(&replacement, b"new").unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        drop(guard_stale);
+        assert!(
+            path.exists(),
+            "guard must not unlink a replaced inode at the same path"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    }
+
+    #[tokio::test]
+    async fn relay_mux_pre_triggered_shutdown_does_not_unlink_existing_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock_path = dir.path().join("existing.s");
+        std::fs::write(&sock_path, b"keep-me").unwrap();
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let _ = shutdown_tx.send(());
+        let echo_addr: std::net::SocketAddr = "127.0.0.1:49983".parse().unwrap();
+        relay_mux_to(sock_path.clone(), echo_addr, 4, Some(shutdown_rx))
+            .await
+            .unwrap();
+        assert!(sock_path.exists(), "pre-triggered shutdown must not unlink");
+        assert_eq!(std::fs::read(&sock_path).unwrap(), b"keep-me");
     }
 }
 

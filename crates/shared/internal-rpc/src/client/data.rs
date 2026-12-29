@@ -502,6 +502,7 @@ impl InternalClient {
         let socket = TcpStream::connect(self.endpoint.address)
             .await
             .map_err(|_| TransportError::Communication)?;
+        let _ = socket.set_nodelay(true);
         let stream = timeout(
             self.limits.handshake_timeout,
             TlsConnector::from(Arc::clone(&self.tls.config))

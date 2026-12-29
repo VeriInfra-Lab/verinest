@@ -17,7 +17,7 @@ use sandproof_protocol::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Error;
 use std::fs::{self, DirBuilder, File};
 use std::io::{Read, Seek};
@@ -429,6 +429,8 @@ pub struct LinuxWorker {
     cached_image_digests: Mutex<Option<CachedImageDigests>>,
     cached_template_bundle: sandbox_runtime::TemplateBundleDigestCache,
     slot_namespace_locks: Mutex<BTreeMap<u64, Arc<guest_transport::SlotNamespaceLock>>>,
+    slot_position_hints:
+        Mutex<HashMap<(u64, core::Generation), core::maintenance::slots::HostSlotId>>,
     relay_mux_pool: relay_mux::RelayMuxPool,
     seal_seq: AtomicU64,
     snapshot_layout: Mutex<Option<Arc<sandbox_runtime::SnapshotLayout>>>,
@@ -642,6 +644,7 @@ impl LinuxWorker {
             cached_image_digests: Mutex::new(None),
             cached_template_bundle: sandbox_runtime::TemplateBundleDigestCache::default(),
             slot_namespace_locks: Mutex::new(BTreeMap::new()),
+            slot_position_hints: Mutex::new(HashMap::new()),
             relay_mux_pool: relay_mux::RelayMuxPool::default(),
             seal_seq: AtomicU64::new(0),
             snapshot_layout: Mutex::new(None),

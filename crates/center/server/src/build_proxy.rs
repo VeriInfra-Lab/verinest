@@ -153,6 +153,7 @@ impl Proxy {
         let tcp = tokio::net::TcpStream::connect(self.backend.address)
             .await
             .map_err(|_| ())?;
+        let _ = tcp.set_nodelay(true);
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
             .await
             .map_err(|_| ())?;

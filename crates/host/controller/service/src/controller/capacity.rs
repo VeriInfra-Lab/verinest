@@ -477,7 +477,7 @@ pub(super) fn retire(
     Ok(())
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 struct SqlUsage {
     rows: u64,
     bytes: u64,
@@ -488,6 +488,260 @@ impl SqlUsage {
         self.bytes = add(self.bytes, bytes)?;
         Ok(())
     }
+}
+
+fn quote_ident(name: &str) -> String {
+    name.replace('"', "\"\"")
+}
+
+fn table_columns(connection: &Connection, quoted_table: &str) -> Result<Vec<String>, JournalError> {
+    let statement = connection.prepare(&format!("SELECT * FROM \"{quoted_table}\" LIMIT 0"))?;
+    Ok(statement
+        .column_names()
+        .into_iter()
+        .map(str::to_owned)
+        .collect())
+}
+
+fn column_size_expr(column: &str) -> String {
+    let quoted = quote_ident(column);
+    format!(
+        "CASE typeof(\"{quoted}\") WHEN 'null' THEN 0 WHEN 'integer' THEN 8 WHEN 'real' THEN 8 WHEN 'blob' THEN length(\"{quoted}\") ELSE length(CAST(\"{quoted}\" AS BLOB)) END"
+    )
+}
+
+fn column_payload_size_expr(column: &str) -> String {
+    let quoted = quote_ident(column);
+    format!(
+        "CASE typeof(\"{quoted}\") WHEN 'text' THEN length(CAST(\"{quoted}\" AS BLOB)) WHEN 'blob' THEN length(\"{quoted}\") ELSE 0 END"
+    )
+}
+
+fn is_inbox_table(table: &str) -> bool {
+    matches!(
+        table,
+        "controller_internal_inbox"
+            | "controller_lifecycle_inbox"
+            | "controller_source_work"
+            | "controller_source_work_records"
+    )
+}
+
+struct SqlUsageAcc<'a> {
+    namespace: &'a str,
+    outbox: &'a BTreeMap<i64, String>,
+    cap: &'a CapacityConfig,
+    policy: &'a checkpoint::MaintenanceConfig,
+    total: SqlUsage,
+    owned: BTreeMap<String, SqlUsage>,
+}
+
+fn sql_usage_legacy_table(
+    connection: &Connection,
+    table: &str,
+    quoted: &str,
+    acc: &mut SqlUsageAcc<'_>,
+) -> Result<(), JournalError> {
+    let mut statement = connection.prepare(&format!("SELECT * FROM \"{quoted}\""))?;
+    let columns = statement
+        .column_names()
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let sandbox_col = columns.iter().position(|name| name == "sandbox_id");
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let mut bytes = row_bytes(row, columns.len(), acc.cap)?;
+        if table == "template_publications" {
+            let index = columns
+                .iter()
+                .position(|name| name == "record_json")
+                .ok_or(JournalError::CorruptStore)?;
+            let encoded = row
+                .get_ref(index)?
+                .as_blob()
+                .map_err(|_| JournalError::CorruptStore)?;
+            let future = publication_bytes(acc.policy, acc.cap, encoded)?;
+            bytes = add(bytes - encoded.len() as u64, future)?;
+        }
+        if table == "controller_id_highwaters" {
+            let length = row.get::<_, String>(2)?.len() as u64;
+            if length > 20 {
+                return Err(JournalError::CorruptStore);
+            }
+            bytes = add(bytes - length, 20)?;
+        }
+        if table == "controller_host_slots" {
+            continue; // value sizes enforced above; fixed global lease added below
+        }
+        acc.total.push(bytes)?;
+        let identity_key = if let Some(index) = sandbox_col {
+            Some(row.get::<_, String>(index)?)
+        } else if table == "controller_effect_keys" {
+            let value: core::LogicalEffectId = serde_json::from_slice(
+                row.get_ref(1)?
+                    .as_blob()
+                    .map_err(|_| JournalError::CorruptStore)?,
+            )?;
+            Some(
+                identity::sandbox_id(acc.namespace, value.command.sandbox())?
+                    .as_str()
+                    .to_owned(),
+            )
+        } else if table == "controller_id_highwaters" && row.get::<_, String>(0)? == "operation" {
+            Some(
+                identity::sandbox_id(
+                    acc.namespace,
+                    core::SandboxId(allocators::decode(&row.get::<_, String>(1)?)?),
+                )?
+                .as_str()
+                .to_owned(),
+            )
+        } else {
+            None
+        };
+        if let Some(identity_key) = identity_key {
+            acc.owned.entry(identity_key).or_default().push(bytes)?;
+        }
+    }
+    Ok(())
+}
+
+struct SizedTablePlan {
+    col_count: usize,
+    sql_query: String,
+    sandbox_idx: Option<usize>,
+    receipt_outbox_idx: Option<usize>,
+    inbox_cols: Option<(usize, usize, Option<usize>)>,
+}
+
+fn build_sized_table_plan(
+    table: &str,
+    quoted: &str,
+    columns: &[String],
+) -> Result<SizedTablePlan, JournalError> {
+    let col_count = columns.len();
+    let mut projection: Vec<String> = columns.iter().map(|c| column_size_expr(c)).collect();
+    let sandbox_idx = columns
+        .iter()
+        .position(|name| name == "sandbox_id")
+        .map(|_| {
+            let idx = projection.len();
+            projection.push("\"sandbox_id\"".to_owned());
+            idx
+        });
+    let receipt_outbox_idx = if table == "controller_receipt_history" {
+        let col1 = quote_ident(columns.get(1).ok_or(JournalError::CorruptStore)?);
+        let idx = projection.len();
+        projection.push(format!("\"{col1}\""));
+        Some(idx)
+    } else {
+        None
+    };
+    let inbox_cols = if is_inbox_table(table) {
+        let col1 = quote_ident(columns.get(1).ok_or(JournalError::CorruptStore)?);
+        let col3 = quote_ident(columns.get(3).ok_or(JournalError::CorruptStore)?);
+        let is_blob_idx = projection.len();
+        projection.push(format!(
+            "CASE WHEN typeof(\"{col1}\")='blob' THEN 1 ELSE 0 END"
+        ));
+        let reserve_idx = projection.len();
+        projection.push(format!("\"{col3}\""));
+        let null_work_key_idx = if matches!(
+            table,
+            "controller_source_work" | "controller_source_work_records"
+        ) && col_count == 5
+        {
+            let col4 = quote_ident(&columns[4]);
+            let idx = projection.len();
+            projection.push(format!("CASE WHEN \"{col4}\" IS NULL THEN 1 ELSE 0 END"));
+            Some(idx)
+        } else {
+            None
+        };
+        Some((is_blob_idx, reserve_idx, null_work_key_idx))
+    } else {
+        None
+    };
+    Ok(SizedTablePlan {
+        col_count,
+        sql_query: format!("SELECT {} FROM \"{quoted}\"", projection.join(",")),
+        sandbox_idx,
+        receipt_outbox_idx,
+        inbox_cols,
+    })
+}
+
+fn sql_usage_sized_table(
+    connection: &Connection,
+    table: &str,
+    quoted: &str,
+    acc: &mut SqlUsageAcc<'_>,
+) -> Result<(), JournalError> {
+    let columns = table_columns(connection, quoted)?;
+    let plan = build_sized_table_plan(table, quoted, &columns)?;
+    let mut statement = connection.prepare(&plan.sql_query)?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let mut bytes = 0_u64;
+        let mut col1_len = 0_u64;
+        for index in 0..plan.col_count {
+            let size_i64: i64 = row.get(index)?;
+            let size = u64::try_from(size_i64).map_err(|_| JournalError::CorruptStore)?;
+            if size > acc.cap.max_sql_value_bytes {
+                return Err(JournalError::MaintenanceCapacity);
+            }
+            if index == 1 {
+                col1_len = size;
+            }
+            bytes = add(bytes, size)?;
+        }
+        if let Some((is_blob_idx, reserve_idx, null_work_key_idx)) = plan.inbox_cols {
+            let is_blob: i64 = row.get(is_blob_idx)?;
+            if is_blob != 1 {
+                return Err(JournalError::CorruptStore);
+            }
+            let reserve: i64 = row.get(reserve_idx)?;
+            bytes = match table {
+                "controller_internal_inbox" => super::internal_inbox::charged_bytes_from_sizes(
+                    bytes, col1_len, true, reserve, acc.cap,
+                )?,
+                "controller_lifecycle_inbox" => super::lifecycle_inbox::charged_bytes_from_sizes(
+                    bytes, col1_len, true, reserve, acc.cap,
+                )?,
+                "controller_source_work" | "controller_source_work_records" => {
+                    let has_null_work_key = match null_work_key_idx {
+                        Some(idx) => row.get::<_, i64>(idx)? == 1,
+                        None => false,
+                    };
+                    super::lifecycle_inbox::source_work::charged_bytes_from_sizes(
+                        bytes,
+                        col1_len,
+                        true,
+                        reserve,
+                        has_null_work_key,
+                        acc.cap,
+                    )?
+                }
+                _ => bytes,
+            };
+        }
+        if table == "controller_host_slots" {
+            continue; // value sizes enforced above; fixed global lease added below
+        }
+        acc.total.push(bytes)?;
+        let identity_key = if let Some(index) = plan.sandbox_idx {
+            Some(row.get::<_, String>(index)?)
+        } else if let Some(index) = plan.receipt_outbox_idx {
+            acc.outbox.get(&row.get::<_, i64>(index)?).cloned()
+        } else {
+            None
+        };
+        if let Some(identity_key) = identity_key {
+            acc.owned.entry(identity_key).or_default().push(bytes)?;
+        }
+    }
+    Ok(())
 }
 
 // Borrow SQLite values only after checking their lengths. No ORDER BY/temp
@@ -501,8 +755,6 @@ fn sql_usage(
     let names = tables
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
-    let mut total = SqlUsage::default();
-    let mut owned = BTreeMap::<String, SqlUsage>::new();
     let mut outbox = BTreeMap::<i64, String>::new();
     {
         let mut q = connection.prepare("SELECT id,sandbox_id FROM outbox")?;
@@ -518,98 +770,32 @@ fn sql_usage(
         [],
         |row| row.get(0),
     )?;
+    let mut acc = SqlUsageAcc {
+        namespace: &namespace,
+        outbox: &outbox,
+        cap,
+        policy,
+        total: SqlUsage::default(),
+        owned: BTreeMap::new(),
+    };
     for table in names {
-        let quoted = table.replace('"', "\"\"");
-        let mut statement = connection.prepare(&format!("SELECT * FROM \"{quoted}\""))?;
-        let columns = statement
-            .column_names()
-            .into_iter()
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        let sandbox_col = columns.iter().position(|name| name == "sandbox_id");
-        let mut rows = statement.query([])?;
-        while let Some(row) = rows.next()? {
-            let mut bytes = row_bytes(row, columns.len(), cap)?;
-            if table == "template_publications" {
-                let index = columns
-                    .iter()
-                    .position(|name| name == "record_json")
-                    .ok_or(JournalError::CorruptStore)?;
-                let encoded = row
-                    .get_ref(index)?
-                    .as_blob()
-                    .map_err(|_| JournalError::CorruptStore)?;
-                let future = publication_bytes(policy, cap, encoded)?;
-                bytes = add(bytes - encoded.len() as u64, future)?;
-            }
-            if table == "controller_id_highwaters" {
-                let length = row.get::<_, String>(2)?.len() as u64;
-                if length > 20 {
-                    return Err(JournalError::CorruptStore);
-                }
-                bytes = add(bytes - length, 20)?;
-            }
-            bytes = charged_inbox_bytes(&table, row, bytes, cap)?;
-            if table == "controller_host_slots" {
-                continue;
-            } // fixed global lease below
-            total.push(bytes)?;
-            let identity_key = if let Some(index) = sandbox_col {
-                Some(row.get::<_, String>(index)?)
-            } else if table == "controller_receipt_history" {
-                outbox.get(&row.get::<_, i64>(1)?).cloned()
-            } else if table == "controller_effect_keys" {
-                let value: core::LogicalEffectId = serde_json::from_slice(
-                    row.get_ref(1)?
-                        .as_blob()
-                        .map_err(|_| JournalError::CorruptStore)?,
-                )?;
-                Some(
-                    identity::sandbox_id(&namespace, value.command.sandbox())?
-                        .as_str()
-                        .to_owned(),
-                )
-            } else if table == "controller_id_highwaters" && row.get::<_, String>(0)? == "operation"
-            {
-                Some(
-                    identity::sandbox_id(
-                        &namespace,
-                        core::SandboxId(allocators::decode(&row.get::<_, String>(1)?)?),
-                    )?
-                    .as_str()
-                    .to_owned(),
-                )
-            } else {
-                None
-            };
-            if let Some(identity_key) = identity_key {
-                owned.entry(identity_key).or_default().push(bytes)?;
-            }
+        let quoted = quote_ident(&table);
+        if matches!(
+            table.as_str(),
+            "template_publications" | "controller_effect_keys" | "controller_id_highwaters"
+        ) {
+            sql_usage_legacy_table(connection, &table, &quoted, &mut acc)?;
+        } else {
+            sql_usage_sized_table(connection, &table, &quoted, &mut acc)?;
         }
     }
     let host = bounded::config(connection)?.ok_or(JournalError::CorruptStore)?;
-    total.rows = add(total.rows, host.maintenance.max_host_slots)?;
-    total.bytes = add(
-        total.bytes,
+    acc.total.rows = add(acc.total.rows, host.maintenance.max_host_slots)?;
+    acc.total.bytes = add(
+        acc.total.bytes,
         mul(host.maintenance.max_host_slots, SCALAR_BYTES)?,
     )?;
-    Ok((total, owned))
-}
-
-fn charged_inbox_bytes(
-    table: &str,
-    row: &rusqlite::Row<'_>,
-    bytes: u64,
-    cap: &CapacityConfig,
-) -> Result<u64, JournalError> {
-    match table {
-        "controller_internal_inbox" => super::internal_inbox::charged_bytes(row, bytes, cap),
-        "controller_lifecycle_inbox" => super::lifecycle_inbox::charged_bytes(row, bytes, cap),
-        "controller_source_work" | "controller_source_work_records" => {
-            super::lifecycle_inbox::source_work::charged_bytes(row, bytes, cap)
-        }
-        _ => Ok(bytes),
-    }
+    Ok((acc.total, acc.owned))
 }
 
 fn row_bytes(
@@ -680,6 +866,32 @@ fn sql_lease(
     )
 }
 
+type SandboxIndexMaps<'a> = (
+    BTreeMap<String, (core::SandboxId, &'a core::SandboxRecord)>,
+    BTreeMap<core::SandboxId, u64>,
+    BTreeMap<core::SandboxId, u64>,
+);
+
+fn sandbox_index_maps<'a>(world: &'a core::World, namespace: &str) -> SandboxIndexMaps<'a> {
+    let mut sandbox_by_id = BTreeMap::new();
+    for (sandbox, record) in world.sandbox_records() {
+        if let Ok(value) = identity::sandbox_id(namespace, *sandbox) {
+            sandbox_by_id.insert(value.as_str().to_owned(), (*sandbox, record));
+        }
+    }
+    let mut ops_per_sandbox = BTreeMap::new();
+    for (key, _) in world.operation_records() {
+        *ops_per_sandbox.entry(key.sandbox).or_default() += 1;
+    }
+    let mut effects_per_sandbox = BTreeMap::new();
+    for effect_id in world.effect_ids() {
+        *effects_per_sandbox
+            .entry(effect_id.command().sandbox())
+            .or_default() += 1;
+    }
+    (sandbox_by_id, ops_per_sandbox, effects_per_sandbox)
+}
+
 pub(super) fn validate(connection: &Connection, world: &core::World) -> Result<(), JournalError> {
     let policy = checkpoint::config(connection)?.ok_or(JournalError::UnsupportedStore)?;
     let cap = policy
@@ -700,6 +912,8 @@ pub(super) fn validate(connection: &Connection, world: &core::World) -> Result<(
         [],
         |row| row.get(0),
     )?;
+    let (sandbox_by_id, ops_per_sandbox, effects_per_sandbox) =
+        sandbox_index_maps(world, &namespace);
     for row in q.query_map([], |row| {
         Ok((
             row.get::<_, String>(0)?,
@@ -709,24 +923,12 @@ pub(super) fn validate(connection: &Connection, world: &core::World) -> Result<(
         ))
     })? {
         let (id, entries, policy_bytes, left) = row?;
-        let Some((sandbox, record)) = world.sandbox_records().iter().find(|(sandbox, _)| {
-            identity::sandbox_id(&namespace, *sandbox).is_ok_and(|value| value.as_str() == id)
-        }) else {
+        let Some(&(sandbox, record)) = sandbox_by_id.get(&id) else {
             return Err(JournalError::CorruptStore);
         };
         if policy_size(&record.policy)? != (entries, policy_bytes)
-            || world
-                .operation_records()
-                .iter()
-                .filter(|(key, _)| key.sandbox == *sandbox)
-                .count() as u64
-                > g.operations
-            || world
-                .effect_ids()
-                .iter()
-                .filter(|id| id.command().sandbox() == *sandbox)
-                .count() as u64
-                > g.attempts
+            || ops_per_sandbox.get(&sandbox).copied().unwrap_or(0) > g.operations
+            || effects_per_sandbox.get(&sandbox).copied().unwrap_or(0) > g.attempts
         {
             return Err(JournalError::CorruptStore);
         }
@@ -829,29 +1031,31 @@ pub(super) fn validate_sql_values(connection: &Connection) -> Result<(), Journal
         .collect::<Result<Vec<_>, _>>()?;
     let mut count = 0_u64;
     for name in names {
-        let quoted = name.replace('"', "\"\"");
-        let mut query = connection.prepare(&format!("SELECT * FROM \"{quoted}\""))?;
-        let columns = query.column_count();
-        let receipt_column = query
-            .column_names()
+        let quoted = quote_ident(&name);
+        let columns = table_columns(connection, &quoted)?;
+        let col_count = columns.len();
+        let receipt_column = columns.iter().position(|column| column == "receipt_json");
+        let projection = columns
             .iter()
-            .position(|column| *column == "receipt_json");
+            .map(|c| column_payload_size_expr(c))
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut query = connection.prepare(&format!("SELECT {projection} FROM \"{quoted}\""))?;
         let mut rows = query.query([])?;
         while let Some(row) = rows.next()? {
             count = add(count, 1)?;
             if count > cap.max_sql_rows {
                 return Err(JournalError::MaintenanceCapacity);
             }
-            for index in 0..columns {
+            for index in 0..col_count {
                 let limit = if receipt_column == Some(index) {
                     cap.max_receipt_bytes
                 } else {
                     cap.max_sql_value_bytes
                 };
-                if let rusqlite::types::ValueRef::Text(bytes)
-                | rusqlite::types::ValueRef::Blob(bytes) = row.get_ref(index)?
-                    && bytes.len() as u64 > limit
-                {
+                let size_i64: i64 = row.get(index)?;
+                let size = u64::try_from(size_i64).map_err(|_| JournalError::CorruptStore)?;
+                if size > limit {
                     return Err(JournalError::MaintenanceCapacity);
                 }
             }
@@ -900,4 +1104,308 @@ fn invalid_capacity_values(values: [u64; 12]) -> bool {
         index += 1;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::controller::tests_support::lifecycle_application as v3;
+    use crate::{
+        ControllerJournal, NeverCrash, application::WorkEvidence, capture::HostEpochObservation,
+    };
+    use sandproof_protocol::lifecycle::{
+        CaptureId, ExpectedSession, IncarnationId, LifecycleOperation,
+    };
+    use std::sync::{Arc, Mutex};
+    use v3::fixture::{State, TestEpoch, TestHost};
+
+    type Evidence = <TestHost as WorkEvidence>::Evidence;
+
+    fn legacy_charged_inbox_bytes(
+        table: &str,
+        row: &rusqlite::Row<'_>,
+        bytes: u64,
+        cap: &CapacityConfig,
+    ) -> Result<u64, JournalError> {
+        match table {
+            "controller_internal_inbox" => {
+                super::super::internal_inbox::charged_bytes(row, bytes, cap)
+            }
+            "controller_lifecycle_inbox" => {
+                super::super::lifecycle_inbox::charged_bytes(row, bytes, cap)
+            }
+            "controller_source_work" | "controller_source_work_records" => {
+                super::super::lifecycle_inbox::source_work::charged_bytes(row, bytes, cap)
+            }
+            _ => Ok(bytes),
+        }
+    }
+
+    fn legacy_sql_usage(
+        connection: &Connection,
+        cap: &CapacityConfig,
+        policy: &checkpoint::MaintenanceConfig,
+    ) -> Result<(SqlUsage, BTreeMap<String, SqlUsage>), JournalError> {
+        let mut tables = connection.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('controller_inputs','controller_checkpoint')")?;
+        let names = tables
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut total = SqlUsage::default();
+        let mut owned = BTreeMap::<String, SqlUsage>::new();
+        let mut outbox = BTreeMap::<i64, String>::new();
+        {
+            let mut q = connection.prepare("SELECT id,sandbox_id FROM outbox")?;
+            for row in q.query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })? {
+                let (id, sandbox) = row?;
+                outbox.insert(id, sandbox);
+            }
+        }
+        let namespace: String = connection.query_row(
+            "SELECT namespace FROM controller_meta WHERE id=1",
+            [],
+            |row| row.get(0),
+        )?;
+        for table in names {
+            let quoted = table.replace('"', "\"\"");
+            let mut statement = connection.prepare(&format!("SELECT * FROM \"{quoted}\""))?;
+            let columns = statement
+                .column_names()
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            let sandbox_col = columns.iter().position(|name| name == "sandbox_id");
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                let mut bytes = row_bytes(row, columns.len(), cap)?;
+                if table == "template_publications" {
+                    let index = columns
+                        .iter()
+                        .position(|name| name == "record_json")
+                        .ok_or(JournalError::CorruptStore)?;
+                    let encoded = row
+                        .get_ref(index)?
+                        .as_blob()
+                        .map_err(|_| JournalError::CorruptStore)?;
+                    let future = publication_bytes(policy, cap, encoded)?;
+                    bytes = add(bytes - encoded.len() as u64, future)?;
+                }
+                if table == "controller_id_highwaters" {
+                    let length = row.get::<_, String>(2)?.len() as u64;
+                    if length > 20 {
+                        return Err(JournalError::CorruptStore);
+                    }
+                    bytes = add(bytes - length, 20)?;
+                }
+                bytes = legacy_charged_inbox_bytes(&table, row, bytes, cap)?;
+                if table == "controller_host_slots" {
+                    continue;
+                }
+                total.push(bytes)?;
+                let identity_key = if let Some(index) = sandbox_col {
+                    Some(row.get::<_, String>(index)?)
+                } else if table == "controller_receipt_history" {
+                    outbox.get(&row.get::<_, i64>(1)?).cloned()
+                } else if table == "controller_effect_keys" {
+                    let value: core::LogicalEffectId = serde_json::from_slice(
+                        row.get_ref(1)?
+                            .as_blob()
+                            .map_err(|_| JournalError::CorruptStore)?,
+                    )?;
+                    Some(
+                        identity::sandbox_id(&namespace, value.command.sandbox())?
+                            .as_str()
+                            .to_owned(),
+                    )
+                } else if table == "controller_id_highwaters"
+                    && row.get::<_, String>(0)? == "operation"
+                {
+                    Some(
+                        identity::sandbox_id(
+                            &namespace,
+                            core::SandboxId(allocators::decode(&row.get::<_, String>(1)?)?),
+                        )?
+                        .as_str()
+                        .to_owned(),
+                    )
+                } else {
+                    None
+                };
+                if let Some(identity_key) = identity_key {
+                    owned.entry(identity_key).or_default().push(bytes)?;
+                }
+            }
+        }
+        let host = bounded::config(connection)?.ok_or(JournalError::CorruptStore)?;
+        total.rows = add(total.rows, host.maintenance.max_host_slots)?;
+        total.bytes = add(
+            total.bytes,
+            mul(host.maintenance.max_host_slots, SCALAR_BYTES)?,
+        )?;
+        Ok((total, owned))
+    }
+
+    fn populated_store(path: &std::path::Path) -> ControllerJournal {
+        let state = Arc::new(Mutex::new(State {
+            epoch: TestEpoch::Matching,
+            source: Some(crate::capture::SourceProcessIdentity {
+                pid: 1234,
+                start_time_ticks: 5678,
+                boot_id: "fixture-boot".into(),
+            }),
+            ..State::default()
+        }));
+        let app = v3::application(path, state, true);
+        app.record_lifecycle_intent(&v3::request(), &v3::context())
+            .unwrap();
+        app.establish_lifecycle_host_epoch().unwrap();
+        v3::advance(&app).unwrap();
+        drop(app);
+        let mut journal = v3::open(path);
+        journal
+            .establish_host_epoch(
+                &mut |r| {
+                    Ok(HostEpochObservation {
+                        node: r.node().clone(),
+                        registration: r.registration().clone(),
+                    })
+                },
+                &mut NeverCrash,
+            )
+            .unwrap();
+        let mut unload = v3::request();
+        unload.accepted_version = 2;
+        unload.request.binding.expected = ExpectedSession::Version(1);
+        unload.request.binding.key.sequence = 2.try_into().unwrap();
+        unload.request.operation = LifecycleOperation::Unload {
+            source_incarnation: IncarnationId::try_from(101).unwrap(),
+            capture: CaptureId::try_from(1).unwrap(),
+        };
+        journal
+            .record_lifecycle_intent(&unload, &v3::context(), &mut NeverCrash)
+            .unwrap();
+        journal
+            .prepare_lifecycle_source_work::<Evidence>(&unload, &v3::context(), 10, &mut NeverCrash)
+            .unwrap();
+        journal
+    }
+
+    fn assert_expected_tables_populated(conn: &Connection) {
+        for table in [
+            "outbox",
+            "controller_receipt_history",
+            "controller_effect_keys",
+        ] {
+            let count: i64 = conn
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert!(count > 0, "expected rows in {table}");
+        }
+        let populated: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM controller_source_work_records WHERE work_key IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let empty: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM controller_source_work_records WHERE work_key IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(populated > 0 && empty > 0);
+    }
+
+    #[test]
+    fn size_only_sql_usage_matches_legacy_select_star_and_enforces_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let journal = populated_store(&path);
+        let conn = &journal.journal.connection;
+        let policy = checkpoint::config(conn).unwrap().unwrap();
+        let cap = policy.capacity.as_ref().unwrap();
+
+        conn.execute_batch(
+            "CREATE TABLE \"mixed\"\"types\" (
+                sandbox_id TEXT,
+                \"utf8\"\"text\" TEXT,
+                raw_blob BLOB,
+                empty_col TEXT,
+                int_col INTEGER,
+                real_col REAL
+            );",
+        )
+        .unwrap();
+        let first_sandbox: String = conn
+            .query_row("SELECT sandbox_id FROM outbox LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        let multibyte = "héllo 🌍 世界";
+        let raw_blob: Vec<u8> = vec![0, 1, 2, 0, 254, 255, b'a', 0, b'z'];
+        conn.execute(
+            "INSERT INTO \"mixed\"\"types\" VALUES (?1, ?2, ?3, NULL, 42, 3.5)",
+            params![first_sandbox, multibyte, raw_blob],
+        )
+        .unwrap();
+
+        let (new_total, new_owned) = sql_usage(conn, cap, &policy).unwrap();
+        let (legacy_total, legacy_owned) = legacy_sql_usage(conn, cap, &policy).unwrap();
+        assert_eq!(new_total, legacy_total);
+        assert_eq!(new_owned, legacy_owned);
+        assert_expected_tables_populated(conn);
+        validate_sql_values(conn).unwrap();
+
+        {
+            let tx = conn.unchecked_transaction().unwrap();
+            let empty_id: i64 = tx
+                .query_row(
+                    "SELECT min(id) FROM controller_source_work_records WHERE work_key IS NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            tx.execute(
+                "UPDATE controller_source_work_records SET state_json = 'not-a-blob' WHERE id = ?1",
+                [empty_id],
+            )
+            .unwrap();
+            assert!(matches!(
+                sql_usage(&tx, cap, &policy),
+                Err(JournalError::CorruptStore)
+            ));
+            assert!(matches!(
+                legacy_sql_usage(&tx, cap, &policy),
+                Err(JournalError::CorruptStore)
+            ));
+        }
+
+        let mut small_cap = cap.clone();
+        small_cap.max_sql_value_bytes = (multibyte.len() - 1) as u64;
+        assert!(matches!(
+            sql_usage(conn, &small_cap, &policy),
+            Err(JournalError::MaintenanceCapacity)
+        ));
+        assert!(matches!(
+            legacy_sql_usage(conn, &small_cap, &policy),
+            Err(JournalError::MaintenanceCapacity)
+        ));
+
+        let tx = conn.unchecked_transaction().unwrap();
+        let oversized = vec![0x5Au8; usize::try_from(cap.max_sql_value_bytes).unwrap() + 1];
+        tx.execute(
+            "INSERT INTO \"mixed\"\"types\" VALUES (?1, NULL, ?2, NULL, 1, 1.0)",
+            params![first_sandbox, oversized],
+        )
+        .unwrap();
+        assert!(matches!(
+            sql_usage(&tx, cap, &policy),
+            Err(JournalError::MaintenanceCapacity)
+        ));
+        assert!(matches!(
+            validate_sql_values(&tx),
+            Err(JournalError::MaintenanceCapacity)
+        ));
+    }
 }

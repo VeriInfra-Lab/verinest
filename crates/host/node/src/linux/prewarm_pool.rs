@@ -22,6 +22,23 @@ pub const PREWARM_PREFIX: &str = "sp-prewarm-";
 pub const MAX_PREWARM_POOL_SIZE: u32 = 64;
 pub(crate) const PREWARM_DIR_NAME: &str = ".prewarm";
 pub(crate) const PREWARM_META_FILE: &str = "meta.json";
+use sandbox_runtime::HOST_TAP_MAC;
+
+fn raise_tap0_args(shell_id: &str) -> [&str; 11] {
+    [
+        "netns",
+        "exec",
+        shell_id,
+        "/usr/bin/ip",
+        "link",
+        "set",
+        "dev",
+        "tap0",
+        "address",
+        HOST_TAP_MAC,
+        "up",
+    ]
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PrewarmSlotState {
@@ -939,19 +956,7 @@ impl PrewarmPool {
                 "tap0",
             ],
         )?;
-        run_ip(
-            "raise prewarm tap0",
-            &[
-                "netns",
-                "exec",
-                shell_id,
-                "/usr/bin/ip",
-                "link",
-                "set",
-                "tap0",
-                "up",
-            ],
-        )?;
+        run_ip("raise prewarm tap0", &raise_tap0_args(shell_id))?;
 
         let meta = PrewarmShellMeta {
             shell_id: shell_id.to_owned(),
@@ -2076,6 +2081,26 @@ mod tests {
         assert_eq!(
             decide_prewarm_startup_action(true, true, true),
             PrewarmStartupAction::RejectAmbiguousResource
+        );
+    }
+
+    #[test]
+    fn raise_tap0_sets_fixed_host_tap_mac_before_up() {
+        assert_eq!(
+            raise_tap0_args("sp-prewarm-ns-0"),
+            [
+                "netns",
+                "exec",
+                "sp-prewarm-ns-0",
+                "/usr/bin/ip",
+                "link",
+                "set",
+                "dev",
+                "tap0",
+                "address",
+                "06:00:ac:10:00:01",
+                "up",
+            ]
         );
     }
 }

@@ -479,21 +479,49 @@ impl<H: ControllerHost> ControllerApplication<H> {
         self.observe_lifecycle_resume_scoped(intent, context, false)
     }
 
+    /// Like `observe_lifecycle_resume`, also returning whether a `NotRunning`
+    /// result is strictly a transient in-progress phase (`!native.terminal` and
+    /// `Paused` pre-admit or `Starting` between outbox commands for `intent`)
+    /// so host long-poll can stay parked instead of triggering a Center RPC storm.
+    /// # Errors
+    /// Foreign context, changed current work or corrupt receipts fail closed.
+    pub fn observe_lifecycle_resume_with_in_progress(
+        &self,
+        intent: &AcceptedLifecycleIntent,
+        context: &AuthenticatedCenterContext,
+    ) -> Result<(sandproof_protocol::lifecycle::ResumeObservation, bool), JournalError> {
+        self.observe_lifecycle_resume_scoped_with_in_progress(intent, context, false)
+    }
+
     pub(super) fn observe_lifecycle_resume_scoped(
         &self,
         intent: &AcceptedLifecycleIntent,
         context: &AuthenticatedCenterContext,
         require_branch_readback: bool,
     ) -> Result<sandproof_protocol::lifecycle::ResumeObservation, JournalError> {
+        self.observe_lifecycle_resume_scoped_with_in_progress(
+            intent,
+            context,
+            require_branch_readback,
+        )
+        .map(|(observation, _)| observation)
+    }
+
+    fn observe_lifecycle_resume_scoped_with_in_progress(
+        &self,
+        intent: &AcceptedLifecycleIntent,
+        context: &AuthenticatedCenterContext,
+        require_branch_readback: bool,
+    ) -> Result<(sandproof_protocol::lifecycle::ResumeObservation, bool), JournalError> {
         use sandproof_protocol::lifecycle::ResumeObservation;
         if !matches!(intent.request.operation, LifecycleOperation::Resume { .. }) {
             return Err(JournalError::UnsupportedInput);
         }
         if let Some(observation) = self.observe_continued_state_lost(intent, context)? {
-            return Ok(observation);
+            return Ok((observation, false));
         }
         if let Some(observation) = self.observe_restore_state_lost(intent, context)? {
-            return Ok(observation);
+            return Ok((observation, false));
         }
         let view =
             self.observe_lifecycle_execution_using(intent, context, None, require_branch_readback)?;
@@ -503,11 +531,24 @@ impl<H: ControllerHost> ControllerApplication<H> {
             &mut std::io::stderr().lock(),
         );
         let readiness = resume_readiness(view.readiness)?;
-        Ok(ResumeObservation {
-            request: view.request,
-            current_request: view.current_request,
-            readiness,
-        })
+        let transient_not_running = matches!(readiness, CurrentResumeReadiness::NotRunning)
+            && view.current_request == *intent
+            && view.native.as_ref().is_some_and(|n| {
+                !n.terminal
+                    && matches!(
+                        n.phase,
+                        sandbox_controller_core::Phase::Paused
+                            | sandbox_controller_core::Phase::Starting
+                    )
+            });
+        Ok((
+            ResumeObservation {
+                request: view.request,
+                current_request: view.current_request,
+                readiness,
+            },
+            transient_not_running,
+        ))
     }
 
     pub(super) fn observe_lifecycle_execution(

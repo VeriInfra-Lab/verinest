@@ -268,12 +268,25 @@ pub(in crate::controller) fn validate(
     connection: &Connection,
     world: &sandbox_controller_core::World,
 ) -> Result<(), JournalError> {
-    super::source_work::validate(connection, world)?;
+    validate_and_load(connection, world).map(|_| ())
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "keeps single-pass inbox validation and namespace caching localized"
+)]
+pub(in crate::controller) fn validate_and_load(
+    connection: &Connection,
+    world: &sandbox_controller_core::World,
+) -> Result<Option<Inbox>, JournalError> {
     let Some(inbox) = load(connection)? else {
-        return Ok(());
+        super::source_work::validate(connection, world)?;
+        return Ok(None);
     };
+    super::source_work::validate_with_inbox(connection, world, &inbox)?;
     validate_confirmed(connection, world, &inbox)?;
     super::refusal::validate(connection, &inbox)?;
+    let mut cached_namespace: Option<String> = None;
     for session in &inbox.sessions {
         let Some(local) = session.local else {
             continue;
@@ -323,10 +336,16 @@ pub(in crate::controller) fn validate(
                 _ => None,
             })
             .ok_or(JournalError::CorruptStore)?;
-        let namespace = super::super::checkpoint::namespace(connection)?;
+        let namespace = if let Some(namespace) = cached_namespace.as_deref() {
+            namespace
+        } else {
+            cached_namespace
+                .insert(super::super::checkpoint::namespace(connection)?)
+                .as_str()
+        };
         let options: Vec<u8> = connection.query_row(
             "SELECT options_json FROM sandbox_create_options WHERE sandbox_id=?1",
-            [super::super::identity::sandbox_id(&namespace, local.sandbox)?.as_str()],
+            [super::super::identity::sandbox_id(namespace, local.sandbox)?.as_str()],
             |r| r.get(0),
         )?;
         let mut options: crate::CreateOptions = serde_json::from_slice(&options)?;
@@ -358,7 +377,7 @@ pub(in crate::controller) fn validate(
         {
             let lifetime = super::super::admission::read_lifetime(
                 connection,
-                &namespace,
+                namespace,
                 local.sandbox,
                 local.owner,
             )
@@ -367,7 +386,7 @@ pub(in crate::controller) fn validate(
             super::renewal_confirmation::validate_lifetimes(session, lifetime)?;
         }
     }
-    Ok(())
+    Ok(Some(inbox))
 }
 
 fn validate_confirmed(
@@ -388,6 +407,25 @@ fn validate_confirmed(
     Ok(())
 }
 
+pub(in crate::controller) fn charged_bytes_from_sizes(
+    current: u64,
+    length: u64,
+    is_blob: bool,
+    future_sql: i64,
+    cap: &crate::CapacityConfig,
+) -> Result<u64, JournalError> {
+    if !is_blob {
+        return Err(JournalError::CorruptStore);
+    }
+    compute_charged_bytes(current, length, future_sql, cap.max_sql_value_bytes).map_err(|err| {
+        match err {
+            ChargedBytesError::CorruptStore => JournalError::CorruptStore,
+            ChargedBytesError::MaintenanceCapacity => JournalError::MaintenanceCapacity,
+        }
+    })
+}
+
+#[cfg(test)]
 pub(in crate::controller) fn charged_bytes(
     row: &rusqlite::Row<'_>,
     current: u64,
@@ -399,12 +437,7 @@ pub(in crate::controller) fn charged_bytes(
         .map_err(|_| JournalError::CorruptStore)?
         .len() as u64;
     let future_sql = row.get::<_, i64>(3)?;
-    compute_charged_bytes(current, length, future_sql, cap.max_sql_value_bytes).map_err(|err| {
-        match err {
-            ChargedBytesError::CorruptStore => JournalError::CorruptStore,
-            ChargedBytesError::MaintenanceCapacity => JournalError::MaintenanceCapacity,
-        }
-    })
+    charged_bytes_from_sizes(current, length, true, future_sql, cap)
 }
 
 // Two original BLOB reads, preserving the requested order and first error.

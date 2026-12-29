@@ -201,3 +201,173 @@ fn held_kernel_descriptor_cannot_certify_a_replacement_or_symlink() {
     symlink("old", &path).unwrap();
     assert!(matches_entry(&directory, OsStr::new("kernel"), &held).is_err());
 }
+
+#[test]
+fn readonly_root_cache_eligibility_matches_mode_and_owner_rules() {
+    assert!(is_cache_eligible(0, 0o100_755, true));
+    assert!(!is_cache_eligible(0, 0o100_755, false));
+    assert!(!is_cache_eligible(0, 0o100_775, true));
+    assert!(!is_cache_eligible(0, 0o100_757, true));
+    assert!(is_cache_eligible(0, 0o100_555, false));
+    assert!(is_cache_eligible(0, 0o100_555, true));
+    assert!(is_cache_eligible(0, 0o100_440, false));
+    assert!(!is_cache_eligible(0, 0o100_440, true));
+    assert!(!is_cache_eligible(0, 0o100_644, false));
+    assert!(!is_cache_eligible(1000, 0o100_755, true));
+    assert!(!is_cache_eligible(1000, 0o100_440, false));
+}
+
+#[test]
+fn executable_cache_hits_only_when_allowed_and_invalidates_on_change() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("firecracker");
+    let initial = b"original executable bytes";
+    let expected = <[u8; 32]>::from(Sha256::digest(initial));
+    {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o755)
+            .open(&path)
+            .unwrap();
+        file.write_all(initial).unwrap();
+        file.sync_all().unwrap();
+    }
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    let owner = path.metadata().unwrap().uid();
+    let cache = Mutex::new(HashMap::new());
+
+    // Disallowing owner-write skips caching on 0o755.
+    let (digest, _) =
+        measure_cached_in(&mut File::open(&path).unwrap(), 1024, false, owner, &cache).unwrap();
+    assert_eq!(digest, expected);
+    assert!(cache.lock().unwrap().is_empty());
+
+    // Wrong required owner never caches even when allow_owner_write_executable is true.
+    let (digest, _) = measure_cached_in(
+        &mut File::open(&path).unwrap(),
+        1024,
+        true,
+        owner.wrapping_add(1),
+        &cache,
+    )
+    .unwrap();
+    assert_eq!(digest, expected);
+    assert!(cache.lock().unwrap().is_empty());
+
+    // Allowing owner-write on 0o755 populates and serves the cache.
+    let (digest, stamp1) =
+        measure_cached_in(&mut File::open(&path).unwrap(), 1024, true, owner, &cache).unwrap();
+    assert_eq!(digest, expected);
+    assert_eq!(cache.lock().unwrap().get(&stamp1), Some(&expected));
+
+    let sentinel = [0xAA_u8; 32];
+    cache.lock().unwrap().insert(stamp1.clone(), sentinel);
+    let (hit, hit_stamp) =
+        measure_cached_in(&mut File::open(&path).unwrap(), 1024, true, owner, &cache).unwrap();
+    assert_eq!(hit, sentinel);
+    assert_eq!(hit_stamp, stamp1);
+
+    // Calling with allow_owner_write_executable = false bypasses the cached entry.
+    let (bypass, _) =
+        measure_cached_in(&mut File::open(&path).unwrap(), 1024, false, owner, &cache).unwrap();
+    assert_eq!(bypass, expected);
+
+    // Modifying the file invalidates the stamp and computes/caches the new digest.
+    let updated = b"modified executable bytes v2";
+    let expected_updated = <[u8; 32]>::from(Sha256::digest(updated));
+    {
+        let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.write_all(updated).unwrap();
+        file.set_len(updated.len() as u64).unwrap();
+        file.sync_all().unwrap();
+        file.set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(2))
+            .unwrap();
+    }
+    let (after, stamp2) =
+        measure_cached_in(&mut File::open(&path).unwrap(), 1024, true, owner, &cache).unwrap();
+    assert_ne!(stamp2, stamp1);
+    assert_eq!(after, expected_updated);
+    assert_eq!(cache.lock().unwrap().get(&stamp2), Some(&expected_updated));
+}
+
+#[test]
+fn readonly_0440_caches_while_owner_writable_0644_does_not_when_strict() {
+    let root = tempfile::tempdir().unwrap();
+    let ro_path = root.path().join("vmlinux");
+    let ro_bytes = b"readonly kernel bytes";
+    let ro_expected = <[u8; 32]>::from(Sha256::digest(ro_bytes));
+    {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o440)
+            .open(&ro_path)
+            .unwrap();
+        file.write_all(ro_bytes).unwrap();
+    }
+    fs::set_permissions(&ro_path, fs::Permissions::from_mode(0o440)).unwrap();
+    let owner = ro_path.metadata().unwrap().uid();
+    let cache = Mutex::new(HashMap::new());
+
+    let (digest, stamp) = measure_cached_in(
+        &mut File::open(&ro_path).unwrap(),
+        1024,
+        false,
+        owner,
+        &cache,
+    )
+    .unwrap();
+    assert_eq!(digest, ro_expected);
+    assert_eq!(cache.lock().unwrap().get(&stamp), Some(&ro_expected));
+
+    let sentinel = [0x55_u8; 32];
+    cache.lock().unwrap().insert(stamp.clone(), sentinel);
+    let (hit, _) = measure_cached_in(
+        &mut File::open(&ro_path).unwrap(),
+        1024,
+        false,
+        owner,
+        &cache,
+    )
+    .unwrap();
+    assert_eq!(hit, sentinel);
+
+    let rw_path = root.path().join("owner-writable");
+    let writable_bytes = b"writable bytes";
+    let writable_expected = <[u8; 32]>::from(Sha256::digest(writable_bytes));
+    {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(&rw_path)
+            .unwrap();
+        file.write_all(writable_bytes).unwrap();
+    }
+    fs::set_permissions(&rw_path, fs::Permissions::from_mode(0o644)).unwrap();
+    let rw_cache = Mutex::new(HashMap::new());
+    let (rw_digest, _) = measure_cached_in(
+        &mut File::open(&rw_path).unwrap(),
+        1024,
+        false,
+        owner,
+        &rw_cache,
+    )
+    .unwrap();
+    assert_eq!(rw_digest, writable_expected);
+    assert!(rw_cache.lock().unwrap().is_empty());
+}
+
+#[test]
+fn digest_reads_file_larger_than_buffer_cap_accurately() {
+    let root = tempfile::tempdir().unwrap();
+    let data: Vec<u8> = (0_u32..(1024 * 1024 + 4097))
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect();
+    let path = write_file(root.path(), &data);
+    let (digest, stamp) = measure(&mut File::open(&path).unwrap(), data.len() as u64).unwrap();
+    assert_eq!(digest, <[u8; 32]>::from(Sha256::digest(&data)));
+    assert_eq!(stamp, FileStamp::from_metadata(&path.metadata().unwrap()));
+}

@@ -286,12 +286,12 @@ pub(super) struct Owner {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Inbox {
+pub(in crate::controller) struct Inbox {
     pub config: LifecycleInboxConfig,
     pub host_epoch_observation: Option<crate::capture::HostEpochObservation>,
     pub owner_high_water: u64,
-    pub owners: Vec<Owner>,
-    pub sessions: Vec<Session>,
+    pub(super) owners: Vec<Owner>,
+    pub(super) sessions: Vec<Session>,
     pub lanes: Vec<LifecycleRetentionLane>,
 }
 impl Inbox {

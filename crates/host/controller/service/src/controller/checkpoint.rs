@@ -94,6 +94,45 @@ impl Write for LimitedWriter {
     }
 }
 
+struct CountingWriter {
+    count: usize,
+    limit: usize,
+    exceeded: bool,
+}
+impl Write for CountingWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let Some(next) = self.count.checked_add(bytes.len()) else {
+            self.exceeded = true;
+            return Err(std::io::Error::other("maintenance encoding capacity"));
+        };
+        if next > self.limit {
+            self.exceeded = true;
+            return Err(std::io::Error::other("maintenance encoding capacity"));
+        }
+        self.count = next;
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(in crate::controller) fn check_encoded_size(
+    value: &impl Serialize,
+    limit: u64,
+) -> Result<(), JournalError> {
+    let mut writer = CountingWriter {
+        count: 0,
+        limit: usize::try_from(limit).map_err(|_| JournalError::MaintenanceCapacity)?,
+        exceeded: false,
+    };
+    match serde_json::to_writer(&mut writer, value) {
+        Ok(()) => Ok(()),
+        Err(_) if writer.exceeded => Err(JournalError::MaintenanceCapacity),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub(super) fn encode_limited(value: &impl Serialize, limit: u64) -> Result<Vec<u8>, JournalError> {
     let mut writer = LimitedWriter {
         bytes: Vec::new(),
@@ -253,8 +292,7 @@ pub(super) fn validate_candidate(
     super::lifecycle_inbox::released_execution::validate_saved(connection, world)?;
     let config = config(connection)?.ok_or(JournalError::UnsupportedStore)?;
     let value = envelope(connection, world, &config)?;
-    encode_limited(&value, config.max_checkpoint_bytes)?;
-    Ok(())
+    check_encoded_size(&value, config.max_checkpoint_bytes)
 }
 
 fn write_checkpoint(
@@ -370,7 +408,7 @@ pub(super) fn prepare_write(
         .as_ref()
         .ok_or(JournalError::UnsupportedStore)?;
     super::capacity::truncate_wal(connection)?;
-    drain_covered(connection, &policy, world, committed)?;
+    let mut dirty_wal = drain_covered(connection, &policy, world, committed)?;
     let cut: u64 = connection.query_row(
         "SELECT input_cut FROM controller_checkpoint WHERE id=1",
         [],
@@ -396,8 +434,13 @@ pub(super) fn prepare_write(
         commit_housekeeping(tx)?;
         super::capacity::truncate_wal(connection)?;
         drain_covered(connection, &policy, world, committed)?;
+        super::capacity::truncate_wal(connection)?;
+        dirty_wal = false;
     }
-    super::capacity::truncate_wal(connection)
+    if dirty_wal {
+        super::capacity::truncate_wal(connection)?;
+    }
+    Ok(())
 }
 
 fn drain_covered(
@@ -405,14 +448,15 @@ fn drain_covered(
     policy: &MaintenanceConfig,
     world: &core::World,
     committed: &super::transaction::CommittedWorld,
-) -> Result<(), JournalError> {
+) -> Result<bool, JournalError> {
+    let mut drained = false;
     loop {
         let(cut,floor):(u64,u64)=connection.query_row("SELECT input_cut,deleted_through FROM controller_checkpoint,controller_checkpoint_gc WHERE controller_checkpoint.id=1 AND controller_checkpoint_gc.id=1",[],|row|Ok((read_u64(row,0)?,read_u64(row,1)?)))?;
         if floor > cut {
             return Err(JournalError::CorruptStore);
         }
         if floor == cut {
-            return Ok(());
+            return Ok(drained);
         }
         super::capacity::truncate_wal(connection)?;
         committed.invalidate(); // also covers an error/failed rollback before COMMIT
@@ -436,6 +480,7 @@ fn drain_covered(
         )?;
         committed.invalidate();
         commit_housekeeping(tx)?;
+        drained = true;
     }
 }
 

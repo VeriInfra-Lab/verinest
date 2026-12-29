@@ -276,9 +276,13 @@ std::thread_local! {
     static TEST_TOOL_CACHE_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+fn is_tool_cache_eligible(stamp: &Stamp) -> bool {
+    stamp.owner == 0 && (stamp.mode & 0o022) == 0 && stamp.links == 1
+}
+
 fn tool_for_owner(path: &Path, owner: u32) -> Result<ToolIdentity> {
     let (mut file, stamp) = CheckedFile::open_checked(path, owner, Kind::Executable)?;
-    let cache_eligible = stamp.owner == 0 && (stamp.mode & 0o222) == 0 && stamp.links == 1;
+    let cache_eligible = is_tool_cache_eligible(&stamp);
     let cached_sha256 = if cache_eligible {
         let cache = tool_digest_cache()
             .lock()
@@ -504,8 +508,8 @@ mod tests {
         let path = root.path().join("firecracker");
         let first_bytes = b"synthetic firecracker binary v1";
         let owner = fs::symlink_metadata(root.path()).unwrap().uid();
-        let mode = if owner == 0 { 0o500 } else { 0o700 };
-        let expect_cached = owner == 0 && (mode & 0o222) == 0;
+        let mode = if owner == 0 { 0o755 } else { 0o700 };
+        let expect_cached = owner == 0 && (mode & 0o022) == 0;
         fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -579,5 +583,41 @@ mod tests {
         // Mode change to non-executable or group-writable is still rejected.
         fs::set_permissions(&path, fs::Permissions::from_mode(0o720)).unwrap();
         assert!(tool_for_owner(&path, owner).is_err());
+    }
+
+    #[test]
+    fn tool_cache_eligibility_matches_executable_trust_boundary() {
+        let base = Stamp {
+            device: 1,
+            inode: 2,
+            owner: 0,
+            group: 0,
+            mode: 0o100_755,
+            links: 1,
+            length: 42,
+            modified: (1, 0),
+            changed: (1, 0),
+        };
+        assert!(is_tool_cache_eligible(&base));
+        for mode in [0o100_500, 0o100_555, 0o100_700, 0o100_755] {
+            assert!(is_tool_cache_eligible(&Stamp {
+                mode,
+                ..base.clone()
+            }));
+        }
+        for mode in [0o100_775, 0o100_757, 0o100_777] {
+            assert!(!is_tool_cache_eligible(&Stamp {
+                mode,
+                ..base.clone()
+            }));
+        }
+        assert!(!is_tool_cache_eligible(&Stamp {
+            links: 2,
+            ..base.clone()
+        }));
+        assert!(!is_tool_cache_eligible(&Stamp {
+            owner: 1000,
+            ..base
+        }));
     }
 }

@@ -89,6 +89,7 @@ impl<H: ProtectedHttp> ProtectedServer<H> {
                 accepted = listener.accept() => {
                     let Ok((socket, _)) = accepted else { break Err(TransportError::Communication); };
                     let Ok(permit) = Arc::clone(&self.connections).try_acquire_owned() else { drop(socket); continue; };
+                    let _ = socket.set_nodelay(true);
                     let tls = self.tls.clone();
                     let limits = self.limits;
                     let handler = Arc::clone(&self.handler);

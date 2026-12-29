@@ -635,7 +635,132 @@ impl LinuxWorker {
         self.require_known_node_entries(&rows)?;
         self.require_known_gate_entries(config.maintenance.max_host_slots)?;
         rows.sort_by_key(|row| row.context.position.0);
+        self.refresh_slot_position_hints(&rows);
         Ok(rows)
+    }
+
+    fn record_slot_position_hint(&self, row: &HostPosition) {
+        let key = (
+            row.context.binding.sandbox.0,
+            row.context.binding.generation,
+        );
+        let mut hints = self
+            .slot_position_hints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if row.phase == HostSlotPhase::Occupied && row.retirement.is_none() {
+            hints.insert(key, row.context.position);
+        } else {
+            hints.remove(&key);
+        }
+    }
+
+    fn evict_slot_position_hint(&self, sandbox: core::SandboxId, generation: core::Generation) {
+        let mut hints = self
+            .slot_position_hints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        hints.remove(&(sandbox.0, generation));
+    }
+
+    fn refresh_slot_position_hints(&self, rows: &[HostPosition]) {
+        let mut hints = self
+            .slot_position_hints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        hints.clear();
+        for row in rows {
+            if row.phase == HostSlotPhase::Occupied && row.retirement.is_none() {
+                hints.insert(
+                    (
+                        row.context.binding.sandbox.0,
+                        row.context.binding.generation,
+                    ),
+                    row.context.position,
+                );
+            }
+        }
+    }
+
+    fn read_occupied_position_and_gate_fast(
+        &self,
+        sandbox: core::SandboxId,
+        generation: core::Generation,
+        expected_vm: Option<core::VmId>,
+    ) -> NodeResult<Option<(HostPosition, sandbox_runtime::RuntimeHelperGate)>> {
+        let hint = self
+            .slot_position_hints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(sandbox.0, generation))
+            .copied();
+        let Some(hint) = hint else {
+            return Ok(None);
+        };
+        if generation == 0 || hint.0 >= self.config.bounded_host.maintenance.max_host_slots {
+            self.evict_slot_position_hint(sandbox, generation);
+            return Ok(None);
+        }
+        if let Err(err) = self.host_lease.validate() {
+            self.evict_slot_position_hint(sandbox, generation);
+            return Err(err);
+        }
+        let Ok(mapping) =
+            read_json::<StoredMapping>(&self.config.state_dir.join("host-slot-config.json"))
+        else {
+            self.evict_slot_position_hint(sandbox, generation);
+            return Ok(None);
+        };
+        if mapping.version != 1
+            || mapping.phase != MappingPhase::Ready
+            || mapping.lease != self.host_lease.identity
+            || mapping.config != self.config
+        {
+            self.evict_slot_position_hint(sandbox, generation);
+            return Ok(None);
+        }
+        let Ok(stored) = read_json::<StoredPosition>(&self.host_position_path(hint)) else {
+            self.evict_slot_position_hint(sandbox, generation);
+            return Ok(None);
+        };
+        if stored.position != hint
+            || stored.position.0 >= self.config.bounded_host.maintenance.max_host_slots
+            || self
+                .validate_helper_gate(stored.position, &stored.helper_gate)
+                .is_err()
+        {
+            self.evict_slot_position_hint(sandbox, generation);
+            return Ok(None);
+        }
+        let Some(row) = stored.value else {
+            self.evict_slot_position_hint(sandbox, generation);
+            return Ok(None);
+        };
+        if row.context.position != stored.position
+            || row.phase != HostSlotPhase::Occupied
+            || row.retirement.is_some()
+            || row.context.binding.sandbox != sandbox
+            || row.context.binding.generation != generation
+            || expected_vm.is_some_and(|vm| row.context.binding.vm != vm)
+            || row
+                .context
+                .expected_previous
+                .is_some_and(|previous| previous >= row.context.binding.vm)
+        {
+            self.evict_slot_position_hint(sandbox, generation);
+            return Ok(None);
+        }
+        Ok(Some((row, stored.helper_gate)))
+    }
+
+    fn read_occupied_position_fast(
+        &self,
+        sandbox: core::SandboxId,
+        generation: core::Generation,
+        expected_vm: Option<core::VmId>,
+    ) -> NodeResult<Option<HostPosition>> {
+        self.read_occupied_position_and_gate_fast(sandbox, generation, expected_vm)
+            .map(|entry| entry.map(|(row, _)| row))
     }
 
     fn require_known_node_entries(&self, rows: &[HostPosition]) -> NodeResult<()> {
@@ -993,6 +1118,7 @@ impl LinuxWorker {
         }
         let next = HostPosition::bind(prior, context, allow_install)?;
         if prior == Some(&next) {
+            self.record_slot_position_hint(&next);
             return Ok(());
         }
         let gate = self.helper_gate(context.position)?;
@@ -1006,9 +1132,11 @@ impl LinuxWorker {
             &StoredPosition {
                 position: context.position,
                 helper_gate: self.helper_gate(context.position)?,
-                value: Some(next),
+                value: Some(next.clone()),
             },
-        )
+        )?;
+        self.record_slot_position_hint(&next);
+        Ok(())
     }
 
     /// Read bounded contexts, retaining the last incarnation in every Free
@@ -1298,6 +1426,7 @@ impl LinuxWorker {
 
     fn store_release_position(&self, row: &HostPosition) -> NodeResult<()> {
         let position = row.context.position;
+        self.evict_slot_position_hint(row.context.binding.sandbox, row.context.binding.generation);
         self.replace_node_json(
             &self.host_position_path(position),
             &StoredPosition {
@@ -1436,6 +1565,17 @@ impl LinuxWorker {
         sandbox: core::SandboxId,
         generation: core::Generation,
     ) -> NodeResult<HostSlotContext> {
+        if let Some(row) = self.read_occupied_position_fast(sandbox, generation, None)? {
+            return Ok(row.context);
+        }
+        self.credential_context_full(sandbox, generation)
+    }
+
+    pub(super) fn credential_context_full(
+        &self,
+        sandbox: core::SandboxId,
+        generation: core::Generation,
+    ) -> NodeResult<HostSlotContext> {
         select_credential_context(&self.read_host_positions()?, sandbox, generation)
     }
 
@@ -1468,16 +1608,25 @@ impl LinuxWorker {
         generation: core::Generation,
         exclusive: bool,
     ) -> NodeResult<File> {
-        let rows = self.read_host_positions()?;
-        let row = rows
-            .iter()
-            .find(|row| row.context.binding.vm == vm)
-            .ok_or("data gate VM not bound")?;
-        if row.context.binding.sandbox != sandbox || row.context.binding.generation != generation {
-            return Err("data gate incarnation mismatch".into());
-        }
-        row.require_occupied(row.context.binding)?;
-        let context = self.runtime_host_slot(row.context.position, vm)?;
+        let context = if !exclusive
+            && let Some((row, gate)) =
+                self.read_occupied_position_and_gate_fast(sandbox, generation, Some(vm))?
+        {
+            self.runtime_host_slot_with_gate(row.context.position, vm, gate)?
+        } else {
+            let rows = self.read_host_positions()?;
+            let row = rows
+                .iter()
+                .find(|row| row.context.binding.vm == vm)
+                .ok_or("data gate VM not bound")?;
+            if row.context.binding.sandbox != sandbox
+                || row.context.binding.generation != generation
+            {
+                return Err("data gate incarnation mismatch".into());
+            }
+            row.require_occupied(row.context.binding)?;
+            self.runtime_host_slot(row.context.position, vm)?
+        };
         let guard = if exclusive {
             context.helper_gate.try_acquire(Some(&context))?
         } else {
@@ -1758,22 +1907,31 @@ impl LinuxWorker {
         }
     }
 
-    pub(super) fn runtime_host_slot(
+    fn runtime_host_slot_with_gate(
         &self,
         position: HostSlotId,
         vm: core::VmId,
+        helper_gate: sandbox_runtime::RuntimeHelperGate,
     ) -> NodeResult<sandbox_runtime::RuntimeHostSlot> {
         let bounded = &self.config.bounded_host;
         position_uid(bounded, position)?;
         Ok(sandbox_runtime::RuntimeHostSlot {
             position: position.0,
             vm: vm.0,
-            helper_gate: self.helper_gate(position)?,
+            helper_gate,
             uplink_index: bounded
                 .uplink_base
                 .checked_add(position.0)
                 .ok_or("uplink index overflow")?,
         })
+    }
+
+    pub(super) fn runtime_host_slot(
+        &self,
+        position: HostSlotId,
+        vm: core::VmId,
+    ) -> NodeResult<sandbox_runtime::RuntimeHostSlot> {
+        self.runtime_host_slot_with_gate(position, vm, self.helper_gate(position)?)
     }
 
     pub(super) fn original_source_context(

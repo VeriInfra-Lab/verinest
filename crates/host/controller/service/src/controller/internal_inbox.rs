@@ -18,8 +18,10 @@ pub use admission::{InternalAdmission, InternalCreateResult, InternalTemplate};
 pub(super) use admission::{checked_binding_options, validate_binding_and_time, validate_owner_id};
 pub(super) use audit::snapshot as audit_snapshot;
 pub use audit::{InternalAudit, InternalAuditOperation, InternalNativeAudit};
+#[cfg(test)]
+pub(super) use codec::charged_bytes;
 use codec::load;
-pub(super) use codec::{charged_bytes, validate};
+pub(super) use codec::{charged_bytes_from_sizes, validate};
 pub(super) use facts::pinned;
 pub(super) use facts::{native_cleaned, native_ready_fact};
 use model::Inbox;

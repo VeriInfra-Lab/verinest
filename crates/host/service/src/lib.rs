@@ -239,12 +239,12 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         .await
     }
 
-    async fn observe_create_using(
+    async fn observe_create_using_with_in_progress(
         &self,
         intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
         context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
         selected: Option<sandproof_protocol::checkpoint::restore::RestoreRouteIdentity>,
-    ) -> Result<sandproof_protocol::lifecycle::CreateObservation, ReceiveError> {
+    ) -> Result<(sandproof_protocol::lifecycle::CreateObservation, bool), ReceiveError> {
         let permit = status_admission::observe(&self.observations, &self.observation_waiters)
             .await
             .map_err(|_| {
@@ -252,7 +252,7 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
                 ReceiveError::Capacity
             })?;
         let app = Arc::clone(&self.application);
-        let observation = tokio::task::spawn_blocking(move || {
+        let (observation, still_in_progress) = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let view = match &selected {
                 Some(route) => app.observe_checkpoint_lifecycle_create(&intent, &context, route),
@@ -272,17 +272,69 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
                     ReceiveError::Unavailable
                 }
             })?;
-            Ok(observation::project(view))
+            let transient_not_running = view.current_request == intent
+                && view.native.as_ref().is_some_and(|n| {
+                    !n.terminal && n.phase == sandbox_controller_core::Phase::Starting
+                });
+            let projected = observation::project(view);
+            let still_in_progress = matches!(
+                projected.readiness,
+                sandproof_protocol::lifecycle::CurrentCreateReadiness::Pending
+            ) || (matches!(
+                projected.readiness,
+                sandproof_protocol::lifecycle::CurrentCreateReadiness::NotRunning
+            ) && transient_not_running);
+            Ok((projected, still_in_progress))
         })
         .await
         .map_err(|_| ReceiveError::Unavailable)??;
-        if matches!(
-            observation.readiness,
-            sandproof_protocol::lifecycle::CurrentCreateReadiness::Pending
-        ) {
+        if still_in_progress {
             self.wake_driver();
         }
-        Ok(observation)
+        Ok((observation, still_in_progress))
+    }
+
+    async fn observe_create_using(
+        &self,
+        intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+        selected: Option<sandproof_protocol::checkpoint::restore::RestoreRouteIdentity>,
+    ) -> Result<sandproof_protocol::lifecycle::CreateObservation, ReceiveError> {
+        self.observe_create_using_with_in_progress(intent, context, selected)
+            .await
+            .map(|(observation, _)| observation)
+    }
+
+    async fn observe_resume_with_in_progress(
+        &self,
+        intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+    ) -> Result<(sandproof_protocol::lifecycle::ResumeObservation, bool), ReceiveError> {
+        let permit = status_admission::observe(&self.observations, &self.observation_waiters)
+            .await
+            .map_err(|_| ReceiveError::Capacity)?;
+        let app = Arc::clone(&self.application);
+        let (observation, still_in_progress) = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let (observation, transient_not_running) = app
+                .observe_lifecycle_resume_with_in_progress(&intent, &context)
+                .map_err(|error| match error {
+                    JournalError::Conflict => ReceiveError::Conflict,
+                    JournalError::MaintenanceCapacity => ReceiveError::Capacity,
+                    _ => ReceiveError::Unavailable,
+                })?;
+            let still_in_progress = matches!(
+                observation.readiness,
+                sandproof_protocol::lifecycle::CurrentResumeReadiness::Pending
+            ) || transient_not_running;
+            Ok((observation, still_in_progress))
+        })
+        .await
+        .map_err(|_| ReceiveError::Unavailable)??;
+        if still_in_progress {
+            self.wake_driver();
+        }
+        Ok((observation, still_in_progress))
     }
 
     /// Trusted assembly supplies the original fully configured application.
@@ -794,11 +846,10 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
             tokio::pin!(global_notified);
             session_notified.as_mut().enable();
             global_notified.as_mut().enable();
-            let observation = self.observe_create(intent.clone(), context.clone()).await?;
-            if !matches!(
-                observation.readiness,
-                sandproof_protocol::lifecycle::CurrentCreateReadiness::Pending
-            ) {
+            let (observation, still_in_progress) = self
+                .observe_create_using_with_in_progress(intent.clone(), context.clone(), None)
+                .await?;
+            if !still_in_progress {
                 return Ok(observation);
             }
             let now = tokio::time::Instant::now();
@@ -829,28 +880,9 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
         intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
         context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
     ) -> Result<sandproof_protocol::lifecycle::ResumeObservation, ReceiveError> {
-        let permit = status_admission::observe(&self.observations, &self.observation_waiters)
+        self.observe_resume_with_in_progress(intent, context)
             .await
-            .map_err(|_| ReceiveError::Capacity)?;
-        let app = Arc::clone(&self.application);
-        let observation = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            app.observe_lifecycle_resume(&intent, &context)
-                .map_err(|error| match error {
-                    JournalError::Conflict => ReceiveError::Conflict,
-                    JournalError::MaintenanceCapacity => ReceiveError::Capacity,
-                    _ => ReceiveError::Unavailable,
-                })
-        })
-        .await
-        .map_err(|_| ReceiveError::Unavailable)??;
-        if matches!(
-            observation.readiness,
-            sandproof_protocol::lifecycle::CurrentResumeReadiness::Pending
-        ) {
-            self.wake_driver();
-        }
-        Ok(observation)
+            .map(|(observation, _)| observation)
     }
     async fn observe_resume_wait(
         &self,
@@ -872,11 +904,10 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
             tokio::pin!(global_notified);
             session_notified.as_mut().enable();
             global_notified.as_mut().enable();
-            let observation = self.observe_resume(intent.clone(), context.clone()).await?;
-            if !matches!(
-                observation.readiness,
-                sandproof_protocol::lifecycle::CurrentResumeReadiness::Pending
-            ) {
+            let (observation, still_in_progress) = self
+                .observe_resume_with_in_progress(intent.clone(), context.clone())
+                .await?;
+            if !still_in_progress {
                 return Ok(observation);
             }
             let now = tokio::time::Instant::now();
@@ -1541,5 +1572,837 @@ mod long_poll_tests {
         let term_obs = waiter.await.unwrap().unwrap();
         assert!(t0.elapsed() < Duration::from_millis(400));
         assert_eq!(term_obs.status, TerminalStatus::Cleaned);
+    }
+
+    mod paused_resume_fixture {
+        use super::local::{self, fixture};
+        use super::*;
+        use sandbox_controller_core as core;
+        use sandproof_controller_service::{
+            ControllerJournal, HostEvidence, HostSlotContext, NeverCrash, WorkerTransportError,
+            application::{
+                ApplicationConfig, DataRelay, HostCapacity, HostSlots, LaunchConfiguration,
+                TemplateArtifacts, WorkEvidence, WorkExecution, WorkRecovery,
+            },
+            capture::{
+                CaptureRequestEndObservation, CaptureRequestEndOutcome, CaptureWorkerBinding,
+                CommittedCaptureExpectation, FullCaptureLaunchPermit, FullCaptureResult,
+                FullCaptureWorkRequest, OriginalContinueExitObservation,
+                OriginalContinueWorkRequest, PauseWorkRequest, PreparedFullCapture,
+                RawSourceObservation, RestoreActivationPermit, RestoreCandidateExitObservation,
+                RestoreWorkRequest, SourceObservationRequirement, SourceProcessIdentity,
+            },
+            physical_storage::{PhysicalPool, PhysicalStorageProfile},
+            template_registry::CandidateVerification,
+            templates::TemplateBinding,
+        };
+        use sandproof_protocol::{
+            ResourceEvidence, ResourceRef, WorkAction, WorkOutcome, WorkReceipt,
+            lifecycle::{ContentDigest, VmCompatibility, WritableDrive},
+        };
+
+        pub const MANIFEST_DIGEST: [u8; 32] = [77; 32];
+
+        #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+        pub struct PausedEvidence {
+            resource: ResourceRef,
+            command: core::Command,
+            source: Option<SourceProcessIdentity>,
+        }
+
+        impl ResourceEvidence for PausedEvidence {
+            fn resource(&self) -> &ResourceRef {
+                &self.resource
+            }
+        }
+
+        impl HostEvidence for PausedEvidence {
+            fn validates(&self, command: &core::Command) -> bool {
+                &self.command == command
+            }
+
+            fn source_process_identity(
+                &self,
+                command: &core::Command,
+                resource: &ResourceRef,
+            ) -> Option<SourceProcessIdentity> {
+                (self.command == *command
+                    && self.resource == *resource
+                    && matches!(
+                        command,
+                        core::Command::PrepareVm { .. } | core::Command::ActivateVm { .. }
+                    ))
+                .then(|| self.source.clone())
+                .flatten()
+            }
+
+            fn capture_manifest_digest(&self, command: &core::Command) -> Option<ContentDigest> {
+                (self.command == *command
+                    && matches!(
+                        command,
+                        core::Command::SealSnapshot { .. } | core::Command::CommitSnapshot { .. }
+                    ))
+                .then_some(ContentDigest::from_sha256(MANIFEST_DIGEST))
+            }
+
+            fn capture_material_bytes(&self, command: &core::Command) -> Option<u64> {
+                self.capture_manifest_digest(command).map(|_| 4096)
+            }
+        }
+
+        #[derive(Default)]
+        pub struct PausedState {
+            pub physical_sealed: bool,
+        }
+
+        struct PreparedCapture {
+            action: WorkAction<core::EffectId>,
+            binding: CaptureWorkerBinding,
+            state: Arc<Mutex<PausedState>>,
+        }
+
+        impl PreparedFullCapture<PausedEvidence> for PreparedCapture {
+            fn binding(&self) -> CaptureWorkerBinding {
+                self.binding.clone()
+            }
+
+            fn release(
+                self: Box<Self>,
+                _permit: FullCaptureLaunchPermit,
+            ) -> FullCaptureResult<PausedEvidence> {
+                self.state.lock().unwrap().physical_sealed = true;
+                FullCaptureResult::Captured(PausedHost::receipt(&self.action, None))
+            }
+        }
+
+        pub struct PausedHost {
+            pub base: fixture::TestHost,
+            pub state: Arc<Mutex<PausedState>>,
+        }
+
+        impl PausedHost {
+            fn receipt(
+                action: &WorkAction<core::EffectId>,
+                source: Option<SourceProcessIdentity>,
+            ) -> WorkReceipt<PausedEvidence> {
+                WorkReceipt {
+                    identity: action.identity.clone(),
+                    outcome: WorkOutcome::ObservedSuccess(PausedEvidence {
+                        resource: action.identity.resource.clone(),
+                        command: action.command.command().clone(),
+                        source,
+                    }),
+                }
+            }
+        }
+
+        impl WorkEvidence for PausedHost {
+            type Evidence = PausedEvidence;
+        }
+
+        impl WorkExecution for PausedHost {
+            fn propose_lifecycle_full(
+                &self,
+                pause: &PauseWorkRequest,
+                source: &SourceObservationRequirement,
+                has_frozen_roster: bool,
+            ) -> Result<FullCaptureWorkRequest, ApplicationError> {
+                self.base
+                    .propose_lifecycle_full(pause, source, has_frozen_roster)
+            }
+
+            fn prepare_lifecycle_capture_worker(
+                &self,
+                action: &WorkAction<core::EffectId>,
+                _full: &FullCaptureWorkRequest,
+                _source: &SourceObservationRequirement,
+            ) -> Result<Box<dyn PreparedFullCapture<Self::Evidence>>, ApplicationError>
+            {
+                let binding = CaptureWorkerBinding::new(
+                    SourceProcessIdentity {
+                        pid: 2235,
+                        start_time_ticks: 6679,
+                        boot_id: "fixture-boot".into(),
+                    },
+                    ContentDigest::from_sha256([5; 32]),
+                )
+                .map_err(|_| ApplicationError::Busy)?;
+                Ok(Box::new(PreparedCapture {
+                    action: action.clone(),
+                    binding,
+                    state: Arc::clone(&self.state),
+                }))
+            }
+
+            fn execute_lifecycle_capture_action(
+                &self,
+                action: &WorkAction<core::EffectId>,
+                _full: &FullCaptureWorkRequest,
+                _source: &SourceObservationRequirement,
+                _worker: Option<&CaptureWorkerBinding>,
+                _committed: Option<&CommittedCaptureExpectation>,
+            ) -> Result<WorkReceipt<Self::Evidence>, WorkerTransportError> {
+                Ok(Self::receipt(action, None))
+            }
+
+            fn execute_lifecycle_restore_action(
+                &self,
+                action: &WorkAction<core::EffectId>,
+                _work: &RestoreWorkRequest,
+                _activation: Option<&RestoreActivationPermit>,
+            ) -> Result<WorkReceipt<Self::Evidence>, WorkerTransportError> {
+                let source = self.base.0.lock().unwrap().source.clone();
+                Ok(Self::receipt(action, source))
+            }
+
+            fn retire_lifecycle_material(
+                &self,
+                request: &sandproof_controller_service::capture::CaptureMaterialRetirementRequest,
+                plan: &[u8],
+                _permit: &sandproof_controller_service::capture::MaterialRetirementPermit,
+            ) -> Result<
+                sandproof_controller_service::capture::MaterialRetirementObservation,
+                ApplicationError,
+            > {
+                use sha2::{Digest, Sha256};
+                Ok(
+                    sandproof_controller_service::capture::MaterialRetirementObservation {
+                        work_binding: request
+                            .binding_digest()
+                            .map_err(|_| ApplicationError::Invalid)?,
+                        plan_binding: ContentDigest::from_sha256(Sha256::digest(plan).into()),
+                    },
+                )
+            }
+
+            fn execute(
+                &self,
+                action: &WorkAction<core::EffectId>,
+            ) -> Result<WorkReceipt<Self::Evidence>, WorkerTransportError> {
+                let source = self.base.0.lock().unwrap().source.clone();
+                Ok(Self::receipt(action, source))
+            }
+        }
+
+        impl WorkRecovery for PausedHost {
+            fn observe_lifecycle_original_continue_exit(
+                &self,
+                action: &WorkAction<core::EffectId>,
+                work: &OriginalContinueWorkRequest,
+            ) -> Option<OriginalContinueExitObservation> {
+                self.base
+                    .observe_lifecycle_original_continue_exit(action, work)
+            }
+
+            fn observe_lifecycle_restore_exit(
+                &self,
+                action: &WorkAction<core::EffectId>,
+                work: &RestoreWorkRequest,
+            ) -> Option<RestoreCandidateExitObservation> {
+                self.base.observe_lifecycle_restore_exit(action, work)
+            }
+
+            fn observe_lifecycle_capture_request_end(
+                &self,
+                action: &WorkAction<core::EffectId>,
+                full: &FullCaptureWorkRequest,
+                source: &SourceObservationRequirement,
+                worker: &CaptureWorkerBinding,
+            ) -> Option<CaptureRequestEndObservation> {
+                if !self.state.lock().unwrap().physical_sealed {
+                    return None;
+                }
+                Some(CaptureRequestEndObservation {
+                    action: action.clone(),
+                    full_work_binding: full.binding_digest().ok()?,
+                    worker: worker.clone(),
+                    source: source.source.clone(),
+                    outcome: CaptureRequestEndOutcome::Returned { http_status: 204 },
+                })
+            }
+
+            fn observe_lifecycle_capture_action(
+                &self,
+                action: &WorkAction<core::EffectId>,
+                _full: &FullCaptureWorkRequest,
+                _source: &SourceObservationRequirement,
+                _worker: Option<&CaptureWorkerBinding>,
+                _committed: Option<&CommittedCaptureExpectation>,
+            ) -> Option<WorkReceipt<Self::Evidence>> {
+                Some(Self::receipt(action, None))
+            }
+
+            fn prepare_lifecycle_material_retirement(
+                &self,
+                _request: &sandproof_controller_service::capture::CaptureMaterialRetirementRequest,
+            ) -> Result<Vec<u8>, ApplicationError> {
+                Ok(b"paused-fixture-plan".to_vec())
+            }
+
+            fn observe_lifecycle_restore_action(
+                &self,
+                action: &WorkAction<core::EffectId>,
+                _work: &RestoreWorkRequest,
+            ) -> Option<WorkReceipt<Self::Evidence>> {
+                let source = self.base.0.lock().unwrap().source.clone();
+                Some(Self::receipt(action, source))
+            }
+
+            fn observe(
+                &self,
+                action: &WorkAction<core::EffectId>,
+            ) -> Option<WorkReceipt<Self::Evidence>> {
+                let source = self.base.0.lock().unwrap().source.clone();
+                Some(Self::receipt(action, source))
+            }
+
+            fn reclaim_incomplete_prepare(
+                &self,
+                _action: &WorkAction<core::EffectId>,
+            ) -> Result<(), ApplicationError> {
+                Ok(())
+            }
+
+            fn reclaim_incomplete_cleanup(
+                &self,
+                _action: &WorkAction<core::EffectId>,
+            ) -> Result<(), ApplicationError> {
+                Ok(())
+            }
+        }
+
+        impl HostSlots for PausedHost {
+            fn bind_host_slot(
+                &self,
+                context: &HostSlotContext,
+                may_install: bool,
+            ) -> Result<(), ApplicationError> {
+                self.base.bind_host_slot(context, may_install)
+            }
+
+            fn release_host_slot(&self, context: &HostSlotContext) -> Result<(), ApplicationError> {
+                self.base.release_host_slot(context)
+            }
+
+            fn release_lifecycle_host_slot(
+                &self,
+                context: &HostSlotContext,
+                _full: &FullCaptureWorkRequest,
+                _source: &SourceObservationRequirement,
+                _committed: &CommittedCaptureExpectation,
+            ) -> Result<(), ApplicationError> {
+                self.release_host_slot(context)
+            }
+        }
+
+        impl DataRelay for PausedHost {
+            fn acquire_data_gate(
+                &self,
+                sandbox: core::SandboxId,
+                vm: core::VmId,
+                generation: core::Generation,
+            ) -> Result<Option<std::fs::File>, ApplicationError> {
+                self.base.acquire_data_gate(sandbox, vm, generation)
+            }
+
+            fn acquire_checkpoint_gate(
+                &self,
+                sandbox: core::SandboxId,
+                vm: core::VmId,
+                generation: core::Generation,
+            ) -> Result<Option<std::fs::File>, ApplicationError> {
+                self.base.acquire_checkpoint_gate(sandbox, vm, generation)
+            }
+
+            fn data_gate_drained(
+                &self,
+                context: &HostSlotContext,
+            ) -> Result<bool, ApplicationError> {
+                self.base.data_gate_drained(context)
+            }
+        }
+
+        impl HostCapacity for PausedHost {
+            fn observe_lifecycle_source(
+                &self,
+                requirement: &SourceObservationRequirement,
+            ) -> Result<RawSourceObservation, WorkerTransportError> {
+                self.base.observe_lifecycle_source(requirement)
+            }
+
+            fn observe_host_epoch(
+                &self,
+                requirement: &sandproof_controller_service::capture::HostEpochRequirement,
+            ) -> Result<
+                sandproof_controller_service::capture::HostEpochObservation,
+                WorkerTransportError,
+            > {
+                self.base.observe_host_epoch(requirement)
+            }
+
+            fn available_disk_bytes(&self) -> Result<u64, ApplicationError> {
+                self.base.available_disk_bytes()
+            }
+
+            fn available_compute(&self) -> Result<(u64, u64), ApplicationError> {
+                self.base.available_compute()
+            }
+
+            fn validate_physical_storage(
+                &self,
+                profile: &PhysicalStorageProfile,
+                pool: &PhysicalPool,
+            ) -> Result<(), ApplicationError> {
+                self.base.validate_physical_storage(profile, pool)
+            }
+        }
+
+        impl LaunchConfiguration for PausedHost {
+            fn put_secret(
+                &self,
+                sandbox: core::SandboxId,
+                generation: core::Generation,
+                secret: &str,
+            ) -> Result<(), ApplicationError> {
+                self.base.put_secret(sandbox, generation, secret)
+            }
+
+            fn has_secret(
+                &self,
+                sandbox: core::SandboxId,
+                generation: core::Generation,
+            ) -> Result<bool, ApplicationError> {
+                self.base.has_secret(sandbox, generation)
+            }
+
+            fn token_for(
+                &self,
+                sandbox: core::SandboxId,
+                generation: core::Generation,
+            ) -> Result<String, ApplicationError> {
+                self.base.token_for(sandbox, generation)
+            }
+
+            fn put_bound_launch_config(
+                &self,
+                sandbox: core::SandboxId,
+                generation: core::Generation,
+                secret: &str,
+                options: &sandproof_controller_service::CreateOptions,
+            ) -> Result<(), ApplicationError> {
+                self.base
+                    .put_bound_launch_config(sandbox, generation, secret, options)
+            }
+
+            fn has_bound_launch_config(
+                &self,
+                sandbox: core::SandboxId,
+                generation: core::Generation,
+                options: &sandproof_controller_service::CreateOptions,
+            ) -> Result<bool, ApplicationError> {
+                self.base
+                    .has_bound_launch_config(sandbox, generation, options)
+            }
+        }
+
+        impl TemplateArtifacts for PausedHost {
+            fn validate_template(
+                &self,
+                template: &TemplateBinding,
+            ) -> Result<(), ApplicationError> {
+                self.base.validate_template(template)
+            }
+
+            fn cache_candidate_verification(
+                &self,
+                template: &TemplateBinding,
+                verification: &CandidateVerification,
+            ) {
+                self.base
+                    .cache_candidate_verification(template, verification);
+            }
+        }
+
+        pub type PausedAppFixture = (
+            Arc<ControllerApplication<PausedHost>>,
+            HostLifecycle<PausedHost>,
+            Arc<Mutex<fixture::State>>,
+            Arc<fixture::TestClock>,
+        );
+
+        pub fn open_app(db: &std::path::Path) -> PausedAppFixture {
+            let base = Arc::new(Mutex::new(fixture::State {
+                epoch: fixture::TestEpoch::Matching,
+                source: Some(SourceProcessIdentity {
+                    pid: 1234,
+                    start_time_ticks: 5678,
+                    boot_id: "fixture-boot".into(),
+                }),
+                ..fixture::State::default()
+            }));
+            let reserve = local::CLEANUP_BYTES + 1000;
+            let host_cfg = fixture::complete_fixture::host(
+                db,
+                "0123456789abcdef",
+                2,
+                2 * 1024 * 1024,
+                reserve,
+            );
+            let mut journal = ControllerJournal::open_complete(
+                db,
+                "0123456789abcdef",
+                host_cfg,
+                local::maintenance(),
+                0,
+            )
+            .unwrap();
+            let inbox = local::config();
+            journal
+                .initialize_lifecycle_inbox(inbox, local::source_limits(), &mut NeverCrash)
+                .unwrap();
+            let app_cfg = ApplicationConfig {
+                public_ipv4_enabled: false,
+                limits: sandproof_controller_service::AdmissionLimits {
+                    max_active_global: 2,
+                    max_active_per_tenant: 2,
+                    max_disk_bytes_global: reserve + 2 * 1024 * 1024,
+                    max_disk_bytes_per_tenant: 2 * 1024 * 1024,
+                    cleanup_reserve_bytes: reserve,
+                    max_timeout_secs: 300,
+                    max_lifetime_secs: 300,
+                    startup_timeout_secs: 300,
+                },
+                disk_bytes: 4096,
+                file_policy_digest: core::PolicyDigest(1),
+                cpu_count: 1,
+                memory_mb: 128,
+                disk_size_mb: 1,
+                envd_version: "fixed-envd".into(),
+                domain: "example.invalid".into(),
+            };
+            let clock = Arc::new(fixture::TestClock(std::sync::atomic::AtomicI64::new(10)));
+            let app = Arc::new(
+                ControllerApplication::new(
+                    journal,
+                    PausedHost {
+                        base: fixture::TestHost(Arc::clone(&base)),
+                        state: Arc::new(Mutex::new(PausedState::default())),
+                    },
+                    app_cfg,
+                )
+                .with_clock(
+                    Arc::clone(&clock) as Arc<dyn sandproof_controller_service::application::Clock>
+                ),
+            );
+            app.establish_lifecycle_host_epoch().unwrap();
+            let host = HostLifecycle::new(Arc::clone(&app));
+            (app, host, base, clock)
+        }
+
+        pub fn prepare_unload(
+            app: &ControllerApplication<PausedHost>,
+            base: &Arc<Mutex<fixture::State>>,
+            create: &AcceptedLifecycleIntent,
+        ) -> AcceptedLifecycleIntent {
+            let ctx = local::context();
+            let mut unload = create.clone();
+            unload.accepted_version = 2;
+            unload.request.binding.expected = ExpectedSession::Version(1);
+            unload.request.binding.key.sequence = 2.try_into().unwrap();
+            unload.request.operation = LifecycleOperation::Unload {
+                source_incarnation: 101.try_into().unwrap(),
+                capture: 1.try_into().unwrap(),
+            };
+            app.record_lifecycle_intent(&unload, &ctx).unwrap();
+            let question = app.prepare_lifecycle_source_work(&unload, &ctx).unwrap();
+            base.lock().unwrap().source_probe = Some(Box::new(|r| {
+                Ok(RawSourceObservation {
+                    work_binding: r.work_binding,
+                    resource: r.resource.clone(),
+                    source: r.source.clone(),
+                    configuration: br#"{"vcpu_count":1}"#.to_vec(),
+                    executable_sha256: [11; 32],
+                    kernel_sha256: [12; 32],
+                    kernel_bytes: 100,
+                    disk_bytes: 4096,
+                })
+            }));
+            let source = app
+                .observe_lifecycle_source_work(&question.work, &ctx)
+                .unwrap();
+            base.lock().unwrap().full_proposal = Some(FullCaptureWorkRequest {
+                pause: source.work.pause_request().unwrap(),
+                compatibility: VmCompatibility {
+                    snapshot_format: 1,
+                    tool: ContentDigest::from_sha256([1; 32]),
+                    cpu: ContentDigest::from_sha256([2; 32]),
+                    devices: ContentDigest::from_sha256([3; 32]),
+                    image_configuration: ContentDigest::from_sha256([4; 32]),
+                    writable_drives: vec![WritableDrive {
+                        drive_id: "rootfs".try_into().unwrap(),
+                        jail_relative_path: "rootfs.ext4".into(),
+                    }],
+                },
+                state_bytes: 4096,
+                memory_bytes: 4096,
+                disk_bytes: 4096,
+                api_timeout_ms: 1000,
+                worker_timeout_ms: 1000,
+            });
+            unload
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end paused resume long-poll regression drives full create, unload, and resume cycle"
+    )]
+    async fn observe_resume_wait_parks_on_transient_paused_not_running_and_wakes_on_transition() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, host, base, _clock) = paused_resume_fixture::open_app(&dir.path().join("db"));
+        let ctx = local::context();
+        let cfg = DriverConfig {
+            node: local::config().node,
+            compute: local::fixture::compute(),
+            interval: Duration::from_millis(100),
+        };
+        let create = local::request();
+        host.record_lifecycle(create.clone(), ctx.clone())
+            .await
+            .unwrap();
+        for _ in 0..4 {
+            let report = host
+                .drive_once(cfg.clone(), Arc::new(Templates))
+                .await
+                .unwrap();
+            if report.advanced > 0 {
+                break;
+            }
+        }
+        let unload = paused_resume_fixture::prepare_unload(&app, &base, &create);
+        for _ in 0..4 {
+            let report = host
+                .drive_once(cfg.clone(), Arc::new(Templates))
+                .await
+                .unwrap();
+            if report.advanced > 0 {
+                break;
+            }
+        }
+        assert!(
+            app.observe_lifecycle_unloaded(&unload, &ctx)
+                .unwrap()
+                .outcome
+                .unloaded()
+                .is_some()
+        );
+
+        let mut resume = create;
+        resume.accepted_version = 3;
+        resume.request.binding.expected = ExpectedSession::Version(2);
+        resume.request.binding.key.sequence = 3.try_into().unwrap();
+        resume.request.operation = LifecycleOperation::Resume {
+            source_incarnation: 101.try_into().unwrap(),
+            capture: 1.try_into().unwrap(),
+            manifest_digest: sandproof_protocol::lifecycle::ContentDigest::from_sha256(
+                paused_resume_fixture::MANIFEST_DIGEST,
+            ),
+            target_incarnation: 102.try_into().unwrap(),
+        };
+        host.record_lifecycle(resume.clone(), ctx.clone())
+            .await
+            .unwrap();
+
+        let (obs, transient) = app
+            .observe_lifecycle_resume_with_in_progress(&resume, &ctx)
+            .unwrap();
+        assert_eq!(obs.readiness, CurrentResumeReadiness::NotRunning);
+        assert!(
+            transient,
+            "current Resume against non-terminal Paused sandbox must be transient"
+        );
+
+        // wait_ms == 0 still returns NotRunning immediately.
+        let started = Instant::now();
+        let obs = host
+            .observe_resume_wait(resume.clone(), ctx.clone(), 0)
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_millis(50));
+        assert_eq!(obs.readiness, CurrentResumeReadiness::NotRunning);
+
+        // wait_ms > 0 stays parked until deadline while transient NotRunning persists.
+        let started = Instant::now();
+        let obs = host
+            .observe_resume_wait(resume.clone(), ctx.clone(), 120)
+            .await
+            .unwrap();
+        assert!(
+            started.elapsed() >= Duration::from_millis(100),
+            "observe_resume_wait exited early on transient NotRunning after {:?}",
+            started.elapsed()
+        );
+        assert_eq!(obs.readiness, CurrentResumeReadiness::NotRunning);
+
+        // Wakes promptly when notified and transitioned to Observed.
+        let waiter_host = host.clone();
+        let waiter_resume = resume.clone();
+        let waiter_ctx = ctx.clone();
+        let waiter = tokio::spawn(async move {
+            waiter_host
+                .observe_resume_wait(waiter_resume, waiter_ctx, 2000)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let wake_started = Instant::now();
+        for _ in 0..8 {
+            if app.lifecycle_pending_resumes(&cfg.node).unwrap().is_empty() {
+                break;
+            }
+            host.drive_once(cfg.clone(), Arc::new(Templates))
+                .await
+                .unwrap();
+        }
+        let obs = waiter.await.unwrap().unwrap();
+        assert!(
+            wake_started.elapsed() < Duration::from_millis(400),
+            "observe_resume_wait did not wake promptly after {:?}",
+            wake_started.elapsed()
+        );
+        assert!(matches!(
+            obs.readiness,
+            CurrentResumeReadiness::Observed { .. }
+        ));
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies terminal, superseded, and expired wait exits in a single lifecycle setup"
+    )]
+    async fn observe_wait_exits_immediately_on_terminal_superseded_and_expired() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, host, base, clock) = paused_resume_fixture::open_app(&dir.path().join("db"));
+        let ctx = local::context();
+        let cfg = DriverConfig {
+            node: local::config().node,
+            compute: local::fixture::compute(),
+            interval: Duration::from_millis(100),
+        };
+        let create = local::request();
+        host.record_lifecycle(create.clone(), ctx.clone())
+            .await
+            .unwrap();
+        for _ in 0..4 {
+            let report = host
+                .drive_once(cfg.clone(), Arc::new(Templates))
+                .await
+                .unwrap();
+            if report.advanced > 0 {
+                break;
+            }
+        }
+
+        // Expired Create exits immediately even when wait_ms > 0.
+        clock.0.store(900_000, std::sync::atomic::Ordering::SeqCst);
+        let started = Instant::now();
+        let obs = host
+            .observe_create_wait(create.clone(), ctx.clone(), 500)
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_millis(50));
+        assert!(matches!(obs.readiness, CurrentCreateReadiness::Expired));
+        clock.0.store(10, std::sync::atomic::Ordering::SeqCst);
+
+        // Unload -> Paused, drain reclaim, record Resume, then supersede it with Destroy.
+        let unload = paused_resume_fixture::prepare_unload(&app, &base, &create);
+        for _ in 0..8 {
+            if app
+                .observe_lifecycle_unloaded(&unload, &ctx)
+                .unwrap()
+                .outcome
+                .unloaded()
+                .is_some()
+                && app.pending_workflows().unwrap().is_empty()
+            {
+                break;
+            }
+            host.drive_once(cfg.clone(), Arc::new(Templates))
+                .await
+                .unwrap();
+        }
+        assert!(
+            app.observe_lifecycle_unloaded(&unload, &ctx)
+                .unwrap()
+                .outcome
+                .unloaded()
+                .is_some()
+        );
+
+        // Superseded Create exits immediately even when wait_ms > 0.
+        let started = Instant::now();
+        let obs = host
+            .observe_create_wait(create.clone(), ctx.clone(), 500)
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_millis(50));
+        assert!(matches!(obs.readiness, CurrentCreateReadiness::NotCurrent));
+
+        let mut resume = create.clone();
+        resume.accepted_version = 3;
+        resume.request.binding.expected = ExpectedSession::Version(2);
+        resume.request.binding.key.sequence = 3.try_into().unwrap();
+        resume.request.operation = LifecycleOperation::Resume {
+            source_incarnation: 101.try_into().unwrap(),
+            capture: 1.try_into().unwrap(),
+            manifest_digest: sandproof_protocol::lifecycle::ContentDigest::from_sha256(
+                paused_resume_fixture::MANIFEST_DIGEST,
+            ),
+            target_incarnation: 102.try_into().unwrap(),
+        };
+        host.record_lifecycle(resume.clone(), ctx.clone())
+            .await
+            .unwrap();
+
+        let mut destroy = create;
+        destroy.accepted_version = 4;
+        destroy.request.binding.expected = ExpectedSession::Version(3);
+        destroy.request.binding.key.sequence = 4.try_into().unwrap();
+        destroy.request.operation = LifecycleOperation::Destroy {};
+        host.record_lifecycle(destroy, ctx.clone()).await.unwrap();
+
+        // Superseded Resume (NotCurrent) exits immediately.
+        let (obs, transient) = app
+            .observe_lifecycle_resume_with_in_progress(&resume, &ctx)
+            .unwrap();
+        assert_eq!(obs.readiness, CurrentResumeReadiness::NotCurrent);
+        assert!(!transient);
+        let started = Instant::now();
+        let obs = host
+            .observe_resume_wait(resume.clone(), ctx.clone(), 500)
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_millis(50));
+        assert_eq!(obs.readiness, CurrentResumeReadiness::NotCurrent);
+
+        // Drive Destroy to terminal state and re-check both Resume and Create exit immediately.
+        for _ in 0..4 {
+            let report = host
+                .drive_once(cfg.clone(), Arc::new(Templates))
+                .await
+                .unwrap();
+            if report.advanced > 0 {
+                break;
+            }
+        }
+        let (obs, transient) = app
+            .observe_lifecycle_resume_with_in_progress(&resume, &ctx)
+            .unwrap();
+        assert!(!transient);
+        let started = Instant::now();
+        let wait_obs = host.observe_resume_wait(resume, ctx, 500).await.unwrap();
+        assert!(started.elapsed() < Duration::from_millis(50));
+        assert_eq!(wait_obs.readiness, obs.readiness);
     }
 }

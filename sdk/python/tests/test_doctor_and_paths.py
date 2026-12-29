@@ -1066,6 +1066,25 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
             with self.assertRaises(OpsError):
                 validate_host_config(bad_bytes)
 
+    def test_host_maintenance_prune_batch_rows_bounds(self):
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="vn-prune-") as tmp:
+            tmp_path = Path(tmp)
+            state_dir = tmp_path / "state"
+            alias_root = tmp_path / "a"
+            meta = init_deployment(
+                state_dir,
+                alias_root=alias_root,
+                firecracker=Path("/usr/bin/firecracker"),
+                prefer_bind_mount=False,
+            )
+            host_cfg = json.loads(Path(meta["host_config"]).read_text(encoding="utf-8"))
+            validate_host_config(host_cfg)
+            maint = host_cfg["native"]["maintenance"]
+            prune_batch_rows = maint["prune_batch_rows"]
+            max_tail_inputs = maint["max_tail_inputs"]
+            self.assertGreaterEqual(prune_batch_rows, 250)
+            self.assertLessEqual(prune_batch_rows, max_tail_inputs)
+
 
 class DoctorLoopDirectIoTests(unittest.TestCase):
     def test_mount_and_loop_dio_helpers_parse_proc_mounts_and_sysfs(self):

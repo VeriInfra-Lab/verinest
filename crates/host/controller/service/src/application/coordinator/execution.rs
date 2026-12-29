@@ -354,7 +354,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
     ) -> Result<bool, ApplicationError> {
         let _active = self.acquire_sandbox(sandbox)?;
         let host = self.prepare_workflow_turn(sandbox)?;
-        let timing_enabled = std::env::var_os("SANDPROOF_TIMING_LOG").is_some_and(|v| v == "1");
+        let timing_enabled = workflow_timing_enabled();
         let mut sqlite_commits = 0_u64;
         let mut steps = 0_u64;
         let mut progressed = false;
@@ -376,6 +376,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             WorkAction<core::EffectId>,
             WorkReceipt<H::Evidence>,
         )> = None;
+        let mut pending_barrier_timing: Option<(&'static str, f64)> = None;
 
         let result = (|| -> Result<bool, ApplicationError> {
             for _ in 0..128 {
@@ -472,6 +473,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 }
 
                 let mut batch: Vec<StutterReceipt<H::Evidence>> = Vec::new();
+                let mut batch_timings: Vec<(&'static str, f64)> = Vec::new();
                 let mut excluded_outbox_ids: Vec<i64> = Vec::new();
                 let mut excluded_commands: Vec<core::EffectId> = Vec::new();
                 let mut sim_hit_complete = false;
@@ -562,6 +564,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                                 }
                                 // Execute ready stuttering command outside `inner.mutex` and with
                                 // no SQLite transaction open.
+                                let cmd_started = timing_enabled.then(std::time::Instant::now);
                                 let exec_result = match self.execute_capture_action_in_world(
                                     host.as_ref(),
                                     &action,
@@ -612,6 +615,12 @@ impl<H: ControllerHost> ControllerApplication<H> {
                                     }
                                     return Ok(false);
                                 };
+                                if let Some(started) = cmd_started {
+                                    batch_timings.push((
+                                        command_timing_label(action.command.command()),
+                                        started.elapsed().as_secs_f64() * 1000.0,
+                                    ));
+                                }
                                 let is_success = matches!(
                                     stutter_receipt.outcome,
                                     WorkOutcome::ObservedSuccess(_)
@@ -661,6 +670,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                     None
                 };
 
+                let commit_started = timing_enabled.then(std::time::Instant::now);
                 let (outcome, fused_slot_ctx) = {
                     let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
                     let slot_release_ctx =
@@ -689,6 +699,33 @@ impl<H: ControllerHost> ControllerApplication<H> {
                     }
                     (outcome, slot_release_ctx)
                 };
+                if let Some(started) = commit_started {
+                    let commit_ms = if outcome.committed() {
+                        started.elapsed().as_secs_f64() * 1000.0
+                    } else {
+                        0.0
+                    };
+                    if let Some((cmd, exec_ms)) = pending_barrier_timing.take() {
+                        eprintln!(
+                            "[sandproof-timing] stage=workflow_cmd sandbox={} cmd={cmd} exec_ms={exec_ms:.2} commit_ms={commit_ms:.2}",
+                            sandbox.0
+                        );
+                    }
+                    for (cmd, exec_ms) in batch_timings.drain(..) {
+                        eprintln!(
+                            "[sandproof-timing] stage=workflow_cmd sandbox={} cmd={cmd} exec_ms={exec_ms:.2} commit_ms={commit_ms:.2}",
+                            sandbox.0
+                        );
+                    }
+                    if preceding_receipt_ref.is_none() && batch.is_empty() && outcome.committed() {
+                        eprintln!(
+                            "[sandproof-timing] stage=workflow_cmd sandbox={} cmd=batch_apply exec_ms=0.00 commit_ms={commit_ms:.2}",
+                            sandbox.0
+                        );
+                    }
+                } else {
+                    pending_barrier_timing = None;
+                }
 
                 if pending_capture_poll_before_stop
                     && matches!(outcome, WorkflowBatchOutcome::FlushedMidBatch { .. })
@@ -777,6 +814,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                     }
                     WorkflowBatchOutcome::Claimed { action, .. } => {
                         progressed = true;
+                        let cmd_started = timing_enabled.then(std::time::Instant::now);
                         let result = match self.execute_capture_action(host.as_ref(), &action) {
                             Ok(result) => result,
                             Err(error) => {
@@ -790,6 +828,12 @@ impl<H: ControllerHost> ControllerApplication<H> {
                             }
                         };
                         if let Ok(receipt) = result {
+                            if let Some(started) = cmd_started {
+                                pending_barrier_timing = Some((
+                                    command_timing_label(action.command.command()),
+                                    started.elapsed().as_secs_f64() * 1000.0,
+                                ));
+                            }
                             pending_barrier_receipt = Some((*action, receipt));
                         } else {
                             if self.prepare_original_continue_if_ended(sandbox, host.as_ref())? {
@@ -1611,6 +1655,28 @@ pub(super) fn runtime_resources_reclaimed(world: &core::World, sandbox: core::Sa
         all_vms_reclaimed,
         all_slots_closed_and_reclaimed,
     )
+}
+
+fn workflow_timing_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("SANDPROOF_TIMING_LOG").is_some_and(|v| v == "1"))
+}
+
+const fn command_timing_label(command: &core::Command) -> &'static str {
+    match command {
+        core::Command::InstallFence { .. } => "InstallFence",
+        core::Command::PrepareVm { .. } => "PrepareVm",
+        core::Command::ConfigureNetwork { .. } => "ConfigureNetwork",
+        core::Command::ActivateVm { .. } => "ActivateVm",
+        core::Command::FreezeVm { .. } => "FreezeVm",
+        core::Command::ApplyFilePolicy { .. } => "ApplyFilePolicy",
+        core::Command::SealSnapshot { .. } => "SealSnapshot",
+        core::Command::CommitSnapshot { .. } => "CommitSnapshot",
+        core::Command::StopVm { .. } => "StopVm",
+        core::Command::AbortPrepare { .. } => "AbortPrepare",
+        core::Command::CleanupVm { .. } => "CleanupVm",
+        core::Command::CleanupSlot { .. } => "CleanupSlot",
+    }
 }
 
 #[cfg(test)]

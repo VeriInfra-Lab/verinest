@@ -107,6 +107,19 @@ pub(in crate::controller) fn validate(
     Ok(())
 }
 
+pub(in crate::controller) fn charged_bytes_from_sizes(
+    current: u64,
+    length: u64,
+    is_blob: bool,
+    future_sql: i64,
+    cap: &crate::CapacityConfig,
+) -> Result<u64, JournalError> {
+    super::super::lifecycle_inbox::charged_bytes_from_sizes(
+        current, length, is_blob, future_sql, cap,
+    )
+}
+
+#[cfg(test)]
 pub(in crate::controller) fn charged_bytes(
     row: &rusqlite::Row<'_>,
     current: u64,
@@ -117,12 +130,6 @@ pub(in crate::controller) fn charged_bytes(
         .as_blob()
         .map_err(|_| JournalError::CorruptStore)?
         .len() as u64;
-    let future = u64::try_from(row.get::<_, i64>(3)?).map_err(|_| JournalError::CorruptStore)?;
-    if future < length || future > cap.max_sql_value_bytes {
-        return Err(JournalError::CorruptStore);
-    }
-    current
-        .checked_sub(length)
-        .and_then(|n| n.checked_add(future))
-        .ok_or(JournalError::MaintenanceCapacity)
+    let future_sql = row.get::<_, i64>(3)?;
+    charged_bytes_from_sizes(current, length, true, future_sql, cap)
 }

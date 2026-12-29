@@ -27,7 +27,24 @@ struct RelayMuxEntry {
     vm: core::VmId,
     generation: core::Generation,
     sock_path: PathBuf,
+    sock_identity: Option<(u64, u64)>,
     child: Child,
+}
+
+fn socket_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    fs::symlink_metadata(path)
+        .ok()
+        .map(|meta| (meta.dev(), meta.ino()))
+}
+
+fn unlink_if_same_socket(path: &Path, expected: Option<(u64, u64)>) {
+    if let Some(expected_id) = expected
+        && socket_identity(path) == Some(expected_id)
+    {
+        let _ = fs::remove_file(path);
+    }
 }
 
 impl RelayMuxEntry {
@@ -38,7 +55,7 @@ impl RelayMuxEntry {
     fn terminate(mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = fs::remove_file(&self.sock_path);
+        unlink_if_same_socket(&self.sock_path, self.sock_identity);
     }
 }
 
@@ -178,15 +195,15 @@ impl RelayMuxPool {
         if let Err(err) = wait_for_ready_line(&mut child, READY_TIMEOUT) {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = fs::remove_file(&sock_path);
             return Err(err);
         }
+        let sock_identity = socket_identity(&sock_path);
         let stream = match UnixStream::connect(&sock_path) {
             Ok(stream) => stream,
             Err(err) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = fs::remove_file(&sock_path);
+                unlink_if_same_socket(&sock_path, sock_identity);
                 return Err(err.into());
             }
         };
@@ -201,6 +218,7 @@ impl RelayMuxPool {
                     vm,
                     generation,
                     sock_path,
+                    sock_identity,
                     child,
                 },
             )
@@ -243,5 +261,33 @@ mod tests {
             pool.try_connect_existing(core::SandboxId(42), core::VmId(1), 1)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn unlink_if_same_socket_preserves_replaced_inode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mux.s");
+        fs::write(&path, b"first").unwrap();
+        let first_id = socket_identity(&path);
+        assert!(first_id.is_some());
+
+        unlink_if_same_socket(&path, None);
+        assert!(path.exists(), "None identity must not unlink socket");
+
+        unlink_if_same_socket(&path, first_id);
+        assert!(!path.exists(), "matching identity must unlink socket");
+
+        fs::write(&path, b"old").unwrap();
+        let old_id = socket_identity(&path);
+        let replacement = dir.path().join("new.s");
+        fs::write(&replacement, b"new").unwrap();
+        fs::rename(&replacement, &path).unwrap();
+
+        unlink_if_same_socket(&path, old_id);
+        assert!(
+            path.exists(),
+            "replaced inode at same path must not be unlinked"
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"new");
     }
 }

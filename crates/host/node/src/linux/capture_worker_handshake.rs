@@ -5,8 +5,9 @@ use super::{
     NodeResult, RuntimeProcessIdentity, Serialize, SnapshotLayout, api_context, decode_digest,
     decode_job, full_snapshot,
 };
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::io::{self, Read, Write};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd};
 
 pub(super) const RELEASE: &[u8] = b"release\n";
 const READY_BYTES: usize = 1024;
@@ -79,10 +80,11 @@ pub(super) fn check_ready(
 
 /// A complete release AND pipe EOF is required. The worker itself decides not
 /// to send a request on EOF/error/terminal source exit; no parent infers a fact.
-fn await_release(
+fn await_release_with_wait(
     input: &mut impl Read,
     source: &RuntimeProcessIdentity,
     deadline: Instant,
+    mut wait_for_readable: impl FnMut(Duration) -> NodeResult<()>,
 ) -> NodeResult<bool> {
     let mut release = [0; RELEASE.len() + 1];
     let mut received = 0;
@@ -108,11 +110,49 @@ fn await_release(
                 if !source.is_alive()? {
                     return Ok(false);
                 }
-                std::thread::sleep(Duration::from_millis(100));
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Ok(false);
+                }
+                wait_for_readable(remaining.min(Duration::from_millis(100)))?;
             }
             Err(_) => return Ok(false),
         }
     }
+}
+
+fn await_release_fd(
+    input: &mut impl Read,
+    fd: BorrowedFd<'_>,
+    source: &RuntimeProcessIdentity,
+    deadline: Instant,
+) -> NodeResult<bool> {
+    await_release_with_wait(input, source, deadline, |timeout| {
+        let mut fds = [PollFd::new(
+            &fd,
+            PollFlags::IN | PollFlags::HUP | PollFlags::ERR,
+        )];
+        let ts = Timespec {
+            tv_sec: i64::try_from(timeout.as_secs())?,
+            tv_nsec: i64::from(timeout.subsec_nanos()),
+        };
+        match poll(&mut fds, Some(&ts)) {
+            Ok(_) | Err(rustix::io::Errno::INTR) => Ok(()),
+            Err(error) => Err(io::Error::from(error).into()),
+        }
+    })
+}
+
+#[cfg(test)]
+fn await_release(
+    input: &mut impl Read,
+    source: &RuntimeProcessIdentity,
+    deadline: Instant,
+) -> NodeResult<bool> {
+    await_release_with_wait(input, source, deadline, |timeout| {
+        std::thread::sleep(timeout);
+        Ok(())
+    })
 }
 
 impl CaptureWorkerJob {
@@ -172,7 +212,7 @@ pub(super) fn run(expected_job_digest: &str) -> NodeResult<()> {
         return Ok(());
     }
     // A failed gate observation makes this worker decline, never dispatch.
-    let released = await_release(&mut input, &source, deadline).unwrap_or(false);
+    let released = await_release_fd(&mut input, stdin.as_fd(), &source, deadline).unwrap_or(false);
     let outcome = if released {
         match job.execute(expected) {
             Ok(success) => CaptureWorkerOutcome::Captured(success),
@@ -467,5 +507,29 @@ mod tests {
         assert!(!await_release(&mut &b"refuse\n"[..], &source, deadline).unwrap());
         let mut expired = RELEASE;
         assert!(!await_release(&mut expired, &source, Instant::now()).unwrap());
+    }
+
+    #[test]
+    fn await_release_fd_wakes_immediately_after_would_block() {
+        let (mut reader, mut writer) = std::io::pipe().unwrap();
+        let flags = rustix::fs::fcntl_getfl(reader.as_fd()).unwrap();
+        rustix::fs::fcntl_setfl(reader.as_fd(), flags | rustix::fs::OFlags::NONBLOCK).unwrap();
+        let source = process();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            writer.write_all(RELEASE).unwrap();
+            drop(writer);
+        });
+        let started = Instant::now();
+        let read_fd = reader.as_fd().try_clone_to_owned().unwrap();
+        let released = await_release_fd(&mut reader, read_fd.as_fd(), &source, deadline).unwrap();
+        let elapsed = started.elapsed();
+        sender.join().unwrap();
+        assert!(released);
+        assert!(
+            elapsed < Duration::from_millis(80),
+            "expected immediate poll wakeup after WouldBlock, took {elapsed:?}"
+        );
     }
 }

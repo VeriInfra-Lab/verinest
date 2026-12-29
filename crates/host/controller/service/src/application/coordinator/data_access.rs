@@ -30,11 +30,15 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .sandbox_record(local.sandbox)
             .ok_or(ApplicationError::NotFound)?;
         let secret = data_credentials::verify_target(&inner, local.sandbox, record.generation)?;
-        let (sandbox, target) = self.data_target(&inner, &secret, kind)?;
-        if sandbox != local.sandbox {
-            return Err(ApplicationError::Busy);
-        }
-        let mut permit = Self::register_data_permit(&mut inner, sandbox, target, kind)?;
+        let target = self.authorize_verified_local_target(
+            &inner,
+            &world,
+            local.sandbox,
+            record,
+            record.generation,
+            kind,
+        )?;
+        let mut permit = Self::register_data_permit(&mut inner, local.sandbox, target, kind)?;
         permit.lifecycle = Some((identity.clone(), context.clone()));
         Ok((permit, secret))
     }
@@ -381,6 +385,58 @@ impl<H: ControllerHost> ControllerApplication<H> {
         )
     }
 
+    fn authorize_verified_local_target(
+        &self,
+        inner: &Inner<H>,
+        world: &core::World,
+        sandbox: core::SandboxId,
+        record: &core::SandboxRecord,
+        generation: core::Generation,
+        kind: DataKind,
+    ) -> Result<DataTarget, ApplicationError> {
+        if record.phase != core::Phase::Running || record.generation != generation {
+            return Err(ApplicationError::NotFound);
+        }
+        #[cfg(unix)]
+        if inner
+            .journal
+            .checkpoint_restore_ingress_closed(sandbox, generation)
+            .map_err(map_journal)?
+        {
+            return Err(ApplicationError::NotFound);
+        }
+        let options = inner
+            .journal
+            .create_options(sandbox)
+            .map_err(map_admission)?;
+        if !inner
+            .host
+            .has_bound_launch_config(sandbox, generation, &options)?
+        {
+            return Err(ApplicationError::Busy);
+        }
+        let actor = core::Actor::Tenant(record.owner);
+        inner
+            .journal
+            .live_lifetime(&actor, sandbox, self.clock.now_ms()?)
+            .map_err(map_admission)?;
+        let vm = record.current_vm.ok_or(ApplicationError::NotFound)?;
+        let input = match kind {
+            DataKind::Exec => core::AccessInput::Exec(actor, sandbox, vm),
+            DataKind::FileRead => core::AccessInput::FileRead(actor, sandbox, record.generation),
+            DataKind::FileWrite => core::AccessInput::FileWrite(actor, sandbox, record.generation),
+        };
+        let decision = core::handle_controller(world, core::ControllerInput::Access(input))
+            .map_err(|error| map_journal(super::JournalError::ControllerRejected(error)))?;
+        if decision.next != *world {
+            return Err(map_journal(super::JournalError::UnsupportedInput));
+        }
+        Ok(DataTarget {
+            vm,
+            generation: record.generation,
+        })
+    }
+
     fn data_target(
         &self,
         inner: &Inner<H>,
@@ -422,38 +478,9 @@ impl<H: ControllerHost> ControllerApplication<H> {
         if !same_secret(supplied.as_bytes(), token.as_bytes()) {
             return Err(ApplicationError::NotFound);
         }
-        let options = inner
-            .journal
-            .create_options(sandbox)
-            .map_err(map_admission)?;
-        if !inner
-            .host
-            .has_bound_launch_config(sandbox, generation, &options)?
-        {
-            return Err(ApplicationError::Busy);
-        }
-        let actor = core::Actor::Tenant(record.owner);
-        inner
-            .journal
-            .live_lifetime(&actor, sandbox, self.clock.now_ms()?)
-            .map_err(map_admission)?;
-        let vm = record.current_vm.ok_or(ApplicationError::NotFound)?;
-        let input = match kind {
-            DataKind::Exec => core::AccessInput::Exec(actor, sandbox, vm),
-            DataKind::FileRead => core::AccessInput::FileRead(actor, sandbox, record.generation),
-            DataKind::FileWrite => core::AccessInput::FileWrite(actor, sandbox, record.generation),
-        };
-        inner
-            .journal
-            .check(core::ControllerInput::Access(input))
-            .map_err(map_journal)?;
-        Ok((
-            sandbox,
-            DataTarget {
-                vm,
-                generation: record.generation,
-            },
-        ))
+        let target =
+            self.authorize_verified_local_target(inner, &world, sandbox, record, generation, kind)?;
+        Ok((sandbox, target))
     }
 }
 

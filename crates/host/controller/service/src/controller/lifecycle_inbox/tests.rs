@@ -848,3 +848,219 @@ fn v3_epoch_provider_runs_without_an_open_sql_transaction_then_commits_original_
     assert!(matches!(outcome, crate::DispatchResult::NoReadyAction));
     assert_eq!(calls, 1);
 }
+
+fn access_identity(
+    intent: &AcceptedLifecycleIntent,
+    incarnation: u64,
+) -> sandproof_protocol::lifecycle::LifecycleAccessIdentity {
+    let ctx = context();
+    sandproof_protocol::lifecycle::LifecycleAccessIdentity {
+        protocol_version: sandproof_protocol::lifecycle::PROTOCOL_VERSION,
+        center: ctx.center().clone(),
+        node: intent.request.binding.node.clone(),
+        session: intent.request.binding.session.clone(),
+        operation: intent.request.binding.key.clone(),
+        accepted_version: intent.accepted_version,
+        incarnation: incarnation.try_into().unwrap(),
+    }
+}
+
+fn running_session(j: &mut ControllerJournal) -> (AcceptedLifecycleIntent, InternalLocalBinding) {
+    let request = create("alpha", "session-a");
+    j.record_lifecycle_intent(&request, &context(), &mut NeverCrash)
+        .unwrap();
+    let local = j
+        .admit_lifecycle_create(&request, &context(), admission(), &mut NeverCrash)
+        .unwrap()
+        .local
+        .unwrap();
+    crate::finish_admitted_create_timed(
+        j,
+        local.sandbox,
+        local.operation,
+        &mut super::super::tests_support::worker,
+        &mut || Ok(20),
+    )
+    .unwrap();
+    (request, local)
+}
+
+#[test]
+fn verified_inbox_memo_invalidates_on_commit_rollback_and_external_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("controller.db");
+    let mut j = initialize(&path);
+    let (create_intent, local) = running_session(&mut j);
+    let create_access = access_identity(&create_intent, 101);
+
+    assert!(!j.committed_world.has_verified_inbox());
+    assert_eq!(
+        j.lifecycle_access_local(&create_access, &context())
+            .unwrap(),
+        local
+    );
+    assert!(j.committed_world.has_verified_inbox());
+    assert!(!j.lifecycle_blocks_data_access(local.sandbox).unwrap());
+    assert!(j.committed_world.has_verified_inbox());
+
+    // (b) A rolled-back WorldTransaction must immediately invalidate the memo.
+    {
+        let tx = WorldTransaction::begin(&mut j.journal.connection, &j.committed_world).unwrap();
+        assert!(!j.committed_world.has_verified_inbox());
+        tx.execute("UPDATE controller_meta SET namespace=namespace", [])
+            .unwrap();
+        drop(tx);
+    }
+    assert!(!j.committed_world.has_verified_inbox());
+    assert_eq!(
+        j.lifecycle_access_local(&create_access, &context())
+            .unwrap(),
+        local
+    );
+    assert!(j.committed_world.has_verified_inbox());
+
+    // (a) A committed local WorldTransaction must immediately invalidate the memo.
+    let tx = WorldTransaction::begin(&mut j.journal.connection, &j.committed_world).unwrap();
+    tx.execute("UPDATE controller_meta SET namespace=namespace", [])
+        .unwrap();
+    tx.commit().unwrap();
+    assert!(!j.committed_world.has_verified_inbox());
+    assert_eq!(
+        j.lifecycle_access_local(&create_access, &context())
+            .unwrap(),
+        local
+    );
+    assert!(j.committed_world.has_verified_inbox());
+
+    // Direct DML outside WorldTransaction must miss the memo via total_changes().
+    j.journal
+        .connection
+        .execute("UPDATE controller_meta SET namespace=namespace", [])
+        .unwrap();
+    assert!(j.committed_world.has_verified_inbox());
+    assert_eq!(
+        j.lifecycle_access_local(&create_access, &context())
+            .unwrap(),
+        local
+    );
+
+    // (c) An external SQLite connection write must return CorruptStore immediately
+    // and clear the memo.
+    let external = rusqlite::Connection::open(&path).unwrap();
+    external
+        .execute(
+            "UPDATE controller_meta SET namespace='fedcba9876543210'",
+            [],
+        )
+        .unwrap();
+    assert!(matches!(
+        j.lifecycle_access_local(&create_access, &context()),
+        Err(JournalError::CorruptStore)
+    ));
+    assert!(!j.committed_world.has_verified_inbox());
+    assert!(matches!(
+        j.lifecycle_blocks_data_access(local.sandbox),
+        Err(JournalError::CorruptStore)
+    ));
+}
+
+#[test]
+fn verified_inbox_memo_reflects_renew_unload_and_destroy_transitions_immediately() {
+    // Renew -> Unload -> Destroy sequence on one warm journal.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("controller.db");
+    let mut j = initialize(&path);
+    let (create_intent, local) = running_session(&mut j);
+    let create_access = access_identity(&create_intent, 101);
+
+    assert_eq!(
+        j.lifecycle_access_local(&create_access, &context())
+            .unwrap(),
+        local
+    );
+    assert!(!j.lifecycle_blocks_data_access(local.sandbox).unwrap());
+    assert!(j.committed_world.has_verified_inbox());
+
+    // Renew recorded (not yet applied): old Create key refused, new Renew key refused until applied.
+    let mut renew = create_intent.clone();
+    renew.accepted_version = 2;
+    renew.request.binding.expected = ExpectedSession::Version(1);
+    renew.request.binding.key.sequence = 2.try_into().unwrap();
+    renew.request.operation = LifecycleOperation::Renew {
+        incarnation: 101.try_into().unwrap(),
+        end_at_ms: 90_020,
+        extend_only: false,
+    };
+    j.record_lifecycle_intent(&renew, &context(), &mut NeverCrash)
+        .unwrap();
+    assert!(!j.committed_world.has_verified_inbox());
+    let renew_access = access_identity(&renew, 101);
+    assert!(matches!(
+        j.lifecycle_access_local(&create_access, &context()),
+        Err(JournalError::Conflict)
+    ));
+    assert!(matches!(
+        j.lifecycle_access_local(&renew_access, &context()),
+        Err(JournalError::Conflict)
+    ));
+    assert!(!j.lifecycle_blocks_data_access(local.sandbox).unwrap());
+
+    // Apply Renew: new Renew key allowed immediately.
+    j.apply_lifecycle_renew(&renew, &context(), 100, &mut NeverCrash)
+        .unwrap();
+    assert!(!j.committed_world.has_verified_inbox());
+    assert_eq!(
+        j.lifecycle_access_local(&renew_access, &context()).unwrap(),
+        local
+    );
+    assert!(!j.lifecycle_blocks_data_access(local.sandbox).unwrap());
+
+    // Unload recorded: Renew key refused and lifecycle_blocks_data_access flips to true immediately.
+    let mut unload = create_intent.clone();
+    unload.accepted_version = 3;
+    unload.request.binding.expected = ExpectedSession::Version(2);
+    unload.request.binding.key.sequence = 3.try_into().unwrap();
+    unload.request.operation = LifecycleOperation::Unload {
+        source_incarnation: 101.try_into().unwrap(),
+        capture: 1.try_into().unwrap(),
+    };
+    j.record_lifecycle_intent(&unload, &context(), &mut NeverCrash)
+        .unwrap();
+    assert!(!j.committed_world.has_verified_inbox());
+    let unload_access = access_identity(&unload, 101);
+    assert!(matches!(
+        j.lifecycle_access_local(&renew_access, &context()),
+        Err(JournalError::Conflict)
+    ));
+    assert!(matches!(
+        j.lifecycle_access_local(&unload_access, &context()),
+        Err(JournalError::Conflict)
+    ));
+    assert!(j.lifecycle_blocks_data_access(local.sandbox).unwrap());
+
+    // Destroy recorded on a second running session: access refused and data access blocked immediately.
+    let dir2 = tempfile::tempdir().unwrap();
+    let path2 = dir2.path().join("controller.db");
+    let mut j2 = initialize(&path2);
+    let (create2, local2) = running_session(&mut j2);
+    let second_access = access_identity(&create2, 101);
+    assert_eq!(
+        j2.lifecycle_access_local(&second_access, &context())
+            .unwrap(),
+        local2
+    );
+    assert!(!j2.lifecycle_blocks_data_access(local2.sandbox).unwrap());
+    let destroy_intent = destroy(&create2);
+    j2.record_lifecycle_intent(&destroy_intent, &context(), &mut NeverCrash)
+        .unwrap();
+    assert!(!j2.committed_world.has_verified_inbox());
+    assert!(matches!(
+        j2.lifecycle_access_local(&second_access, &context()),
+        Err(JournalError::Conflict)
+    ));
+    assert!(matches!(
+        j2.lifecycle_access_local(&access_identity(&destroy_intent, 101), &context()),
+        Err(JournalError::Conflict)
+    ));
+    assert!(j2.lifecycle_blocks_data_access(local2.sandbox).unwrap());
+}

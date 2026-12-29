@@ -689,7 +689,7 @@ impl LinuxWorker {
         options: &CreateOptions,
         target: &sandproof_controller_service::application::LifecycleLaunchTarget,
     ) -> NodeResult<()> {
-        let context = self.credential_context(sandbox, generation)?;
+        let context = self.credential_context_full(sandbox, generation)?;
         options.validate()?;
         if let Some(template) = &options.template {
             self.validate_template(template)?;
@@ -823,10 +823,16 @@ impl LinuxWorker {
         generation: core::Generation,
         options: &CreateOptions,
     ) -> NodeResult<Option<GuestSecret>> {
-        if !self.has_secret(sandbox, generation)? {
-            return Ok(None);
-        }
-        let stored = self.secret(sandbox, generation)?;
+        self.credential_context(sandbox, generation)?;
+        let path = self.secret_path(sandbox, generation);
+        let stored = match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+            Ok(_) => {
+                self.sync_node_record(&path)?;
+                self.secret(sandbox, generation)?
+            }
+        };
         if stored.env_vars != options.env_vars || stored.template != options.template {
             return Err("stored template or initialization differs from admitted create".into());
         }

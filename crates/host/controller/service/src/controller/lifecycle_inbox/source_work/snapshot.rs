@@ -235,6 +235,28 @@ pub(super) fn validate_record(
     config: &SourceObservationConfig,
     record: &SourceWorkRecord,
 ) -> Result<(), JournalError> {
+    let namespace = checkpoint::namespace(connection)?;
+    validate_record_inner(world, inbox, config, &namespace, record, false)
+}
+
+pub(super) fn validate_record_with_namespace_and_verified_anchor(
+    world: &core::World,
+    inbox: &Inbox,
+    config: &SourceObservationConfig,
+    namespace: &str,
+    record: &SourceWorkRecord,
+) -> Result<(), JournalError> {
+    validate_record_inner(world, inbox, config, namespace, record, true)
+}
+
+fn validate_record_inner(
+    world: &core::World,
+    inbox: &Inbox,
+    config: &SourceObservationConfig,
+    namespace: &str,
+    record: &SourceWorkRecord,
+    anchor_digest_verified: bool,
+) -> Result<(), JournalError> {
     let work = &record.work;
     let anchor = &work.anchor;
     let req = &work.requirement;
@@ -273,7 +295,7 @@ pub(super) fn validate_record(
         || req.source.boot_id != req.host_bootstrap.boot_id
         || req.source.pid == 0
         || req.source.start_time_ticks == 0
-        || req.work_binding != digest(&serde_json::to_vec(anchor)?)
+        || (!anchor_digest_verified && req.work_binding != digest(&serde_json::to_vec(anchor)?))
         || anchor.original_actions.len()
             != if anchor.continued_from.is_some() {
                 6
@@ -282,7 +304,8 @@ pub(super) fn validate_record(
             }
         || anchor.original_receipts.len() != anchor.original_actions.len()
         || req.resource != anchor.original_actions[1].resource
-        || serde_json::to_vec(work)?.len() as u64 > u64::from(config.max_work_bytes)
+        || crate::controller::checkpoint::check_encoded_size(work, u64::from(config.max_work_bytes))
+            .is_err()
         || record.observation.as_ref().is_some_and(|o| !o.matches(req))
     {
         return Err(JournalError::CorruptStore);
@@ -302,10 +325,9 @@ pub(super) fn validate_record(
     } else if !session.terminal {
         return Err(JournalError::CorruptStore);
     }
-    let namespace = checkpoint::namespace(connection)?;
     let vm = anchor.native.current_vm.ok_or(JournalError::CorruptStore)?;
     let expected_resource = crate::controller::identity::resource(
-        &namespace,
+        namespace,
         &core::Command::ActivateVm {
             sandbox: anchor.local.sandbox,
             epoch: anchor.native.epoch,
@@ -316,7 +338,7 @@ pub(super) fn validate_record(
     if req.resource != expected_resource {
         return Err(JournalError::CorruptStore);
     }
-    validate_original_actions(world, &namespace, anchor)
+    validate_original_actions(world, namespace, anchor)
 }
 
 fn validate_original_actions(

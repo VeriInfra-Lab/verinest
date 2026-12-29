@@ -32,7 +32,7 @@ mod linux;
 pub use linux::{
     CLAIM_RECORD_NAMES, CapturedFullSnapshot, ConsolePolicy, FullCaptureApiContext,
     FullCaptureLimits, FullCaptureRequestEnd, FullCaptureRequestOutcome, FullMaterialRetirement,
-    HostResources, JailObservation, JailerLaunchDecision, LoadedSnapshotObservation,
+    HOST_TAP_MAC, HostResources, JailObservation, JailerLaunchDecision, LoadedSnapshotObservation,
     LoadedSnapshotState, MAX_CLAIM_RECORD_BYTES, MAX_HELPER_MARKER_BYTES, MAX_HOST_SLOT_INDEX,
     MIN_VM_MEMORY_MIB, MmdsAuthConfigDecision, Observation, OriginalConfigurationObservation,
     OriginalPauseObservation, PausedOriginalVm, PreparedTrackedChild, PrewarmedNetworkHandoff,

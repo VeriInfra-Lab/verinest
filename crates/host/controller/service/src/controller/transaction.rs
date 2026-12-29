@@ -11,6 +11,10 @@ mod sqlite_io;
 
 pub(super) struct CommittedWorld {
     value: RefCell<Option<World>>,
+    // Cached validated lifecycle inbox keyed by connection `total_changes()`.
+    // Invalidated on every local transaction boundary and whenever
+    // `PRAGMA data_version` or `CommittedWorld::invalidate` detects a change.
+    verified_inbox: RefCell<Option<(u64, Option<super::lifecycle_inbox::Inbox>)>>,
     // SQLite changes this connection-local value on another connection's
     // commit, including edits to old rows or SQL-only projections. It is not
     // a lease or an adversarial database-integrity/security mechanism.
@@ -25,6 +29,7 @@ impl CommittedWorld {
     pub(super) fn new(connection: &Connection, world: World) -> Result<Self, JournalError> {
         Ok(Self {
             value: RefCell::new(Some(world)),
+            verified_inbox: RefCell::new(None),
             data_version: data_version(connection)?,
         })
     }
@@ -61,8 +66,51 @@ impl CommittedWorld {
             .ok_or(JournalError::CorruptStore)
     }
 
+    pub(super) fn invalidate_inbox(&self) {
+        *self.verified_inbox.borrow_mut() = None;
+    }
+
     pub(super) fn invalidate(&self) {
         *self.value.borrow_mut() = None;
+        *self.verified_inbox.borrow_mut() = None;
+    }
+
+    pub(super) fn verified_inbox(
+        &self,
+        connection: &Connection,
+        world: &World,
+    ) -> Result<Option<super::lifecycle_inbox::Inbox>, JournalError> {
+        if !connection.is_autocommit() {
+            self.invalidate();
+            return Err(JournalError::CorruptStore);
+        }
+        self.check_identity(connection)?;
+        let changes = connection.total_changes();
+        {
+            let guard = self.verified_inbox.borrow();
+            if let Some((cached_changes, inbox)) = guard.as_ref()
+                && *cached_changes == changes
+            {
+                return Ok(inbox.clone());
+            }
+        }
+        let tx = connection.unchecked_transaction()?;
+        self.check_identity(&tx)?;
+        let inbox = super::lifecycle_inbox::validate_and_load(&tx, world)?;
+        self.check_identity(&tx)?;
+        tx.commit()?;
+        let after_changes = connection.total_changes();
+        if after_changes == changes {
+            *self.verified_inbox.borrow_mut() = Some((after_changes, inbox.clone()));
+        } else {
+            self.invalidate_inbox();
+        }
+        Ok(inbox)
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_verified_inbox(&self) -> bool {
+        self.verified_inbox.borrow().is_some()
     }
 }
 
@@ -70,7 +118,56 @@ pub(super) struct WorldTransaction<'a> {
     transaction: Option<Transaction<'a>>,
     committed: &'a CommittedWorld,
     candidate: RefCell<Option<World>>,
+    commit_timing: Option<CommitTiming>,
     pub(super) input_start: u64,
+}
+
+#[derive(Default)]
+struct CommitTiming {
+    started: Option<std::time::Instant>,
+    candidate: std::time::Duration,
+    inbox: std::time::Duration,
+    capacity: std::time::Duration,
+    tx: std::time::Duration,
+}
+
+fn timing_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("SANDPROOF_TIMING_LOG").is_some_and(|v| v == "1"))
+}
+
+fn log_commit_timing(timing: Option<CommitTiming>, commit_started: Option<std::time::Instant>) {
+    let Some(timing) = timing else {
+        return;
+    };
+    let Some(started) = timing.started else {
+        return;
+    };
+    let commit = commit_started.map_or(std::time::Duration::ZERO, |s| s.elapsed());
+    let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+    if total_ms >= 5.0 {
+        eprintln!(
+            "[sandproof-timing] stage=sqlite_commit candidate_ms={:.2} inbox_ms={:.2} capacity_ms={:.2} tx_ms={:.2} commit_ms={:.2} total_ms={total_ms:.2}",
+            timing.candidate.as_secs_f64() * 1000.0,
+            timing.inbox.as_secs_f64() * 1000.0,
+            timing.capacity.as_secs_f64() * 1000.0,
+            timing.tx.as_secs_f64() * 1000.0,
+            commit.as_secs_f64() * 1000.0,
+        );
+    }
+}
+
+struct RestoreCandidate<'a> {
+    slot: &'a RefCell<Option<World>>,
+    value: Option<World>,
+}
+
+impl Drop for RestoreCandidate<'_> {
+    fn drop(&mut self) {
+        if let Some(value) = self.value.take() {
+            *self.slot.borrow_mut() = Some(value);
+        }
+    }
 }
 
 // Only value transfer lives here. The memo core selects None versus the
@@ -117,6 +214,7 @@ impl<'a> WorldTransaction<'a> {
         committed: &'a CommittedWorld,
     ) -> Result<Self, JournalError> {
         let world = committed.world(connection)?;
+        committed.invalidate_inbox();
         super::checkpoint::prepare_write(connection, &world, committed)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let input_start = super::allocators::input_high_water(&transaction)?;
@@ -129,11 +227,13 @@ impl<'a> WorldTransaction<'a> {
         input_start: u64,
         world: World,
     ) -> Result<Self, JournalError> {
+        committed.invalidate_inbox();
         let guard = Self {
             input_start,
             transaction: Some(transaction),
             committed,
             candidate: RefCell::new(Some(world)),
+            commit_timing: None,
         };
         // Check again under BEGIN IMMEDIATE to close the external-writer gap.
         committed.check_identity(&guard)?;
@@ -171,7 +271,26 @@ impl<'a> WorldTransaction<'a> {
         )?)
     }
 
-    pub(super) fn commit(self) -> Result<(), JournalError> {
+    fn with_candidate_world<R>(
+        &mut self,
+        f: impl FnOnce(&Connection, &World) -> Result<R, JournalError>,
+    ) -> Result<R, JournalError> {
+        let transaction = self.transaction.as_ref().expect("live transaction");
+        let world = self.candidate.borrow_mut().take().expect("live candidate");
+        let guard = RestoreCandidate {
+            slot: &self.candidate,
+            value: Some(world),
+        };
+        f(transaction, guard.value.as_ref().expect("live candidate"))
+    }
+
+    pub(super) fn commit(mut self) -> Result<(), JournalError> {
+        if timing_enabled() {
+            self.commit_timing = Some(CommitTiming {
+                started: Some(std::time::Instant::now()),
+                ..CommitTiming::default()
+            });
+        }
         validate_then_commit_using(self)
     }
 
@@ -179,35 +298,72 @@ impl<'a> WorldTransaction<'a> {
         mut self,
         commit: impl FnOnce(Transaction<'a>) -> rusqlite::Result<()>,
     ) -> Result<(), JournalError> {
+        self.committed.invalidate_inbox();
         let mut cells = TransactionCells {
             committed: &self.committed.value,
             candidate: &self.candidate,
         };
-        memo::commit_with(&mut self.transaction, &mut cells, commit)
+        let result = memo::commit_with(&mut self.transaction, &mut cells, commit);
+        self.committed.invalidate_inbox();
+        result
     }
 }
 
 impl<'a> CommitEffects for WorldTransaction<'a> {
     fn validate_candidate(&mut self) -> Result<(), JournalError> {
-        super::checkpoint::validate_candidate(self, &self.world())
+        let started = self
+            .commit_timing
+            .as_ref()
+            .map(|_| std::time::Instant::now());
+        let result = self.with_candidate_world(super::checkpoint::validate_candidate);
+        if let (Some(timing), Some(started)) = (&mut self.commit_timing, started) {
+            timing.candidate = started.elapsed();
+        }
+        result
     }
 
     fn validate_inbox(&mut self) -> Result<(), JournalError> {
-        super::lifecycle_inbox::validate(self, &self.world())
+        let started = self
+            .commit_timing
+            .as_ref()
+            .map(|_| std::time::Instant::now());
+        let result = self.with_candidate_world(super::lifecycle_inbox::validate);
+        if let (Some(timing), Some(started)) = (&mut self.commit_timing, started) {
+            timing.inbox = started.elapsed();
+        }
+        result
     }
 
     fn validate_capacity(&mut self) -> Result<(), JournalError> {
-        super::capacity::validate(self, &self.world())
+        let started = self
+            .commit_timing
+            .as_ref()
+            .map(|_| std::time::Instant::now());
+        let result = self.with_candidate_world(super::capacity::validate);
+        if let (Some(timing), Some(started)) = (&mut self.commit_timing, started) {
+            timing.capacity = started.elapsed();
+        }
+        result
     }
 
     fn validate_transaction(&mut self) -> Result<(), JournalError> {
-        super::checkpoint::validate_transaction(self)
+        let started = self
+            .commit_timing
+            .as_ref()
+            .map(|_| std::time::Instant::now());
+        let result = super::checkpoint::validate_transaction(self);
+        if let (Some(timing), Some(started)) = (&mut self.commit_timing, started) {
+            timing.tx = started.elapsed();
+        }
+        result
     }
 
-    fn finish_commit(self) -> Result<(), JournalError> {
+    fn finish_commit(mut self) -> Result<(), JournalError> {
+        let timing = self.commit_timing.take();
+        let commit_started = timing.as_ref().map(|_| std::time::Instant::now());
         #[cfg(test)]
         if let Some(durable) = COMMIT_FAILURE.with(std::cell::Cell::take) {
-            return self.commit_with(|transaction| {
+            let result = self.commit_with(|transaction| {
                 if durable {
                     transaction.commit()?;
                 } else {
@@ -215,8 +371,12 @@ impl<'a> CommitEffects for WorldTransaction<'a> {
                 }
                 Err(rusqlite::Error::InvalidQuery)
             });
+            log_commit_timing(timing, commit_started);
+            return result;
         }
-        self.commit_with(|transaction: Transaction<'a>| transaction.commit())
+        let result = self.commit_with(|transaction: Transaction<'a>| transaction.commit());
+        log_commit_timing(timing, commit_started);
+        result
     }
 }
 
@@ -230,6 +390,9 @@ impl<'a> Deref for WorldTransaction<'a> {
 
 impl Drop for WorldTransaction<'_> {
     fn drop(&mut self) {
+        if self.transaction.is_some() {
+            self.committed.invalidate_inbox();
+        }
         let mut cells = TransactionCells {
             committed: &self.committed.value,
             candidate: &self.candidate,
@@ -257,6 +420,32 @@ pub(super) fn fail_next_commit(durable: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn with_candidate_world_restores_candidate_on_error_and_panic() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("controller.db");
+        let mut journal =
+            crate::controller::tests_support::open(&path, "0123456789abcdef").unwrap();
+        let expected_world = journal.world().unwrap();
+        let mut tx =
+            WorldTransaction::begin(&mut journal.journal.connection, &journal.committed_world)
+                .unwrap();
+        let err = tx.with_candidate_world(|_, world| -> Result<(), JournalError> {
+            assert_eq!(world, &expected_world);
+            Err(JournalError::MaintenanceCapacity)
+        });
+        assert!(matches!(err, Err(JournalError::MaintenanceCapacity)));
+        assert_eq!(tx.world(), expected_world);
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = tx.with_candidate_world(|_, _| -> Result<(), JournalError> {
+                panic!("simulated callback panic")
+            });
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(tx.world(), expected_world);
+    }
 
     #[test]
     fn foreign_commit_between_sql_commit_and_publication_cannot_be_absorbed() {

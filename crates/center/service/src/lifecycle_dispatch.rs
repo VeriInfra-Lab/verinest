@@ -339,6 +339,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         intent: &AcceptedLifecycleIntent,
         deadline: Instant,
     ) -> Result<sandproof_controller_service::application::Session, PortError> {
+        let _fg_guard = self.begin_foreground_reconcile(&intent.request.binding.session);
         loop {
             time_left(deadline)?;
             self.reconcile_lifecycle_intent_with_wait(intent, deadline, true)?;
@@ -414,6 +415,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         intent: &AcceptedLifecycleIntent,
     ) -> Result<(), PortError> {
         let deadline = self.reply_deadline()?;
+        let _fg_guard = self.begin_foreground_reconcile(&intent.request.binding.session);
         loop {
             time_left(deadline)?;
             let observed = self.reconcile_lifecycle_intent_with_wait(intent, deadline, true)?;
@@ -594,6 +596,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             .map_err(authority_error)?;
         let pending_count = pending.len();
         let next = AtomicUsize::new(0);
+        let skipped_foreground = AtomicUsize::new(0);
         let outcome = std::thread::scope(|scope| {
             let mut workers = Vec::new();
             let mut result = Ok(0usize);
@@ -607,10 +610,15 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                 };
                 let pending = &pending;
                 let next = &next;
+                let skipped_foreground = &skipped_foreground;
                 let work = std::thread::Builder::new().spawn_scoped(scope, move || {
                     let _lease = lease;
                     let mut completed = 0;
                     while let Some(intent) = pending.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        if self.is_foreground_reconciling(&intent.request.binding.session) {
+                            skipped_foreground.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
                         // Use bounded Host event long-poll (capped by `safe_long_poll_wait_ms`)
                         // when active pending items fit inside the dispatch worker budget,
                         // eliminating 15 ms `wait_ms=0` spin polling without starving queued items.
@@ -646,7 +654,8 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             && pending_count > 0
         {
             eprintln!(
-                "[sandproof-timing] stage=center_reconcile_once pending_count={pending_count} completed={:?} elapsed_ms={:.3}",
+                "[sandproof-timing] stage=center_reconcile_once pending_count={pending_count} skipped_fg={} completed={:?} elapsed_ms={:.3}",
+                skipped_foreground.load(Ordering::Relaxed),
                 outcome.as_ref().ok().copied(),
                 t0.elapsed().as_secs_f64() * 1_000.0
             );
@@ -1692,5 +1701,65 @@ mod long_poll_tests {
                 .is_ok(),
             "targeted notify_session_state_changed must wake matching session waiter"
         );
+    }
+
+    #[tokio::test]
+    async fn foreground_reconcile_guard_skips_background_refcounts_and_wakes_on_drop() {
+        let (app, host, intent) = setup_app();
+        let session = intent.request.binding.session.clone();
+        let wakeup = Arc::clone(app.lifecycle_wakeup());
+
+        assert!(!app.is_foreground_reconciling(&session));
+
+        // Acquire two concurrent foreground guards for the same session.
+        let g1 = app.begin_foreground_reconcile(&session);
+        let g2 = app.begin_foreground_reconcile(&session);
+        assert!(app.is_foreground_reconciling(&session));
+
+        // Background reconcile skips this session with zero host calls.
+        assert_eq!(app.reconcile_lifecycle_once().unwrap(), 0);
+        assert_eq!(host.record_calls.load(Ordering::SeqCst), 0);
+        assert!(host.create_waits.lock().unwrap().is_empty());
+
+        // Dropping the first guard keeps the session marked foreground-reconciling
+        // and does not wake lifecycle or let background reconcile take over.
+        {
+            let wake_fut = wakeup.notified();
+            tokio::pin!(wake_fut);
+            wake_fut.as_mut().enable();
+
+            drop(g1);
+            assert!(app.is_foreground_reconciling(&session));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(40), wake_fut)
+                    .await
+                    .is_err(),
+                "dropping 1 of 2 guards must not wake lifecycle"
+            );
+        }
+        assert_eq!(app.reconcile_lifecycle_once().unwrap(), 0);
+        assert_eq!(host.record_calls.load(Ordering::SeqCst), 0);
+        assert!(host.create_waits.lock().unwrap().is_empty());
+
+        // Dropping the final guard clears the active entry and wakes lifecycle.
+        {
+            let wake_fut = wakeup.notified();
+            tokio::pin!(wake_fut);
+            wake_fut.as_mut().enable();
+
+            drop(g2);
+            assert!(!app.is_foreground_reconciling(&session));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(40), wake_fut)
+                    .await
+                    .is_ok(),
+                "dropping the last guard must wake lifecycle"
+            );
+        }
+
+        // Next background reconcile immediately reconciles the session.
+        assert_eq!(app.reconcile_lifecycle_once().unwrap(), 0);
+        assert_eq!(host.record_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*host.create_waits.lock().unwrap(), vec![500]);
     }
 }
