@@ -1,4 +1,5 @@
 import Proofs.Properties.SystemRefinement.Steps
+import Proofs.Units.ControllerCore.Maintenance.Proof.SlotsFull
 
 /-!
 # V9 State-Machine Stuttering Refinement Proofs (`SystemRefinement.Simulates`)
@@ -54,6 +55,224 @@ private theorem store_get_some_unique {K V : Type} (inst : core.cmp.PartialEq K 
     (h2 : store.Store.get inst s k = ok (some v2)) :
     v1 = v2 :=
   Option.some.inj (Result.ok_injective (h1.symm.trans h2))
+
+/-! ## `net_slots` Uniqueness & Post-Commit Lazy Reclaim Helpers -/
+
+private theorem netSlotId_lawful_eq :
+    LawfulPartialEq NetSlotId.Insts.CoreCmpPartialEqNetSlotId := by
+  intro a b
+  refine ⟨decide (a = b), ?_, by simp⟩
+  simp [NetSlotId.Insts.CoreCmpPartialEqNetSlotId.eq]
+
+private theorem put_slot_preserves_net_slots_uniq
+    (w next : CoreWorld) (slotId : CoreNetSlotId) (slot : NetSlot)
+    (hUniq : StoreKeysUnique w.net_slots)
+    (h : worker.put_slot w slotId slot = ok next) :
+    StoreKeysUnique next.net_slots := by
+  unfold worker.put_slot worker.register_slot at h
+  rcases bind_eq_ok h with ⟨w1, hw1, hRest⟩
+  repeat (rcases bind_eq_ok hw1 with ⟨_, _, hw1⟩)
+  have hW1 := (Result.ok_injective hw1).symm
+  rw [hW1] at hRest
+  rcases bind_eq_ok hRest with ⟨sSl, hPutSl, hRet⟩
+  rw [(Result.ok_injective hRet).symm]
+  exact store_put_preserves_keys_unique NetSlotId.Insts.CoreCmpPartialEqNetSlotId
+    netSlotId_lawful_eq w.net_slots sSl slotId slot hUniq hPutSl
+
+private theorem put_slot_raw_net_slots
+    (w next : CoreWorld) (slotId : CoreNetSlotId) (slot : NetSlot)
+    (h : worker.put_slot w slotId slot = ok next) :
+    ∃ sSl,
+      store.Store.put NetSlotId.Insts.CoreCmpPartialEqNetSlotId w.net_slots slotId slot = ok sSl ∧
+      next.net_slots = sSl := by
+  unfold worker.put_slot worker.register_slot at h
+  rcases bind_eq_ok h with ⟨w1, hw1, hRest⟩
+  repeat (rcases bind_eq_ok hw1 with ⟨_, _, hw1⟩)
+  have hW1 := (Result.ok_injective hw1).symm
+  rw [hW1] at hRest
+  rcases bind_eq_ok hRest with ⟨sSl, hPutSl, hRet⟩
+  rw [(Result.ok_injective hRet).symm]
+  exact ⟨sSl, hPutSl, rfl⟩
+
+private theorem enqueue_preserves_net_slots (world next : CoreWorld) (cmd : Command)
+    (h : transition.enqueue world cmd = ok next) :
+    next.net_slots = world.net_slots :=
+  (enqueue_preserves world next cmd h).2.2.2.1
+
+private theorem put_vm_preserves_net_slots (w next : CoreWorld) (vmId : CoreVmId) (vm : Vm)
+    (h : worker.put_vm w vmId vm = ok next) :
+    next.net_slots = w.net_slots := by
+  unfold worker.put_vm worker.register_vm at h
+  rcases bind_eq_ok h with ⟨w1, hw1, hRest⟩
+  repeat (rcases bind_eq_ok hw1 with ⟨_, _, hw1⟩)
+  rw [(Result.ok_injective hw1).symm] at hRest
+  rcases bind_eq_ok hRest with ⟨_, _, hRet⟩
+  rw [(Result.ok_injective hRet).symm]
+
+private theorem put_snapshot_preserves_net_slots (w next : CoreWorld) (snapId : SnapshotId) (snap : Snapshot)
+    (h : worker.put_snapshot w snapId snap = ok next) :
+    next.net_slots = w.net_slots := by
+  unfold worker.put_snapshot worker.register_snapshot at h
+  rcases bind_eq_ok h with ⟨w1, hw1, hRest⟩
+  repeat (rcases bind_eq_ok hw1 with ⟨_, _, hw1⟩)
+  rw [(Result.ok_injective hw1).symm] at hRest
+  rcases bind_eq_ok hRest with ⟨_, _, hRet⟩
+  rw [(Result.ok_injective hRet).symm]
+
+private theorem update_operation_result_preserves_net_slots
+    (w next : CoreWorld) (sb : CoreSandboxId) (op : CoreOperation) (res : OperationResult)
+    (h : publication.update_operation_result w sb op res = ok next) :
+    next.net_slots = w.net_slots := by
+  unfold publication.update_operation_result at h
+  rcases bind_eq_ok h with ⟨_, _, h⟩
+  rcases bind_eq_ok h with ⟨o, _, h⟩
+  cases o with
+  | none => rw [← Result.ok_injective h]
+  | some _ =>
+    rcases bind_eq_ok h with ⟨_, _, h⟩
+    rcases bind_eq_ok h with ⟨_, _, h⟩
+    rw [← Result.ok_injective h]
+
+private theorem revoke_capture_eligibility_loop_preserves_net_slots (sb : CoreSandboxId) :
+    ∀ (fuel : Nat) (iter : core.slice.iter.Iter (OperationKey × OperationPlan))
+      (next out : CoreWorld),
+      iter.slice.val.length - iter.i ≤ fuel →
+      transition.revoke_capture_eligibility_loop iter next sb = ok out →
+      out.net_slots = next.net_slots := by
+  intro fuel
+  induction fuel with
+  | zero =>
+    intro iter next out hFuel hLoop
+    unfold transition.revoke_capture_eligibility_loop loop at hLoop
+    dsimp only at hLoop
+    rcases bind_eq_ok hLoop with ⟨r, hr, hNext⟩
+    unfold transition.revoke_capture_eligibility_loop.body at hr
+    rcases bind_eq_ok hr with ⟨⟨o, _⟩, hIt, hr⟩
+    cases o with
+    | none =>
+      have hrEq : r = ControlFlow.done next := (Result.ok_injective hr).symm
+      subst hrEq
+      rw [← Result.ok_injective hNext]
+    | some _ =>
+      unfold core.slice.iter.IteratorSliceIter.next at hIt
+      have hNotLt : ¬ iter.i < iter.slice.len := by change ¬ iter.i < iter.slice.val.length; omega
+      simp only [hNotLt, ↓reduceDIte] at hIt; cases Result.ok_injective hIt
+  | succ n ih =>
+    intro iter next out hFuel hLoop
+    unfold transition.revoke_capture_eligibility_loop loop at hLoop
+    dsimp only at hLoop
+    rcases bind_eq_ok hLoop with ⟨r, hr, hNext⟩
+    unfold transition.revoke_capture_eligibility_loop.body at hr
+    rcases bind_eq_ok hr with ⟨⟨o, iter1⟩, hIt, hr⟩
+    cases o with
+    | none =>
+      have hrEq : r = ControlFlow.done next := (Result.ok_injective hr).symm
+      subst hrEq
+      rw [← Result.ok_injective hNext]
+    | some pair =>
+      have hLt : iter.i < iter.slice.len := by
+        unfold core.slice.iter.IteratorSliceIter.next at hIt
+        by_contra hGe; simp only [hGe, ↓reduceDIte] at hIt; cases Result.ok_injective hIt
+      have hIter1 : iter1.slice = iter.slice ∧ iter1.i = iter.i + 1 := by
+        unfold core.slice.iter.IteratorSliceIter.next at hIt
+        simp only [hLt, ↓reduceDIte] at hIt
+        have hEq := (Result.ok_injective hIt).symm
+        have hI := congrArg Prod.snd hEq
+        dsimp only at hI
+        rw [hI]; exact ⟨rfl, rfl⟩
+      have hFuel' : iter1.slice.val.length - iter1.i ≤ n := by
+        rw [hIter1.1, hIter1.2]; change iter.i < iter.slice.val.length at hLt; omega
+      rcases bind_eq_ok hr with ⟨b1, _, hr⟩
+      cases b1 with
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte] at hr
+        have hrEq : r = ControlFlow.cont (iter1, next) := (Result.ok_injective hr).symm
+        subst hrEq
+        exact ih iter1 next out hFuel' hNext
+      | true =>
+        simp only [↓reduceIte] at hr
+        cases hCap : pair.2.capture with
+        | some _ =>
+          simp only [hCap, core.option.Option.is_some] at hr
+          rcases bind_eq_ok hr with ⟨_, _, hr⟩; rcases bind_eq_ok hr with ⟨_, _, hr⟩
+          rcases bind_eq_ok hr with ⟨sPl, _, hr⟩
+          have hrEq : r = ControlFlow.cont (iter1, { next with operation_plans := sPl }) :=
+            (Result.ok_injective hr).symm
+          subst hrEq
+          exact ih iter1 { next with operation_plans := sPl } out hFuel' hNext
+        | none =>
+          simp only [hCap, core.option.Option.is_some] at hr
+          have hrEq : r = ControlFlow.cont (iter1, next) := (Result.ok_injective hr).symm
+          subst hrEq
+          exact ih iter1 next out hFuel' hNext
+
+private theorem revoke_capture_eligibility_preserves_net_slots (world next out : World) (sb : SandboxId)
+    (h : transition.revoke_capture_eligibility world next sb = ok out) :
+    out.net_slots = next.net_slots := by
+  unfold transition.revoke_capture_eligibility at h
+  rcases bind_eq_ok h with ⟨_, _, h⟩; rcases bind_eq_ok h with ⟨iter, _, h⟩
+  exact revoke_capture_eligibility_loop_preserves_net_slots sb (iter.slice.val.length - iter.i)
+    iter next out (Nat.le_refl _) h
+
+private theorem supersede_current_operation_preserves_net_slots (world out : World)
+    (sb : SandboxId) (cur : Option CoreOperation)
+    (h : transition.supersede_current_operation world sb cur = ok out) :
+    out.net_slots = world.net_slots := by
+  unfold transition.supersede_current_operation at h
+  cases cur with
+  | none => rw [← Result.ok_injective h]
+  | some op =>
+    cases hSt : op.status with
+    | Pending | OutcomeUnknown =>
+      simp only [hSt] at h
+      rcases bind_eq_ok h with ⟨_, _, h⟩; rcases bind_eq_ok h with ⟨oLed, _, h⟩
+      cases oLed with
+      | none => rw [← Result.ok_injective h]
+      | some ledger =>
+        rcases bind_eq_ok h with ⟨b, _, h⟩
+        cases b with
+        | true => simp only [↓reduceIte] at h; rw [← Result.ok_injective h]
+        | false =>
+          simp only [Bool.false_eq_true, ↓reduceIte] at h
+          cases hRes : ledger.result with
+          | some _ => simp only [hRes, core.option.Option.is_some] at h; rw [← Result.ok_injective h]
+          | none =>
+            simp only [hRes, core.option.Option.is_some] at h
+            rcases bind_eq_ok h with ⟨_, _, h⟩; rcases bind_eq_ok h with ⟨_, _, h⟩
+            rw [← Result.ok_injective h]
+    | Compensating fk =>
+      simp only [hSt] at h
+      rcases bind_eq_ok h with ⟨b, _, h⟩
+      cases b with
+      | false => simp only [Bool.false_eq_true, ↓reduceIte] at h; rw [← Result.ok_injective h]
+      | true =>
+        simp only [↓reduceIte] at h
+        rcases bind_eq_ok h with ⟨_, _, h⟩; rcases bind_eq_ok h with ⟨oLed, _, h⟩
+        cases oLed with
+        | none => rw [← Result.ok_injective h]
+        | some ledger =>
+          rcases bind_eq_ok h with ⟨b1, _, h⟩
+          cases b1 with
+          | true => simp only [↓reduceIte] at h; rw [← Result.ok_injective h]
+          | false =>
+            simp only [Bool.false_eq_true, ↓reduceIte] at h
+            cases hRes : ledger.result with
+            | some _ => simp only [hRes, core.option.Option.is_some] at h; rw [← Result.ok_injective h]
+            | none =>
+              simp only [hRes, core.option.Option.is_some] at h
+              rcases bind_eq_ok h with ⟨_, _, h⟩; rcases bind_eq_ok h with ⟨_, _, h⟩
+              rw [← Result.ok_injective h]
+    | Succeeded | Failed _ => simp only [hSt] at h; rw [← Result.ok_injective h]
+
+private theorem store_new_operation_preserves_net_slots
+    (w next : CoreWorld) (sb : CoreSandboxId) (op : CoreOperation) (inp : OperationInput)
+    (h : transition.store_new_operation w sb op inp = ok next) :
+    next.net_slots = w.net_slots := by
+  unfold transition.store_new_operation at h
+  rcases bind_eq_ok h with ⟨_, _, h⟩; rcases bind_eq_ok h with ⟨_, _, h⟩
+  rcases bind_eq_ok h with ⟨_, _, h⟩; rcases bind_eq_ok h with ⟨_, _, h⟩
+  rw [← Result.ok_injective h]
+
 
 private theorem store_contains_key_false_iff_get_none {K V : Type}
     (inst : core.cmp.PartialEq K K) (hEq : LawfulPartialEq inst)
@@ -327,17 +546,18 @@ private theorem accepted_orig_cont_none (h : CoreCaptureHandoff)
 private theorem update_operation_result_preserves_ri
     (w next : CoreWorld) (sb : CoreSandboxId) (op : CoreOperation) (res : OperationResult)
     (h : publication.update_operation_result w sb op res = ok next) :
-    next.resource_indexes = w.resource_indexes ∧ next.sandboxes = w.sandboxes := by
+    next.resource_indexes = w.resource_indexes ∧ next.sandboxes = w.sandboxes ∧
+    next.net_slots = w.net_slots := by
   unfold publication.update_operation_result at h
   rcases bind_eq_ok h with ⟨_, _, h⟩
   rcases bind_eq_ok h with ⟨o, _, h⟩
   cases o with
   | none =>
-    rw [← Result.ok_injective h]; exact ⟨rfl, rfl⟩
+    rw [← Result.ok_injective h]; exact ⟨rfl, rfl, rfl⟩
   | some stored =>
     rcases bind_eq_ok h with ⟨led, _, h⟩
     rcases bind_eq_ok h with ⟨_, _, h⟩
-    rw [← Result.ok_injective h]; exact ⟨rfl, rfl⟩
+    rw [← Result.ok_injective h]; exact ⟨rfl, rfl, rfl⟩
 
 private theorem revoke_capture_eligibility_loop_preserves_ri
     (sb : CoreSandboxId) :
@@ -345,7 +565,8 @@ private theorem revoke_capture_eligibility_loop_preserves_ri
       (next out : CoreWorld),
       iter.slice.val.length - iter.i ≤ fuel →
       transition.revoke_capture_eligibility_loop iter next sb = ok out →
-      out.resource_indexes = next.resource_indexes ∧ out.sandboxes = next.sandboxes := by
+      out.resource_indexes = next.resource_indexes ∧ out.sandboxes = next.sandboxes ∧
+      out.net_slots = next.net_slots := by
   intro fuel
   induction fuel with
   | zero =>
@@ -359,7 +580,7 @@ private theorem revoke_capture_eligibility_loop_preserves_ri
     | none =>
       have hrEq : r = ControlFlow.done next := (Result.ok_injective hr).symm
       subst hrEq
-      rw [← Result.ok_injective hNext]; exact ⟨rfl, rfl⟩
+      rw [← Result.ok_injective hNext]; exact ⟨rfl, rfl, rfl⟩
     | some _ =>
       unfold core.slice.iter.IteratorSliceIter.next at hIt
       have hNotLt : ¬ iter.i < iter.slice.len := by
@@ -377,7 +598,7 @@ private theorem revoke_capture_eligibility_loop_preserves_ri
     | none =>
       have hrEq : r = ControlFlow.done next := (Result.ok_injective hr).symm
       subst hrEq
-      rw [← Result.ok_injective hNext]; exact ⟨rfl, rfl⟩
+      rw [← Result.ok_injective hNext]; exact ⟨rfl, rfl, rfl⟩
     | some pair =>
       have hLt : iter.i < iter.slice.len := by
         unfold core.slice.iter.IteratorSliceIter.next at hIt
@@ -420,7 +641,8 @@ private theorem revoke_capture_eligibility_loop_preserves_ri
 
 private theorem revoke_capture_eligibility_preserves_ri (world next out : World) (sb : SandboxId)
     (h : transition.revoke_capture_eligibility world next sb = ok out) :
-    out.resource_indexes = next.resource_indexes ∧ out.sandboxes = next.sandboxes := by
+    out.resource_indexes = next.resource_indexes ∧ out.sandboxes = next.sandboxes ∧
+    out.net_slots = next.net_slots := by
   unfold transition.revoke_capture_eligibility at h
   rcases bind_eq_ok h with ⟨_, _, h⟩
   rcases bind_eq_ok h with ⟨iter, _, h⟩
@@ -430,10 +652,11 @@ private theorem revoke_capture_eligibility_preserves_ri (world next out : World)
 private theorem supersede_current_operation_preserves_ri (world out : World)
     (sb : SandboxId) (cur : Option CoreOperation)
     (h : transition.supersede_current_operation world sb cur = ok out) :
-    out.resource_indexes = world.resource_indexes ∧ out.sandboxes = world.sandboxes := by
+    out.resource_indexes = world.resource_indexes ∧ out.sandboxes = world.sandboxes ∧
+    out.net_slots = world.net_slots := by
   unfold transition.supersede_current_operation at h
   cases cur with
-  | none => rw [← Result.ok_injective h]; exact ⟨rfl, rfl⟩
+  | none => rw [← Result.ok_injective h]; exact ⟨rfl, rfl, rfl⟩
   | some op =>
     cases hSt : op.status with
     | Pending | OutcomeUnknown =>
@@ -441,66 +664,68 @@ private theorem supersede_current_operation_preserves_ri (world out : World)
       rcases bind_eq_ok h with ⟨_, _, h⟩
       rcases bind_eq_ok h with ⟨oLed, _, h⟩
       cases oLed with
-      | none => rw [← Result.ok_injective h]; exact ⟨rfl, rfl⟩
+      | none => rw [← Result.ok_injective h]; exact ⟨rfl, rfl, rfl⟩
       | some ledger =>
         rcases bind_eq_ok h with ⟨b, _, h⟩
         cases b with
-        | true => simp only [↓reduceIte] at h; rw [← Result.ok_injective h]; exact ⟨rfl, rfl⟩
+        | true => simp only [↓reduceIte] at h; rw [← Result.ok_injective h]; exact ⟨rfl, rfl, rfl⟩
         | false =>
           simp only [Bool.false_eq_true, ↓reduceIte] at h
           cases hRes : ledger.result with
           | some _ =>
             simp only [hRes, core.option.Option.is_some] at h
-            rw [← Result.ok_injective h]; exact ⟨rfl, rfl⟩
+            rw [← Result.ok_injective h]; exact ⟨rfl, rfl, rfl⟩
           | none =>
             simp only [hRes, core.option.Option.is_some] at h
             rcases bind_eq_ok h with ⟨_, _, h⟩
             rcases bind_eq_ok h with ⟨_, _, h⟩
-            rw [← Result.ok_injective h]; exact ⟨rfl, rfl⟩
+            rw [← Result.ok_injective h]; exact ⟨rfl, rfl, rfl⟩
     | Compensating fk =>
       simp only [hSt] at h
       rcases bind_eq_ok h with ⟨b, _, h⟩
       cases b with
-      | false => simp only [Bool.false_eq_true, ↓reduceIte] at h; rw [← Result.ok_injective h]; exact ⟨rfl, rfl⟩
+      | false => simp only [Bool.false_eq_true, ↓reduceIte] at h; rw [← Result.ok_injective h]; exact ⟨rfl, rfl, rfl⟩
       | true =>
         simp only [↓reduceIte] at h
         rcases bind_eq_ok h with ⟨_, _, h⟩
         rcases bind_eq_ok h with ⟨oLed, _, h⟩
         cases oLed with
-        | none => rw [← Result.ok_injective h]; exact ⟨rfl, rfl⟩
+        | none => rw [← Result.ok_injective h]; exact ⟨rfl, rfl, rfl⟩
         | some ledger =>
           rcases bind_eq_ok h with ⟨b1, _, h⟩
           cases b1 with
-          | true => simp only [↓reduceIte] at h; rw [← Result.ok_injective h]; exact ⟨rfl, rfl⟩
+          | true => simp only [↓reduceIte] at h; rw [← Result.ok_injective h]; exact ⟨rfl, rfl, rfl⟩
           | false =>
             simp only [Bool.false_eq_true, ↓reduceIte] at h
             cases hRes : ledger.result with
             | some _ =>
               simp only [hRes, core.option.Option.is_some] at h
-              rw [← Result.ok_injective h]; exact ⟨rfl, rfl⟩
+              rw [← Result.ok_injective h]; exact ⟨rfl, rfl, rfl⟩
             | none =>
               simp only [hRes, core.option.Option.is_some] at h
               rcases bind_eq_ok h with ⟨_, _, h⟩
               rcases bind_eq_ok h with ⟨_, _, h⟩
-              rw [← Result.ok_injective h]; exact ⟨rfl, rfl⟩
+              rw [← Result.ok_injective h]; exact ⟨rfl, rfl, rfl⟩
     | Succeeded | Failed _ =>
-      simp only [hSt] at h; rw [← Result.ok_injective h]; exact ⟨rfl, rfl⟩
+      simp only [hSt] at h; rw [← Result.ok_injective h]; exact ⟨rfl, rfl, rfl⟩
 
 private theorem store_new_operation_preserves_ri
     (w next : CoreWorld) (sb : CoreSandboxId) (op : CoreOperation) (inp : OperationInput)
     (h : transition.store_new_operation w sb op inp = ok next) :
-    next.resource_indexes = w.resource_indexes ∧ next.sandboxes = w.sandboxes := by
+    next.resource_indexes = w.resource_indexes ∧ next.sandboxes = w.sandboxes ∧
+    next.net_slots = w.net_slots := by
   unfold transition.store_new_operation at h
   rcases bind_eq_ok h with ⟨_, _, h⟩
   rcases bind_eq_ok h with ⟨_, _, h⟩
   rcases bind_eq_ok h with ⟨_, _, h⟩
   rcases bind_eq_ok h with ⟨_, _, h⟩
-  rw [← Result.ok_injective h]; exact ⟨rfl, rfl⟩
+  rw [← Result.ok_injective h]; exact ⟨rfl, rfl, rfl⟩
 
 private theorem handle_publish_running_preserves_ri_and_snap
     (w : CoreWorld) (sb : CoreSandboxId) (dec : CorePublicationDecision)
     (h : publication.handle_publish_running w sb = ok (core.result.Result.Ok dec)) :
     dec.next.resource_indexes = w.resource_indexes ∧
+    (StoreKeysUnique w.net_slots → StoreKeysUnique dec.next.net_slots) ∧
     ∀ oldRec newRec,
       store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId w.sandboxes sb = ok (some oldRec) →
       store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId dec.next.sandboxes sb = ok (some newRec) →
@@ -579,14 +804,19 @@ private theorem handle_publish_running_preserves_ri_and_snap
                       simp only [hOp, bind_tc_ok] at hPub
                       rcases bind_eq_ok hPub with ⟨np, _, hPub⟩
                       rcases bind_eq_ok hPub with ⟨a, _, hPub⟩
-                      rcases bind_eq_ok hPub with ⟨sSl, _, hPub⟩
+                      rcases bind_eq_ok hPub with ⟨sSl, hPutSl, hPub⟩
                       rcases bind_eq_ok hPub with ⟨sr, hsr, hPub⟩
                       rcases bind_eq_ok hPub with ⟨sSb, hPutSb, hPub⟩
-                      rcases update_operation_result_preserves_ri _ wNext sb _ _ hPub with ⟨hRi, hSbs⟩
+                      have hPubNs := update_operation_result_preserves_net_slots _ wNext sb _ _ hPub
+                      rcases update_operation_result_preserves_ri _ wNext sb _ _ hPub with ⟨hRi, hSbs, _⟩
                       have hsrEq : sr.durable_snapshot = record.durable_snapshot ∧ sr.current_vm = record.current_vm := by
                         rw [sandbox_record_clone_eq] at hsr
                         rw [← Result.ok_injective hsr]; exact ⟨rfl, rfl⟩
-                      refine ⟨hRi, fun oldRec newRec hO hN => ?_⟩
+                      refine ⟨hRi, fun hU => by
+                          rw [hPubNs]
+                          exact store_put_preserves_keys_unique _ netSlotId_lawful_eq
+                            w.net_slots sSl slotId _ hU hPutSl,
+                        fun oldRec newRec hO hN => ?_⟩
                       have hOEq := store_get_some_unique _ w.sandboxes sb oldRec record hO hGetSb
                       subst hOEq
                       rw [hSbs] at hN
@@ -597,7 +827,8 @@ private theorem handle_publish_running_preserves_ri_and_snap
 private theorem handle_publish_paused_preserves_ri
     (w : CoreWorld) (sb : CoreSandboxId) (src : CoreRestoreSource) (dec : CorePublicationDecision)
     (h : publication.handle_publish_paused w sb src = ok (core.result.Result.Ok dec)) :
-    dec.next.resource_indexes = w.resource_indexes := by
+    dec.next.resource_indexes = w.resource_indexes ∧
+    dec.next.net_slots = w.net_slots := by
   unfold publication.handle_publish_paused at h
   cases hUp : w.controller_up with
   | false => simp [hUp] at h
@@ -664,7 +895,8 @@ private theorem handle_publish_paused_preserves_ri
                   rcases bind_eq_ok hPub with ⟨_, _, hPub⟩
                   rcases bind_eq_ok hPub with ⟨_, _, hPub⟩
                   rcases bind_eq_ok hPub with ⟨_, _, hPub⟩
-                  exact (update_operation_result_preserves_ri _ wNext sb _ _ hPub).1
+                  rcases update_operation_result_preserves_ri _ wNext sb _ _ hPub with ⟨hR, _, hN⟩
+                  exact ⟨hR, hN⟩
 
 private theorem enqueue_preserves_ri (world next : CoreWorld) (cmd : Command)
     (h : transition.enqueue world cmd = ok next) :
@@ -675,6 +907,7 @@ private theorem publish_destroyed_preserves_ri_and_snap
     (w next : CoreWorld) (sb : CoreSandboxId) (rec : CoreSandboxRecord)
     (h : publication.publish_destroyed w sb rec = ok next) :
     next.resource_indexes = w.resource_indexes ∧
+    next.net_slots = w.net_slots ∧
     ∀ newRec,
       store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId next.sandboxes sb = ok (some newRec) →
       newRec.durable_snapshot = rec.durable_snapshot := by
@@ -682,12 +915,12 @@ private theorem publish_destroyed_preserves_ri_and_snap
   simp only [world_clone_eq, sandbox_record_clone_eq, bind_tc_ok] at h
   rcases bind_eq_ok h with ⟨o, _, h⟩
   rcases bind_eq_ok h with ⟨s, hPut, h⟩
-  have hPost : next.resource_indexes = w.resource_indexes ∧ next.sandboxes = s := by
+  have hPost : next.resource_indexes = w.resource_indexes ∧ next.sandboxes = s ∧ next.net_slots = w.net_slots := by
     cases o with
-    | none => rw [← Result.ok_injective h]; exact ⟨rfl, rfl⟩
+    | none => rw [← Result.ok_injective h]; exact ⟨rfl, rfl, rfl⟩
     | some op => exact update_operation_result_preserves_ri _ next sb op _ h
-  refine ⟨hPost.1, fun newRec hNew => ?_⟩
-  rw [hPost.2] at hNew
+  refine ⟨hPost.1, hPost.2.2, fun newRec hNew => ?_⟩
+  rw [hPost.2.1] at hNew
   have hNewEq := store_get_some_unique _ s sb newRec _ hNew
     (store_get_put_same _ sandboxId_lawful_eq w.sandboxes s sb _ hPut)
   rw [hNewEq]
@@ -696,6 +929,7 @@ private theorem publish_failure_preserves_ri_and_snap
     (w next : CoreWorld) (sb : CoreSandboxId) (rec : CoreSandboxRecord) (fk : CoreFailureKind)
     (h : publication.publish_failure w sb rec fk = ok next) :
     next.resource_indexes = w.resource_indexes ∧
+    next.net_slots = w.net_slots ∧
     ∀ newRec,
       store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId next.sandboxes sb = ok (some newRec) →
       newRec.durable_snapshot = rec.durable_snapshot := by
@@ -703,12 +937,12 @@ private theorem publish_failure_preserves_ri_and_snap
   simp only [world_clone_eq, sandbox_record_clone_eq, bind_tc_ok] at h
   rcases bind_eq_ok h with ⟨o, _, h⟩
   rcases bind_eq_ok h with ⟨s, hPut, h⟩
-  have hPost : next.resource_indexes = w.resource_indexes ∧ next.sandboxes = s := by
+  have hPost : next.resource_indexes = w.resource_indexes ∧ next.sandboxes = s ∧ next.net_slots = w.net_slots := by
     cases o with
-    | none => rw [← Result.ok_injective h]; exact ⟨rfl, rfl⟩
+    | none => rw [← Result.ok_injective h]; exact ⟨rfl, rfl, rfl⟩
     | some op => exact update_operation_result_preserves_ri _ next sb op _ h
-  refine ⟨hPost.1, fun newRec hNew => ?_⟩
-  rw [hPost.2] at hNew
+  refine ⟨hPost.1, hPost.2.2, fun newRec hNew => ?_⟩
+  rw [hPost.2.1] at hNew
   have hNewEq := store_get_some_unique _ s sb newRec _ hNew
     (store_get_put_same _ sandboxId_lawful_eq w.sandboxes s sb _ hPut)
   rw [hNewEq]
@@ -717,6 +951,7 @@ private theorem handle_publish_destroyed_preserves_ri_and_snap
     (w : CoreWorld) (sb : CoreSandboxId) (dec : CorePublicationDecision)
     (h : publication.handle_publish_destroyed w sb = ok (core.result.Result.Ok dec)) :
     dec.next.resource_indexes = w.resource_indexes ∧
+    dec.next.net_slots = w.net_slots ∧
     ∀ oldRec newRec,
       store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId w.sandboxes sb = ok (some oldRec) →
       store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId dec.next.sandboxes sb = ok (some newRec) →
@@ -758,8 +993,8 @@ private theorem handle_publish_destroyed_preserves_ri_and_snap
             simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_tc_ok] at h
             rcases bind_eq_ok h with ⟨wN, hP, hRet⟩
             rw [← core.result.Result.Ok.inj (Result.ok_injective hRet)]; exact hP
-      rcases publish_destroyed_preserves_ri_and_snap w dec.next sb record hPub with ⟨hRi, hSn⟩
-      exact ⟨hRi, fun oldRec newRec hO hN => by
+      rcases publish_destroyed_preserves_ri_and_snap w dec.next sb record hPub with ⟨hRi, hNs, hSn⟩
+      exact ⟨hRi, hNs, fun oldRec newRec hO hN => by
         rw [store_get_some_unique _ w.sandboxes sb oldRec record hO hGet]
         exact hSn newRec hN⟩
 
@@ -767,6 +1002,7 @@ private theorem handle_publish_failure_preserves_ri_and_snap
     (w : CoreWorld) (sb : CoreSandboxId) (fk : CoreFailureKind) (dec : CorePublicationDecision)
     (h : publication.handle_publish_failure w sb fk = ok (core.result.Result.Ok dec)) :
     dec.next.resource_indexes = w.resource_indexes ∧
+    dec.next.net_slots = w.net_slots ∧
     ∀ oldRec newRec,
       store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId w.sandboxes sb = ok (some oldRec) →
       store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId dec.next.sandboxes sb = ok (some newRec) →
@@ -809,8 +1045,8 @@ private theorem handle_publish_failure_preserves_ri_and_snap
             rcases if_err_eq_ok h with ⟨_, h⟩
             rcases bind_eq_ok h with ⟨wN, hPub, hRet⟩
             rw [← core.result.Result.Ok.inj (Result.ok_injective hRet)]
-            rcases publish_failure_preserves_ri_and_snap w wN sb record fk hPub with ⟨hRi, hSn⟩
-            exact ⟨hRi, fun oldRec newRec hO hN => by
+            rcases publish_failure_preserves_ri_and_snap w wN sb record fk hPub with ⟨hRi, hNs, hSn⟩
+            exact ⟨hRi, hNs, fun oldRec newRec hO hN => by
               rw [store_get_some_unique _ w.sandboxes sb oldRec record hO hGet]
               exact hSn newRec hN⟩
 
@@ -819,6 +1055,7 @@ private theorem transition_begin_pause_preserves_ri_and_op_epoch
     (opId : CoreOperationId) (vm : CoreVmId) (epoch : Std.U64)
     (h : transition.begin_pause w sb rec opId vm epoch = ok next) :
     next.resource_indexes = w.resource_indexes ∧
+    next.net_slots = w.net_slots ∧
     ∀ nextRec,
       store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId next.sandboxes sb = ok (some nextRec) →
       ∀ op, nextRec.current_operation = some op → op.epoch = nextRec.epoch := by
@@ -831,13 +1068,16 @@ private theorem transition_begin_pause_preserves_ri_and_op_epoch
   rcases bind_eq_ok h with ⟨s, hPut, h⟩
   rcases bind_eq_ok h with ⟨n1, hStore, h⟩
   rcases bind_eq_ok h with ⟨n2, hEnq1, hEnq2⟩
-  rcases store_new_operation_preserves_ri _ n1 sb _ _ hStore with ⟨hStoreRi, hStoreSbs⟩
-  dsimp only at hStoreRi hStoreSbs
+  rcases store_new_operation_preserves_ri _ n1 sb _ _ hStore with ⟨hStoreRi, hStoreSbs, hStoreNs⟩
+  dsimp only at hStoreRi hStoreSbs hStoreNs
   have hE1Ri := enqueue_preserves_ri n1 n2 _ hEnq1
   have hE2Ri := enqueue_preserves_ri n2 next _ hEnq2
+  have hE1Ns := enqueue_preserves_net_slots n1 n2 _ hEnq1
+  have hE2Ns := enqueue_preserves_net_slots n2 next _ hEnq2
   have hE1 := enqueue_preserves n1 n2 _ hEnq1
   have hE2 := enqueue_preserves n2 next _ hEnq2
-  refine ⟨hE2Ri.trans (hE1Ri.trans hStoreRi), fun nextRec hGet op hOp => ?_⟩
+  refine ⟨hE2Ri.trans (hE1Ri.trans hStoreRi), hE2Ns.trans (hE1Ns.trans hStoreNs),
+    fun nextRec hGet op hOp => ?_⟩
   rw [hE2.1, hE1.1, hStoreSbs] at hGet
   have hRecEq := store_get_some_unique _ s sb nextRec _ hGet
     (store_get_put_same _ sandboxId_lawful_eq w.sandboxes s sb _ hPut)
@@ -850,6 +1090,7 @@ private theorem handle_request_pause_preserves_ri_and_op_epoch
     (w : CoreWorld) (req : CorePauseRequest) (dec : CoreRequestDecision)
     (h : request.handle w (.Pause req) = ok (core.result.Result.Ok dec)) :
     dec.next.resource_indexes = w.resource_indexes ∧
+    dec.next.net_slots = w.net_slots ∧
     ∀ nextRec,
       store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId dec.next.sandboxes req.sandbox = ok (some nextRec) →
       ∀ op, nextRec.current_operation = some op → op.epoch = nextRec.epoch := by
@@ -885,7 +1126,8 @@ private theorem handle_request_pause_preserves_ri_and_op_epoch
 private theorem handle_request_resume_preserves_ri
     (w : CoreWorld) (req : CoreResumeRequest) (dec : CoreRequestDecision)
     (h : request.handle w (.Resume req) = ok (core.result.Result.Ok dec)) :
-    dec.next.resource_indexes = w.resource_indexes := by
+    dec.next.resource_indexes = w.resource_indexes ∧
+    dec.next.net_slots = w.net_slots := by
   unfold request.handle request.handle_resume at h
   cases hUp : w.controller_up with
   | false => simp [hUp] at h
@@ -921,13 +1163,16 @@ private theorem handle_request_resume_preserves_ri
             simp only [world_clone_eq, sandbox_record_clone_eq, bind_tc_ok] at hBeg
             rcases bind_eq_ok hBeg with ⟨_, _, hBeg⟩
             rcases bind_eq_ok hBeg with ⟨n1, hStore, hEnq⟩
-            exact (enqueue_preserves_ri n1 wNext _ hEnq).trans
-              (store_new_operation_preserves_ri _ n1 _ _ _ hStore).1
+            exact ⟨(enqueue_preserves_ri n1 wNext _ hEnq).trans
+                (store_new_operation_preserves_ri _ n1 _ _ _ hStore).1,
+              (enqueue_preserves_net_slots n1 wNext _ hEnq).trans
+                (store_new_operation_preserves_ri _ n1 _ _ _ hStore).2.2⟩
 
 private theorem handle_request_kill_preserves_ri_and_vm
     (w : CoreWorld) (req : CoreKillRequest) (dec : CoreRequestDecision)
     (h : request.handle w (.Kill req) = ok (core.result.Result.Ok dec)) :
     dec.next.resource_indexes = w.resource_indexes ∧
+    dec.next.net_slots = w.net_slots ∧
     ∀ oldRec nextRec,
       store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId w.sandboxes req.sandbox = ok (some oldRec) →
       store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId dec.next.sandboxes req.sandbox = ok (some nextRec) →
@@ -967,11 +1212,14 @@ private theorem handle_request_kill_preserves_ri_and_vm
         have hSupP := supersede_current_operation_preserves_ri n1 n2 req.sandbox record.current_operation hSup
         have hStP := store_new_operation_preserves_ri _ n3 req.sandbox _ _ hStore
         have hERi := enqueue_preserves_ri n3 wNext _ hEnq
+        have hENs := enqueue_preserves_net_slots n3 wNext _ hEnq
         have hE := enqueue_preserves n3 wNext _ hEnq
-        refine ⟨hERi.trans (hStP.1.trans (hSupP.1.trans hRevP.1)), fun oldRec nextRec hO hN => ?_⟩
+        refine ⟨hERi.trans (hStP.1.trans (hSupP.1.trans hRevP.1)),
+          hENs.trans (hStP.2.2.trans (hSupP.2.2.trans hRevP.2.2)),
+          fun oldRec nextRec hO hN => ?_⟩
         have hOEq := store_get_some_unique _ w.sandboxes _ oldRec record hO hGet
         subst hOEq
-        rw [hE.1, hStP.2] at hN
+        rw [hE.1, hStP.2.1] at hN
         have hNEq := store_get_some_unique _ s _ nextRec _ hN
           (store_get_put_same _ sandboxId_lawful_eq n2.sandboxes s _ _ hPut)
         subst hNEq; rfl
@@ -981,6 +1229,7 @@ private theorem begin_compensation_preserves_ri_and_op_and_vm
     (op : CoreOperation) (fk : CoreFailureKind)
     (h : transition.begin_compensation w sb rec op fk = ok next) :
     next.resource_indexes = w.resource_indexes ∧
+    next.net_slots = w.net_slots ∧
     ∀ nextRec,
       store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId next.sandboxes sb = ok (some nextRec) →
       nextRec.current_vm = rec.current_vm ∧
@@ -1001,16 +1250,17 @@ private theorem begin_compensation_preserves_ri_and_op_and_vm
     rcases bind_eq_ok h with ⟨o, _, h⟩
     rcases bind_eq_ok h with ⟨s1, _, h⟩
     rcases bind_eq_ok h with ⟨o1, _, h⟩
-    have hPost : next.resource_indexes = w.resource_indexes ∧ next.sandboxes = s := by
+    have hPost : next.resource_indexes = w.resource_indexes ∧ next.sandboxes = s ∧
+        next.net_slots = w.net_slots := by
       cases o1 with
-      | none => rw [← Result.ok_injective h]; exact ⟨rfl, rfl⟩
+      | none => rw [← Result.ok_injective h]; exact ⟨rfl, rfl, rfl⟩
       | some _ =>
         simp only [operation_plan_clone_eq, bind_tc_ok] at h
         rcases bind_eq_ok h with ⟨_, _, h⟩
         rcases bind_eq_ok h with ⟨_, _, h⟩
-        rw [← Result.ok_injective h]; exact ⟨rfl, rfl⟩
-    refine ⟨hPost.1, fun nextRec hGet => ?_⟩
-    rw [hPost.2] at hGet
+        rw [← Result.ok_injective h]; exact ⟨rfl, rfl, rfl⟩
+    refine ⟨hPost.1, hPost.2.2, fun nextRec hGet => ?_⟩
+    rw [hPost.2.1] at hGet
     have hEq := store_get_some_unique _ s sb nextRec _ hGet
       (store_get_put_same _ sandboxId_lawful_eq w.sandboxes s sb _ hPut)
     rw [hEq]
@@ -1030,8 +1280,9 @@ private theorem begin_compensation_preserves_ri_and_op_and_vm
     rcases bind_eq_ok h with ⟨s2, _, hEnq⟩
     have hRevP := revoke_capture_eligibility_preserves_ri w w n1 sb hRev
     have hERi := enqueue_preserves_ri _ next _ hEnq
+    have hENs := enqueue_preserves_net_slots _ next _ hEnq
     have hE := enqueue_preserves _ next _ hEnq
-    refine ⟨hERi.trans hRevP.1, fun nextRec hGet => ?_⟩
+    refine ⟨hERi.trans hRevP.1, hENs.trans hRevP.2.2, fun nextRec hGet => ?_⟩
     rw [hE.1] at hGet
     have hEq := store_get_some_unique _ s sb nextRec _ hGet
       (store_get_put_same _ sandboxId_lawful_eq n1.sandboxes s sb _ hPut)
@@ -1042,6 +1293,7 @@ private theorem handle_request_compensate_preserves_ri_and_op_and_vm
     (w : CoreWorld) (req : CoreCompensationRequest) (dec : CoreRequestDecision)
     (h : request.handle w (.Compensate req) = ok (core.result.Result.Ok dec)) :
     dec.next.resource_indexes = w.resource_indexes ∧
+    dec.next.net_slots = w.net_slots ∧
     ∀ oldRec nextRec op,
       store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId w.sandboxes req.sandbox = ok (some oldRec) →
       oldRec.current_operation = some op →
@@ -1124,8 +1376,8 @@ private theorem handle_request_compensate_preserves_ri_and_op_and_vm
         rcases hCall with ⟨wN, hBeg, hNextEq⟩
         rw [hNextEq]
         rcases begin_compensation_preserves_ri_and_op_and_vm w wN req.sandbox record operation req.failure hBeg with
-          ⟨hRi, hInfo⟩
-        refine ⟨hRi, fun oldRec nextRec op hO hOp hN => ?_⟩
+          ⟨hRi, hNs, hInfo⟩
+        refine ⟨hRi, hNs, fun oldRec nextRec op hO hOp hN => ?_⟩
         have hOEq := store_get_some_unique _ w.sandboxes _ oldRec record hO hGet
         subst hOEq
         have hOpEq := Option.some.inj (hOp.symm.trans hOp0)
@@ -1135,7 +1387,8 @@ private theorem handle_request_compensate_preserves_ri_and_op_and_vm
 private theorem handle_scheduler_preserves_ri
     (w : CoreWorld) (input : CoreSchedulerInput) (dec : CoreRequestDecision)
     (h : scheduler.handle_scheduler w input = ok (core.result.Result.Ok dec)) :
-    dec.next.resource_indexes = w.resource_indexes := by
+    dec.next.resource_indexes = w.resource_indexes ∧
+    dec.next.net_slots = w.net_slots := by
   cases input with
   | ReserveStartup key =>
     simp only [scheduler.handle_scheduler] at h
@@ -1167,11 +1420,12 @@ private theorem handle_scheduler_preserves_ri
       by_cases hm1 : w.next_vm_id = core.num.U64.MAX; · simp [hm1] at hRes
       simp only [hm1, ↓reduceIte] at hRes
       by_cases hm2 : w.next_slot_id = core.num.U64.MAX; · simp [hm2] at hRes
+      simp only [hm2, ↓reduceIte] at hRes
       simp only [hm2, ↓reduceIte, world_clone_eq, operation_plan_clone_eq, bind_tc_ok] at hRes
       rcases bind_eq_ok hRes with ⟨_, _, hRes⟩; rcases bind_eq_ok hRes with ⟨_, _, hRes⟩
       rcases bind_eq_ok hRes with ⟨_, _, hRes⟩; rcases bind_eq_ok hRes with ⟨_, _, hRes⟩
       rcases bind_eq_ok hRes with ⟨_, _, hRes⟩
-      rw [← Option.some.inj (Result.ok_injective hRes)]
+      rw [← Option.some.inj (Result.ok_injective hRes)]; exact ⟨rfl, rfl⟩
   | ReservePauseSnapshot key =>
     simp only [scheduler.handle_scheduler] at h
     unfold scheduler.handle_reserve_pause_snapshot at h
@@ -1208,7 +1462,7 @@ private theorem handle_scheduler_preserves_ri
       simp only [hm2, ↓reduceIte, world_clone_eq, operation_plan_clone_eq, bind_tc_ok] at hRes
       rcases bind_eq_ok hRes with ⟨_, _, hRes⟩; rcases bind_eq_ok hRes with ⟨_, _, hRes⟩
       rcases bind_eq_ok hRes with ⟨_, _, hRes⟩
-      rw [← Option.some.inj (Result.ok_injective hRes)]
+      rw [← Option.some.inj (Result.ok_injective hRes)]; exact ⟨rfl, rfl⟩
   | DispatchPrepare sb vm slot =>
     simp only [scheduler.handle_scheduler] at h
     unfold scheduler.handle_dispatch_prepare at h
@@ -1239,7 +1493,7 @@ private theorem handle_scheduler_preserves_ri
       rw [world_clone_eq, bind_tc_ok] at h
       rcases bind_eq_ok h with ⟨wN, hEnq, hRet⟩
       rw [← core.result.Result.Ok.inj (Result.ok_injective hRet)]
-      exact enqueue_preserves_ri w wN _ hEnq
+      exact ⟨enqueue_preserves_ri w wN _ hEnq, enqueue_preserves_net_slots w wN _ hEnq⟩
   | SealSnapshot sb snap man =>
     simp only [scheduler.handle_scheduler] at h
     unfold scheduler.handle_schedule_seal_snapshot at h
@@ -1277,7 +1531,7 @@ private theorem handle_scheduler_preserves_ri
       rw [world_clone_eq, bind_tc_ok] at h
       rcases bind_eq_ok h with ⟨wN, hEnq, hRet⟩
       rw [← core.result.Result.Ok.inj (Result.ok_injective hRet)]
-      exact enqueue_preserves_ri w wN _ hEnq
+      exact ⟨enqueue_preserves_ri w wN _ hEnq, enqueue_preserves_net_slots w wN _ hEnq⟩
   | CommitSnapshot sb snap =>
     simp only [scheduler.handle_scheduler] at h
     unfold scheduler.handle_schedule_commit_snapshot at h
@@ -1301,7 +1555,7 @@ private theorem handle_scheduler_preserves_ri
       rw [world_clone_eq, bind_tc_ok] at h
       rcases bind_eq_ok h with ⟨wN, hEnq, hRet⟩
       rw [← core.result.Result.Ok.inj (Result.ok_injective hRet)]
-      exact enqueue_preserves_ri w wN _ hEnq
+      exact ⟨enqueue_preserves_ri w wN _ hEnq, enqueue_preserves_net_slots w wN _ hEnq⟩
   | StopVm sb gen vm =>
     simp only [scheduler.handle_scheduler] at h
     unfold scheduler.handle_schedule_stop_vm at h
@@ -1333,7 +1587,7 @@ private theorem handle_scheduler_preserves_ri
       rw [world_clone_eq, bind_tc_ok] at h
       rcases bind_eq_ok h with ⟨wN, hEnq, hRet⟩
       rw [← core.result.Result.Ok.inj (Result.ok_injective hRet)]
-      exact enqueue_preserves_ri w wN _ hEnq
+      exact ⟨enqueue_preserves_ri w wN _ hEnq, enqueue_preserves_net_slots w wN _ hEnq⟩
   | AbortPrepare sb gen vm slot =>
     simp only [scheduler.handle_scheduler] at h
     unfold scheduler.handle_schedule_abort_prepare at h
@@ -1385,7 +1639,7 @@ private theorem handle_scheduler_preserves_ri
               rcases bind_eq_ok h with ⟨_, _, h⟩; rcases if_not_err_eq_ok h with ⟨_, h⟩
               rcases bind_eq_ok h with ⟨wN, hEnq, hRet⟩
               rw [← core.result.Result.Ok.inj (Result.ok_injective hRet)]
-              exact enqueue_preserves_ri w wN _ hEnq
+              exact ⟨enqueue_preserves_ri w wN _ hEnq, enqueue_preserves_net_slots w wN _ hEnq⟩
             | true =>
               simp only [↓reduceIte] at h
               rcases bind_eq_ok h with ⟨_, _, h⟩; rcases if_err_eq_ok h with ⟨_, h⟩
@@ -1395,7 +1649,7 @@ private theorem handle_scheduler_preserves_ri
               rcases bind_eq_ok h with ⟨_, _, h⟩; rcases if_not_err_eq_ok h with ⟨_, h⟩
               rcases bind_eq_ok h with ⟨wN, hEnq, hRet⟩
               rw [← core.result.Result.Ok.inj (Result.ok_injective hRet)]
-              exact enqueue_preserves_ri w wN _ hEnq
+              exact ⟨enqueue_preserves_ri w wN _ hEnq, enqueue_preserves_net_slots w wN _ hEnq⟩
   | CleanupVm sb gen vm =>
     simp only [scheduler.handle_scheduler] at h
     unfold scheduler.handle_schedule_cleanup_vm at h
@@ -1423,7 +1677,7 @@ private theorem handle_scheduler_preserves_ri
       rw [world_clone_eq, bind_tc_ok] at h
       rcases bind_eq_ok h with ⟨wN, hEnq, hRet⟩
       rw [← core.result.Result.Ok.inj (Result.ok_injective hRet)]
-      exact enqueue_preserves_ri w wN _ hEnq
+      exact ⟨enqueue_preserves_ri w wN _ hEnq, enqueue_preserves_net_slots w wN _ hEnq⟩
   | CleanupSlot sb gen slot =>
     simp only [scheduler.handle_scheduler] at h
     unfold scheduler.handle_schedule_cleanup_slot at h
@@ -1462,12 +1716,13 @@ private theorem handle_scheduler_preserves_ri
       rw [world_clone_eq, bind_tc_ok] at h
       rcases bind_eq_ok h with ⟨wN, hEnq, hRet⟩
       rw [← core.result.Result.Ok.inj (Result.ok_injective hRet)]
-      exact enqueue_preserves_ri w wN _ hEnq
+      exact ⟨enqueue_preserves_ri w wN _ hEnq, enqueue_preserves_net_slots w wN _ hEnq⟩
 
 private theorem dispatch_effect_preserves_ri
     (w next : CoreWorld) (id : CoreEffectId)
     (h : effect.dispatch_effect w id = ok next) :
-    next.resource_indexes = w.resource_indexes := by
+    next.resource_indexes = w.resource_indexes ∧
+    next.net_slots = w.net_slots := by
   unfold effect.dispatch_effect at h
   simp only [world_clone_eq, effect_id_clone_eq, EffectId.command, command_clone_eq, bind_tc_ok] at h
   rcases bind_eq_ok h with ⟨_, _, h⟩
@@ -1476,24 +1731,24 @@ private theorem dispatch_effect_preserves_ri
   case CommitSnapshot sb ep gen snap man =>
     rcases bind_eq_ok h with ⟨o, _, h⟩
     cases o with
-    | none => rw [← Result.ok_injective h]
+    | none => rw [← Result.ok_injective h]; exact ⟨rfl, rfl⟩
     | some rec =>
       by_cases h1 : rec.epoch = ep
       · simp only [h1, ↓reduceIte] at h
         by_cases h2 : rec.generation = gen
         · simp only [h2, ↓reduceIte] at h
           cases hOp : rec.current_operation with
-          | none => simp [hOp] at h; first | rw [← Result.ok_injective h] | rw [← h]
+          | none => simp [hOp] at h; first | (rw [← Result.ok_injective h]; exact ⟨rfl, rfl⟩) | (rw [← h]; exact ⟨rfl, rfl⟩)
           | some _ =>
             simp only [hOp] at h
             rcases bind_eq_ok h with ⟨_, _, h⟩
             rcases bind_eq_ok h with ⟨o1, _, h⟩
             cases o1 with
-            | none => first | rw [← Result.ok_injective h] | rw [← h]
+            | none => first | (rw [← Result.ok_injective h]; exact ⟨rfl, rfl⟩) | (rw [← h]; exact ⟨rfl, rfl⟩)
             | some _ =>
               rcases bind_eq_ok h with ⟨b, _, h⟩
               cases b with
-              | false => simp only [Bool.false_eq_true, ↓reduceIte] at h; first | rw [← Result.ok_injective h] | rw [← h]
+              | false => simp only [Bool.false_eq_true, ↓reduceIte] at h; first | (rw [← Result.ok_injective h]; exact ⟨rfl, rfl⟩) | (rw [← h]; exact ⟨rfl, rfl⟩)
               | true =>
                 simp only [↓reduceIte] at h
                 rcases bind_eq_ok h with ⟨_, _, h⟩
@@ -1501,24 +1756,25 @@ private theorem dispatch_effect_preserves_ri
                 · simp only [operation_plan_clone_eq, bind_tc_ok] at h
                   rcases bind_eq_ok h with ⟨_, _, h⟩
                   rcases bind_eq_ok h with ⟨_, _, h⟩
-                  rw [← Result.ok_injective h]
-                · rw [← Result.ok_injective h]
+                  rw [← Result.ok_injective h]; exact ⟨rfl, rfl⟩
+                · rw [← Result.ok_injective h]; exact ⟨rfl, rfl⟩
 
-        · simp [h2] at h; first | rw [← Result.ok_injective h] | rw [← h]
-      · simp [h1] at h; first | rw [← Result.ok_injective h] | rw [← h]
-  all_goals first | rw [← Result.ok_injective h] | rw [← h]
+        · simp [h2] at h; first | (rw [← Result.ok_injective h]; exact ⟨rfl, rfl⟩) | (rw [← h]; exact ⟨rfl, rfl⟩)
+      · simp [h1] at h; first | (rw [← Result.ok_injective h]; exact ⟨rfl, rfl⟩) | (rw [← h]; exact ⟨rfl, rfl⟩)
+  all_goals first | (rw [← Result.ok_injective h]; exact ⟨rfl, rfl⟩) | (rw [← h]; exact ⟨rfl, rfl⟩)
 
 private theorem acknowledge_effect_preserves_ri
     (w next : CoreWorld) (id : CoreEffectId) (out : EffectOutcome)
     (h : effect.acknowledge_effect w id out = ok next) :
-    next.resource_indexes = w.resource_indexes := by
+    next.resource_indexes = w.resource_indexes ∧
+    next.net_slots = w.net_slots := by
   unfold effect.acknowledge_effect at h
   simp only [world_clone_eq, effect_id_clone_eq, bind_tc_ok] at h
   rcases bind_eq_ok h with ⟨o, _, h⟩
   rcases bind_eq_ok h with ⟨⟨_, n1⟩, hn1, h⟩
-  have hn1Ri : n1.resource_indexes = w.resource_indexes := by
+  have hn1Ri : n1.resource_indexes = w.resource_indexes ∧ n1.net_slots = w.net_slots := by
     cases o with
-    | none => rcases Prod.mk.inj (Result.ok_injective hn1) with ⟨_, hnEq⟩; rw [← hnEq]
+    | none => rcases Prod.mk.inj (Result.ok_injective hn1) with ⟨_, hnEq⟩; rw [← hnEq]; exact ⟨rfl, rfl⟩
     | some stored =>
       by_cases hAtt : stored.current_attempt = id.attempt
       · simp only [hAtt, ↓reduceIte] at hn1
@@ -1528,12 +1784,12 @@ private theorem acknowledge_effect_preserves_ri
           rcases bind_eq_ok hw0 with ⟨_, _, hw0⟩
           rcases bind_eq_ok hw0 with ⟨_, _, hw0⟩
           rw [← Result.ok_injective hw0] at hn1
-          rcases Prod.mk.inj (Result.ok_injective hn1) with ⟨_, hnEq⟩; rw [← hnEq]
+          rcases Prod.mk.inj (Result.ok_injective hn1) with ⟨_, hnEq⟩; rw [← hnEq]; exact ⟨rfl, rfl⟩
         | Failed _ =>
           simp only [bind_tc_ok] at hn1
-          rcases Prod.mk.inj (Result.ok_injective hn1) with ⟨_, hnEq⟩; rw [← hnEq]
+          rcases Prod.mk.inj (Result.ok_injective hn1) with ⟨_, hnEq⟩; rw [← hnEq]; exact ⟨rfl, rfl⟩
       · simp only [hAtt, ↓reduceIte] at hn1
-        rcases Prod.mk.inj (Result.ok_injective hn1) with ⟨_, hnEq⟩; rw [← hnEq]
+        rcases Prod.mk.inj (Result.ok_injective hn1) with ⟨_, hnEq⟩; rw [← hnEq]; exact ⟨rfl, rfl⟩
   rcases bind_eq_ok h with ⟨_, _, h⟩
   rcases bind_eq_ok h with ⟨_, _, h⟩
   rw [← Result.ok_injective h]
@@ -1542,12 +1798,13 @@ private theorem acknowledge_effect_preserves_ri
 private theorem receipt_finish_preserves_ri (w : CoreWorld) (id : CoreEffectId)
     (out : EffectOutcome) (aw : Bool) (dec : CoreEffectDecision)
     (h : effect.receipt_finish w id out aw = ok (core.result.Result.Ok dec)) :
-    dec.next.resource_indexes = w.resource_indexes := by
+    dec.next.resource_indexes = w.resource_indexes ∧
+    dec.next.net_slots = w.net_slots := by
   unfold effect.receipt_finish at h
   cases aw with
   | false =>
     simp only [Bool.false_eq_true, ↓reduceIte, world_clone_eq, bind_tc_ok] at h
-    rw [← core.result.Result.Ok.inj (Result.ok_injective h)]
+    rw [← core.result.Result.Ok.inj (Result.ok_injective h)]; exact ⟨rfl, rfl⟩
   | true =>
     simp only [↓reduceIte] at h
     rcases bind_eq_ok h with ⟨_, _, h⟩
@@ -1561,7 +1818,8 @@ private theorem receipt_finish_preserves_ri (w : CoreWorld) (id : CoreEffectId)
 private theorem handle_effect_preserves_ri
     (w : CoreWorld) (input : CoreEffectInput) (dec : CoreEffectDecision)
     (h : effect.handle_effect w input = ok (core.result.Result.Ok dec)) :
-    dec.next.resource_indexes = w.resource_indexes := by
+    dec.next.resource_indexes = w.resource_indexes ∧
+    dec.next.net_slots = w.net_slots := by
   cases input with
   | Dispatch id =>
     simp only [effect.handle_effect] at h
@@ -1660,9 +1918,9 @@ private theorem handle_effect_preserves_ri
       unfold effect.mark_effect_outcome_unknown at hM
       rw [world_clone_eq, bind_tc_ok] at hM
       rcases bind_eq_ok hM with ⟨_, _, hM⟩
-      rw [← core.result.Result.Ok.inj (Result.ok_injective hRet), ← Result.ok_injective hM]
+      rw [← core.result.Result.Ok.inj (Result.ok_injective hRet), ← Result.ok_injective hM]; exact ⟨rfl, rfl⟩
     · rw [world_clone_eq, bind_tc_ok] at h
-      rw [← core.result.Result.Ok.inj (Result.ok_injective h)]
+      rw [← core.result.Result.Ok.inj (Result.ok_injective h)]; exact ⟨rfl, rfl⟩
   | Retry log fk =>
     simp only [effect.handle_effect] at h
     unfold effect.handle_effect_retry at h
@@ -1693,28 +1951,28 @@ private theorem handle_effect_preserves_ri
           unfold effect.start_next_attempt at hSt
           rcases bind_eq_ok hSt with ⟨oL, _, hSt⟩
           cases oL with
-          | none => rw [world_clone_eq] at hSt; rw [← Result.ok_injective hSt]
+          | none => rw [world_clone_eq] at hSt; rw [← Result.ok_injective hSt]; exact ⟨rfl, rfl⟩
           | some storedL =>
             rcases bind_eq_ok hSt with ⟨_, _, hSt⟩; rcases bind_eq_ok hSt with ⟨_, _, hSt⟩
             rcases bind_eq_ok hSt with ⟨b1, _, hSt⟩
             cases b1 with
-            | true => rw [if_pos rfl, world_clone_eq] at hSt; rw [← Result.ok_injective hSt]
+            | true => rw [if_pos rfl, world_clone_eq] at hSt; rw [← Result.ok_injective hSt]; exact ⟨rfl, rfl⟩
             | false =>
               simp only [Bool.false_eq_true, ↓reduceIte] at hSt
               rcases bind_eq_ok hSt with ⟨bRet, _, hSt⟩
               cases bRet with
-              | false => simp only [Bool.false_eq_true, ↓reduceIte, world_clone_eq] at hSt; rw [← Result.ok_injective hSt]
+              | false => simp only [Bool.false_eq_true, ↓reduceIte, world_clone_eq] at hSt; rw [← Result.ok_injective hSt]; exact ⟨rfl, rfl⟩
               | true =>
                 simp only [↓reduceIte] at hSt
                 by_cases hRemL : storedL.remaining_retries = 0#u64
-                · simp only [hRemL, ↓reduceIte, world_clone_eq] at hSt; rw [← Result.ok_injective hSt]
+                · simp only [hRemL, ↓reduceIte, world_clone_eq] at hSt; rw [← Result.ok_injective hSt]; exact ⟨rfl, rfl⟩
                 simp only [hRemL, ↓reduceIte] at hSt
                 by_cases hMaxL : storedL.current_attempt = core.num.U64.MAX
-                · simp only [hMaxL, ↓reduceIte, world_clone_eq] at hSt; rw [← Result.ok_injective hSt]
+                · simp only [hMaxL, ↓reduceIte, world_clone_eq] at hSt; rw [← Result.ok_injective hSt]; exact ⟨rfl, rfl⟩
                 simp only [hMaxL, ↓reduceIte] at hSt
                 rcases bind_eq_ok hSt with ⟨_, _, hSt⟩; rcases bind_eq_ok hSt with ⟨b2, _, hSt⟩
                 cases b2 with
-                | true => rw [if_pos rfl, world_clone_eq] at hSt; rw [← Result.ok_injective hSt]
+                | true => rw [if_pos rfl, world_clone_eq] at hSt; rw [← Result.ok_injective hSt]; exact ⟨rfl, rfl⟩
                 | false =>
                   simp only [Bool.false_eq_true, ↓reduceIte, world_clone_eq, bind_tc_ok] at hSt
                   rcases bind_eq_ok hSt with ⟨_, _, hSt⟩
@@ -1723,7 +1981,7 @@ private theorem handle_effect_preserves_ri
                   rcases bind_eq_ok hSt with ⟨_, _, hSt⟩
                   rcases bind_eq_ok hSt with ⟨_, _, hSt⟩
                   rcases bind_eq_ok hSt with ⟨_, _, hSt⟩
-                  rw [← Result.ok_injective hSt]
+                  rw [← Result.ok_injective hSt]; exact ⟨rfl, rfl⟩
       | Committed | Dispatched | OutcomeUnknown | RetiredByStop _ | RetiredByCaptureEnd _ | RetiredByCaptureDrain _ =>
         simp at h
   | FinalizeFailure log fk =>
@@ -1765,16 +2023,16 @@ private theorem handle_effect_preserves_ri
         unfold effect.finalize_logical_failure at hFin
         rcases bind_eq_ok hFin with ⟨oL, _, hFin⟩
         cases oL with
-        | none => rw [world_clone_eq] at hFin; rw [← Result.ok_injective hFin]
+        | none => rw [world_clone_eq] at hFin; rw [← Result.ok_injective hFin]; exact ⟨rfl, rfl⟩
         | some _ =>
           rcases bind_eq_ok hFin with ⟨_, _, hFin⟩; rcases bind_eq_ok hFin with ⟨_, _, hFin⟩
           rcases bind_eq_ok hFin with ⟨b1, _, hFin⟩
           cases b1 with
-          | true => rw [if_pos rfl, world_clone_eq] at hFin; rw [← Result.ok_injective hFin]
+          | true => rw [if_pos rfl, world_clone_eq] at hFin; rw [← Result.ok_injective hFin]; exact ⟨rfl, rfl⟩
           | false =>
             simp only [Bool.false_eq_true, ↓reduceIte, world_clone_eq, bind_tc_ok] at hFin
             rcases bind_eq_ok hFin with ⟨_, _, hFin⟩
-            rw [← Result.ok_injective hFin]
+            rw [← Result.ok_injective hFin]; exact ⟨rfl, rfl⟩
   | RetireActivation act stop =>
     simp only [effect.handle_effect] at h
     unfold terminal.handle_retire_activation at h
@@ -1809,7 +2067,7 @@ private theorem handle_effect_preserves_ri
                 simp only at h
                 rcases bind_eq_ok h with ⟨_, _, h⟩; rcases if_not_err_eq_ok h with ⟨_, h⟩
                 rw [world_clone_eq, bind_tc_ok] at h
-                rw [← core.result.Result.Ok.inj (Result.ok_injective h)]
+                rw [← core.result.Result.Ok.inj (Result.ok_injective h)]; exact ⟨rfl, rfl⟩
               | Committed | Acknowledged _ | RetiredByCaptureEnd _ | RetiredByCaptureDrain _ =>
                 simp at h
               | Dispatched | OutcomeUnknown =>
@@ -1841,39 +2099,41 @@ private theorem handle_effect_preserves_ri
                       rw [world_clone_eq, bind_tc_ok] at h
                       rcases bind_eq_ok h with ⟨_, _, h⟩; rcases bind_eq_ok h with ⟨_, _, h⟩
                       rcases bind_eq_ok h with ⟨_, _, h⟩; rcases bind_eq_ok h with ⟨_, _, h⟩
-                      rw [← core.result.Result.Ok.inj (Result.ok_injective h)]
+                      rw [← core.result.Result.Ok.inj (Result.ok_injective h)]; exact ⟨rfl, rfl⟩
             -- hAtt=true already closed above
 
 private theorem retire_ended_seal_preserves_ri_and_sbs
     (w next : CoreWorld) (id : CoreOriginalContinueIdentity) (receipt : CoreCaptureWorkEndReceipt)
     (h : capture.continuation.retire_ended_seal w id receipt = ok next) :
-    next.resource_indexes = w.resource_indexes ∧ next.sandboxes = w.sandboxes := by
+    next.resource_indexes = w.resource_indexes ∧ next.sandboxes = w.sandboxes ∧
+    next.net_slots = w.net_slots := by
   unfold capture.continuation.retire_ended_seal at h
   rcases bind_eq_ok h with ⟨o, _, h⟩
   cases o with
-  | none => rw [← Result.ok_injective h]; exact ⟨rfl, rfl⟩
+  | none => rw [← Result.ok_injective h]; exact ⟨rfl, rfl, rfl⟩
   | some _ =>
     rcases bind_eq_ok h with ⟨_, _, h⟩
     rcases bind_eq_ok h with ⟨_, _, h⟩
     rcases bind_eq_ok h with ⟨b, _, h⟩
     cases b with
-    | false => simp only [Bool.false_eq_true, ↓reduceIte] at h; rw [← Result.ok_injective h]; exact ⟨rfl, rfl⟩
+    | false => simp only [Bool.false_eq_true, ↓reduceIte] at h; rw [← Result.ok_injective h]; exact ⟨rfl, rfl, rfl⟩
     | true =>
       simp only [↓reduceIte] at h
       rcases bind_eq_ok h with ⟨o2, _, h⟩
       cases o2 with
-      | none => rw [← Result.ok_injective h]; exact ⟨rfl, rfl⟩
+      | none => rw [← Result.ok_injective h]; exact ⟨rfl, rfl, rfl⟩
       | some _ =>
         rcases bind_eq_ok h with ⟨_, _, h⟩
         rcases bind_eq_ok h with ⟨_, _, h⟩
         rcases bind_eq_ok h with ⟨_, _, h⟩
-        rw [← Result.ok_injective h]; exact ⟨rfl, rfl⟩
+        rw [← Result.ok_injective h]; exact ⟨rfl, rfl, rfl⟩
 
 private theorem prepare_revoked_preserves_ri_and_sbs
     (w : CoreWorld) (id : CoreOriginalContinueIdentity) (receipt : CoreCaptureWorkEndReceipt)
     (dec : CoreCaptureDecision)
     (h : capture.continuation.prepare_revoked w id receipt = ok (core.result.Result.Ok dec)) :
-    dec.next.resource_indexes = w.resource_indexes ∧ dec.next.sandboxes = w.sandboxes := by
+    dec.next.resource_indexes = w.resource_indexes ∧ dec.next.sandboxes = w.sandboxes ∧
+    dec.next.net_slots = w.net_slots := by
   unfold capture.continuation.prepare_revoked at h
   rcases bind_eq_ok h with ⟨rPlan, _, h⟩; cases rPlan with
   | Err _ => simp [core.result.Result.Insts.CoreOpsTry.branch, core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual] at h
@@ -1895,7 +2155,7 @@ private theorem prepare_revoked_preserves_ri_and_sbs
         | some _ =>
           rcases bind_eq_ok h with ⟨_, _, h⟩; rcases if_err_eq_ok h with ⟨_, h⟩
           rw [world_clone_eq, bind_tc_ok] at h
-          rw [← core.result.Result.Ok.inj (Result.ok_injective h)]; exact ⟨rfl, rfl⟩
+          rw [← core.result.Result.Ok.inj (Result.ok_injective h)]; exact ⟨rfl, rfl, rfl⟩
         | none =>
           rcases bind_eq_ok h with ⟨r3, _, h⟩; cases r3 with
           | Err _ => simp [core.result.Result.Insts.CoreOpsTry.branch, core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual] at h
@@ -1915,15 +2175,17 @@ private theorem prepare_revoked_preserves_ri_and_sbs
                 rcases bind_eq_ok h with ⟨_, _, h⟩
                 rcases bind_eq_ok h with ⟨n2, hEnq, hRet⟩
                 rw [← core.result.Result.Ok.inj (Result.ok_injective hRet)]
-                rcases retire_ended_seal_preserves_ri_and_sbs _ n1 id receipt hRetire with ⟨h1Ri, h1Sb⟩
+                rcases retire_ended_seal_preserves_ri_and_sbs _ n1 id receipt hRetire with ⟨h1Ri, h1Sb, h1Ns⟩
                 have hE := enqueue_preserves n1 n2 _ hEnq
-                exact ⟨hE.2.2.2.2.2.2.1.trans h1Ri, hE.1.trans h1Sb⟩
+                have hENs := enqueue_preserves_net_slots n1 n2 _ hEnq
+                exact ⟨hE.2.2.2.2.2.2.1.trans h1Ri, hE.1.trans h1Sb, hENs.trans h1Ns⟩
 
 private theorem prepare_original_continue_preserves_ri_and_op_epoch
     (w : CoreWorld) (id : CoreOriginalContinueIdentity) (receipt : CoreCaptureWorkEndReceipt)
     (dec : CoreCaptureDecision)
     (h : capture.continuation.prepare_original_continue w id receipt = ok (core.result.Result.Ok dec)) :
     dec.next.resource_indexes = w.resource_indexes ∧
+    dec.next.net_slots = w.net_slots ∧
     ∀ oldRec nextRec,
       store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId w.sandboxes id.key.sandbox = ok (some oldRec) →
       (∀ op, oldRec.current_operation = some op → op.kind = .Pause → op.epoch = oldRec.epoch) →
@@ -1976,9 +2238,9 @@ private theorem prepare_original_continue_preserves_ri_and_op_epoch
             | Ok compDec =>
               simp only [core.result.Result.map_err, bind_tc_ok,
                 core.result.Result.Insts.CoreOpsTry.branch] at h
-              rcases prepare_revoked_preserves_ri_and_sbs compDec.next id receipt dec h with ⟨hPrRi, hPrSb⟩
-              rcases handle_request_compensate_preserves_ri_and_op_and_vm w _ compDec hComp with ⟨hCRi, hCInfo⟩
-              refine ⟨hPrRi.trans hCRi, fun oldRec nextRec hO hEp hN op' hOp' hK' => ?_⟩
+              rcases prepare_revoked_preserves_ri_and_sbs compDec.next id receipt dec h with ⟨hPrRi, hPrSb, hPrNs⟩
+              rcases handle_request_compensate_preserves_ri_and_op_and_vm w _ compDec hComp with ⟨hCRi, hCNs, hCInfo⟩
+              refine ⟨hPrRi.trans hCRi, hPrNs.trans hCNs, fun oldRec nextRec hO hEp hN op' hOp' hK' => ?_⟩
               rw [hPrSb] at hN
               rcases hCInfo oldRec nextRec op hO (by
                 have hOEq := store_get_some_unique _ w.sandboxes _ oldRec row hO hGetRow
@@ -1990,8 +2252,8 @@ private theorem prepare_original_continue_preserves_ri_and_op_epoch
               exact hOldOp.trans hEpEq.symm
         | Compensating _ | Succeeded | Failed _ =>
           simp only [hSt, bind_tc_ok, Bool.false_eq_true, ↓reduceIte] at h
-          rcases prepare_revoked_preserves_ri_and_sbs w id receipt dec h with ⟨hRi, hSb⟩
-          refine ⟨hRi, fun oldRec nextRec hO hEp hN op' hOp' hK' => ?_⟩
+          rcases prepare_revoked_preserves_ri_and_sbs w id receipt dec h with ⟨hRi, hSb, hNs⟩
+          refine ⟨hRi, hNs, fun oldRec nextRec hO hEp hN op' hOp' hK' => ?_⟩
           rw [hSb] at hN
           have hSame := store_get_some_unique _ w.sandboxes _ oldRec nextRec hO hN
           subst hSame
@@ -2007,6 +2269,7 @@ private theorem publish_original_continued_preserves_ri_and_capture
         oldRec.current_operation = some op →
         led.operation.id = op.id ∧ led.operation.epoch = op.epoch ∧ led.operation.kind = op.kind) :
     dec.next.resource_indexes = w.resource_indexes ∧
+    (StoreKeysUnique w.net_slots → StoreKeysUnique dec.next.net_slots) ∧
     ∀ oldRec newRec,
       store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId w.sandboxes id.key.sandbox = ok (some oldRec) →
       store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId dec.next.sandboxes id.key.sandbox = ok (some newRec) →
@@ -2039,7 +2302,7 @@ private theorem publish_original_continued_preserves_ri_and_capture
           | true =>
             simp only [↓reduceIte, world_clone_eq, bind_tc_ok] at h
             rw [← core.result.Result.Ok.inj (Result.ok_injective h)]
-            refine ⟨rfl, fun oldRec newRec hO hN => ?_⟩
+            refine ⟨rfl, fun hU => hU, fun oldRec newRec hO hN => ?_⟩
             rw [store_get_some_unique _ w.sandboxes _ newRec oldRec hN hO]
           | false =>
             exfalso
@@ -2083,10 +2346,11 @@ private theorem publish_original_continued_preserves_ri_and_capture
             rcases bind_eq_ok h with ⟨oLed, hGetLed, h⟩; cases oLed with | none => simp [core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch, core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual] at h | some ledger =>
             simp only [core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch, bind_tc_ok, operation_ledger_record_clone_eq] at h
             rcases bind_eq_ok h with ⟨_, _, h⟩; rcases bind_eq_ok h with ⟨_, _, h⟩
-            rcases bind_eq_ok h with ⟨_, _, h⟩; rcases bind_eq_ok h with ⟨_, _, h⟩
+            rcases bind_eq_ok h with ⟨sSl, hPutSl, h⟩; rcases bind_eq_ok h with ⟨_, _, h⟩
             rcases bind_eq_ok h with ⟨sSb, hPutSb, hRet⟩
             rw [← core.result.Result.Ok.inj (Result.ok_injective hRet)]
-            refine ⟨rfl, fun oldRec newRec hO hN => ?_⟩
+            refine ⟨rfl, fun hU => store_put_preserves_keys_unique _ netSlotId_lawful_eq
+              w.net_slots sSl _ _ hU hPutSl, fun oldRec newRec hO hN => ?_⟩
             have hOEq := store_get_some_unique _ w.sandboxes _ oldRec val1 hO hGetRow
             subst oldRec
             have hNEq := store_get_some_unique _ sSb _ newRec _ hN
@@ -2340,7 +2604,8 @@ private theorem handle_worker_unfold_arm
 private theorem apply_revocation_fence_vi
     (w next : CoreWorld) (sb : CoreSandboxId) (rec : CoreSandboxRecord)
     (h : worker.apply_revocation_fence w sb rec = ok next) :
-    VmIndexesPreserved w next sb := by
+    VmIndexesPreserved w next sb ∧
+    (StoreKeysUnique w.net_slots → StoreKeysUnique next.net_slots) := by
   unfold worker.apply_revocation_fence at h
   simp only [world_clone_eq, sandbox_record_clone_eq, bind_tc_ok] at h
   rcases bind_eq_ok h with ⟨_, _, h⟩
@@ -2349,24 +2614,26 @@ private theorem apply_revocation_fence_vi
   | none =>
     simp only [hNs] at h
     rw [← Result.ok_injective h]
-    exact vm_indexes_preserved_of_ri_eq w w sb rfl
+    exact ⟨vm_indexes_preserved_of_ri_eq w w sb rfl, id⟩
   | some slotId =>
     simp only [hNs] at h
     rcases bind_eq_ok h with ⟨oSl, _, h⟩
     cases oSl with
     | none =>
       rw [← Result.ok_injective h]
-      exact vm_indexes_preserved_of_ri_eq w w sb rfl
+      exact ⟨vm_indexes_preserved_of_ri_eq w w sb rfl, id⟩
     | some slot =>
       simp only [net_slot_clone_eq, bind_tc_ok] at h
-      exact (put_slot_preserves_vm_indexes _ next sb slotId _ h).1
+      exact ⟨(put_slot_preserves_vm_indexes _ next sb slotId _ h).1,
+        fun hU => put_slot_preserves_net_slots_uniq _ next slotId _ (by dsimp only; exact hU) h⟩
 
 private theorem handle_worker_install_fence_vi
     (w : CoreWorld) (id : CoreEffectId) (sb : CoreSandboxId) (ep : Std.U64) (term : Bool)
     (dec : CoreWorkerDecision)
     (hCmd : id.logical.command = .InstallFence sb ep term)
     (h : worker.handle_worker w id = ok (core.result.Result.Ok dec)) :
-    VmIndexesPreserved w dec.next sb := by
+    VmIndexesPreserved w dec.next sb ∧
+    (StoreKeysUnique w.net_slots → StoreKeysUnique dec.next.net_slots) := by
   have hPNone : worker.pause_stop.record w id = ok none := by
     simp [worker.pause_stop.record, EffectId.command, hCmd]
   rcases handle_worker_unfold_arm w id dec hPNone h with hLate | hLC | ⟨_, _, _, _, _, _, hBody⟩
@@ -2392,11 +2659,11 @@ private theorem handle_worker_install_fence_vi
             simp only [↓reduceIte] at hLate
             rcases bind_eq_ok hLate with ⟨_, _, hLate⟩
             rw [← core.result.Result.Ok.inj (Result.ok_injective hLate)]
-            exact vm_indexes_preserved_of_ri_eq w w sb rfl
+            exact ⟨vm_indexes_preserved_of_ri_eq w w sb rfl, fun hU => hU⟩
           | false =>
             simp only [Bool.false_eq_true, ↓reduceIte] at hLate
             rw [← core.result.Result.Ok.inj (Result.ok_injective hLate)]
-            exact vm_indexes_preserved_of_ri_eq w w sb rfl
+            exact ⟨vm_indexes_preserved_of_ri_eq w w sb rfl, fun hU => hU⟩
   · exfalso
     unfold worker.late_capture.record at hLC
     simp only [EffectId.command, hCmd, Command.sandbox, bind_tc_ok] at hLC
@@ -2433,7 +2700,7 @@ private theorem handle_worker_install_fence_vi
         rw [world_clone_eq, bind_tc_ok] at hASF
         rcases bind_eq_ok hASF with ⟨_, _, hASF⟩
         rw [← Result.ok_injective hASF]
-        exact vm_indexes_preserved_of_ri_eq w w sb rfl
+        exact ⟨vm_indexes_preserved_of_ri_eq w w sb rfl, fun hU => hU⟩
       | false =>
         simp only [Bool.false_eq_true, ↓reduceIte] at hBody
         rcases bind_eq_ok hBody with ⟨_, _, hBody⟩
@@ -2461,29 +2728,37 @@ private theorem prepare_resources_all_indexed
     (vm : CoreVmId) (slot : CoreNetSlotId)
     (hIdx : AllSandboxVmsIndexed w sb)
     (h : worker.prepare_resources w sb rec vm slot = ok next) :
-    AllSandboxVmsIndexed next sb := by
+    AllSandboxVmsIndexed next sb ∧
+    (StoreKeysUnique w.net_slots → StoreKeysUnique next.net_slots) := by
   unfold worker.prepare_resources at h
   rw [world_clone_eq, bind_tc_ok] at h
   rcases bind_eq_ok h with ⟨w1, hPutVm, h⟩
   rcases bind_eq_ok h with ⟨_, _, h⟩
   rcases bind_eq_ok h with ⟨w2, hPutSlot, h⟩
   have hIdx1 := put_vm_preserves_all_indexed w w1 vm _ sb hIdx hPutVm
+  have hNs1 := put_vm_preserves_net_slots w w1 vm _ hPutVm
   rcases put_slot_preserves_vm_indexes w1 w2 sb slot _ hPutSlot with ⟨hSub, hV2⟩
   have hIdx2 := all_indexed_of_vms_eq_and_subset w1 w2 sb hIdx1 hV2 hSub
+  have hNs2 : StoreKeysUnique w.net_slots → StoreKeysUnique w2.net_slots :=
+    fun hU => put_slot_preserves_net_slots_uniq w1 w2 slot _ (by rwa [hNs1]) hPutSlot
   rcases bind_eq_ok h with ⟨_, _, h⟩
   rcases bind_eq_ok h with ⟨_, _, h⟩
   by_cases ht : rec.terminal
   · simp only [ht, ↓reduceIte] at h
-    rw [← Result.ok_injective h]; exact hIdx2
+    rw [← Result.ok_injective h]; exact ⟨hIdx2, hNs2⟩
   · simp only [ht, Bool.false_eq_true, ↓reduceIte] at h
     rcases bind_eq_ok h with ⟨w3, hE1, h⟩
     rcases bind_eq_ok h with ⟨w4, hE2, hE3⟩
     have h1 := enqueue_preserves _ w3 _ hE1
     have h2 := enqueue_preserves w3 w4 _ hE2
     have h3 := enqueue_preserves w4 next _ hE3
-    exact all_indexed_of_ri_eq w2 next sb hIdx2
+    have h1n := enqueue_preserves_net_slots _ w3 _ hE1
+    have h2n := enqueue_preserves_net_slots w3 w4 _ hE2
+    have h3n := enqueue_preserves_net_slots w4 next _ hE3
+    exact ⟨all_indexed_of_ri_eq w2 next sb hIdx2
       (h3.2.1.trans (h2.2.1.trans h1.2.1))
-      (h3.2.2.2.2.2.2.1.trans (h2.2.2.2.2.2.2.1.trans h1.2.2.2.2.2.2.1))
+      (h3.2.2.2.2.2.2.1.trans (h2.2.2.2.2.2.2.1.trans h1.2.2.2.2.2.2.1)),
+      fun hU => by rw [h3n, h2n, h1n]; exact hNs2 hU⟩
 
 private theorem handle_worker_prepare_vm_aux
     (w : CoreWorld) (id : CoreEffectId) (sb : CoreSandboxId) (ep gen : Std.U64)
@@ -2493,7 +2768,8 @@ private theorem handle_worker_prepare_vm_aux
     (h : worker.handle_worker w id = ok (core.result.Result.Ok dec))
     (hIdx : AllSandboxVmsIndexed w sb) :
     store.Store.get VmId.Insts.CoreCmpPartialEqVmId w.vms vm = ok none ∧
-    AllSandboxVmsIndexed dec.next sb := by
+    AllSandboxVmsIndexed dec.next sb ∧
+    (StoreKeysUnique w.net_slots → StoreKeysUnique dec.next.net_slots) := by
   unfold worker.handle_worker at h
   have hPNone : worker.pause_stop.record w id = ok none := by
     simp [worker.pause_stop.record, EffectId.command, hCmd]
@@ -2538,7 +2814,7 @@ private theorem handle_worker_prepare_vm_aux
             rcases bind_eq_ok hLP with ⟨_, _, hLP⟩; rcases if_err_eq_ok hLP with ⟨_, hLP⟩
             rcases if_err_eq_ok hLP with ⟨_, hLP⟩; rcases if_err_eq_ok hLP with ⟨_, hLP⟩
             rcases bind_eq_ok hLP with ⟨wPrep, hPrep, hLP⟩
-            have hIdxP := prepare_resources_all_indexed w wPrep sb _ vm slot hIdx hPrep
+            rcases prepare_resources_all_indexed w wPrep sb _ vm slot hIdx hPrep with ⟨hIdxP, hNsP⟩
             rcases bind_eq_ok hLP with ⟨rOp, _, hLP⟩
             cases rOp with | Err _ => simp [core.result.Result.Insts.CoreOpsTry.branch, core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual] at hLP | Ok _ =>
             simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_tc_ok] at hLP
@@ -2550,7 +2826,7 @@ private theorem handle_worker_prepare_vm_aux
             rcases bind_eq_ok hLP with ⟨_, _, hLP⟩
             rcases bind_eq_ok hLP with ⟨_, _, hLP⟩
             rw [← core.result.Result.Ok.inj (Result.ok_injective hLP)]
-            exact all_indexed_of_ri_eq wPrep _ sb hIdxP rfl rfl
+            exact ⟨all_indexed_of_ri_eq wPrep _ sb hIdxP rfl rfl, hNsP⟩
   | false =>
     simp only [Bool.false_eq_true, ↓reduceIte] at h
     rcases bind_eq_ok h with ⟨oLC, hLC, h⟩
@@ -2618,7 +2894,8 @@ private theorem handle_worker_configure_network_vi
     (dec : CoreWorkerDecision)
     (hCmd : id.logical.command = .ConfigureNetwork sb ep gen vm slot policy)
     (h : worker.handle_worker w id = ok (core.result.Result.Ok dec)) :
-    VmIndexesPreserved w dec.next sb := by
+    VmIndexesPreserved w dec.next sb ∧
+    (StoreKeysUnique w.net_slots → StoreKeysUnique dec.next.net_slots) := by
   unfold worker.handle_worker at h
   have hPNone : worker.pause_stop.record w id = ok none := by
     simp [worker.pause_stop.record, EffectId.command, hCmd]
@@ -2651,9 +2928,10 @@ private theorem handle_worker_configure_network_vi
     rcases bind_eq_ok h with ⟨_, _, h⟩; rcases if_err_eq_ok h with ⟨_, h⟩
     rcases bind_eq_ok h with ⟨_, _, h⟩; rcases if_err_eq_ok h with ⟨_, h⟩
     rw [net_slot_clone_eq, bind_tc_ok] at h
-    rcases bind_eq_ok h with ⟨_, _, h⟩
+    rcases bind_eq_ok h with ⟨sSl, hPutSl, h⟩
     rw [← core.result.Result.Ok.inj (Result.ok_injective h)]
-    exact vm_indexes_preserved_of_ri_eq w w sb rfl
+    exact ⟨vm_indexes_preserved_of_ri_eq w w sb rfl,
+      fun hU => store_put_preserves_keys_unique _ netSlotId_lawful_eq w.net_slots sSl slot _ hU hPutSl⟩
   | false =>
     simp only [Bool.false_eq_true, ↓reduceIte] at h
     rcases bind_eq_ok h with ⟨oLC, hLC, h⟩
@@ -2694,14 +2972,16 @@ private theorem handle_worker_configure_network_vi
       simp only [world_clone_eq, net_slot_clone_eq, bind_tc_ok] at h
       rcases bind_eq_ok h with ⟨wN, hPS, hRet⟩
       rw [← core.result.Result.Ok.inj (Result.ok_injective hRet)]
-      exact (put_slot_preserves_vm_indexes w wN sb slot _ hPS).1
+      exact ⟨(put_slot_preserves_vm_indexes w wN sb slot _ hPS).1,
+        fun hU => put_slot_preserves_net_slots_uniq w wN slot _ hU hPS⟩
 
 private theorem handle_worker_apply_file_policy_ri
     (w : CoreWorld) (id : CoreEffectId) (sb : CoreSandboxId) (ep gen : Std.U64)
     (ws : FsId) (policy : FilePolicyRef) (dec : CoreWorkerDecision)
     (hCmd : id.logical.command = .ApplyFilePolicy sb ep gen ws policy)
     (h : worker.handle_worker w id = ok (core.result.Result.Ok dec)) :
-    dec.next.resource_indexes = w.resource_indexes := by
+    dec.next.resource_indexes = w.resource_indexes ∧
+    dec.next.net_slots = w.net_slots := by
   unfold worker.handle_worker at h
   have hPNone : worker.pause_stop.record w id = ok none := by
     simp [worker.pause_stop.record, EffectId.command, hCmd]
@@ -2726,6 +3006,7 @@ private theorem handle_worker_apply_file_policy_ri
     simp only [core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch, world_clone_eq, bind_tc_ok] at h
     rcases bind_eq_ok h with ⟨_, _, h⟩
     rw [← core.result.Result.Ok.inj (Result.ok_injective h)]
+    exact ⟨rfl, rfl⟩
   | false =>
     simp only [Bool.false_eq_true, ↓reduceIte] at h
     rcases bind_eq_ok h with ⟨oLC, hLC, h⟩
@@ -2757,6 +3038,7 @@ private theorem handle_worker_apply_file_policy_ri
       rw [world_clone_eq, bind_tc_ok] at h
       rcases bind_eq_ok h with ⟨_, _, h⟩
       rw [← core.result.Result.Ok.inj (Result.ok_injective h)]
+      exact ⟨rfl, rfl⟩
 
 private theorem handle_worker_activate_vm_aux
     (w : CoreWorld) (id : CoreEffectId) (sb : CoreSandboxId) (ep gen : Std.U64) (vm : CoreVmId)
@@ -2767,6 +3049,7 @@ private theorem handle_worker_activate_vm_aux
     (h : worker.handle_worker w id = ok (core.result.Result.Ok dec))
     (hIdx : AllSandboxVmsIndexed w sb) :
     AllSandboxVmsIndexed dec.next sb ∧
+    dec.next.net_slots = w.net_slots ∧
     (rec.phase = .Starting → rec.current_vm = some vm) := by
   rcases handle_worker_activate_vm_contract_proof w id sb ep gen vm dec hCmd h with
     ⟨oldRec, stored, hOldGet, hVmGet, hStSb, _, _, _, _, hCases⟩
@@ -2909,6 +3192,7 @@ private theorem handle_worker_activate_vm_aux
           exact hDirectTerm
       refine ⟨store_put_preserves_all_indexed_of_mem w { w with vms := sPut } sb vm stored val1
           hIdx hVmGet hSameSb hPutRaw rfl,
+        rfl,
         fun _ => absurd hTermEq (by simp [hNotTerm])⟩
     | false =>
       simp only [Bool.false_eq_true, ↓reduceIte] at h
@@ -2936,7 +3220,8 @@ private theorem handle_worker_activate_vm_aux
         cases b5 with
         | true =>
           have hNotSt : rec.phase ≠ .Starting := hPhIff.mp rfl
-          refine ⟨?_, fun hSt => absurd hSt hNotSt⟩
+          suffices AllSandboxVmsIndexed dec.next sb ∧ dec.next.net_slots = w.net_slots from
+            ⟨this.1, this.2, fun hSt => absurd hSt hNotSt⟩
           simp only [↓reduceIte] at h
           cases cont with | false => simp at h | true =>
           simp only [↓reduceIte] at h
@@ -2978,7 +3263,8 @@ private theorem handle_worker_activate_vm_aux
             cases b14 <;> simp only [↓reduceIte, Bool.false_eq_true, world_clone_eq, bind_tc_ok] at h <;>
               (rcases bind_eq_ok h with ⟨wN, hPV, hRet⟩
                rw [← core.result.Result.Ok.inj (Result.ok_injective hRet)]
-               exact put_vm_preserves_all_indexed w wN vm _ sb hIdx hPV)
+               exact ⟨put_vm_preserves_all_indexed w wN vm _ sb hIdx hPV,
+                 put_vm_preserves_net_slots w wN vm _ hPV⟩)
         | false =>
           simp only [Bool.false_eq_true, ↓reduceIte] at h
           cases cont with
@@ -3029,7 +3315,8 @@ private theorem handle_worker_activate_vm_aux
               cases b14 <;> simp only [↓reduceIte, Bool.false_eq_true, world_clone_eq, bind_tc_ok] at h <;>
                 (rcases bind_eq_ok h with ⟨wN, hPV, hRet⟩
                  rw [← core.result.Result.Ok.inj (Result.ok_injective hRet)]
-                 exact ⟨put_vm_preserves_all_indexed w wN vm _ sb hIdx hPV, fun _ => hCurVm⟩)
+                 exact ⟨put_vm_preserves_all_indexed w wN vm _ sb hIdx hPV,
+                   put_vm_preserves_net_slots w wN vm _ hPV, fun _ => hCurVm⟩)
           | false =>
           simp only [Bool.false_eq_true, ↓reduceIte] at h
           rcases if_err_eq_ok h with ⟨_, h⟩
@@ -3068,7 +3355,8 @@ private theorem handle_worker_activate_vm_aux
             rw [world_clone_eq, bind_tc_ok] at h
             rcases bind_eq_ok h with ⟨wN, hPV, hRet⟩
             rw [← core.result.Result.Ok.inj (Result.ok_injective hRet)]
-            exact ⟨put_vm_preserves_all_indexed w wN vm _ sb hIdx hPV, fun _ => hCurVm⟩
+            exact ⟨put_vm_preserves_all_indexed w wN vm _ sb hIdx hPV,
+              put_vm_preserves_net_slots w wN vm _ hPV, fun _ => hCurVm⟩
   · rw [hNotTerm] at hTermT; cases hTermT
 
 private theorem handle_worker_freeze_vm_idx
@@ -3077,7 +3365,8 @@ private theorem handle_worker_freeze_vm_idx
     (hCmd : id.logical.command = .FreezeVm sb ep gen vm)
     (h : worker.handle_worker w id = ok (core.result.Result.Ok dec))
     (hIdx : AllSandboxVmsIndexed w sb) :
-    AllSandboxVmsIndexed dec.next sb := by
+    AllSandboxVmsIndexed dec.next sb ∧
+    dec.next.net_slots = w.net_slots := by
   unfold worker.handle_worker at h
   have hPNone : worker.pause_stop.record w id = ok none := by
     simp [worker.pause_stop.record, EffectId.command, hCmd]
@@ -3159,7 +3448,8 @@ private theorem handle_worker_freeze_vm_idx
       rw [world_clone_eq, bind_tc_ok] at hI
       rcases bind_eq_ok hI with ⟨wN, hPV, hRet⟩
       rw [← core.result.Result.Ok.inj (Result.ok_injective hRet)]
-      exact put_vm_preserves_all_indexed w wN vm _ sb hIdx hPV
+      exact ⟨put_vm_preserves_all_indexed w wN vm _ sb hIdx hPV,
+        put_vm_preserves_net_slots w wN vm _ hPV⟩
     | none =>
       rcases bind_eq_ok h with ⟨o3, _, h⟩
       cases o3 with | none => simp at h | some record =>
@@ -3185,7 +3475,8 @@ private theorem handle_worker_freeze_vm_idx
       rw [world_clone_eq, bind_tc_ok] at h
       rcases bind_eq_ok h with ⟨wN, hPV, hRet⟩
       rw [← core.result.Result.Ok.inj (Result.ok_injective hRet)]
-      exact put_vm_preserves_all_indexed w wN vm _ sb hIdx hPV
+      exact ⟨put_vm_preserves_all_indexed w wN vm _ sb hIdx hPV,
+        put_vm_preserves_net_slots w wN vm _ hPV⟩
 
 private theorem handle_worker_seal_snapshot_vi
     (w : CoreWorld) (id : CoreEffectId) (sb : CoreSandboxId) (ep gen : Std.U64)
@@ -3193,7 +3484,8 @@ private theorem handle_worker_seal_snapshot_vi
     (dec : CoreWorkerDecision)
     (hCmd : id.logical.command = .SealSnapshot sb ep gen vm ws snap man)
     (h : worker.handle_worker w id = ok (core.result.Result.Ok dec)) :
-    VmIndexesPreserved w dec.next sb := by
+    VmIndexesPreserved w dec.next sb ∧
+    dec.next.net_slots = w.net_slots := by
   unfold worker.handle_worker at h
   have hPNone : worker.pause_stop.record w id = ok none := by
     simp [worker.pause_stop.record, EffectId.command, hCmd]
@@ -3279,7 +3571,8 @@ private theorem handle_worker_seal_snapshot_vi
       rw [world_clone_eq, bind_tc_ok] at hI
       rcases bind_eq_ok hI with ⟨wN, hPS, hRet⟩
       rw [← core.result.Result.Ok.inj (Result.ok_injective hRet)]
-      exact (put_snapshot_preserves_vm_indexes w wN sb snap _ hPS).1
+      exact ⟨(put_snapshot_preserves_vm_indexes w wN sb snap _ hPS).1,
+        put_snapshot_preserves_net_slots w wN snap _ hPS⟩
     | none =>
       rcases bind_eq_ok h with ⟨o3, _, h⟩
       cases o3 with | none => simp at h | some record =>
@@ -3316,14 +3609,16 @@ private theorem handle_worker_seal_snapshot_vi
       rw [world_clone_eq, bind_tc_ok] at h
       rcases bind_eq_ok h with ⟨wN, hPS, hRet⟩
       rw [← core.result.Result.Ok.inj (Result.ok_injective hRet)]
-      exact (put_snapshot_preserves_vm_indexes w wN sb snap _ hPS).1
+      exact ⟨(put_snapshot_preserves_vm_indexes w wN sb snap _ hPS).1,
+        put_snapshot_preserves_net_slots w wN snap _ hPS⟩
 
 private theorem handle_worker_commit_snapshot_vi
     (w : CoreWorld) (id : CoreEffectId) (sb : CoreSandboxId) (ep gen : Std.U64)
     (snap : CoreSnapshotId) (man : SnapshotManifestRef) (dec : CoreWorkerDecision)
     (hCmd : id.logical.command = .CommitSnapshot sb ep gen snap man)
     (h : worker.handle_worker w id = ok (core.result.Result.Ok dec)) :
-    VmIndexesPreserved w dec.next sb := by
+    VmIndexesPreserved w dec.next sb ∧
+    dec.next.net_slots = w.net_slots := by
   unfold worker.handle_worker at h
   -- Unfold pause_stop.record and pause_stop.execute directly
   rcases bind_eq_ok h with ⟨oPR, hRecPR, h⟩
@@ -3404,7 +3699,8 @@ private theorem handle_worker_commit_snapshot_vi
       rcases bind_eq_ok hI with ⟨_, _, hI⟩
       rcases bind_eq_ok hI with ⟨wN, hPS, hRet⟩
       rw [← core.result.Result.Ok.inj (Result.ok_injective hRet)]
-      exact (put_snapshot_preserves_vm_indexes _ wN sb snap _ hPS).1
+      exact ⟨(put_snapshot_preserves_vm_indexes _ wN sb snap _ hPS).1,
+        by simpa using put_snapshot_preserves_net_slots _ wN snap _ hPS⟩
   | none =>
       unfold worker.pause_stop.commit_snapshot at hPR
       rcases bind_eq_ok hPR with ⟨oSn, _, hPR⟩; cases oSn with | none => simp at hPR | some snapRec =>
@@ -3437,18 +3733,20 @@ private theorem handle_worker_commit_snapshot_vi
       rcases bind_eq_ok hPR with ⟨_, _, hPR⟩
       rcases bind_eq_ok hPR with ⟨w1, hPS, hPR⟩
       have hVi1 := (put_snapshot_preserves_vm_indexes _ w1 sb snap _ hPS).1
+      have hNs1 := put_snapshot_preserves_net_slots _ w1 snap _ hPS
       rcases bind_eq_ok hPR with ⟨b7, _, hPR⟩
       cases b7 with
       | false =>
         simp only [Bool.false_eq_true, ↓reduceIte] at hPR
         rw [← core.result.Result.Ok.inj (Result.ok_injective hPR)]
-        exact hVi1
+        exact ⟨hVi1, hNs1⟩
       | true =>
         simp only [↓reduceIte] at hPR
         rcases bind_eq_ok hPR with ⟨w2, hEnq, hRet⟩
         rw [← core.result.Result.Ok.inj (Result.ok_injective hRet)]
         have hE := enqueue_preserves_ri w1 w2 _ hEnq
-        intro idx hIdx
+        have hENs := enqueue_preserves_net_slots w1 w2 _ hEnq
+        refine ⟨fun idx hIdx => ?_, hENs.trans hNs1⟩
         rw [hE]
         exact hVi1 idx hIdx
 
@@ -3459,7 +3757,8 @@ private theorem handle_worker_stop_vm_idx
     (hCmd : id.logical.command = .StopVm sb ep gen vm)
     (hIdx : AllSandboxVmsIndexed w sb)
     (h : worker.handle_worker w id = ok (core.result.Result.Ok dec)) :
-    AllSandboxVmsIndexed dec.next sb := by
+    AllSandboxVmsIndexed dec.next sb ∧
+    dec.next.net_slots = w.net_slots := by
   unfold worker.handle_worker at h
   rcases bind_eq_ok h with ⟨oPR, hRecPR, h⟩
   unfold worker.pause_stop.record at hRecPR
@@ -3531,7 +3830,8 @@ private theorem handle_worker_stop_vm_idx
     simp only [world_clone_eq, bind_tc_ok] at hPR
     rcases bind_eq_ok hPR with ⟨wN, hPV, hRet⟩
     rw [← core.result.Result.Ok.inj (Result.ok_injective hRet)]
-    exact put_vm_preserves_all_indexed w wN vm _ sb hIdx hPV
+    exact ⟨put_vm_preserves_all_indexed w wN vm _ sb hIdx hPV,
+      put_vm_preserves_net_slots w wN vm _ hPV⟩
   | false =>
     simp only [Bool.false_eq_true, ↓reduceIte] at hPR
     rcases bind_eq_ok hPR with ⟨_, _, hPR⟩; rcases if_not_err_eq_ok hPR with ⟨_, hPR⟩
@@ -3541,7 +3841,8 @@ private theorem handle_worker_stop_vm_idx
     simp only [world_clone_eq, bind_tc_ok] at hPR
     rcases bind_eq_ok hPR with ⟨wN, hPV, hRet⟩
     rw [← core.result.Result.Ok.inj (Result.ok_injective hRet)]
-    exact put_vm_preserves_all_indexed w wN vm _ sb hIdx hPV
+    exact ⟨put_vm_preserves_all_indexed w wN vm _ sb hIdx hPV,
+      put_vm_preserves_net_slots w wN vm _ hPV⟩
 
 private theorem handle_worker_abort_prepare_aux
     (w : CoreWorld) (id : CoreEffectId) (sb : CoreSandboxId) (ep gen : Std.U64)
@@ -3550,7 +3851,8 @@ private theorem handle_worker_abort_prepare_aux
     (h : worker.handle_worker w id = ok (core.result.Result.Ok dec))
     (hIdx : AllSandboxVmsIndexed w sb) :
     store.Store.get VmId.Insts.CoreCmpPartialEqVmId w.vms vm = ok none ∧
-    AllSandboxVmsIndexed dec.next sb := by
+    AllSandboxVmsIndexed dec.next sb ∧
+    (StoreKeysUnique w.net_slots → StoreKeysUnique dec.next.net_slots) := by
   unfold worker.handle_worker at h
   have hPNone : worker.pause_stop.record w id = ok none := by
     simp [worker.pause_stop.record, EffectId.command, hCmd]
@@ -3645,8 +3947,10 @@ private theorem handle_worker_abort_prepare_aux
           rcases bind_eq_ok h with ⟨w2, hPS, hRet⟩
           rw [← core.result.Result.Ok.inj (Result.ok_injective hRet)]
           have hIdx1 := put_vm_preserves_all_indexed w w1 vm _ sb hIdx hPV
+          have hNs1 := put_vm_preserves_net_slots w w1 vm _ hPV
           rcases put_slot_preserves_vm_indexes w1 w2 sb slot _ hPS with ⟨hSub, hV2⟩
-          exact all_indexed_of_vms_eq_and_subset w1 w2 sb hIdx1 hV2 hSub
+          exact ⟨all_indexed_of_vms_eq_and_subset w1 w2 sb hIdx1 hV2 hSub,
+            fun hU => put_slot_preserves_net_slots_uniq w1 w2 slot _ (by rwa [hNs1]) hPS⟩
         · simp only [↓reduceIte] at h
           rcases bind_eq_ok h with ⟨_, _, h⟩; rcases if_err_eq_ok h with ⟨_, h⟩
           simp only [world_clone_eq, bind_tc_ok] at h
@@ -3655,8 +3959,10 @@ private theorem handle_worker_abort_prepare_aux
           rcases bind_eq_ok h with ⟨w2, hPS, hRet⟩
           rw [← core.result.Result.Ok.inj (Result.ok_injective hRet)]
           have hIdx1 := put_vm_preserves_all_indexed w w1 vm _ sb hIdx hPV
+          have hNs1 := put_vm_preserves_net_slots w w1 vm _ hPV
           rcases put_slot_preserves_vm_indexes w1 w2 sb slot _ hPS with ⟨hSub, hV2⟩
-          exact all_indexed_of_vms_eq_and_subset w1 w2 sb hIdx1 hV2 hSub
+          exact ⟨all_indexed_of_vms_eq_and_subset w1 w2 sb hIdx1 hV2 hSub,
+            fun hU => put_slot_preserves_net_slots_uniq w1 w2 slot _ (by rwa [hNs1]) hPS⟩
       | false =>
         simp only [hSeal, Bool.false_eq_true, ↓reduceIte] at h
         cases Result.ok_injective h
@@ -3795,7 +4101,8 @@ private theorem handle_worker_cleanup_slot_vi
     (slot : CoreNetSlotId) (dec : CoreWorkerDecision)
     (hCmd : id.logical.command = .CleanupSlot sb gen slot)
     (h : worker.handle_worker w id = ok (core.result.Result.Ok dec)) :
-    VmIndexesPreserved w dec.next sb := by
+    VmIndexesPreserved w dec.next sb ∧
+    (StoreKeysUnique w.net_slots → StoreKeysUnique dec.next.net_slots) := by
   unfold worker.handle_worker at h
   have hPNone : worker.pause_stop.record w id = ok none := by
     simp [worker.pause_stop.record, EffectId.command, hCmd]
@@ -3858,13 +4165,236 @@ private theorem handle_worker_cleanup_slot_vi
         simp only [world_clone_eq, net_slot_clone_eq, bind_tc_ok] at h
         rcases bind_eq_ok h with ⟨wN, hPS, hRet⟩
         rw [← core.result.Result.Ok.inj (Result.ok_injective hRet)]
-        exact (put_slot_preserves_vm_indexes w wN sb slot _ hPS).1
+        exact ⟨(put_slot_preserves_vm_indexes w wN sb slot _ hPS).1,
+          fun hU => put_slot_preserves_net_slots_uniq w wN slot _ hU hPS⟩
       | some _ =>
         rcases bind_eq_ok h with ⟨_, _, h⟩; rcases if_err_eq_ok h with ⟨_, h⟩
         simp only [world_clone_eq, net_slot_clone_eq, bind_tc_ok] at h
         rcases bind_eq_ok h with ⟨wN, hPS, hRet⟩
         rw [← core.result.Result.Ok.inj (Result.ok_injective hRet)]
-        exact (put_slot_preserves_vm_indexes w wN sb slot _ hPS).1
+        exact ⟨(put_slot_preserves_vm_indexes w wN sb slot _ hPS).1,
+          fun hU => put_slot_preserves_net_slots_uniq w wN slot _ hU hPS⟩
+
+private theorem filter_length_set_true_to_false {α : Type} (l : List α) (p : α → Bool)
+    (i : Nat) (x : α) (hiLt : i < l.length)
+    (hOld : p l[i] = true) (hNew : p x = false) :
+    ((l.set i x).filter p).length < (l.filter p).length := by
+  have hSplit : l = l.take i ++ l[i] :: l.drop (i + 1) := by
+    calc l = l.take i ++ l.drop i := (List.take_append_drop i l).symm
+      _ = l.take i ++ l[i] :: l.drop (i + 1) := by rw [List.drop_eq_getElem_cons hiLt]
+  have hLenOld : (l.filter p).length =
+      ((l.take i).filter p).length + 1 + ((l.drop (i + 1)).filter p).length := by
+    conv_lhs => rw [hSplit]
+    simp only [List.filter_append, List.filter_cons, hOld, ↓reduceIte,
+      List.length_append, List.length_cons]
+    omega
+  have hLenNew : ((l.set i x).filter p).length =
+      ((l.take i).filter p).length + ((l.drop (i + 1)).filter p).length := by
+    rw [List.set_eq_take_append_cons_drop, if_pos hiLt]
+    simp only [List.filter_append, List.filter_cons, hNew, Bool.false_eq_true, ↓reduceIte,
+      List.length_append]
+  omega
+
+private theorem uncleanedVmsCount_put_reclaimed
+    (w : CoreWorld) (vms' : store.Store CoreVmId CoreVm)
+    (sb : CoreSandboxId) (vmId : CoreVmId) (stored : CoreVm)
+    (hGet : store.Store.get VmId.Insts.CoreCmpPartialEqVmId w.vms vmId = ok (some stored))
+    (hSb : stored.sandbox = sb) (hNotRec : stored.status ≠ .Reclaimed)
+    (hPut : store.Store.put VmId.Insts.CoreCmpPartialEqVmId w.vms vmId
+      { stored with status := .Reclaimed } = ok vms') :
+    uncleanedVmsCount { w with vms := vms' } sb < uncleanedVmsCount w sb := by
+  unfold uncleanedVmsCount
+  rcases store_put_entries VmId.Insts.CoreCmpPartialEqVmId vmId_lawful_eq
+    w.vms vms' vmId { stored with status := .Reclaimed } hPut with
+    ⟨i, hiLt, hiKey, hiMin, hSet⟩ | ⟨hAbs, _⟩
+  · have hGetI : store.Store.get VmId.Insts.CoreCmpPartialEqVmId w.vms vmId =
+        ok (some (w.vms.entries.val[i]).2) :=
+      store_get_of_first VmId.Insts.CoreCmpPartialEqVmId vmId_lawful_eq
+        w.vms vmId (w.vms.entries.val[i]).2 i hiLt (Prod.ext hiKey rfl) hiMin
+    have hEqVal : (w.vms.entries.val[i]).2 = stored :=
+      store_get_some_unique _ w.vms vmId _ stored hGetI hGet
+    rw [hSet]
+    apply filter_length_set_true_to_false w.vms.entries.val (isUncleanedVmFor sb) i
+      (vmId, { stored with status := .Reclaimed }) hiLt
+    · simpa [isUncleanedVmFor, hEqVal, hSb] using hNotRec
+    · simp [isUncleanedVmFor]
+  · exfalso
+    rcases store_get_spec VmId.Insts.CoreCmpPartialEqVmId vmId_lawful_eq
+      w.vms vmId (some stored) hGet with ⟨j, hjLt, hjEq, _⟩
+    exact hAbs j hjLt (by rw [hjEq])
+
+private theorem uncleanedNetSlotsCount_put_reclaimed
+    (w : CoreWorld) (slots' : store.Store CoreNetSlotId NetSlot)
+    (sb : CoreSandboxId) (slotId : CoreNetSlotId) (stored : NetSlot)
+    (hGet : store.Store.get NetSlotId.Insts.CoreCmpPartialEqNetSlotId w.net_slots slotId = ok (some stored))
+    (hSb : stored.sandbox = sb) (hNotRec : stored.reclaimed = false)
+    (hPut : store.Store.put NetSlotId.Insts.CoreCmpPartialEqNetSlotId w.net_slots slotId
+      { stored with active := false, reclaimed := true } = ok slots') :
+    uncleanedNetSlotsCount { w with net_slots := slots' } sb < uncleanedNetSlotsCount w sb := by
+  unfold uncleanedNetSlotsCount
+  rcases store_put_entries NetSlotId.Insts.CoreCmpPartialEqNetSlotId netSlotId_lawful_eq
+    w.net_slots slots' slotId { stored with active := false, reclaimed := true } hPut with
+    ⟨i, hiLt, hiKey, hiMin, hSet⟩ | ⟨hAbs, _⟩
+  · have hGetI : store.Store.get NetSlotId.Insts.CoreCmpPartialEqNetSlotId w.net_slots slotId =
+        ok (some (w.net_slots.entries.val[i]).2) :=
+      store_get_of_first NetSlotId.Insts.CoreCmpPartialEqNetSlotId netSlotId_lawful_eq
+        w.net_slots slotId (w.net_slots.entries.val[i]).2 i hiLt (Prod.ext hiKey rfl) hiMin
+    have hEqVal : (w.net_slots.entries.val[i]).2 = stored :=
+      store_get_some_unique _ w.net_slots slotId _ stored hGetI hGet
+    rw [hSet]
+    apply filter_length_set_true_to_false w.net_slots.entries.val (isUncleanedNetSlotFor sb) i
+      (slotId, { stored with active := false, reclaimed := true }) hiLt
+    · simp [isUncleanedNetSlotFor, hEqVal, hSb, hNotRec]
+    · simp [isUncleanedNetSlotFor]
+  · exfalso
+    rcases store_get_spec NetSlotId.Insts.CoreCmpPartialEqNetSlotId netSlotId_lawful_eq
+      w.net_slots slotId (some stored) hGet with ⟨j, hjLt, hjEq, _⟩
+    exact hAbs j hjLt (by rw [hjEq])
+
+private theorem handle_worker_cleanup_slot_reclaim_spec
+    (w : CoreWorld) (id : CoreEffectId) (sb : CoreSandboxId) (gen : Std.U64)
+    (slot : CoreNetSlotId) (stored : NetSlot) (dec : CoreWorkerDecision)
+    (hCmd : id.logical.command = .CleanupSlot sb gen slot)
+    (hGet : store.Store.get NetSlotId.Insts.CoreCmpPartialEqNetSlotId w.net_slots slot = ok (some stored))
+    (h : worker.handle_worker w id = ok (core.result.Result.Ok dec)) :
+    ∃ wN,
+      worker.put_slot w slot { stored with active := false, reclaimed := true } = ok wN ∧
+      dec.next = wN := by
+  unfold worker.handle_worker at h
+  have hPNone : worker.pause_stop.record w id = ok none := by
+    simp [worker.pause_stop.record, EffectId.command, hCmd]
+  rw [hPNone, bind_tc_ok] at h
+  rcases bind_eq_ok h with ⟨_, _, h⟩; rcases if_err_eq_ok h with ⟨_, h⟩
+  rw [hCmd, command_clone_eq, bind_tc_ok] at h
+  rcases bind_eq_ok h with ⟨_, _, h⟩
+  rcases bind_eq_ok h with ⟨_, _, h⟩; rcases if_err_eq_ok h with ⟨_, h⟩
+  rcases bind_eq_ok h with ⟨_, _, h⟩; rcases if_not_err_eq_ok h with ⟨_, h⟩
+  rcases bind_eq_ok h with ⟨_, _, h⟩
+  rcases bind_eq_ok h with ⟨_, _, h⟩; rcases if_not_err_eq_ok h with ⟨_, h⟩
+  rcases bind_eq_ok h with ⟨bAb, _, h⟩
+  cases bAb with
+  | true =>
+    simp only [↓reduceIte] at h
+    unfold terminal.record_late_startup at h
+    rcases bind_eq_ok h with ⟨bCur, _, h⟩
+    cases bCur with | false => simp at h | true =>
+    simp only [↓reduceIte, EffectId.command, hCmd, Command.sandbox, bind_tc_ok] at h
+    rcases bind_eq_ok h with ⟨oR, _, h⟩
+    cases oR with | none => simp [core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch, core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual] at h | some _ =>
+    simp only [core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch, world_clone_eq, bind_tc_ok] at h
+    exact absurd h (by simp)
+  | false =>
+    simp only [Bool.false_eq_true, ↓reduceIte] at h
+    rcases bind_eq_ok h with ⟨oLC, hLC, h⟩
+    cases oLC with
+    | some _ =>
+      exfalso; unfold worker.late_capture.record at hLC
+      simp only [EffectId.command, hCmd, Command.sandbox, bind_tc_ok] at hLC
+      rcases bind_eq_ok hLC with ⟨oR, _, hLC⟩
+      cases oR with | none => simp [core.option.Option.Insts.CoreOpsTry_traitTry.branch, core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionInfallible.from_residual] at hLC | some row =>
+      simp only [core.option.Option.Insts.CoreOpsTry_traitTry.branch, bind_tc_ok] at hLC
+      cases ht : row.terminal with
+      | false => simp [ht] at hLC
+      | true =>
+        simp only [ht, ↓reduceIte] at hLC
+        rcases bind_eq_ok hLC with ⟨b, _, hLC⟩; cases b <;> simp at hLC
+    | none =>
+      rcases bind_eq_ok h with ⟨o3, hGet3, h⟩
+      rw [hGet] at hGet3
+      have hO3 := Result.ok_injective hGet3; subst hO3
+      rcases bind_eq_ok h with ⟨_, _, h⟩; rcases if_err_eq_ok h with ⟨_, h⟩
+      cases hcg : (stored.generation != gen) with
+      | true => simp [hcg] at h
+      | false =>
+      simp only [hcg, Bool.false_eq_true, ↓reduceIte] at h
+      cases hre : stored.reclaimed with
+      | true =>
+        simp only [hre, ↓reduceIte] at h
+        split at h <;> cases Result.ok_injective h
+      | false =>
+      simp only [hre, Bool.false_eq_true, ↓reduceIte] at h
+      cases hac : stored.active with
+      | true => simp only [hac, ↓reduceIte] at h; cases Result.ok_injective h
+      | false =>
+      simp only [hac, Bool.false_eq_true, ↓reduceIte] at h
+      rcases bind_eq_ok h with ⟨o4, _, h⟩
+      cases o4 with
+      | none =>
+        simp only [world_clone_eq, net_slot_clone_eq, bind_tc_ok] at h
+        rcases bind_eq_ok h with ⟨wN, hPS, hRet⟩
+        exact ⟨wN, hPS, (congrArg worker.WorkerDecision.next (core.result.Result.Ok.inj (Result.ok_injective hRet))).symm⟩
+      | some _ =>
+        rcases bind_eq_ok h with ⟨_, _, h⟩; rcases if_err_eq_ok h with ⟨_, h⟩
+        simp only [world_clone_eq, net_slot_clone_eq, bind_tc_ok] at h
+        rcases bind_eq_ok h with ⟨wN, hPS, hRet⟩
+        exact ⟨wN, hPS, (congrArg worker.WorkerDecision.next (core.result.Result.Ok.inj (Result.ok_injective hRet))).symm⟩
+
+private theorem worker_cleanup_vm_preserves_net_slots
+    (w : CoreWorld) (id : CoreEffectId) (sb : CoreSandboxId) (gen : Std.U64) (vm : CoreVmId)
+    (dec : CoreWorkerDecision)
+    (hCmd : id.logical.command = .CleanupVm sb gen vm)
+    (h : worker.handle_worker w id = ok (core.result.Result.Ok dec)) :
+    dec.next.net_slots = w.net_slots := by
+  unfold worker.handle_worker at h
+  have hPNone : worker.pause_stop.record w id = ok none := by
+    simp [worker.pause_stop.record, EffectId.command, hCmd]
+  rw [hPNone, bind_tc_ok] at h
+  rcases bind_eq_ok h with ⟨_, _, h⟩; rcases if_err_eq_ok h with ⟨_, h⟩
+  rw [hCmd, command_clone_eq, bind_tc_ok] at h
+  rcases bind_eq_ok h with ⟨_, _, h⟩
+  rcases bind_eq_ok h with ⟨_, _, h⟩; rcases if_err_eq_ok h with ⟨_, h⟩
+  rcases bind_eq_ok h with ⟨_, _, h⟩; rcases if_not_err_eq_ok h with ⟨_, h⟩
+  rcases bind_eq_ok h with ⟨_, _, h⟩
+  rcases bind_eq_ok h with ⟨_, _, h⟩; rcases if_not_err_eq_ok h with ⟨_, h⟩
+  rcases bind_eq_ok h with ⟨bAb, _, h⟩
+  cases bAb with
+  | true =>
+    simp only [↓reduceIte] at h
+    unfold terminal.record_late_startup at h
+    rcases bind_eq_ok h with ⟨bCur, _, h⟩
+    cases bCur with | false => simp at h | true =>
+    simp only [↓reduceIte, EffectId.command, hCmd, Command.sandbox, bind_tc_ok] at h
+    rcases bind_eq_ok h with ⟨oR, _, h⟩
+    cases oR with | none => simp [core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch, core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual] at h | some _ =>
+    simp only [core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch, world_clone_eq, bind_tc_ok] at h
+    exact absurd h (by simp)
+  | false =>
+    simp only [Bool.false_eq_true, ↓reduceIte] at h
+    rcases bind_eq_ok h with ⟨oLC, hLC, h⟩
+    cases oLC with
+    | some _ =>
+      exfalso; unfold worker.late_capture.record at hLC
+      simp only [EffectId.command, hCmd, Command.sandbox, bind_tc_ok] at hLC
+      rcases bind_eq_ok hLC with ⟨oR, _, hLC⟩
+      cases oR with | none => simp [core.option.Option.Insts.CoreOpsTry_traitTry.branch, core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionInfallible.from_residual] at hLC | some row =>
+      simp only [core.option.Option.Insts.CoreOpsTry_traitTry.branch, bind_tc_ok] at hLC
+      cases ht : row.terminal with
+      | false => simp [ht] at hLC
+      | true =>
+        simp only [ht, ↓reduceIte] at hLC
+        rcases bind_eq_ok hLC with ⟨b, _, hLC⟩; cases b <;> simp at hLC
+    | none =>
+      rcases bind_eq_ok h with ⟨o3, _, h⟩
+      cases o3 with | none => simp at h | some stored =>
+      rcases bind_eq_ok h with ⟨_, _, h⟩; rcases if_err_eq_ok h with ⟨_, h⟩
+      cases hcg : (stored.generation != gen) with
+      | true => rw [hcg] at h; simp at h
+      | false =>
+      simp only [hcg, Bool.false_eq_true, ↓reduceIte] at h
+      rcases bind_eq_ok h with ⟨_, _, h⟩; rcases if_err_eq_ok h with ⟨_, h⟩
+      rcases bind_eq_ok h with ⟨o4, _, h⟩
+      cases o4 with
+      | none =>
+        simp only [world_clone_eq, bind_tc_ok] at h
+        rcases bind_eq_ok h with ⟨wN, hPV, hRet⟩
+        rw [← core.result.Result.Ok.inj (Result.ok_injective hRet)]
+        exact put_vm_preserves_net_slots w wN vm _ hPV
+      | some _ =>
+        rcases bind_eq_ok h with ⟨_, _, h⟩; rcases if_err_eq_ok h with ⟨_, h⟩
+        simp only [world_clone_eq, bind_tc_ok] at h
+        rcases bind_eq_ok h with ⟨wN, hPV, hRet⟩
+        rw [← core.result.Result.Ok.inj (Result.ok_injective hRet)]
+        exact put_vm_preserves_net_slots w wN vm _ hPV
 
 end ExtractedPreservationHelpers
 
@@ -3930,7 +4460,7 @@ theorem v9_refinement_abstraction_sound_impl :
     ∀ (w : ConcreteWorld), ConcreteInv w → KernelSafe (abstractState w) := by
   intro w hInv
   rcases hInv with
-    ⟨_, _, _, _, _, _, _, _, hRun, hPausing, hPaused, hStarting, hRevoking, hDestroyed,
+    ⟨_, _, _, _, _, _, _, _, _, hRun, hPausing, hPaused, hStarting, hRevoking, hDestroyed,
      _, hSettled, hCoh, hProm, hPromUncom⟩
   rcases promote_recoverable_implies_flags w.promote hProm with
     ⟨hPromNe, hPromDur, hPromPin, hPromComPin⟩
@@ -4121,12 +4651,12 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
       (KernelStep (abstractState w) (abstractState w') ∨ abstractState w' = abstractState w) := by
   intro w w' hInv hStep
   rcases hInv with
-    ⟨hGetRec, hSbUniq, hVmUniq, hAllIdx, hCurVmSb, hCurCap, hCtrlUp, hCapNoOrig,
+    ⟨hGetRec, hSbUniq, hVmUniq, hNsUniq, hAllIdx, hCurVmSb, hCurCap, hCtrlUp, hCapNoOrig,
      hRun, hPausing, hPaused, hStarting, hRevoking, hDestroyed,
      hWriteOnce, hSettled, hCoh, hProm, hPromUncom⟩
   cases hStep with
   | writeData vm newDigest hNotCrash hPhase hVms =>
-    refine ⟨⟨hGetRec, hSbUniq, hVmUniq, hAllIdx, hCurVmSb, hCurCap, hCtrlUp, hCapNoOrig,
+    refine ⟨⟨hGetRec, hSbUniq, hVmUniq, hNsUniq, hAllIdx, hCurVmSb, hCurCap, hCtrlUp, hCapNoOrig,
       hRun, hPausing,
       (fun hP => by rw [hPhase] at hP; cases hP),
       (fun hS => by rw [hPhase] at hS; cases hS),
@@ -4148,13 +4678,13 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
     subst hHandEq
     have hOrigNone := accepted_orig_cont_none hAcc hAccOk
     rcases handle_request_pause_preserves_ri_and_op_epoch w.coreWorld req dec hHandle with
-      ⟨hRiEq, hOpEp⟩
+      ⟨hRiEq, hNsEq, hOpEp⟩
     rw [hReqSb] at hOpEp
     have hAllIdx' := all_indexed_of_ri_eq w.coreWorld dec.next w.sandboxId hAllIdx hVmsEq hRiEq
     have hSbUniq' := store_put_preserves_keys_unique _ sandboxId_lawful_eq
       w.coreWorld.sandboxes dec.next.sandboxes w.sandboxId updated hSbUniq hPut
     rcases (hRun hOldPh).1 with ⟨vm, hVmEq, hExecEq⟩
-    refine ⟨⟨hNextGet, hSbUniq', by rwa [hVmsEq], hAllIdx',
+    refine ⟨⟨hNextGet, hSbUniq', by rwa [hVmsEq], by rwa [hNsEq], hAllIdx',
       (fun vi v hvi hv => hCurVmSb vi v (by dsimp at hvi; rw [hNextEq, hUpdVm] at hvi; exact hvi) (hVmsEq ▸ hv)),
       hNextCap, by simp [hUp, hNotCrash],
       (fun h hEq _ => by cases hEq; exact hOrigNone),
@@ -4203,7 +4733,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
         · rcases hUnreg hC with ⟨hElRev, _⟩
           rw [hElRev] at hEl; cases hEl
       rcases handle_request_compensate_preserves_ri_and_op_and_vm w.coreWorld req dec hHandle with
-        ⟨hRiEq, hInfo⟩
+        ⟨hRiEq, hNsEq, hInfo⟩
       rw [hReqSb] at hInfo
       have hNextGetU : Extracted.SandboxControllerCore.store.Store.get
           Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
@@ -4215,7 +4745,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
       have hSbUniq' := store_put_preserves_keys_unique _ sandboxId_lawful_eq
         w.coreWorld.sandboxes dec.next.sandboxes w.sandboxId updated hSbUniq hPut
       have hExecEq := executingVmsFor_congr dec.next w.coreWorld w.sandboxId hVmsEq
-      refine ⟨⟨hNextGet, hSbUniq', by rwa [hVmsEq], hAllIdx',
+      refine ⟨⟨hNextGet, hSbUniq', by rwa [hVmsEq], by rwa [hNsEq], hAllIdx',
         (fun vi v hvi hv => hCurVmSb vi v (by dsimp at hvi; rw [hUpdVm] at hvi; exact hvi) (hVmsEq ▸ hv)),
         hNextCap, by simp [hUp, hNotCrash], hCapNoOrig',
         (fun hR => by rw [hUpdPh] at hR; rcases (hRun hR).1 with ⟨vm, hv, he⟩; exact ⟨⟨vm, hUpdVm.trans hv, hExecEq.trans he⟩, hUpdTerm, (hRun hR).2.2⟩),
@@ -4257,7 +4787,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
     · exact absurd hK hNe
     · rw [hReqSb] at hCapNone
       rcases handle_request_compensate_preserves_ri_and_op_and_vm w.coreWorld req dec hHandle with
-        ⟨hRiEq, hInfo⟩
+        ⟨hRiEq, hNsEq, hInfo⟩
       rw [hReqSb] at hInfo
       have hVmEq := (hInfo w.record updated op hGetRec hOp hNextGet).1
       have hAllIdx' := all_indexed_of_ri_eq w.coreWorld dec.next w.sandboxId hAllIdx hVmsEq hRiEq
@@ -4272,7 +4802,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
         | Starting => rcases (hStarting hp).2.2.2.2.2.2.2 with ⟨he, _⟩ | ⟨_, _, he, _⟩ <;> simp [he]
         | Revoking => exact (hRevoking hp).1
         | Destroyed => simp [(hDestroyed hp).1]
-      refine ⟨⟨hNextGet, hSbUniq', by rwa [hVmsEq], hAllIdx',
+      refine ⟨⟨hNextGet, hSbUniq', by rwa [hVmsEq], by rwa [hNsEq], hAllIdx',
         (fun vi v hvi hv => hCurVmSb vi v (hVmEq ▸ hvi) (hVmsEq ▸ hv)),
         hCapNone, by simp [hUp, hNotCrash], (fun _ h => by cases h),
         (fun hR => by rw [hUpdPh] at hR; cases hR),
@@ -4347,13 +4877,13 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
     have hNextEq := store_get_some_unique _ dec.next.sandboxes w.sandboxId nextRec updated hNextGet
       (store_get_put_same _ sandboxId_lawful_eq w.coreWorld.sandboxes dec.next.sandboxes w.sandboxId updated hPut)
     subst nextRec
-    have hRiEq := handle_request_resume_preserves_ri w.coreWorld req dec hHandle
+    rcases handle_request_resume_preserves_ri w.coreWorld req dec hHandle with ⟨hRiEq, hNsEq⟩
     have hAllIdx' := all_indexed_of_ri_eq w.coreWorld dec.next w.sandboxId hAllIdx hVmsEq hRiEq
     have hSbUniq' := store_put_preserves_keys_unique _ sandboxId_lawful_eq
       w.coreWorld.sandboxes dec.next.sandboxes w.sandboxId updated hSbUniq hPut
     rcases hPaused hOldPh with ⟨_, hDig, _, hExecNil, _, hNotSet, _, _, _, _, _⟩
     have hExecEq := executingVmsFor_congr dec.next w.coreWorld w.sandboxId hVmsEq
-    refine ⟨⟨hNextGet, hSbUniq', by rwa [hVmsEq], hAllIdx',
+    refine ⟨⟨hNextGet, hSbUniq', by rwa [hVmsEq], by rwa [hNsEq], hAllIdx',
       (fun vi _ hvi _ => by rw [hUpdVm] at hvi; cases hvi),
       hCapNone, by simp [hUp, hNotCrash], (fun _ h => by cases h),
       (fun hR => by rw [hUpdPh] at hR; cases hR),
@@ -4383,7 +4913,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
       (store_get_put_same _ sandboxId_lawful_eq w.coreWorld.sandboxes dec.next.sandboxes w.sandboxId updated hPut)
     subst nextRec
     rcases handle_request_kill_preserves_ri_and_vm w.coreWorld req dec hHandle with
-      ⟨hRiEq, hVmPres⟩
+      ⟨hRiEq, hNsEq, hVmPres⟩
     rw [hReqSb] at hVmPres
     have hVmEq := hVmPres w.record updated hGetRec hNextGet
     have hAllIdx' := all_indexed_of_ri_eq w.coreWorld dec.next w.sandboxId hAllIdx hVmsEq hRiEq
@@ -4398,7 +4928,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
       | Starting => rcases (hStarting hp).2.2.2.2.2.2.2 with ⟨he, _⟩ | ⟨_, _, he, _⟩ <;> simp [he]
       | Revoking => exact (hRevoking hp).1
       | Destroyed => simp [(hDestroyed hp).1]
-    refine ⟨⟨hNextGet, hSbUniq', by rwa [hVmsEq], hAllIdx',
+    refine ⟨⟨hNextGet, hSbUniq', by rwa [hVmsEq], by rwa [hNsEq], hAllIdx',
       (fun vi v hvi hv => hCurVmSb vi v (hVmEq ▸ hvi) (hVmsEq ▸ hv)),
       hCapNone, by simp [hUp, hNotCrash], (fun _ h => by cases h),
       (fun hR => by rw [hUpdPh] at hR; cases hR),
@@ -4449,10 +4979,10 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
   | schedulerStep input dec hNotCrash hSched =>
     rcases handle_scheduler_preserves_sandbox_and_vms_proof.2 w.coreWorld input dec hSched with
       ⟨_, hSbsEq, hVmsEq, hUp, hCapPres⟩
-    have hRiEq := handle_scheduler_preserves_ri w.coreWorld input dec hSched
+    rcases handle_scheduler_preserves_ri w.coreWorld input dec hSched with ⟨hRiEq, hNsEq⟩
     have hAllIdx' := all_indexed_of_ri_eq w.coreWorld dec.next w.sandboxId hAllIdx hVmsEq hRiEq
     have hExecEq := executingVmsFor_congr dec.next w.coreWorld w.sandboxId hVmsEq
-    refine ⟨⟨by rwa [hSbsEq], by rwa [hSbsEq], by rwa [hVmsEq], hAllIdx',
+    refine ⟨⟨by rwa [hSbsEq], by rwa [hSbsEq], by rwa [hVmsEq], by rwa [hNsEq], hAllIdx',
       (fun vi v hvi hv => hCurVmSb vi v hvi (by rwa [hVmsEq] at hv)),
       (hCapPres w.sandboxId w.record hGetRec).trans hCurCap,
       by simp [hUp, hNotCrash], hCapNoOrig,
@@ -4470,7 +5000,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
   | effectStep input dec nextHandoff hNotCrash hEff hNextCap =>
     rcases handle_effect_preserves_sandbox_and_vms_proof w.coreWorld input dec hEff with
       ⟨hSbsEq, hVmsEq, hUpEq, hCapPres⟩
-    have hRiEq := handle_effect_preserves_ri w.coreWorld input dec hEff
+    rcases handle_effect_preserves_ri w.coreWorld input dec hEff with ⟨hRiEq, hNsEq⟩
     have hAllIdx' := all_indexed_of_ri_eq w.coreWorld dec.next w.sandboxId hAllIdx hVmsEq hRiEq
     have hExecEq := executingVmsFor_congr dec.next w.coreWorld w.sandboxId hVmsEq
     have hHandRel :
@@ -4538,7 +5068,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
                 exact hbAcc
         simp only [hAccF, Bool.false_eq_true, ↓reduceIte] at hRD
         exact ⟨h', hh', by rw [← Result.ok_injective hRD]; exact hc0⟩
-    refine ⟨⟨by rwa [hSbsEq], by rwa [hSbsEq], by rwa [hVmsEq], hAllIdx',
+    refine ⟨⟨by rwa [hSbsEq], by rwa [hSbsEq], by rwa [hVmsEq], by rwa [hNsEq], hAllIdx',
       (fun vi v hvi hv => hCurVmSb vi v hvi (by rwa [hVmsEq] at hv)),
       hNextCap, hUpEq.trans hCtrlUp, hCapNoOrig',
       (fun hR => by rcases hRun hR with ⟨⟨vm, hv, he⟩, ht, hs⟩; exact ⟨⟨vm, hv, hExecEq.trans he⟩, ht, hs⟩),
@@ -4555,7 +5085,8 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
   | workerInstallFence id ep term dec nextRec hNotCrash hCmd hWork hNextGet =>
     rcases handle_worker_install_fence_contract_proof w.coreWorld id w.sandboxId ep term dec hCmd hWork with
       ⟨hVmsEq, hUpEq, hSbsCases, hCapPres, _⟩
-    have hSub := handle_worker_install_fence_vi w.coreWorld id w.sandboxId ep term dec hCmd hWork
+    rcases handle_worker_install_fence_vi w.coreWorld id w.sandboxId ep term dec hCmd hWork with
+      ⟨hSub, hNsU⟩
     have hAllIdx' := all_indexed_of_vms_eq_and_subset w.coreWorld dec.next w.sandboxId hAllIdx hVmsEq hSub
     have hExecEq := executingVmsFor_congr dec.next w.coreWorld w.sandboxId hVmsEq
     have hRecRel :
@@ -4574,7 +5105,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
           (store_get_put_same _ sandboxId_lawful_eq w.coreWorld.sandboxes dec.next.sandboxes w.sandboxId _ hPut)
     rcases hRecRel with ⟨hSbs, hRecEq⟩ | ⟨hUniq', hRecEq⟩
     · subst hRecEq
-      refine ⟨⟨by rwa [hSbs], by rwa [hSbs], by rwa [hVmsEq], hAllIdx',
+      refine ⟨⟨by rwa [hSbs], by rwa [hSbs], by rwa [hVmsEq], hNsU hNsUniq, hAllIdx',
         (fun vi v hvi hv => hCurVmSb vi v hvi (by rwa [hVmsEq] at hv)),
         (hCapPres w.sandboxId w.record).trans hCurCap,
         hUpEq.trans hCtrlUp, hCapNoOrig,
@@ -4589,7 +5120,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
         hWriteOnce, hSettled, hCoh, hProm, hPromUncom⟩, Or.inr ?_⟩
       simp [abstractState, abstractPhase, hExecEq]
     · subst hRecEq
-      refine ⟨⟨hNextGet, hUniq', by rwa [hVmsEq], hAllIdx',
+      refine ⟨⟨hNextGet, hUniq', by rwa [hVmsEq], hNsU hNsUniq, hAllIdx',
         (fun vi v hvi hv => hCurVmSb vi v hvi (by rwa [hVmsEq] at hv)),
         (hCapPres w.sandboxId { w.record with effective := .Closed }).trans hCurCap,
         hUpEq.trans hCtrlUp, hCapNoOrig,
@@ -4614,7 +5145,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
     subst hNextEq
     subst hUpdDef
     rcases handle_worker_prepare_vm_aux w.coreWorld id w.sandboxId ep gen vm slot src dec hCmd hWork hAllIdx with
-      ⟨hFresh, hAllIdx'⟩
+      ⟨hFresh, hAllIdx', hNsU⟩
     have hPutVmRaw := worker_put_vm_vms_raw w.coreWorld w1 vm _ hPutVm
     rcases hPutVmRaw with ⟨vms', hPutRaw, hW1Vms⟩
     have hExecEq : executingVmsFor dec.next w.sandboxId = executingVmsFor w.coreWorld w.sandboxId := by
@@ -4634,7 +5165,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
       have hEqV := store_get_some_unique _ vms' vi v _ hGetV
         (store_get_put_same _ vmId_lawful_eq w.coreWorld.vms vms' vi _ hPutRaw)
       rw [hEqV]
-    refine ⟨⟨hNextGet, hSbUniq', hVmUniq', hAllIdx', hCurVmSb',
+    refine ⟨⟨hNextGet, hSbUniq', hVmUniq', hNsU hNsUniq, hAllIdx', hCurVmSb',
       (hCapPres w.sandboxId _).trans hCurCap,
       hUpEq.trans hCtrlUp, hCapNoOrig,
       (fun hR => by rcases hPhCases with ⟨hS, _, _⟩ | ⟨hRv, _⟩
@@ -4664,10 +5195,11 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
   | workerConfigureNetwork id ep gen vm slot policy dec hNotCrash hCmd hWork =>
     rcases handle_worker_configure_network_contract_proof w.coreWorld id w.sandboxId ep gen vm slot policy dec hCmd hWork with
       ⟨hSbsEq, hVmsEq, hPlsEq, hUpEq, _⟩
-    have hSub := handle_worker_configure_network_vi w.coreWorld id w.sandboxId ep gen vm slot policy dec hCmd hWork
+    rcases handle_worker_configure_network_vi w.coreWorld id w.sandboxId ep gen vm slot policy dec hCmd hWork with
+      ⟨hSub, hNsU⟩
     have hAllIdx' := all_indexed_of_vms_eq_and_subset w.coreWorld dec.next w.sandboxId hAllIdx hVmsEq hSub
     have hExecEq := executingVmsFor_congr dec.next w.coreWorld w.sandboxId hVmsEq
-    refine ⟨⟨by rwa [hSbsEq], by rwa [hSbsEq], by rwa [hVmsEq], hAllIdx',
+    refine ⟨⟨by rwa [hSbsEq], by rwa [hSbsEq], by rwa [hVmsEq], hNsU hNsUniq, hAllIdx',
       (fun vi v hvi hv => hCurVmSb vi v hvi (by rwa [hVmsEq] at hv)),
       (current_capture_congr dec.next w.coreWorld w.sandboxId w.record hPlsEq).trans hCurCap,
       hUpEq.trans hCtrlUp, hCapNoOrig,
@@ -4685,10 +5217,11 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
   | workerApplyFilePolicy id ep gen ws policy dec hNotCrash hCmd hWork =>
     rcases handle_worker_apply_file_policy_contract_proof w.coreWorld id w.sandboxId ep gen ws policy dec hCmd hWork with
       ⟨hSbsEq, hVmsEq, hPlsEq, hUpEq, _⟩
-    have hRiEq := handle_worker_apply_file_policy_ri w.coreWorld id w.sandboxId ep gen ws policy dec hCmd hWork
+    rcases handle_worker_apply_file_policy_ri w.coreWorld id w.sandboxId ep gen ws policy dec hCmd hWork with
+      ⟨hRiEq, hNsEq⟩
     have hAllIdx' := all_indexed_of_ri_eq w.coreWorld dec.next w.sandboxId hAllIdx hVmsEq hRiEq
     have hExecEq := executingVmsFor_congr dec.next w.coreWorld w.sandboxId hVmsEq
-    refine ⟨⟨by rwa [hSbsEq], by rwa [hSbsEq], by rwa [hVmsEq], hAllIdx',
+    refine ⟨⟨by rwa [hSbsEq], by rwa [hSbsEq], by rwa [hVmsEq], by rwa [hNsEq], hAllIdx',
       (fun vi v hvi hv => hCurVmSb vi v hvi (by rwa [hVmsEq] at hv)),
       (current_capture_congr dec.next w.coreWorld w.sandboxId w.record hPlsEq).trans hCurCap,
       hUpEq.trans hCtrlUp, hCapNoOrig,
@@ -4708,7 +5241,8 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
       ⟨oldRec, stored, w1, hOldGet, hVmGet, hStSb, hStExec, hPhDisj, hPutVm, hVmsEq, hSbsEq, hPlsEq, hUpEq, _⟩
     have hOldEq := store_get_some_unique _ w.coreWorld.sandboxes w.sandboxId oldRec w.record hOldGet hGetRec
     subst hOldEq
-    have hAllIdx' := handle_worker_freeze_vm_idx w.coreWorld id w.sandboxId ep gen vm dec hCmd hWork hAllIdx
+    rcases handle_worker_freeze_vm_idx w.coreWorld id w.sandboxId ep gen vm dec hCmd hWork hAllIdx with
+      ⟨hAllIdx', hNsEq⟩
     have hPutRaw := worker_put_vm_vms_raw w.coreWorld w1 vm _ hPutVm
     rcases hPutRaw with ⟨vms', hPV, hW1Vms⟩
     have hVmUniq' : StoreKeysUnique dec.next.vms := by
@@ -4738,7 +5272,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
         rw [executingVmsFor_congr dec.next { w.coreWorld with vms := vms' } w.sandboxId (hVmsEq.trans hW1Vms)]
         exact executingVmsFor_put_non_executing_clears_singleton w.coreWorld vms' w.sandboxId vm _ hPV hVmUniq
           (fun x hx => by rw [hBefore] at hx; exact List.mem_singleton.mp hx) (Or.inr (by simp))
-      refine ⟨⟨by rwa [hSbsEq], by rwa [hSbsEq], hVmUniq', hAllIdx', hCurVmSb',
+      refine ⟨⟨by rwa [hSbsEq], by rwa [hSbsEq], hVmUniq', by rwa [hNsEq], hAllIdx', hCurVmSb',
         (current_capture_congr dec.next w.coreWorld w.sandboxId w.record hPlsEq).trans hCurCap,
         hUpEq.trans hCtrlUp, hCapNoOrig,
         (fun hR => by rw [hP] at hR; cases hR),
@@ -4758,7 +5292,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
         rw [executingVmsFor_congr dec.next { w.coreWorld with vms := vms' } w.sandboxId (hVmsEq.trans hW1Vms)]
         exact executingVmsFor_put_non_executing_clears_singleton w.coreWorld vms' w.sandboxId vm _ hPV hVmUniq
           (fun x hx => by rw [hBefore] at hx; exact List.mem_singleton.mp hx) (Or.inr (by simp))
-      refine ⟨⟨by rwa [hSbsEq], by rwa [hSbsEq], hVmUniq', hAllIdx', hCurVmSb',
+      refine ⟨⟨by rwa [hSbsEq], by rwa [hSbsEq], hVmUniq', by rwa [hNsEq], hAllIdx', hCurVmSb',
         (current_capture_congr dec.next w.coreWorld w.sandboxId w.record hPlsEq).trans hCurCap,
         hUpEq.trans hCtrlUp, hCapNoOrig,
         (fun hR => by rw [hRv] at hR; cases hR),
@@ -4776,10 +5310,11 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
   | workerSealSnapshot id ep gen vm ws snap man dec hNotCrash hCmd hWork =>
     rcases handle_worker_seal_snapshot_contract_proof w.coreWorld id w.sandboxId ep gen vm ws snap man dec hCmd hWork with
       ⟨hSbsEq, hVmsEq, hPlsEq, hUpEq, _⟩
-    have hSub := handle_worker_seal_snapshot_vi w.coreWorld id w.sandboxId ep gen vm ws snap man dec hCmd hWork
+    rcases handle_worker_seal_snapshot_vi w.coreWorld id w.sandboxId ep gen vm ws snap man dec hCmd hWork with
+      ⟨hSub, hNsEq⟩
     have hAllIdx' := all_indexed_of_vms_eq_and_subset w.coreWorld dec.next w.sandboxId hAllIdx hVmsEq hSub
     have hExecEq := executingVmsFor_congr dec.next w.coreWorld w.sandboxId hVmsEq
-    refine ⟨⟨by rwa [hSbsEq], by rwa [hSbsEq], by rwa [hVmsEq], hAllIdx',
+    refine ⟨⟨by rwa [hSbsEq], by rwa [hSbsEq], by rwa [hVmsEq], by rwa [hNsEq], hAllIdx',
       (fun vi v hvi hv => hCurVmSb vi v hvi (by rwa [hVmsEq] at hv)),
       (current_capture_congr dec.next w.coreWorld w.sandboxId w.record hPlsEq).trans hCurCap,
       hUpEq.trans hCtrlUp, hCapNoOrig,
@@ -4799,7 +5334,8 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
       ⟨oldRec, _, h, h', hOldGet, _, _, hSbsEq, hVmsEq, hUpEq, _, hObs, hReg', hPhCases, _⟩
     have hOldEq := store_get_some_unique _ w.coreWorld.sandboxes w.sandboxId oldRec w.record hOldGet hGetRec
     subst hOldEq
-    have hSub := handle_worker_commit_snapshot_vi w.coreWorld id w.sandboxId ep gen snap man dec hCmd hWork
+    rcases handle_worker_commit_snapshot_vi w.coreWorld id w.sandboxId ep gen snap man dec hCmd hWork with
+      ⟨hSub, hNsEq⟩
     have hAllIdx' := all_indexed_of_vms_eq_and_subset w.coreWorld dec.next w.sandboxId hAllIdx hVmsEq hSub
     have hExecEq := executingVmsFor_congr dec.next w.coreWorld w.sandboxId hVmsEq
     have hHandInfo :
@@ -4817,7 +5353,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
           (fun _ => ⟨h', hNewH, hReg'⟩)⟩
       · have hSame : nextHandoff = w.handoff := Result.ok_injective (hNextCap.symm.trans (hCapEq.trans hCurCap))
         refine ⟨fun _ => trivial, by rw [hSame], (by rw [hSame]; exact hCapNoOrig), (by rw [hSame]; exact _root_.id)⟩
-    refine ⟨⟨by rwa [hSbsEq], by rwa [hSbsEq], by rwa [hVmsEq], hAllIdx',
+    refine ⟨⟨by rwa [hSbsEq], by rwa [hSbsEq], by rwa [hVmsEq], by rwa [hNsEq], hAllIdx',
       (fun vi v hvi hv => hCurVmSb vi v hvi (by rwa [hVmsEq] at hv)),
       hNextCap, hUpEq.trans hCtrlUp, hHandInfo.2.2.1,
       (fun hR => by rcases hRun hR with ⟨⟨vm, hv, he⟩, ht, hs⟩; exact ⟨⟨vm, hv, hExecEq.trans he⟩, ht, hs⟩),
@@ -4839,7 +5375,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
     subst hOldEq
     rcases hStarting hPhase with ⟨_, hDigEq, hTermFalse, hNotSet, hLp, hSp, hMatUse, hStCases⟩
     rcases handle_worker_activate_vm_aux w.coreWorld id w.sandboxId ep gen newVm dec w.record
-      hCmd hGetRec hTermFalse hWork hAllIdx with ⟨hAllIdx', hCurVmIfSt⟩
+      hCmd hGetRec hTermFalse hWork hAllIdx with ⟨hAllIdx', hNsEq, hCurVmIfSt⟩
     have hCurVmEq : w.record.current_vm = some newVm := hCurVmIfSt hPhase
     have hDigVal : restoredDigest = w.dataDigest := Option.some.inj (hDig.symm.trans hDigEq)
     subst hDigVal
@@ -4878,7 +5414,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
           have hEqV := store_get_some_unique _ vms' vi v _ hGetV
             (store_get_put_same _ vmId_lawful_eq w.coreWorld.vms vms' vi _ hPV)
           rw [hEqV]; exact hStSb
-        refine ⟨⟨by rwa [hSbsEq], by rwa [hSbsEq], hVmUniq', hAllIdx', hCurVmSb',
+        refine ⟨⟨by rwa [hSbsEq], by rwa [hSbsEq], hVmUniq', by rwa [hNsEq], hAllIdx', hCurVmSb',
           (current_capture_congr dec.next w.coreWorld w.sandboxId w.record hPlsEq).trans hCurCap,
           hUpEq.trans hCtrlUp, hCapNoOrig,
           (fun hR => by rw [hPhase] at hR; cases hR),
@@ -4921,7 +5457,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
     rcases (hPausing hPhase).1 with ⟨vm0, hVm0, hExecBound⟩
     have hTermFalse := (hPausing hPhase).2.1
     rcases handle_worker_activate_vm_aux w.coreWorld id w.sandboxId ep gen vm dec w.record
-      hCmd hGetRec hTermFalse hWork hAllIdx with ⟨hAllIdx', _⟩
+      hCmd hGetRec hTermFalse hWork hAllIdx with ⟨hAllIdx', hNsEq, _⟩
     rcases hCases with ⟨_, ⟨w1, hPutVm, hVmsEq⟩, hInner⟩ | ⟨_, hRv, _⟩
     · rcases hInner with ⟨hSt, _, _⟩ | ⟨hCont, hStDisj⟩
       · rw [hPhase] at hSt; cases hSt
@@ -4952,7 +5488,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
           have hAfter : executingVmsFor dec.next w.sandboxId = [vm.val] := by
             rw [executingVmsFor_congr dec.next { w.coreWorld with vms := vms' } w.sandboxId (hVmsEq.trans hW1Vms)]
             exact executingVmsFor_put_executing_from_empty w.coreWorld vms' w.sandboxId vm _ hPV hEmpty hStSb rfl
-          refine ⟨⟨by rwa [hSbsEq], by rwa [hSbsEq], hVmUniq', hAllIdx', hCurVmSb',
+          refine ⟨⟨by rwa [hSbsEq], by rwa [hSbsEq], hVmUniq', by rwa [hNsEq], hAllIdx', hCurVmSb',
             (current_capture_congr dec.next w.coreWorld w.sandboxId w.record hPlsEq).trans hCurCap,
             hUpEq.trans hCtrlUp, hCapNoOrig,
             (fun hR => by rw [hPhase] at hR; cases hR),
@@ -4974,7 +5510,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
             · simp [hS]
             · simp [hN]
           have hBefore := executingVmsFor_eq_singleton_of_mem_bound w.coreWorld w.sandboxId vm stored hLen hVmGet hStSb hExec
-          refine ⟨⟨by rwa [hSbsEq], by rwa [hSbsEq], hVmUniq', hAllIdx', hCurVmSb',
+          refine ⟨⟨by rwa [hSbsEq], by rwa [hSbsEq], hVmUniq', by rwa [hNsEq], hAllIdx', hCurVmSb',
             (current_capture_congr dec.next w.coreWorld w.sandboxId w.record hPlsEq).trans hCurCap,
             hUpEq.trans hCtrlUp, hCapNoOrig,
             (fun hR => by rw [hPhase] at hR; cases hR),
@@ -4994,8 +5530,8 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
     subst hOldEq
     have hPutRaw := worker_put_vm_vms_raw w.coreWorld w1 vm _ hPutVm
     rcases hPutRaw with ⟨vms', hPV, hW1Vms⟩
-    have hAllIdx' : AllSandboxVmsIndexed dec.next w.sandboxId :=
-      handle_worker_stop_vm_idx w.coreWorld id w.sandboxId ep gen vm dec hCmd hAllIdx hWork
+    rcases handle_worker_stop_vm_idx w.coreWorld id w.sandboxId ep gen vm dec hCmd hAllIdx hWork with
+      ⟨hAllIdx', hNsEq⟩
     have hVmUniq' : StoreKeysUnique dec.next.vms := by
       rw [hVmsEq]
       exact put_vm_preserves_vms_keys_unique w.coreWorld w1 vm _ hVmUniq hPutVm
@@ -5016,7 +5552,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
         rw [executingVmsFor_congr dec.next { w.coreWorld with vms := vms' } w.sandboxId (hVmsEq.trans hW1Vms)]
         exact executingVmsFor_put_non_executing_replace w.coreWorld vms' w.sandboxId vm stored _
           hPV hVmGet (Or.inr (by rw [hFrz]; simp)) (Or.inr (by simp))
-      refine ⟨⟨by rwa [hSbsEq], by rwa [hSbsEq], hVmUniq', hAllIdx', hCurVmSb',
+      refine ⟨⟨by rwa [hSbsEq], by rwa [hSbsEq], hVmUniq', by rwa [hNsEq], hAllIdx', hCurVmSb',
         (current_capture_congr dec.next w.coreWorld w.sandboxId w.record hPlsEq).trans hCurCap,
         hUpEq.trans hCtrlUp, hCapNoOrig,
         (fun hR => by rw [hP] at hR; cases hR),
@@ -5032,7 +5568,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
       · have hSameExec : executingVmsFor dec.next w.sandboxId = executingVmsFor w.coreWorld w.sandboxId := by
           rw [executingVmsFor_congr dec.next { w.coreWorld with vms := vms' } w.sandboxId (hVmsEq.trans hW1Vms)]
           exact hSame
-        refine ⟨⟨by rwa [hSbsEq], by rwa [hSbsEq], hVmUniq', hAllIdx', hCurVmSb',
+        refine ⟨⟨by rwa [hSbsEq], by rwa [hSbsEq], hVmUniq', by rwa [hNsEq], hAllIdx', hCurVmSb',
           (current_capture_congr dec.next w.coreWorld w.sandboxId w.record hPlsEq).trans hCurCap,
           hUpEq.trans hCtrlUp, hCapNoOrig,
           (fun hR => by rw [hRv] at hR; cases hR),
@@ -5048,7 +5584,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
           exact hNil
         cases hBefore : executingVmsFor w.coreWorld w.sandboxId with
         | nil =>
-          refine ⟨⟨by rwa [hSbsEq], by rwa [hSbsEq], hVmUniq', hAllIdx', hCurVmSb',
+          refine ⟨⟨by rwa [hSbsEq], by rwa [hSbsEq], hVmUniq', by rwa [hNsEq], hAllIdx', hCurVmSb',
             (current_capture_congr dec.next w.coreWorld w.sandboxId w.record hPlsEq).trans hCurCap,
             hUpEq.trans hCtrlUp, hCapNoOrig,
             (fun hR => by rw [hRv] at hR; cases hR),
@@ -5063,7 +5599,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
           have hXsNil : xs = [] := by
             have := (hRevoking hRv).1; rw [hBefore] at this; cases xs <;> simp at this ⊢
           subst hXsNil
-          refine ⟨⟨by rwa [hSbsEq], by rwa [hSbsEq], hVmUniq', hAllIdx', hCurVmSb',
+          refine ⟨⟨by rwa [hSbsEq], by rwa [hSbsEq], hVmUniq', by rwa [hNsEq], hAllIdx', hCurVmSb',
             (current_capture_congr dec.next w.coreWorld w.sandboxId w.record hPlsEq).trans hCurCap,
             hUpEq.trans hCtrlUp, hCapNoOrig,
             (fun hR => by rw [hRv] at hR; cases hR),
@@ -5086,7 +5622,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
       have hOldEq := store_get_some_unique _ w.coreWorld.sandboxes w.sandboxId oldRec w.record hOldGet hGetRec
       subst hOldEq
       rcases handle_worker_abort_prepare_aux w.coreWorld id w.sandboxId ep gen vm slot dec hCmd hWork hAllIdx with
-        ⟨hFresh, hAllIdx'⟩
+        ⟨hFresh, hAllIdx', hNsU⟩
       have hPutRaw := worker_put_vm_vms_raw w.coreWorld w1 vm _ hPutVm
       rcases hPutRaw with ⟨vms', hPV, hW1Vms⟩
       have hExecEq : executingVmsFor dec.next w.sandboxId = executingVmsFor w.coreWorld w.sandboxId := by
@@ -5107,7 +5643,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
           rw [hEqV]
         · rw [store_get_put_other _ vmId_lawful_eq w.coreWorld.vms vms' vm vi _ hSame hPV] at hGetV
           exact hCurVmSb vi v hvi hGetV
-      refine ⟨⟨by rwa [hSbsEq], by rwa [hSbsEq], hVmUniq', hAllIdx', hCurVmSb',
+      refine ⟨⟨by rwa [hSbsEq], by rwa [hSbsEq], hVmUniq', hNsU hNsUniq, hAllIdx', hCurVmSb',
         (current_capture_congr dec.next w.coreWorld w.sandboxId w.record hPlsEq).trans hCurCap,
         hUpEq.trans hCtrlUp, hCapNoOrig,
         (fun hR => by rcases hRun hR with ⟨⟨vm, hv, he⟩, ht, hs⟩; exact ⟨⟨vm, hv, hExecEq.trans he⟩, ht, hs⟩),
@@ -5125,6 +5661,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
         ⟨stored, w1, hVmGet, hStSb, hPutVm, hVmsEq, hSbsEq, hPlsEq, hUpEq, _⟩
       have hStopped := handle_worker_cleanup_vm_stopped w.coreWorld id w.sandboxId gen vm stored dec hCmd hVmGet hWork
       have hAllIdx' := handle_worker_cleanup_vm_idx w.coreWorld id w.sandboxId gen vm dec hCmd hAllIdx hWork
+      have hNsEq := worker_cleanup_vm_preserves_net_slots w.coreWorld id w.sandboxId gen vm dec hCmd hWork
       have hPutRaw := worker_put_vm_vms_raw w.coreWorld w1 vm _ hPutVm
       rcases hPutRaw with ⟨vms', hPV, hW1Vms⟩
       have hExecEq : executingVmsFor dec.next w.sandboxId = executingVmsFor w.coreWorld w.sandboxId := by
@@ -5146,7 +5683,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
           rw [hEqV]; exact hStSb
         · rw [store_get_put_other _ vmId_lawful_eq w.coreWorld.vms vms' vm vi _ hSame hPV] at hGetV
           exact hCurVmSb vi v hvi hGetV
-      refine ⟨⟨by rwa [hSbsEq], by rwa [hSbsEq], hVmUniq', hAllIdx', hCurVmSb',
+      refine ⟨⟨by rwa [hSbsEq], by rwa [hSbsEq], hVmUniq', by rwa [hNsEq], hAllIdx', hCurVmSb',
         (current_capture_congr dec.next w.coreWorld w.sandboxId w.record hPlsEq).trans hCurCap,
         hUpEq.trans hCtrlUp, hCapNoOrig,
         (fun hR => by rcases hRun hR with ⟨⟨vm, hv, he⟩, ht, hs⟩; exact ⟨⟨vm, hv, hExecEq.trans he⟩, ht, hs⟩),
@@ -5162,10 +5699,11 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
     · -- CleanupSlot
       rcases handle_worker_cleanup_contract_proof.2.2 w.coreWorld id w.sandboxId gen slot dec hCmd hWork with
         ⟨hSbsEq, hVmsEq, hPlsEq, hUpEq, _⟩
-      have hSub := handle_worker_cleanup_slot_vi w.coreWorld id w.sandboxId gen slot dec hCmd hWork
+      rcases handle_worker_cleanup_slot_vi w.coreWorld id w.sandboxId gen slot dec hCmd hWork with
+        ⟨hSub, hNsU⟩
       have hAllIdx' := all_indexed_of_vms_eq_and_subset w.coreWorld dec.next w.sandboxId hAllIdx hVmsEq hSub
       have hExecEq := executingVmsFor_congr dec.next w.coreWorld w.sandboxId hVmsEq
-      refine ⟨⟨by rwa [hSbsEq], by rwa [hSbsEq], by rwa [hVmsEq], hAllIdx',
+      refine ⟨⟨by rwa [hSbsEq], by rwa [hSbsEq], by rwa [hVmsEq], hNsU hNsUniq, hAllIdx',
         (fun vi v hvi hv => hCurVmSb vi v hvi (by rwa [hVmsEq] at hv)),
         (current_capture_congr dec.next w.coreWorld w.sandboxId w.record hPlsEq).trans hCurCap,
         hUpEq.trans hCtrlUp, hCapNoOrig,
@@ -5201,13 +5739,13 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
         have hNone := hCapNoOrig h hHandOld hElCap
         rw [hNone] at hOrigPre; cases hOrigPre
     rcases prepare_original_continue_preserves_ri_and_op_epoch w.coreWorld id receipt dec hPrep with
-      ⟨hRiEq, hOpEpPres⟩
+      ⟨hRiEq, hNsEq, hOpEpPres⟩
     rw [hIdSb] at hOpEpPres
     have hAllIdx' := all_indexed_of_ri_eq w.coreWorld dec.next w.sandboxId hAllIdx hVmsEq hRiEq
     have hSbUniq' := store_put_preserves_keys_unique _ sandboxId_lawful_eq
       w.coreWorld.sandboxes dec.next.sandboxes w.sandboxId updated hSbUniq hPut
     have hExecEq := executingVmsFor_congr dec.next w.coreWorld w.sandboxId hVmsEq
-    refine ⟨⟨hNextGet, hSbUniq', by rwa [hVmsEq], hAllIdx',
+    refine ⟨⟨hNextGet, hSbUniq', by rwa [hVmsEq], by rwa [hNsEq], hAllIdx',
       (fun vi v hvi hv => hCurVmSb vi v (by rw [hUpdVm] at hvi; rw [← hvi, hOldVm]) (by rwa [hVmsEq] at hv)),
       hNextCap, by simp [hUp, hNotCrash],
       (fun h0 hEq0 hEl0 => by have := Option.some.inj hEq0.symm; subst this; rw [hRevoked] at hEl0; cases hEl0),
@@ -5246,7 +5784,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
     have hNextEq := store_get_some_unique _ dec.next.sandboxes w.sandboxId nextRec updated hNextGet
       (store_get_put_same _ sandboxId_lawful_eq w.coreWorld.sandboxes dec.next.sandboxes w.sandboxId updated hPut)
     subst nextRec
-    rcases publish_original_continued_preserves_ri_and_capture w.coreWorld id dec hPub hLedMatch with ⟨hRiEq, hCapPres⟩
+    rcases publish_original_continued_preserves_ri_and_capture w.coreWorld id dec hPub hLedMatch with ⟨hRiEq, hNsU, hCapPres⟩
     rw [hIdSb] at hCapPres
     have hAllIdx' := all_indexed_of_ri_eq w.coreWorld dec.next w.sandboxId hAllIdx hVmsEq hRiEq
     have hSbUniq' := store_put_preserves_keys_unique _ sandboxId_lawful_eq
@@ -5258,7 +5796,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
       have hSameRec : updated = w.record := store_get_some_unique _ w.coreWorld.sandboxes w.sandboxId updated w.record hNextGet hGetRec
       subst hSameRec
       rw [hWorldEq]
-      refine ⟨⟨hGetRec, hSbUniq, hVmUniq, hAllIdx, hCurVmSb, hCurCap, hCtrlUp, hCapNoOrig,
+      refine ⟨⟨hGetRec, hSbUniq, hVmUniq, hNsUniq, hAllIdx, hCurVmSb, hCurCap, hCtrlUp, hCapNoOrig,
         (fun hR => ⟨(hRun hR).1, (hRun hR).2.1, rfl⟩),
         (fun hP => by rw [hOldRun] at hP; cases hP),
         (fun hPa => by rw [hOldRun] at hPa; cases hPa),
@@ -5272,7 +5810,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
         · simp [hS]
         · simp [hN]
       have hSing := executingVmsFor_eq_singleton_of_mem_bound w.coreWorld w.sandboxId id.vm vm hLen hVmGet hVmSb hVmExec
-      refine ⟨⟨hNextGet, hSbUniq', by rwa [hVmsEq], hAllIdx',
+      refine ⟨⟨hNextGet, hSbUniq', by rwa [hVmsEq], hNsU hNsUniq, hAllIdx',
         (fun vi v hvi hv => hCurVmSb vi v (by rw [hUpdVm] at hvi; rw [← hvi, hOldVm]) (by rwa [hVmsEq] at hv)),
         hCapNext, by simp [hUp, hNotCrash], hCapNoOrig,
         (fun _ => ⟨⟨id.vm, hUpdVm, hExecEq.trans hSing⟩, hUpdTerm, rfl⟩),
@@ -5328,13 +5866,14 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
       indexed_vms_closed_implies_empty w.coreWorld w.sandboxId hAllIdx hVmUniq hClosed
     have hExecEq := executingVmsFor_congr dec.next w.coreWorld w.sandboxId hVmsEq
     have hEmptyAfter : executingVmsFor dec.next w.sandboxId = [] := hExecEq.trans hEmptyBefore
-    have hRiEq := handle_publish_paused_preserves_ri w.coreWorld w.sandboxId source dec hPubEq
+    rcases handle_publish_paused_preserves_ri w.coreWorld w.sandboxId source dec hPubEq with
+      ⟨hRiEq, hNsEq⟩
     have hAllIdx' := all_indexed_of_ri_eq w.coreWorld dec.next w.sandboxId hAllIdx hVmsEq hRiEq
     have hSbUniq' := store_put_preserves_keys_unique _ sandboxId_lawful_eq
       w.coreWorld.sandboxes dec.next.sandboxes w.sandboxId updated hSbUniq hPut
     have hTermFalse := ((row_ready_for_unloaded_iff_ok (toSvcRecord updated) opId svcPlan).mp hRow).1
     have hEndEq := ((unload_outcome_lifetime_valid_unloaded_iff_ok facts ps w.expectedEndAtMs pm psd acc nowMs).mp hLife).2.1
-    refine ⟨⟨hNextGet, hSbUniq', by rwa [hVmsEq], hAllIdx',
+    refine ⟨⟨hNextGet, hSbUniq', by rwa [hVmsEq], by rwa [hNsEq], hAllIdx',
       (fun vi _ hvi _ => by rw [hUpdVm] at hvi; cases hvi),
       hNextCap, by simp [hUp, hNotCrash],
       (fun h0 hEq0 hEl0 => hCapNoOrig h0 (by rw [hOldHand, ← hHandEq]; exact hEq0) hEl0),
@@ -5354,6 +5893,141 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
       (by simp [abstractState, hEmptyBefore])
     simpa [abstractState, abstractPhase, hUpdPh, hEmptyAfter, hUpdSnap] using hSim
 
+  | publishPausedFastCommit source dec nextRec nextHandoff watchesOk branchesOk hostOk ctxOk branchesStillOk
+      leaseSc opId svcPlan captureCompleted hasMaterialBytes stopVmSucceeded lifetimeMatches withinDeadline
+      facts ps pm psd acc nowMs hNotCrash hCommitStart hDrain hPub hNextGet hNextCap hFast hLife =>
+    have hRow : Extracted.SandproofControllerService.controller.lifecycle_inbox.source_work.full.unloaded.row_ready_for_unloaded
+        (toSvcRecord nextRec) opId svcPlan = ok true :=
+      ((unloaded_fast_commit_ready_iff_ok (toSvcRecord nextRec) opId svcPlan
+        captureCompleted hasMaterialBytes stopVmSucceeded lifetimeMatches withinDeadline).mp hFast).1
+    have hUnfenced : w.centerFenced = false := by
+      cases hf : w.centerFenced
+      · rfl
+      · rw [hf] at hCommitStart
+        have hErr := permits_commit_start_blocks_fenced_ok.1
+        rw [hCommitStart] at hErr; cases Result.ok_injective hErr
+    have hWatches : watchesOk = true :=
+      ((decide_pre_freeze_drain_iff_ok watchesOk leaseSc branchesOk hostOk ctxOk branchesStillOk).mp hDrain).1
+    have hPubEq := (handle_publication_contract_proof.2.1 w.coreWorld w.sandboxId source).symm.trans hPub
+    rcases handle_publication_contract_proof.2.2.2.2 w.coreWorld (.Paused w.sandboxId source) dec hPub with
+      ⟨_, hVmsEq, _, hUp, hCapPres⟩
+    rcases handle_publish_paused_contract_ok.1.2 w.coreWorld w.sandboxId source dec hPubEq with
+      ⟨oldRec, _, _, _, _, _, handoff, updated,
+       _, hOldGet, hOldPh, _, _, _, _, _, _, _, _, _, _, _, hClosed, _, _, _, _, _, _, _, _, _,
+       hCapOld, hMayStop, hUpdPh, hUpdTerm, hUpdVm, _, hUpdSnap, _, _, _, _, _, hPut⟩
+    have hOldEq := store_get_some_unique _ w.coreWorld.sandboxes w.sandboxId oldRec w.record hOldGet hGetRec
+    subst oldRec
+    have hNextEq := store_get_some_unique _ dec.next.sandboxes w.sandboxId nextRec updated hNextGet
+      (store_get_put_same _ sandboxId_lawful_eq w.coreWorld.sandboxes dec.next.sandboxes w.sandboxId updated hPut)
+    subst nextRec
+    have hCommitReg : handoff.commit = .Registered :=
+      ((capture_handoff_may_stop_iff_ok handoff).mp hMayStop).1
+    have hHandEq : nextHandoff = some handoff := by
+      have h := (hCapPres w.sandboxId w.record updated hGetRec hNextGet).trans hCapOld
+      exact Result.ok_injective (hNextCap.symm.trans h)
+    have hOldHand : w.handoff = some handoff := Result.ok_injective (hCurCap.symm.trans hCapOld)
+    have hEmptyBefore : executingVmsFor w.coreWorld w.sandboxId = [] :=
+      indexed_vms_closed_implies_empty w.coreWorld w.sandboxId hAllIdx hVmUniq hClosed
+    have hExecEq := executingVmsFor_congr dec.next w.coreWorld w.sandboxId hVmsEq
+    have hEmptyAfter : executingVmsFor dec.next w.sandboxId = [] := hExecEq.trans hEmptyBefore
+    rcases handle_publish_paused_preserves_ri w.coreWorld w.sandboxId source dec hPubEq with
+      ⟨hRiEq, hNsEq⟩
+    have hAllIdx' := all_indexed_of_ri_eq w.coreWorld dec.next w.sandboxId hAllIdx hVmsEq hRiEq
+    have hSbUniq' := store_put_preserves_keys_unique _ sandboxId_lawful_eq
+      w.coreWorld.sandboxes dec.next.sandboxes w.sandboxId updated hSbUniq hPut
+    have hTermFalse := ((row_ready_for_unloaded_iff_ok (toSvcRecord updated) opId svcPlan).mp hRow).1
+    have hEndEq := ((unload_outcome_lifetime_valid_unloaded_iff_ok facts ps w.expectedEndAtMs pm psd acc nowMs).mp hLife).2.1
+    refine ⟨⟨hNextGet, hSbUniq', by rwa [hVmsEq], by rwa [hNsEq], hAllIdx',
+      (fun vi _ hvi _ => by rw [hUpdVm] at hvi; cases hvi),
+      hNextCap, by simp [hUp, hNotCrash],
+      (fun h0 hEq0 hEl0 => hCapNoOrig h0 (by rw [hOldHand, ← hHandEq]; exact hEq0) hEl0),
+      (fun hR => by rw [hUpdPh] at hR; cases hR),
+      (fun hP => by rw [hUpdPh] at hP; cases hP),
+      (fun _ => ⟨by simp [hUpdSnap], rfl, hUpdVm, hEmptyAfter, hTermFalse, by simp,
+        (fun _ => hWatches), ⟨handoff, hHandEq, hCommitReg⟩, hEndEq, rfl, rfl⟩),
+      (fun hS => by rw [hUpdPh] at hS; cases hS),
+      (fun hRv => by rw [hUpdPh] at hRv; cases hRv),
+      (fun hD => by rw [hUpdPh] at hD; cases hD),
+      (fun _ hAct => by cases hAct),
+      (fun hMat => by cases hMat),
+      (fun _ => ⟨hUnfenced, by rw [(hCoh hNotCrash).2]⟩),
+      hProm, hPromUncom⟩, Or.inl ?_⟩
+    have hSim := KernelStep.pauseCommittedFromFrozen (abstractState w) source.snapshot.val hNotCrash
+      (by simp [abstractState, abstractPhase, hOldPh, hEmptyBefore])
+      (by simp [abstractState, hEmptyBefore])
+    simpa [abstractState, abstractPhase, hUpdPh, hEmptyAfter, hUpdSnap] using hSim
+
+  | reclaimPausedCleanupVm id gen vm stored dec hNotCrash hPhase hCmd hVmGet hStSb _ hWork =>
+    rcases handle_worker_cleanup_contract_proof.2.1 w.coreWorld id w.sandboxId gen vm dec hCmd hWork with
+      ⟨stored', w1, hVmGet', hStSb', hPutVm, hVmsEq, hSbsEq, hPlsEq, hUpEq, _⟩
+    have hStoredEq := store_get_some_unique _ w.coreWorld.vms vm stored' stored hVmGet' hVmGet
+    subst stored'
+    have hStopped := handle_worker_cleanup_vm_stopped w.coreWorld id w.sandboxId gen vm stored dec hCmd hVmGet hWork
+    have hAllIdx' := handle_worker_cleanup_vm_idx w.coreWorld id w.sandboxId gen vm dec hCmd hAllIdx hWork
+    have hNsEq := worker_cleanup_vm_preserves_net_slots w.coreWorld id w.sandboxId gen vm dec hCmd hWork
+    rcases worker_put_vm_vms_raw w.coreWorld w1 vm _ hPutVm with ⟨vms', hPV, hW1Vms⟩
+    have hExecEq : executingVmsFor dec.next w.sandboxId = executingVmsFor w.coreWorld w.sandboxId := by
+      rw [executingVmsFor_congr dec.next { w.coreWorld with vms := vms' } w.sandboxId (hVmsEq.trans hW1Vms)]
+      exact executingVmsFor_put_non_executing_replace w.coreWorld vms' w.sandboxId vm stored _
+        hPV hVmGet (Or.inr (by rw [hStopped]; simp)) (Or.inr (by simp))
+    have hVmUniq' : StoreKeysUnique dec.next.vms := by
+      rw [hVmsEq]; exact put_vm_preserves_vms_keys_unique w.coreWorld w1 vm _ hVmUniq hPutVm
+    have hCurVmSb' : ∀ vi v, w.record.current_vm = some vi →
+        Extracted.SandboxControllerCore.store.Store.get Extracted.SandboxControllerCore.ids.VmId.Insts.CoreCmpPartialEqVmId dec.next.vms vi = ok (some v) →
+        v.sandbox = w.sandboxId := by
+      intro vi v hvi hGetV
+      rw [hVmsEq, hW1Vms] at hGetV
+      by_cases hSame : vi = vm
+      · subst hSame
+        have hEqV := store_get_some_unique _ vms' vi v _ hGetV
+          (store_get_put_same _ vmId_lawful_eq w.coreWorld.vms vms' vi _ hPV)
+        rw [hEqV]; exact hStSb
+      · rw [store_get_put_other _ vmId_lawful_eq w.coreWorld.vms vms' vm vi _ hSame hPV] at hGetV
+        exact hCurVmSb vi v hvi hGetV
+    refine ⟨⟨by rwa [hSbsEq], by rwa [hSbsEq], hVmUniq', by rwa [hNsEq], hAllIdx', hCurVmSb',
+      (current_capture_congr dec.next w.coreWorld w.sandboxId w.record hPlsEq).trans hCurCap,
+      hUpEq.trans hCtrlUp, hCapNoOrig,
+      (fun hR => by rw [hPhase] at hR; cases hR),
+      (fun hP => by rw [hPhase] at hP; cases hP),
+      (fun hPa => by rcases hPaused hPa with ⟨hs, hd, hv, he, ht, hn, hr, hreg, hu, hsp, hac⟩
+                     exact ⟨hs, hd, hv, hExecEq.trans he, ht, hn, hr, hreg, hu, hsp, hac⟩),
+      (fun hS => by rw [hPhase] at hS; cases hS),
+      (fun hRv => by rw [hPhase] at hRv; cases hRv),
+      (fun hD => by rw [hPhase] at hD; cases hD),
+      hWriteOnce, hSettled, hCoh, hProm, hPromUncom⟩, Or.inr ?_⟩
+    simp [abstractState, abstractPhase, hExecEq]
+
+  | reclaimPausedCleanupSlot id gen slot stored dec hNotCrash hPhase hCmd hSlotGet hStSb hNotRec hWork =>
+    rcases handle_worker_cleanup_contract_proof.2.2 w.coreWorld id w.sandboxId gen slot dec hCmd hWork with
+      ⟨hSbsEq, hVmsEq, hPlsEq, hUpEq, _⟩
+    rcases handle_worker_cleanup_slot_vi w.coreWorld id w.sandboxId gen slot dec hCmd hWork with
+      ⟨hSub, hNsU⟩
+    have hAllIdx' := all_indexed_of_vms_eq_and_subset w.coreWorld dec.next w.sandboxId hAllIdx hVmsEq hSub
+    have hExecEq := executingVmsFor_congr dec.next w.coreWorld w.sandboxId hVmsEq
+    refine ⟨⟨by rwa [hSbsEq], by rwa [hSbsEq], by rwa [hVmsEq], hNsU hNsUniq, hAllIdx',
+      (fun vi v hvi hv => hCurVmSb vi v hvi (by rwa [hVmsEq] at hv)),
+      (current_capture_congr dec.next w.coreWorld w.sandboxId w.record hPlsEq).trans hCurCap,
+      hUpEq.trans hCtrlUp, hCapNoOrig,
+      (fun hR => by rw [hPhase] at hR; cases hR),
+      (fun hP => by rw [hPhase] at hP; cases hP),
+      (fun hPa => by rcases hPaused hPa with ⟨hs, hd, hv, he, ht, hn, hr, hreg, hu, hsp, hac⟩
+                     exact ⟨hs, hd, hv, hExecEq.trans he, ht, hn, hr, hreg, hu, hsp, hac⟩),
+      (fun hS => by rw [hPhase] at hS; cases hS),
+      (fun hRv => by rw [hPhase] at hRv; cases hRv),
+      (fun hD => by rw [hPhase] at hD; cases hD),
+      hWriteOnce, hSettled, hCoh, hProm, hPromUncom⟩, Or.inr ?_⟩
+    simp [abstractState, abstractPhase, hExecEq]
+
+  | reclaimPausedBeginHostSlotRelease pos prior nextSlot hNotCrash hPhase hHs hOcc hRed =>
+    refine ⟨⟨hGetRec, hSbUniq, hVmUniq, hNsUniq, hAllIdx, hCurVmSb, hCurCap, hCtrlUp, hCapNoOrig,
+      hRun, hPausing, hPaused, hStarting, hRevoking, hDestroyed,
+      hWriteOnce, hSettled, hCoh, hProm, hPromUncom⟩, Or.inr rfl⟩
+
+  | reclaimPausedConfirmHostSlotRelease pos prior nextSlot hNotCrash hPhase hHs hRel hRed =>
+    refine ⟨⟨hGetRec, hSbUniq, hVmUniq, hNsUniq, hAllIdx, hCurVmSb, hCurCap, hCtrlUp, hCapNoOrig,
+      hRun, hPausing, hPaused, hStarting, hRevoking, hDestroyed,
+      hWriteOnce, hSettled, hCoh, hProm, hPromUncom⟩, Or.inr rfl⟩
+
   | publishRunning dec nextRec hNotCrash hPub hNextGet =>
     have hPubEq := (handle_publication_contract_proof.1 w.coreWorld w.sandboxId).symm.trans hPub
     rcases handle_publication_contract_proof.2.2.2.2 w.coreWorld (.Running w.sandboxId) dec hPub with
@@ -5368,7 +6042,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
     have hNextEq := store_get_some_unique _ dec.next.sandboxes w.sandboxId nextRec updated hNextGet
       (store_get_put_same _ sandboxId_lawful_eq w.coreWorld.sandboxes dec.next.sandboxes w.sandboxId updated hPut)
     subst nextRec
-    rcases handle_publish_running_preserves_ri_and_snap w.coreWorld w.sandboxId dec hPubEq with ⟨hRiEq, hSnapVmPres⟩
+    rcases handle_publish_running_preserves_ri_and_snap w.coreWorld w.sandboxId dec hPubEq with ⟨hRiEq, hNsU, hSnapVmPres⟩
     rcases hSnapVmPres w.record updated hGetRec hNextGet with ⟨hUpdSnap, hUpdVm0⟩
     have hUpdVm : updated.current_vm = some vmId := hUpdVm0.trans hOldVm
     have hAllIdx' := all_indexed_of_ri_eq w.coreWorld dec.next w.sandboxId hAllIdx hVmsEq hRiEq
@@ -5387,7 +6061,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
         rw [hSing, this]
     have hExecEq := executingVmsFor_congr dec.next w.coreWorld w.sandboxId hVmsEq
     have hExecAfter : executingVmsFor dec.next w.sandboxId = [vmId.val] := hExecEq.trans hExecBefore
-    refine ⟨⟨hNextGet, hSbUniq', by rwa [hVmsEq], hAllIdx',
+    refine ⟨⟨hNextGet, hSbUniq', by rwa [hVmsEq], hNsU hNsUniq, hAllIdx',
       (fun vi v hvi hv => hCurVmSb vi v (by rw [hUpdVm] at hvi; rw [← hvi, hOldVm]) (by rwa [hVmsEq] at hv)),
       hCapNext, by simp [hUp, hNotCrash], hCapNoOrig,
       (fun _ => ⟨⟨vmId, hUpdVm, hExecAfter⟩, hUpdTerm, rfl⟩),
@@ -5414,7 +6088,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
     have hNextEq := store_get_some_unique _ dec.next.sandboxes w.sandboxId nextRec updated hNextGet
       (store_get_put_same _ sandboxId_lawful_eq w.coreWorld.sandboxes dec.next.sandboxes w.sandboxId updated hPut)
     subst nextRec
-    rcases handle_publish_destroyed_preserves_ri_and_snap w.coreWorld w.sandboxId dec hPubEq with ⟨hRiEq, hSnapPres⟩
+    rcases handle_publish_destroyed_preserves_ri_and_snap w.coreWorld w.sandboxId dec hPubEq with ⟨hRiEq, hNsEq, hSnapPres⟩
     have hUpdSnap := hSnapPres w.record updated hGetRec hNextGet
     have hAllIdx' := all_indexed_of_ri_eq w.coreWorld dec.next w.sandboxId hAllIdx hVmsEq hRiEq
     have hSbUniq' := store_put_preserves_keys_unique _ sandboxId_lawful_eq
@@ -5423,7 +6097,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
     have hEmptyBefore := indexed_vms_closed_implies_empty w.coreWorld w.sandboxId hAllIdx hVmUniq hClosed
     have hExecEq := executingVmsFor_congr dec.next w.coreWorld w.sandboxId hVmsEq
     have hEmptyAfter : executingVmsFor dec.next w.sandboxId = [] := hExecEq.trans hEmptyBefore
-    refine ⟨⟨hNextGet, hSbUniq', by rwa [hVmsEq], hAllIdx',
+    refine ⟨⟨hNextGet, hSbUniq', by rwa [hVmsEq], by rwa [hNsEq], hAllIdx',
       (fun vi _ hvi _ => by rw [hUpdVm] at hvi; cases hvi),
       hCapNext, by simp [hUp, hNotCrash], hCapNoOrig,
       (fun hR => by rw [hUpdPh] at hR; cases hR),
@@ -5455,7 +6129,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
     have hNextEq := store_get_some_unique _ dec.next.sandboxes w.sandboxId nextRec updated hNextGet
       (store_get_put_same _ sandboxId_lawful_eq w.coreWorld.sandboxes dec.next.sandboxes w.sandboxId updated hPut)
     subst nextRec
-    rcases handle_publish_failure_preserves_ri_and_snap w.coreWorld w.sandboxId fk dec hPubEq with ⟨hRiEq, hSnapPres⟩
+    rcases handle_publish_failure_preserves_ri_and_snap w.coreWorld w.sandboxId fk dec hPubEq with ⟨hRiEq, hNsEq, hSnapPres⟩
     have hUpdSnap := hSnapPres w.record updated hGetRec hNextGet
     have hAllIdx' := all_indexed_of_ri_eq w.coreWorld dec.next w.sandboxId hAllIdx hVmsEq hRiEq
     have hSbUniq' := store_put_preserves_keys_unique _ sandboxId_lawful_eq
@@ -5464,7 +6138,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
     have hEmptyBefore := indexed_vms_closed_implies_empty w.coreWorld w.sandboxId hAllIdx hVmUniq hClosed
     have hExecEq := executingVmsFor_congr dec.next w.coreWorld w.sandboxId hVmsEq
     have hEmptyAfter : executingVmsFor dec.next w.sandboxId = [] := hExecEq.trans hEmptyBefore
-    refine ⟨⟨hNextGet, hSbUniq', by rwa [hVmsEq], hAllIdx',
+    refine ⟨⟨hNextGet, hSbUniq', by rwa [hVmsEq], by rwa [hNsEq], hAllIdx',
       (fun vi _ hvi _ => by rw [hUpdVm] at hvi; cases hvi),
       hCapNext, by simp [hUp, hNotCrash], hCapNoOrig,
       (fun hR => by rw [hUpdPh] at hR; cases hR),
@@ -5484,7 +6158,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
     simpa [abstractState, abstractPhase, hUpdPh, hEmptyAfter, hUpdSnap] using hSim
 
   | adoptSuccessor hNotCrash hPhase =>
-    refine ⟨⟨hGetRec, hSbUniq, hVmUniq, hAllIdx, hCurVmSb, hCurCap, hCtrlUp, hCapNoOrig,
+    refine ⟨⟨hGetRec, hSbUniq, hVmUniq, hNsUniq, hAllIdx, hCurVmSb, hCurCap, hCtrlUp, hCapNoOrig,
       hRun, hPausing, hPaused, hStarting, hRevoking, hDestroyed, hWriteOnce,
       (fun hMat => by rcases hSettled hMat with ⟨hp, hnp, hns, _⟩; exact ⟨hp, hnp, hns, Or.inl rfl⟩),
       hCoh, hProm, hPromUncom⟩, Or.inl ?_⟩
@@ -5492,7 +6166,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
       (by simp [abstractState, abstractPhase, hPhase])
 
   | releasePin n hNotCrash hPinsEq =>
-    refine ⟨⟨hGetRec, hSbUniq, hVmUniq, hAllIdx, hCurVmSb, hCurCap, hCtrlUp, hCapNoOrig,
+    refine ⟨⟨hGetRec, hSbUniq, hVmUniq, hNsUniq, hAllIdx, hCurVmSb, hCurCap, hCtrlUp, hCapNoOrig,
       hRun, hPausing, hPaused, hStarting, hRevoking, hDestroyed, hWriteOnce,
       (fun hMat => by rcases hSettled hMat with ⟨hp, _, _, _⟩; rw [hPinsEq] at hp; exact Nat.noConfusion hp),
       hCoh, hProm, hPromUncom⟩, Or.inl ?_⟩
@@ -5505,7 +6179,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
     have hPinsZero : w.openPins = 0 := of_decide_eq_true hRetFacts.2.2.2.2.2
     have hDes : w.record.phase = .Destroyed :=
       (toSvcPhase_eq_Destroyed_iff w.record.phase).mp hRetFacts.2.2.2.1
-    refine ⟨⟨hGetRec, hSbUniq, hVmUniq, hAllIdx, hCurVmSb, hCurCap, hCtrlUp, hCapNoOrig,
+    refine ⟨⟨hGetRec, hSbUniq, hVmUniq, hNsUniq, hAllIdx, hCurVmSb, hCurCap, hCtrlUp, hCapNoOrig,
       hRun, hPausing,
       (fun hP => by rw [hDes] at hP; cases hP),
       (fun hS => by rw [hDes] at hS; cases hS),
@@ -5520,7 +6194,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
   | crash dec hNotCrash hRt =>
     rcases (handle_runtime_contract_proof.1 w.coreWorld dec).mp hRt with ⟨_, _, hNextEq⟩
     rw [hNextEq]
-    refine ⟨⟨hGetRec, hSbUniq, hVmUniq, hAllIdx, hCurVmSb, hCurCap, rfl, hCapNoOrig,
+    refine ⟨⟨hGetRec, hSbUniq, hVmUniq, hNsUniq, hAllIdx, hCurVmSb, hCurCap, rfl, hCapNoOrig,
       hRun, hPausing,
       (fun hP => by rcases hPaused hP with ⟨h1, h2, h3, h4, h5, h6, _, h8, h9, h10, h11⟩
                     exact ⟨h1, h2, h3, h4, h5, h6, (fun h => by cases h), h8, h9, h10, h11⟩),
@@ -5530,58 +6204,69 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
 
   | recover dec reconnected readOk reaffirmed recAction hCrash hRt hRec hPromRec =>
     rcases (handle_runtime_contract_proof.2.1 w.coreWorld dec).mp hRt with ⟨_, _, hNextEq⟩
-    rw [hNextEq]
     have hReaff : reaffirmed = true :=
       ((recover_lifts_fence_requires_reaffirm_ok reconnected readOk reaffirmed).mp hRec).2.2
     have hCoh' : (false = false → (!reaffirmed) = false ∧ w.durableVersion = w.durableVersion) :=
       fun _ => ⟨by simp [hReaff], rfl⟩
-    have hEx := recover_promote_after_crash_exhaustive_ok w.promote
-    cases hSt : w.promote.state with
+    have hGoal : ∀ (p' : CorePromoteRecord), p' = w.promote →
+        ConcreteInv
+          { w with
+            coreWorld := dec.next
+            promote := p'
+            crashed := false
+            centerFenced := !reaffirmed
+            centerVersion := w.durableVersion
+            routesDropped := match w.record.phase with | .Paused => true | _ => false } ∧
+        (KernelStep (abstractState w)
+          (abstractState
+            { w with
+              coreWorld := dec.next
+              promote := p'
+              crashed := false
+              centerFenced := !reaffirmed
+              centerVersion := w.durableVersion
+              routesDropped := match w.record.phase with | .Paused => true | _ => false }) ∨
+          abstractState
+            { w with
+              coreWorld := dec.next
+              promote := p'
+              crashed := false
+              centerFenced := !reaffirmed
+              centerVersion := w.durableVersion
+              routesDropped := match w.record.phase with | .Paused => true | _ => false } =
+            abstractState w) := by
+      rintro _ rfl
+      rw [hNextEq]
+      refine ⟨⟨hGetRec, hSbUniq, hVmUniq, hNsUniq, hAllIdx, hCurVmSb, hCurCap, rfl, hCapNoOrig,
+        hRun, hPausing,
+        (fun hP => by rcases hPaused hP with ⟨h1, h2, h3, h4, h5, h6, _, h8, h9, h10, h11⟩
+                      exact ⟨h1, h2, h3, h4, h5, h6, (fun _ => by rw [hP]), h8, h9, h10, h11⟩),
+        hStarting, hRevoking, hDestroyed, hWriteOnce, hSettled, hCoh',
+        hProm, hPromUncom⟩, Or.inl ?_⟩
+      have hSim := KernelStep.recover (abstractState w) hCrash
+      dsimp only [abstractState, abstractPhase, executingVmsFor] at hSim ⊢
+      exact hSim
+    rcases hP : w.promote with ⟨st, bid, sid, ver, pin, dur⟩
+    have hEx' := recover_promote_after_crash_exhaustive_ok ⟨st, bid, sid, ver, pin, dur⟩
+    rw [hP] at hProm hPromRec
+    have hDurOfCom' := (promote_recoverable_implies_flags ⟨st, bid, sid, ver, pin, dur⟩ hProm).2.1
+    cases st with
     | Idle =>
-      have hEq : recAction = .NothingToRecover := Result.ok_injective (hPromRec.symm.trans (hEx.1 hSt))
-      subst hEq
-      refine ⟨⟨hGetRec, hSbUniq, hVmUniq, hAllIdx, hCurVmSb, hCurCap, rfl, hCapNoOrig,
-        hRun, hPausing,
-        (fun hP => by rcases hPaused hP with ⟨h1, h2, h3, h4, h5, h6, _, h8, h9, h10, h11⟩
-                      exact ⟨h1, h2, h3, h4, h5, h6, (fun _ => by rw [hP]), h8, h9, h10, h11⟩),
-        hStarting, hRevoking, hDestroyed, hWriteOnce, hSettled, hCoh',
-        hProm, hPromUncom⟩, Or.inl (KernelStep.recover (abstractState w) hCrash)⟩
+      have hRA := Result.ok_injective (hPromRec.symm.trans (hEx'.1 rfl)); subst hRA
+      apply hGoal; rw [hP]
     | WinnerPinned =>
-      have hEq : recAction = .ResumeMode1Apply := Result.ok_injective (hPromRec.symm.trans (hEx.2.1 hSt))
-      subst hEq
-      refine ⟨⟨hGetRec, hSbUniq, hVmUniq, hAllIdx, hCurVmSb, hCurCap, rfl, hCapNoOrig,
-        hRun, hPausing,
-        (fun hP => by rcases hPaused hP with ⟨h1, h2, h3, h4, h5, h6, _, h8, h9, h10, h11⟩
-                      exact ⟨h1, h2, h3, h4, h5, h6, (fun _ => by rw [hP]), h8, h9, h10, h11⟩),
-        hStarting, hRevoking, hDestroyed, hWriteOnce, hSettled, hCoh',
-        hProm, hPromUncom⟩, Or.inl (KernelStep.recover (abstractState w) hCrash)⟩
+      have hRA := Result.ok_injective (hPromRec.symm.trans (hEx'.2.1 rfl)); subst hRA
+      apply hGoal; rw [hP]
     | Mode1Applying =>
-      have hEq : recAction = .ResumeMode1Apply := Result.ok_injective (hPromRec.symm.trans (hEx.2.2.1 hSt))
-      subst hEq
-      refine ⟨⟨hGetRec, hSbUniq, hVmUniq, hAllIdx, hCurVmSb, hCurCap, rfl, hCapNoOrig,
-        hRun, hPausing,
-        (fun hP => by rcases hPaused hP with ⟨h1, h2, h3, h4, h5, h6, _, h8, h9, h10, h11⟩
-                      exact ⟨h1, h2, h3, h4, h5, h6, (fun _ => by rw [hP]), h8, h9, h10, h11⟩),
-        hStarting, hRevoking, hDestroyed, hWriteOnce, hSettled, hCoh',
-        hProm, hPromUncom⟩, Or.inl (KernelStep.recover (abstractState w) hCrash)⟩
+      have hRA := Result.ok_injective (hPromRec.symm.trans (hEx'.2.2.1 rfl)); subst hRA
+      apply hGoal; rw [hP]
     | Mode1Committed =>
-      have hEq : recAction = .ResumeDeleteMode2Winner := Result.ok_injective (hPromRec.symm.trans (hEx.2.2.2.1 hSt))
-      subst hEq
-      refine ⟨⟨hGetRec, hSbUniq, hVmUniq, hAllIdx, hCurVmSb, hCurCap, rfl, hCapNoOrig,
-        hRun, hPausing,
-        (fun hP => by rcases hPaused hP with ⟨h1, h2, h3, h4, h5, h6, _, h8, h9, h10, h11⟩
-                      exact ⟨h1, h2, h3, h4, h5, h6, (fun _ => by rw [hP]), h8, h9, h10, h11⟩),
-        hStarting, hRevoking, hDestroyed, hWriteOnce, hSettled, hCoh',
-        hProm, hPromUncom⟩, Or.inl (KernelStep.recover (abstractState w) hCrash)⟩
+      have hRA := Result.ok_injective (hPromRec.symm.trans (hEx'.2.2.2.1 rfl)); subst hRA
+      have hD : dur = true := hDurOfCom' (Or.inl rfl); subst hD
+      apply hGoal; rw [hP]
     | Settled =>
-      have hEq : recAction = .AlreadySettled := Result.ok_injective (hPromRec.symm.trans (hEx.2.2.2.2 hSt))
-      subst hEq
-      refine ⟨⟨hGetRec, hSbUniq, hVmUniq, hAllIdx, hCurVmSb, hCurCap, rfl, hCapNoOrig,
-        hRun, hPausing,
-        (fun hP => by rcases hPaused hP with ⟨h1, h2, h3, h4, h5, h6, _, h8, h9, h10, h11⟩
-                      exact ⟨h1, h2, h3, h4, h5, h6, (fun _ => by rw [hP]), h8, h9, h10, h11⟩),
-        hStarting, hRevoking, hDestroyed, hWriteOnce, hSettled, hCoh',
-        hProm, hPromUncom⟩, Or.inl (KernelStep.recover (abstractState w) hCrash)⟩
+      have hRA := Result.ok_injective (hPromRec.symm.trans (hEx'.2.2.2.2 rfl)); subst hRA
+      apply hGoal; rw [hP]
 
   | promotePinWinner branchId snapId nextProm hNotCrash hNoPausing hNoRev hNoDes hIdle hPin =>
     have hNextRec := winner_recoverable_before_or_after_crash_ok.2.1 w.promote nextProm branchId snapId hProm hPin
@@ -5602,7 +6287,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
         winner_pinned_mode2 := true
         mode1_durable := false } := by
       injection (Result.ok_injective hNextEq)
-    refine ⟨⟨hGetRec, hSbUniq, hVmUniq, hAllIdx, hCurVmSb, hCurCap, hCtrlUp, hCapNoOrig,
+    refine ⟨⟨hGetRec, hSbUniq, hVmUniq, hNsUniq, hAllIdx, hCurVmSb, hCurCap, hCtrlUp, hCapNoOrig,
       hRun, hPausing, hPaused, hStarting, hRevoking, hDestroyed, hWriteOnce, hSettled, hCoh,
       hNextRec, (fun _ => by rw [hPromEq])⟩, Or.inl ?_⟩
     have hSim := KernelStep.promotePinWinner (abstractState w) hNotCrash
@@ -5637,7 +6322,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
         winner_pinned_mode2 := true
         mode1_durable := w.promote.mode1_durable } := by
       injection (Result.ok_injective hNextEq)
-    refine ⟨⟨hGetRec, hSbUniq, hVmUniq, hAllIdx, hCurVmSb, hCurCap, hCtrlUp, hCapNoOrig,
+    refine ⟨⟨hGetRec, hSbUniq, hVmUniq, hNsUniq, hAllIdx, hCurVmSb, hCurCap, hCtrlUp, hCapNoOrig,
       hRun, hPausing, hPaused, hStarting, hRevoking, hDestroyed, hWriteOnce, hSettled, hCoh,
       hNextRec, (fun _ => by rw [hPromEq]; exact hPromUncom (Or.inl hWp))⟩, Or.inl ?_⟩
     have hSim := KernelStep.promoteApplyMode1 (abstractState w) hNotCrash
@@ -5679,7 +6364,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
         winner_pinned_mode2 := true
         mode1_durable := true } := by
       injection (Result.ok_injective hNextEq)
-    refine ⟨⟨hGetRec, hSbUniq, hVmUniq, hAllIdx, hCurVmSb, hCurCap, hCtrlUp, hCapNoOrig,
+    refine ⟨⟨hGetRec, hSbUniq, hVmUniq, hNsUniq, hAllIdx, hCurVmSb, hCurCap, hCtrlUp, hCapNoOrig,
       hRun, hPausing, hPaused, hStarting, hRevoking, hDestroyed, hWriteOnce, hSettled,
       (fun _ => ⟨hUnfenced, by rw [(hCoh hNotCrash).2]⟩),
       hNextRec, (fun h => by rw [hPromEq] at h; rcases h with h | h <;> cases h)⟩, Or.inl ?_⟩
@@ -5709,7 +6394,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
         winner_pinned_mode2 := false
         mode1_durable := true } := by
       injection (Result.ok_injective hNextEq)
-    refine ⟨⟨hGetRec, hSbUniq, hVmUniq, hAllIdx, hCurVmSb, hCurCap, hCtrlUp, hCapNoOrig,
+    refine ⟨⟨hGetRec, hSbUniq, hVmUniq, hNsUniq, hAllIdx, hCurVmSb, hCurCap, hCtrlUp, hCapNoOrig,
       hRun, hPausing, hPaused, hStarting, hRevoking, hDestroyed, hWriteOnce, hSettled, hCoh,
       hNextRec, (fun h => by rw [hPromEq] at h; rcases h with h | h <;> cases h)⟩, Or.inl ?_⟩
     have hSim := KernelStep.promoteSettle (abstractState w) hNotCrash
@@ -5732,7 +6417,7 @@ theorem v9_refinement_core_step_simulates_kernel_impl :
         mode1_durable := false } := by
       unfold Extracted.SandboxControllerCore.promote.promote_record_idle at hIdleOk
       exact (Result.ok_injective hIdleOk).symm
-    refine ⟨⟨hGetRec, hSbUniq, hVmUniq, hAllIdx, hCurVmSb, hCurCap, hCtrlUp, hCapNoOrig,
+    refine ⟨⟨hGetRec, hSbUniq, hVmUniq, hNsUniq, hAllIdx, hCurVmSb, hCurCap, hCtrlUp, hCapNoOrig,
       hRun, hPausing, hPaused, hStarting, hRevoking, hDestroyed, hWriteOnce, hSettled, hCoh,
       hIdleRec, (fun h => by rw [hIdleSt] at h; rcases h with h | h <;> cases h)⟩, Or.inl ?_⟩
     have hSim := KernelStep.promoteAbortUncommitted (abstractState w) hNotCrash
@@ -5755,5 +6440,83 @@ theorem v9_refinement_core_trace_safety_impl :
     exact ⟨hInv₀, v9_refinement_abstraction_sound_impl w0 hInv₀⟩
   | @step wa wb wc hStep _ ih =>
     exact ih (v9_refinement_core_step_simulates_kernel_impl wa wb hInv₀ hStep).1
+
+/-- Proof body for `V9RefinementLazyReclaimConvergence` (Theorem 4). -/
+theorem v9_refinement_lazy_reclaim_convergence_impl :
+    ∀ (w w' : ConcreteWorld),
+      ConcreteInv w →
+      IsLazyReclaimStep w w' →
+      ConcreteInv w' ∧
+      abstractState w' = abstractState w ∧
+      lazyReclaimRank w' < lazyReclaimRank w := by
+  intro w w' hInv hLazy
+  rcases hLazy with
+    ⟨id, gen, vm, stored, dec, hNotCrash, hPhase, hCmd, hVmGet, hStSb, hNotRec, hWork, rfl⟩ |
+    ⟨id, gen, slot, stored, dec, hNotCrash, hPhase, hCmd, hSlotGet, hStSb, hNotRec, hWork, rfl⟩ |
+    ⟨pos, prior, nextSlot, hNotCrash, hPhase, hHs, hOcc, hRed, rfl⟩ |
+    ⟨pos, prior, nextSlot, hNotCrash, hPhase, hHs, hRel, hRed, rfl⟩
+  · -- CleanupVm
+    have hCoreStep := ConcreteCoreStep.reclaimPausedCleanupVm w id gen vm stored dec
+      hNotCrash hPhase hCmd hVmGet hStSb hNotRec hWork
+    rcases v9_refinement_core_step_simulates_kernel_impl w _ hInv hCoreStep with ⟨hInv', _⟩
+    rcases handle_worker_cleanup_contract_proof.2.1 w.coreWorld id w.sandboxId gen vm dec hCmd hWork with
+      ⟨stored', w1, hVmGet', _, hPutVm, hVmsEq, _, _, _, _⟩
+    have hStoredEq := store_get_some_unique _ w.coreWorld.vms vm stored' stored hVmGet' hVmGet
+    subst stored'
+    have hNsEq := worker_cleanup_vm_preserves_net_slots w.coreWorld id w.sandboxId gen vm dec hCmd hWork
+    have hStopped := handle_worker_cleanup_vm_stopped w.coreWorld id w.sandboxId gen vm stored dec hCmd hVmGet hWork
+    rcases worker_put_vm_vms_raw w.coreWorld w1 vm _ hPutVm with ⟨vms', hPV, hW1Vms⟩
+    have hExecEq : executingVmsFor dec.next w.sandboxId = executingVmsFor w.coreWorld w.sandboxId := by
+      rw [executingVmsFor_congr dec.next { w.coreWorld with vms := vms' } w.sandboxId (hVmsEq.trans hW1Vms)]
+      exact executingVmsFor_put_non_executing_replace w.coreWorld vms' w.sandboxId vm stored _
+        hPV hVmGet (Or.inr (by rw [hStopped]; simp)) (Or.inr (by simp))
+    have hVmsLt : uncleanedVmsCount dec.next w.sandboxId < uncleanedVmsCount w.coreWorld w.sandboxId := by
+      unfold uncleanedVmsCount
+      rw [hVmsEq, hW1Vms]
+      exact uncleanedVmsCount_put_reclaimed w.coreWorld vms' w.sandboxId vm stored hVmGet hStSb hNotRec hPV
+    have hSlotsEq : uncleanedNetSlotsCount dec.next w.sandboxId = uncleanedNetSlotsCount w.coreWorld w.sandboxId := by
+      unfold uncleanedNetSlotsCount; rw [hNsEq]
+    refine ⟨hInv', by simp [abstractState, abstractPhase, hExecEq], ?_⟩
+    unfold lazyReclaimRank; dsimp only; omega
+  · -- CleanupSlot
+    have hCoreStep := ConcreteCoreStep.reclaimPausedCleanupSlot w id gen slot stored dec
+      hNotCrash hPhase hCmd hSlotGet hStSb hNotRec hWork
+    rcases v9_refinement_core_step_simulates_kernel_impl w _ hInv hCoreStep with ⟨hInv', _⟩
+    rcases handle_worker_cleanup_contract_proof.2.2 w.coreWorld id w.sandboxId gen slot dec hCmd hWork with
+      ⟨_, hVmsEq, _, _, _⟩
+    rcases handle_worker_cleanup_slot_reclaim_spec w.coreWorld id w.sandboxId gen slot stored dec hCmd hSlotGet hWork with
+      ⟨wN, hPutSlot, hDecEq⟩
+    rcases put_slot_raw_net_slots w.coreWorld wN slot _ hPutSlot with ⟨sSl, hPS, hWNs⟩
+    have hVmsEqCnt : uncleanedVmsCount dec.next w.sandboxId = uncleanedVmsCount w.coreWorld w.sandboxId := by
+      unfold uncleanedVmsCount; rw [hVmsEq]
+    have hSlotsLt : uncleanedNetSlotsCount dec.next w.sandboxId < uncleanedNetSlotsCount w.coreWorld w.sandboxId := by
+      unfold uncleanedNetSlotsCount
+      rw [hDecEq, hWNs]
+      exact uncleanedNetSlotsCount_put_reclaimed w.coreWorld sSl w.sandboxId slot stored hSlotGet hStSb hNotRec hPS
+    have hExecEq := executingVmsFor_congr dec.next w.coreWorld w.sandboxId hVmsEq
+    refine ⟨hInv', by simp [abstractState, abstractPhase, hExecEq], ?_⟩
+    unfold lazyReclaimRank; dsimp only; omega
+  · -- BeginRelease
+    have hNextSlot : nextSlot = { binding := prior.binding, phase := .Releasing } := by
+      have hB := Proofs.Units.ControllerCore.Maintenance.slots_begin_release_transitions_to_releasing_ok
+        pos prior hOcc
+      exact core.result.Result.Ok.inj (Result.ok_injective (hRed.symm.trans hB))
+    refine ⟨hInv, rfl, ?_⟩
+    unfold lazyReclaimRank; dsimp only
+    rw [hHs, hNextSlot]
+    cases prior with | mk b ph =>
+    dsimp only at hOcc; subst hOcc
+    simp [hostSlotRank]
+  · -- ConfirmRelease
+    have hNextSlot : nextSlot = { binding := prior.binding, phase := .Free } := by
+      have hC := Proofs.Units.ControllerCore.Maintenance.slots_confirm_release_transitions_to_free_ok
+        pos prior hRel
+      exact core.result.Result.Ok.inj (Result.ok_injective (hRed.symm.trans hC))
+    refine ⟨hInv, rfl, ?_⟩
+    unfold lazyReclaimRank; dsimp only
+    rw [hHs, hNextSlot]
+    cases prior with | mk b ph =>
+    dsimp only at hRel; subst hRel
+    simp [hostSlotRank]
 
 end Proofs.Properties.SystemRefinement

@@ -447,11 +447,4 @@ theorem decide_ipv4_egress_deny_all_empty_ok :
     cases bd <;> simp
   · simp
 
-@[qedup.proof of := NetworkPolicyDenyAllAlwaysFalse]
-theorem network_policy_deny_all_always_false_ok :
-    NetworkPolicyDenyAllAlwaysFalse := by
-  intro dest parsed
-  unfold NetworkPolicy.destination_allowed_with_parsed_ipv4
-  rfl
-
 end Proofs.Units.ControllerCore.NetworkPolicy

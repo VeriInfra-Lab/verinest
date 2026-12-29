@@ -598,6 +598,7 @@ structure CrossServiceUnloadState where
   all_slots_reclaimed : Bool
   workflow_complete : Bool
   has_non_free_host_slot : Bool
+  transport_ok : Bool
   host_ok : Bool
   matches_request : Bool
   has_unloaded : Bool
@@ -654,10 +655,27 @@ private lemma svcReconcileUnload_total
   cases host_ok <;> cases matches_request <;> cases has_unloaded <;>
     cases has_continued <;> cases deadline_ok <;> simp
 
-/-- **`Unload` → `Unloaded` convergence & host quiescence**: ties host
-`unload_completed_locally`, center-service `decide_reconcile_unload_observation` (piping its
-actual output `svcDec` into `unloadOutcomeOfDecision` and `unloadServiceMatchesRequest`),
-center-core `unload_outcome_lifetime_valid`, `permits_unload_record_clock_domain`,
+private lemma hostUnloadCompleted_total
+    (terminal : Bool) (hphase : HostPhase)
+    (has_current_vm has_net_slot has_durable_snapshot
+     all_vms_reclaimed all_slots_reclaimed workflow_complete
+     has_non_free_host_slot : Bool) :
+    ∃ b : Bool,
+      hostUnloadCompleted terminal hphase has_current_vm has_net_slot
+        has_durable_snapshot all_vms_reclaimed all_slots_reclaimed
+        workflow_complete has_non_free_host_slot = ok b := by
+  unfold hostUnloadCompleted
+    Extracted.SandproofControllerService.controller.lifecycle_inbox.pending.unload_completed_locally
+  cases terminal <;> cases hphase <;> cases has_current_vm <;> cases has_net_slot <;>
+    cases has_durable_snapshot <;> cases all_vms_reclaimed <;> cases all_slots_reclaimed <;>
+    cases workflow_complete <;> cases has_non_free_host_slot <;> simp
+
+/-- **`Unload` → `Unloaded` convergence & host quiescence**: pipes the actual boolean output
+`hostDone` of host `unload_completed_locally` directly into center-service
+`decide_reconcile_unload_observation` (`host_ok := st.transport_ok && hostDone`,
+`has_unloaded := hostDone`), then pipes its actual output `svcDec` into
+`unloadOutcomeOfDecision` and `unloadServiceMatchesRequest`, tying center-core
+`unload_outcome_lifetime_valid`, `permits_unload_record_clock_domain`,
 `decide_unload_observation` (characterizing `RecordNew` ↔, idempotent `NoOp` replay,
 conflicting `Conflict` replay, and stale rejection when `svcDec` did not accept), and
 `sandbox_phase_of` (`SessionPhase.Unloaded`). -/
@@ -674,18 +692,19 @@ conflicting `Conflict` replay, and stale rejection when `svcDec` did not accept)
   stack := "pure_lean"]
 def CrossServiceUnloadUnloadedConvergence : Prop :=
   ∀ (st : CrossServiceUnloadState),
-    (hostUnloadCompleted st.terminal st.hphase st.has_current_vm st.has_net_slot
-        st.has_durable_snapshot st.all_vms_reclaimed st.all_slots_reclaimed
-        st.workflow_complete st.has_non_free_host_slot = ok true ↔
-      (st.terminal = false ∧ st.hphase = .Paused ∧ st.has_current_vm = false ∧
-       st.has_net_slot = false ∧ st.has_durable_snapshot = true ∧
-       st.all_vms_reclaimed = true ∧ st.all_slots_reclaimed = true ∧
-       st.workflow_complete = true ∧ st.has_non_free_host_slot = false)) ∧
-    (∃ svcDec : SvcUnloadObsDec,
-      svcReconcileUnload st.host_ok st.matches_request st.has_unloaded st.has_continued
-        st.deadline_ok = ok svcDec ∧
+    ∃ (hostDone : Bool) (svcDec : SvcUnloadObsDec),
+      hostUnloadCompleted st.terminal st.hphase st.has_current_vm st.has_net_slot
+          st.has_durable_snapshot st.all_vms_reclaimed st.all_slots_reclaimed
+          st.workflow_complete st.has_non_free_host_slot = ok hostDone ∧
+      (hostDone = true ↔
+        (st.terminal = false ∧ st.hphase = .Paused ∧ st.has_current_vm = false ∧
+         st.has_net_slot = false ∧ st.has_durable_snapshot = true ∧
+         st.all_vms_reclaimed = true ∧ st.all_slots_reclaimed = true ∧
+         st.workflow_complete = true ∧ st.has_non_free_host_slot = false)) ∧
+      svcReconcileUnload (st.transport_ok && hostDone) st.matches_request hostDone
+        st.has_continued st.deadline_ok = ok svcDec ∧
       (svcDec = .AcceptUnloaded ↔
-        (st.host_ok = true ∧ st.matches_request = true ∧ st.has_unloaded = true ∧
+        (st.transport_ok = true ∧ hostDone = true ∧ st.matches_request = true ∧
          st.has_continued = false ∧ st.deadline_ok = true)) ∧
       (let outcome := unloadOutcomeOfDecision svcDec st.unloaded_facts st.continued_facts
        (svcDec ≠ .AcceptUnloaded → svcDec ≠ .AcceptContinued →
@@ -734,23 +753,35 @@ def CrossServiceUnloadUnloadedConvergence : Prop :=
            st.op.running = none →
            ∀ req, st.op.unloaded = some ⟨req, outcome⟩ →
              centerPhaseOf (some st.op) st.released =
-               ok Extracted.SandproofCenterCore.lifecycle.SessionPhase.Unloaded))))
+               ok Extracted.SandproofCenterCore.lifecycle.SessionPhase.Unloaded)))
 
 @[qedup.proof of := CrossServiceUnloadUnloadedConvergence]
 theorem cross_service_unload_unloaded_convergence_ok :
     CrossServiceUnloadUnloadedConvergence := by
   intro st
-  refine ⟨unload_completed_locally_iff_ok st.terminal st.hphase st.has_current_vm st.has_net_slot
-      st.has_durable_snapshot st.all_vms_reclaimed st.all_slots_reclaimed st.workflow_complete
-      st.has_non_free_host_slot, ?_⟩
-  rcases svcReconcileUnload_total st.host_ok st.matches_request st.has_unloaded st.has_continued
-    st.deadline_ok with ⟨svcDec, hSvc⟩
+  rcases hostUnloadCompleted_total st.terminal st.hphase st.has_current_vm st.has_net_slot
+    st.has_durable_snapshot st.all_vms_reclaimed st.all_slots_reclaimed st.workflow_complete
+    st.has_non_free_host_slot with ⟨hostDone, hHost⟩
+  have hHostIff : hostDone = true ↔
+      (st.terminal = false ∧ st.hphase = .Paused ∧ st.has_current_vm = false ∧
+       st.has_net_slot = false ∧ st.has_durable_snapshot = true ∧
+       st.all_vms_reclaimed = true ∧ st.all_slots_reclaimed = true ∧
+       st.workflow_complete = true ∧ st.has_non_free_host_slot = false) := by
+    simpa [hHost] using unload_completed_locally_iff_ok st.terminal st.hphase st.has_current_vm
+      st.has_net_slot st.has_durable_snapshot st.all_vms_reclaimed st.all_slots_reclaimed
+      st.workflow_complete st.has_non_free_host_slot
+  rcases svcReconcileUnload_total (st.transport_ok && hostDone) st.matches_request hostDone
+    st.has_continued st.deadline_ok with ⟨svcDec, hSvc⟩
   have hAccUnl : svcDec = .AcceptUnloaded ↔
-      (st.host_ok = true ∧ st.matches_request = true ∧ st.has_unloaded = true ∧
+      (st.transport_ok = true ∧ hostDone = true ∧ st.matches_request = true ∧
        st.has_continued = false ∧ st.deadline_ok = true) := by
-    simpa [hSvc] using (decide_reconcile_unload_observation_iff_ok st.host_ok st.matches_request
-      st.has_unloaded st.has_continued st.deadline_ok).2.1
-  refine ⟨svcDec, hSvc, hAccUnl, ?_, ?_⟩
+    have hRaw := (decide_reconcile_unload_observation_iff_ok (st.transport_ok && hostDone)
+      st.matches_request hostDone st.has_continued st.deadline_ok).2.1
+    unfold svcReconcileUnload at hSvc
+    rw [hSvc, ok.injEq] at hRaw
+    rw [hRaw]
+    cases st.transport_ok <;> cases hostDone <;> simp
+  refine ⟨hostDone, svcDec, hHost, hHostIff, hSvc, hAccUnl, ?_, ?_⟩
   · intro hNotUnl hNotCont
     have hOutPend : unloadOutcomeOfDecision svcDec st.unloaded_facts st.continued_facts =
         .Pending := by
@@ -767,7 +798,7 @@ theorem cross_service_unload_unloaded_convergence_ok :
   · intro hUnl hS hE hM hD hAcc hEnd
     have hGuards := hAccUnl.mp hUnl
     have hMatchTrue : unloadServiceMatchesRequest st svcDec = true := by
-      simp [unloadServiceMatchesRequest, unloadServiceAccepted, hUnl, hGuards.2.1]
+      simp [unloadServiceMatchesRequest, unloadServiceAccepted, hUnl, hGuards.2.2.1]
     have hOutUnl : unloadOutcomeOfDecision svcDec st.unloaded_facts st.continued_facts =
         .Unloaded st.unloaded_facts := by
       simp [unloadOutcomeOfDecision, hUnl]
@@ -1317,7 +1348,7 @@ theorem cross_service_terminal_observation_convergence_ok :
       st.retention_started st.acceptance_times_ok st.recorded_at_ms st.now_ms).2.2.2.1
       rfl hNotPend hCln hNotRet hAcc hRecLe
 
-/-! ## 3. Destroy Slot Always Reserved (`permits_followup_operation_slot` + `permits_resume_admission`) -/
+/-! ## 3. Center-Internal: Destroy Slot Always Reserved (`permits_followup_operation_slot` + `permits_resume_admission`) -/
 
 private lemma followup_slot_eq_false_of_not_lt
     (op_count : Std.Usize) (ops : Std.U16)
@@ -1339,9 +1370,10 @@ private lemma followup_slot_eq_false_of_not_lt
     lift, bind_tc_ok]
   exact Nat.le_of_not_lt hFalse
 
-/-- **Regular followup vs. `Resume` capacity equivalence**: directly equates the capacity gate
-of `lifecycle.rs` (`permits_followup_operation_slot op_count operations_per_sandbox false`) with
-the capacity gate of `lifecycle/resume.rs:312` (`permits_resume_admission` with
+/-- **Center-internal regular followup vs. `Resume` capacity equivalence** (both functions live in
+`sandproof-center-core`): directly equates the capacity gate of `lifecycle.rs`
+(`permits_followup_operation_slot op_count operations_per_sandbox false`) with the capacity gate
+of `lifecycle/resume.rs:312` (`permits_resume_admission` with
 `ops_limit = operations_per_sandbox - 1`). -/
 @[qedup.property id := "cross_service_followup_slot_resume_equiv",
   uses := [
@@ -1395,11 +1427,11 @@ theorem cross_service_followup_slot_resume_equiv_ok :
         simp at hTrue
       exact hAdm.2.2.2.1 ⟨rfl, rfl, rfl, hS, hE, hM, rfl, by omega⟩
 
-/-- **Destroy slot always reserved at the regular-operation boundary**: for any
-`operations_per_sandbox ≥ 1` (all valid configs enforce `≥ 3`), once a non-terminal sandbox hits
-`op_count = operations_per_sandbox - 1`, regular followups (`Renew`/`Unload`) are rejected,
-`Resume` is rejected with `DecisionError.Capacity`, and `Destroy` is strictly guaranteed admitted
-without exceeding `operations_per_sandbox`. -/
+/-- **Center-internal destroy-slot reservation at the regular-operation boundary** (both functions
+live in `sandproof-center-core`): for any `operations_per_sandbox ≥ 1` (all valid configs enforce
+`≥ 3`), once a non-terminal sandbox hits `op_count = operations_per_sandbox - 1`, regular
+followups (`Renew`/`Unload`) are rejected, `Resume` is rejected with `DecisionError.Capacity`,
+and `Destroy` is strictly guaranteed admitted without exceeding `operations_per_sandbox`. -/
 @[qedup.property id := "cross_service_destroy_slot_reserved_at_boundary",
   uses := [
     "unit:center_core::lifecycle_state#permits_followup_operation_slot_exact",
@@ -1800,11 +1832,12 @@ private def compactedThroughOfDecision
   | .CompactOldestSettledCycle => some through
   | _ => none
 
-/-- Rolling idle-cycle compaction composes `decide_settled_cycle_compaction`,
-`valid_compacted_version_link`, and `next_capture_with_highwater`: at the boundary
+/-- **Center-internal rolling idle-cycle compaction** (all three functions live in
+`sandproof-center-core`): composes `decide_settled_cycle_compaction`,
+`valid_compacted_version_link`, and `next_capture_with_highwater` by piping `compDec` directly
+into `compactedThroughOfDecision` (for `valid_compacted_version_link`). At the boundary
 `op_count = operations_per_sandbox - 1` (`operations_per_sandbox ≥ 4`), a non-`Destroy`
-followup with a settled cycle triggers `CompactOldestSettledCycle` (piping its decision
-into `compactedThroughOfDecision` for `valid_compacted_version_link`) while `Destroy` uses its
+followup with a settled cycle triggers `CompactOldestSettledCycle` while `Destroy` uses its
 reserved slot without compaction; compacted version links remain valid; and capture IDs advance
 strictly above both the compacted highwater and retained history max. -/
 @[qedup.property id := "rolling_idle_cycle_preserves_destroy_slot_and_monotonicity",
@@ -1818,15 +1851,15 @@ def RollingIdleCyclePreservesDestroySlotAndMonotonicity : Prop :=
   ∀ (st : CrossServiceCompactionState),
     4 ≤ st.operations_per_sandbox.val →
     st.op_count.val = st.operations_per_sandbox.val - 1 →
-    st.has_compactable_settled_cycle = true →
-    st.prior_version.val < st.exp.val →
-    st.exp.val ≤ st.through.val →
-    st.exp.val < st.current_max_version.val →
     max st.compacted_capture_highwater.val st.history_max_capture.val < Std.U64.max →
     ∃ compDec : CycleCompactionDec,
       centerCycleCompaction st.op_count st.operations_per_sandbox
           st.has_compactable_settled_cycle st.is_destroy = ok compDec ∧
       (st.is_destroy = false →
+        st.has_compactable_settled_cycle = true →
+        st.prior_version.val < st.exp.val →
+        st.exp.val ≤ st.through.val →
+        st.exp.val < st.current_max_version.val →
         compDec = .CompactOldestSettledCycle ∧
         centerCompactedLink st.prior_version
             (Extracted.SandproofCenterCore.sandproof_protocol.lifecycle.identity.ExpectedSession.Version
@@ -1845,7 +1878,7 @@ def RollingIdleCyclePreservesDestroySlotAndMonotonicity : Prop :=
 @[qedup.proof of := RollingIdleCyclePreservesDestroySlotAndMonotonicity]
 theorem rolling_idle_cycle_preserves_destroy_slot_and_monotonicity_ok :
     RollingIdleCyclePreservesDestroySlotAndMonotonicity := by
-  intro st h4 hAt hHas hLt1 hLe hLt2 hCapLt
+  intro st h4 hAt hCapLt
   rcases (next_capture_with_highwater_monotone_ok
     st.compacted_capture_highwater st.history_max_capture).2 hCapLt with
     ⟨next, hNext, _, hGt1, hGt2⟩
@@ -1859,49 +1892,65 @@ theorem rolling_idle_cycle_preserves_destroy_slot_and_monotonicity_ok :
     · intro hFalse; rw [hDes] at hFalse; cases hFalse
     · intro _; rfl
   · have hNotDes : st.is_destroy = false := Bool.eq_false_iff.mpr hDes
-    have hCompact : centerCycleCompaction st.op_count st.operations_per_sandbox
-        st.has_compactable_settled_cycle st.is_destroy = ok .CompactOldestSettledCycle := by
-      rw [hNotDes]
-      exact (decide_settled_cycle_compaction_exhaustive_ok st.op_count st.operations_per_sandbox
-        st.has_compactable_settled_cycle false).2.1.mpr ⟨rfl, h4, hAt, hHas⟩
-    have hLink : centerCompactedLink st.prior_version
-        (Extracted.SandproofCenterCore.sandproof_protocol.lifecycle.identity.ExpectedSession.Version
-          st.exp)
-        st.compacted_sdk_through st.confirmed_version
-        (compactedThroughOfDecision .CompactOldestSettledCycle st.through)
-        st.current_max_version = ok true := by
-      change centerCompactedLink st.prior_version
-        (Extracted.SandproofCenterCore.sandproof_protocol.lifecycle.identity.ExpectedSession.Version
-          st.exp)
-        st.compacted_sdk_through st.confirmed_version (some st.through)
-        st.current_max_version = ok true
-      exact (valid_compacted_version_link_exact_ok st.prior_version
-        (Extracted.SandproofCenterCore.sandproof_protocol.lifecycle.identity.ExpectedSession.Version
-          st.exp)
-        st.compacted_sdk_through st.confirmed_version (some st.through)
-        st.current_max_version).mpr
-        ⟨st.exp, rfl, Or.inr (Or.inr ⟨st.through, rfl, hLt1, hLe, hLt2⟩)⟩
-    refine ⟨.CompactOldestSettledCycle, hCompact, ?_, ?_, ⟨next, hNext, hGt1, hGt2⟩⟩
-    · intro _; exact ⟨rfl, hLink⟩
-    · intro hTrue; rw [hNotDes] at hTrue; cases hTrue
+    by_cases hHas : st.has_compactable_settled_cycle = true
+    · have hCompact : centerCycleCompaction st.op_count st.operations_per_sandbox
+          st.has_compactable_settled_cycle st.is_destroy = ok .CompactOldestSettledCycle := by
+        rw [hNotDes]
+        exact (decide_settled_cycle_compaction_exhaustive_ok st.op_count st.operations_per_sandbox
+          st.has_compactable_settled_cycle false).2.1.mpr ⟨rfl, h4, hAt, hHas⟩
+      refine ⟨.CompactOldestSettledCycle, hCompact, ?_, ?_, ⟨next, hNext, hGt1, hGt2⟩⟩
+      · intro _ _ hLt1 hLe hLt2
+        have hLink : centerCompactedLink st.prior_version
+            (Extracted.SandproofCenterCore.sandproof_protocol.lifecycle.identity.ExpectedSession.Version
+              st.exp)
+            st.compacted_sdk_through st.confirmed_version
+            (compactedThroughOfDecision .CompactOldestSettledCycle st.through)
+            st.current_max_version = ok true := by
+          change centerCompactedLink st.prior_version
+            (Extracted.SandproofCenterCore.sandproof_protocol.lifecycle.identity.ExpectedSession.Version
+              st.exp)
+            st.compacted_sdk_through st.confirmed_version (some st.through)
+            st.current_max_version = ok true
+          exact (valid_compacted_version_link_exact_ok st.prior_version
+            (Extracted.SandproofCenterCore.sandproof_protocol.lifecycle.identity.ExpectedSession.Version
+              st.exp)
+            st.compacted_sdk_through st.confirmed_version (some st.through)
+            st.current_max_version).mpr
+            ⟨st.exp, rfl, Or.inr (Or.inr ⟨st.through, rfl, hLt1, hLe, hLt2⟩)⟩
+        exact ⟨rfl, hLink⟩
+      · intro hTrue; rw [hNotDes] at hTrue; cases hTrue
+    · have hNoHas : st.has_compactable_settled_cycle = false := Bool.eq_false_iff.mpr hHas
+      have hRej : centerCycleCompaction st.op_count st.operations_per_sandbox
+          st.has_compactable_settled_cycle st.is_destroy = ok .RejectCapacity := by
+        rw [hNotDes]
+        exact (decide_settled_cycle_compaction_exhaustive_ok st.op_count st.operations_per_sandbox
+          st.has_compactable_settled_cycle false).2.2.mpr
+          ⟨by simp; omega, fun h => by rw [hNoHas] at h; cases h.2.2.2⟩
+      refine ⟨.RejectCapacity, hRej, ?_, ?_, ⟨next, hNext, hGt1, hGt2⟩⟩
+      · intro _ hTrue; rw [hNoHas] at hTrue; cases hTrue
+      · intro hTrue; rw [hNotDes] at hTrue; cases hTrue
 
 /-! ## 5. Fast-Commit / Lazy-Reclaim Cross-Service Unload Convergence (PR-6) -/
 
-/-- **Cross-Service Fast-Commit Unload Convergence (PR-6)**: ties host
-`unloaded_fast_commit_ready` (`LC-G1..G3` + local execution commit before `ConfirmRelease`)
-and `unload_execution_committed_locally` to center `decide_reconcile_unload_observation`
-(`AcceptUnloaded`), center lifetime & clock-domain validity (`unload_outcome_lifetime_valid`,
-`permits_unload_record_clock_domain`), and `FastCommitLazyReclaimMaster` (disjointness,
-`DrainReleasingSlot` priority, cross-sandbox `Resume` parallelism, `Destroy` blocking, and
-bounded `Nat`-ranked background reclaim convergence to `Reclaimed`). -/
+/-- **Cross-Service Fast-Commit Unload Convergence (PR-6)**: unified single-`∀` composition
+piping the actual boolean output `fastOk` of host `unloaded_fast_commit_ready` directly into
+center `decide_reconcile_unload_observation` (`host_ok := st.transport_ok && fastOk`,
+`has_unloaded := fastOk`), then piping `svcDec` into `unloadOutcomeOfDecision` and
+`unloadServiceMatchesRequest`, tying host `row` projection to `st`, `LC-G1..G3` + local execution
+commit before `ConfirmRelease`, center lifetime & clock-domain validity
+(`unload_outcome_lifetime_valid`, `permits_unload_record_clock_domain`),
+`decide_unload_observation` (`RecordNew` ↔, idempotent `NoOp` replay, `Conflict` replay, stale
+rejection), `sandbox_phase_of` (`SessionPhase.Unloaded`), and `FastCommitLazyReclaimMaster`. -/
 @[qedup.property id := "cross_service_fast_commit_unload_convergence",
   uses := [
     "unit:controller_service::full_capture#unloaded_fast_commit_ready_iff",
     "unit:controller_service::lifecycle_inbox#unload_execution_committed_locally_iff",
-    "unit:controller_service::lifecycle_inbox#unload_completed_locally_iff",
     "unit:center_service::lifecycle_dispatch#decide_reconcile_unload_observation_iff",
     "unit:center_core::transitions#unload_outcome_lifetime_valid_exact",
     "unit:center_core::lifecycle_state#permits_unload_record_clock_domain_exact",
+    "unit:center_core::transitions#decide_unload_observation_rejects_stale_or_terminating",
+    "unit:center_core::transitions#decide_unload_observation_saved_idempotent_or_conflict",
+    "unit:center_core::leaf#sandbox_phase_unload_variants",
     "prop:fast_commit_lazy_reclaim::fast_commit_lazy_reclaim#fast_commit_lazy_reclaim_master"
   ],
   stack := "pure_lean"]
@@ -1909,100 +1958,198 @@ def CrossServiceFastCommitUnloadConvergence : Prop :=
   (∀ (row : Extracted.SandproofControllerService.sandbox_controller_core.model.SandboxRecord)
      (op : Extracted.SandproofControllerService.sandbox_controller_core.ids.OperationId)
      (plan : Extracted.SandproofControllerService.sandbox_controller_core.model.OperationPlan)
-     (capture_completed has_material_bytes stop_vm_succeeded lifetime_matches within_deadline : Bool),
-    Extracted.SandproofControllerService.controller.lifecycle_inbox.source_work.full.unloaded.unloaded_fast_commit_ready
-        row op plan capture_completed has_material_bytes stop_vm_succeeded
-        lifetime_matches within_deadline = ok true →
-      Extracted.SandproofControllerService.controller.lifecycle_inbox.source_work.full.unloaded.row_ready_for_unloaded
-          row op plan = ok true ∧
-      Extracted.SandproofControllerService.controller.lifecycle_inbox.pending.unload_execution_committed_locally
-          row.terminal row.phase row.current_vm.isSome row.durable_snapshot.isSome = ok true ∧
-      capture_completed = true ∧
-      has_material_bytes = true ∧
-      stop_vm_succeeded = true ∧
-      lifetime_matches = true ∧
-      within_deadline = true) ∧
-  (∀ (st : CrossServiceUnloadState),
-    st.host_ok = true →
-    st.matches_request = true →
-    st.has_unloaded = true →
-    st.has_continued = false →
-    st.deadline_ok = true →
-    st.unloaded_facts.started_at_ms = st.ps →
-    st.unloaded_facts.end_at_ms = st.pe →
-    st.unloaded_facts.max_end_at_ms = st.pm →
-    st.unloaded_facts.startup_deadline_ms = st.psd →
-    st.accepted_ms.val ≤ st.now_ms.val →
-    st.now_ms.val < st.pe.val →
-    svcReconcileUnload st.host_ok st.matches_request st.has_unloaded st.has_continued
-        st.deadline_ok = ok .AcceptUnloaded ∧
-    centerUnloadLtValid (.Unloaded st.unloaded_facts) st.ps st.pe st.pm st.psd
-        st.accepted_ms st.now_ms = ok true ∧
-    centerUnloadClock (.Unloaded st.unloaded_facts) st.ps st.pe st.pm st.psd
-        st.accepted_ms st.now_ms = ok (.Ok ())) ∧
+     (capture_completed has_material_bytes stop_vm_succeeded lifetime_matches within_deadline : Bool)
+     (st : CrossServiceUnloadState),
+    st.terminal = row.terminal →
+    st.hphase = row.phase →
+    st.has_current_vm = row.current_vm.isSome →
+    st.has_durable_snapshot = row.durable_snapshot.isSome →
+    ∃ (fastOk : Bool) (svcDec : SvcUnloadObsDec),
+      Extracted.SandproofControllerService.controller.lifecycle_inbox.source_work.full.unloaded.unloaded_fast_commit_ready
+          row op plan capture_completed has_material_bytes stop_vm_succeeded
+          lifetime_matches within_deadline = ok fastOk ∧
+      svcReconcileUnload (st.transport_ok && fastOk) st.matches_request fastOk
+          st.has_continued st.deadline_ok = ok svcDec ∧
+      (svcDec = .AcceptUnloaded ↔
+        (st.transport_ok = true ∧ fastOk = true ∧ st.matches_request = true ∧
+         st.has_continued = false ∧ st.deadline_ok = true)) ∧
+      (fastOk = true →
+        Extracted.SandproofControllerService.controller.lifecycle_inbox.source_work.full.unloaded.row_ready_for_unloaded
+            row op plan = ok true ∧
+        Extracted.SandproofControllerService.controller.lifecycle_inbox.pending.unload_execution_committed_locally
+            st.terminal st.hphase st.has_current_vm st.has_durable_snapshot = ok true ∧
+        capture_completed = true ∧
+        has_material_bytes = true ∧
+        stop_vm_succeeded = true ∧
+        lifetime_matches = true ∧
+        within_deadline = true) ∧
+      (let outcome := unloadOutcomeOfDecision svcDec st.unloaded_facts st.continued_facts
+       (svcDec ≠ .AcceptUnloaded → svcDec ≠ .AcceptContinued →
+         centerUnloadLtValid outcome st.ps st.pe st.pm st.psd st.accepted_ms st.now_ms =
+           ok false ∧
+         centerUnloadClock outcome st.ps st.pe st.pm st.psd st.accepted_ms st.now_ms =
+           ok (.Err .Stale) ∧
+         centerDecideUnload (unloadServiceMatchesRequest st svcDec) st.terminating
+           st.is_pending st.has_saved st.saved_matches false st.accepted_ms st.pe st.now_ms =
+           ok (.Err .Stale)) ∧
+       (svcDec = .AcceptUnloaded →
+        st.unloaded_facts.started_at_ms = st.ps →
+        st.unloaded_facts.end_at_ms = st.pe →
+        st.unloaded_facts.max_end_at_ms = st.pm →
+        st.unloaded_facts.startup_deadline_ms = st.psd →
+        st.accepted_ms.val ≤ st.now_ms.val →
+        st.now_ms.val < st.pe.val →
+        ∃ (ltValid : Bool) (clockRes : core.result.Result Unit CenterDecisionError),
+          centerUnloadLtValid outcome st.ps st.pe st.pm st.psd st.accepted_ms st.now_ms =
+            ok ltValid ∧
+          centerUnloadClock outcome st.ps st.pe st.pm st.psd st.accepted_ms st.now_ms =
+            ok clockRes ∧
+          ltValid = true ∧
+          clockRes = .Ok () ∧
+          (st.terminating = false →
+            (centerDecideUnload (unloadServiceMatchesRequest st svcDec) st.terminating
+                st.is_pending st.has_saved st.saved_matches
+                (ltValid && unloadClockValid clockRes) st.accepted_ms st.pe st.now_ms =
+                ok (.Ok .RecordNew) ↔
+              (st.is_pending = false ∧ st.has_saved = false)) ∧
+            (st.is_pending = false → st.has_saved = true →
+              (st.saved_matches = true →
+                centerDecideUnload (unloadServiceMatchesRequest st svcDec) st.terminating
+                  st.is_pending st.has_saved st.saved_matches
+                  (ltValid && unloadClockValid clockRes) st.accepted_ms st.pe st.now_ms =
+                  ok (.Ok .NoOp)) ∧
+              (st.saved_matches = false →
+                centerDecideUnload (unloadServiceMatchesRequest st svcDec) st.terminating
+                  st.is_pending st.has_saved st.saved_matches
+                  (ltValid && unloadClockValid clockRes) st.accepted_ms st.pe st.now_ms =
+                  ok (.Err .Conflict)))) ∧
+          (st.op.resume_state_lost = false →
+           st.op.intent.request.operation =
+             Extracted.SandproofCenterCore.sandproof_protocol.lifecycle.request.LifecycleOperation.Unload
+               st.src st.cap →
+           st.op.running = none →
+           ∀ req, st.op.unloaded = some ⟨req, outcome⟩ →
+             centerPhaseOf (some st.op) st.released =
+               ok Extracted.SandproofCenterCore.lifecycle.SessionPhase.Unloaded)))) ∧
   FastCommitLazyReclaimMaster
+
+private lemma unloaded_fast_commit_ready_total
+    (row : Extracted.SandproofControllerService.sandbox_controller_core.model.SandboxRecord)
+    (op : Extracted.SandproofControllerService.sandbox_controller_core.ids.OperationId)
+    (plan : Extracted.SandproofControllerService.sandbox_controller_core.model.OperationPlan)
+    (capture_completed has_material_bytes stop_vm_succeeded lifetime_matches within_deadline : Bool) :
+    ∃ b : Bool,
+      Extracted.SandproofControllerService.controller.lifecycle_inbox.source_work.full.unloaded.unloaded_fast_commit_ready
+          row op plan capture_completed has_material_bytes stop_vm_succeeded
+          lifetime_matches within_deadline = ok b := by
+  have hRowTot : ∃ rb : Bool,
+      Extracted.SandproofControllerService.controller.lifecycle_inbox.source_work.full.unloaded.row_ready_for_unloaded
+          row op plan = ok rb :=
+    row_ready_for_unloaded_total row op plan
+  rcases hRowTot with ⟨rb, hRb⟩
+  unfold Extracted.SandproofControllerService.controller.lifecycle_inbox.source_work.full.unloaded.unloaded_fast_commit_ready
+  rw [hRb, bind_tc_ok]
+  cases rb <;> cases capture_completed <;> cases has_material_bytes <;>
+    cases stop_vm_succeeded <;> cases lifetime_matches <;> cases within_deadline <;> simp
 
 @[qedup.proof of := CrossServiceFastCommitUnloadConvergence]
 theorem cross_service_fast_commit_unload_convergence_ok :
     CrossServiceFastCommitUnloadConvergence := by
-  refine ⟨?_, ?_, fast_commit_lazy_reclaim_master_ok⟩
-  · intro row op plan capture_completed has_material_bytes stop_vm_succeeded
-      lifetime_matches within_deadline hFast
+  refine ⟨?_, fast_commit_lazy_reclaim_master_ok⟩
+  intro row op plan capture_completed has_material_bytes stop_vm_succeeded
+    lifetime_matches within_deadline st hTerm hPh hVm hSnap
+  rcases unloaded_fast_commit_ready_total row op plan capture_completed has_material_bytes
+    stop_vm_succeeded lifetime_matches within_deadline with ⟨fastOk, hFast⟩
+  rcases svcReconcileUnload_total (st.transport_ok && fastOk) st.matches_request fastOk
+    st.has_continued st.deadline_ok with ⟨svcDec, hSvc⟩
+  have hAccUnl : svcDec = .AcceptUnloaded ↔
+      (st.transport_ok = true ∧ fastOk = true ∧ st.matches_request = true ∧
+       st.has_continued = false ∧ st.deadline_ok = true) := by
+    have hRaw := (decide_reconcile_unload_observation_iff_ok (st.transport_ok && fastOk)
+      st.matches_request fastOk st.has_continued st.deadline_ok).2.1
+    unfold svcReconcileUnload at hSvc
+    rw [hSvc, ok.injEq] at hRaw
+    rw [hRaw]
+    cases st.transport_ok <;> cases fastOk <;> simp
+  refine ⟨fastOk, svcDec, hFast, hSvc, hAccUnl, ?_, ?_, ?_⟩
+  · intro hFastTrue
+    rw [hFastTrue] at hFast
     have hSafe := fast_commit_unloaded_safety_ok row op plan capture_completed
       has_material_bytes stop_vm_succeeded lifetime_matches within_deadline hFast
     rcases hSafe with ⟨hRow, _, _, _, _, _, _, hCapDone, hMat, hStop, hLt, hDl, hCommitted⟩
+    rw [← hTerm, ← hPh, ← hVm, ← hSnap] at hCommitted
     exact ⟨hRow, hCommitted, hCapDone, hMat, hStop, hLt, hDl⟩
-  · intro st hHost hMatch hUnl hNoCont hDl hS hE hM hD hAcc hEnd
-    refine ⟨?_, ?_, ?_⟩
-    · exact (decide_reconcile_unload_observation_iff_ok st.host_ok st.matches_request
-        st.has_unloaded st.has_continued st.deadline_ok).2.1.mpr
-        ⟨hHost, hMatch, hUnl, hNoCont, hDl⟩
-    · exact ((unload_outcome_lifetime_valid_exact_ok st.ps st.pe st.pm st.psd
-        st.accepted_ms st.now_ms).2.1 st.unloaded_facts).mpr ⟨hS, hE, hM, hD⟩
-    · exact ((permits_unload_record_clock_domain_exact_ok st.ps st.pe st.pm st.psd
-        st.accepted_ms st.now_ms).2.1 st.unloaded_facts).mpr ⟨hS, hE, hM, hD, hAcc, hEnd⟩
+  · intro hNotUnl hNotCont
+    have hOutPend : unloadOutcomeOfDecision svcDec st.unloaded_facts st.continued_facts =
+        .Pending := by
+      cases svcDec <;> simp [unloadOutcomeOfDecision] at hNotUnl hNotCont ⊢
+    have hMatchFalse : unloadServiceMatchesRequest st svcDec = false := by
+      cases svcDec <;> simp [unloadServiceMatchesRequest, unloadServiceAccepted] at hNotUnl hNotCont ⊢
+    rw [hOutPend, hMatchFalse]
+    refine ⟨(unload_outcome_lifetime_valid_exact_ok st.ps st.pe st.pm st.psd st.accepted_ms
+        st.now_ms).1,
+      (permits_unload_record_clock_domain_exact_ok st.ps st.pe st.pm st.psd st.accepted_ms
+        st.now_ms).1,
+      decide_unload_observation_rejects_stale_or_terminating_ok false st.terminating st.is_pending
+        st.has_saved st.saved_matches false st.accepted_ms st.pe st.now_ms (Or.inl rfl)⟩
+  · intro hUnl hS hE hM hD hAcc hEnd
+    have hGuards := hAccUnl.mp hUnl
+    have hMatchTrue : unloadServiceMatchesRequest st svcDec = true := by
+      simp [unloadServiceMatchesRequest, unloadServiceAccepted, hUnl, hGuards.2.2.1]
+    have hOutUnl : unloadOutcomeOfDecision svcDec st.unloaded_facts st.continued_facts =
+        .Unloaded st.unloaded_facts := by
+      simp [unloadOutcomeOfDecision, hUnl]
+    have hLt := ((unload_outcome_lifetime_valid_exact_ok st.ps st.pe st.pm st.psd st.accepted_ms
+      st.now_ms).2.1 st.unloaded_facts).mpr ⟨hS, hE, hM, hD⟩
+    have hClk := ((permits_unload_record_clock_domain_exact_ok st.ps st.pe st.pm st.psd
+      st.accepted_ms st.now_ms).2.1 st.unloaded_facts).mpr ⟨hS, hE, hM, hD, hAcc, hEnd⟩
+    refine ⟨true, .Ok (), by rw [hOutUnl]; exact hLt, by rw [hOutUnl]; exact hClk, rfl, rfl,
+      ?_, ?_⟩
+    · intro hNotTerm
+      rw [hMatchTrue, hNotTerm]
+      have hValidTrue : (true && unloadClockValid (.Ok ())) = true := rfl
+      rw [hValidTrue]
+      have hDec := decide_unload_observation_saved_idempotent_or_conflict_ok st.is_pending
+        st.has_saved st.saved_matches true st.accepted_ms st.pe st.now_ms
+      refine ⟨?_, ?_⟩
+      · constructor
+        · intro hRec
+          have hG := hDec.2.2.2.2.mp hRec
+          exact ⟨hG.1, hG.2.1⟩
+        · rintro ⟨hPend, hSaved⟩
+          exact hDec.2.2.2.2.mpr ⟨hPend, hSaved, rfl, hAcc, hEnd⟩
+      · intro hPend hSaved
+        rw [hPend, hSaved] at hDec ⊢
+        exact ⟨fun hSm => hDec.2.1 hSm, fun hSm => hDec.2.2.1 hSm⟩
+    · intro hNotLost hOp hNoRun req hRec
+      rw [hOutUnl] at hRec
+      exact (sandbox_phase_unload_variants_ok st.op st.src st.cap st.released hNotLost hOp
+        hNoRun).1 req st.unloaded_facts hRec
 
 /-! ## 6. Combined Master Theorem (`CrossServiceLivenessMaster`) -/
 
-/-- Combined PR-4 `Center ↔ Host` cross-service liveness & consistency master theorem uniting
-capacity round-trip consistency (via real extracted `available_resource` +
-`decide_lifecycle_capacity_slots`), `Create`/`Unload`/`Resume`/`Terminal` observation
-convergence, host unload quiescence, and reserved `Destroy`-slot termination guarantees across
-`sandproof_controller_service`, `sandproof_center_service`, and `sandproof_center_core`. -/
+/-- Combined PR-4 + PR-6 `Center ↔ Host` cross-service liveness & consistency master theorem
+uniting all 15 properties (capacity round-trip consistency, `Create`/`Unload`/`Resume`/`Terminal`
+observation convergence, host unload quiescence, Center-internal reserved `Destroy`-slot and
+compaction checks, M3 idle auto-pause/auto-resume liveness, and PR-6 fast-commit unload
+convergence). -/
 @[qedup.property id := "cross_service_liveness_master",
   uses := [
-    "unit:controller_service::lifecycle_inbox#decide_lifecycle_capacity_slots_exact",
-    "unit:controller_service::lifecycle_inbox#available_resource_exact",
-    "unit:controller_service::lifecycle_inbox#unload_completed_locally_iff",
-    "unit:center_service::lifecycle_dispatch#decide_create_observation_readiness_fail_closed",
-    "unit:center_service::lifecycle_dispatch#decide_create_observation_finalize_iff",
-    "unit:center_service::lifecycle_dispatch#decide_query_projection_running_iff",
-    "unit:center_service::lifecycle_dispatch#decide_wait_running_step_iff",
-    "unit:center_service::lifecycle_dispatch#decide_reconcile_target_routing",
-    "unit:center_service::lifecycle_dispatch#decide_reconcile_unload_observation_iff",
-    "unit:center_service::lifecycle_dispatch#decide_reconcile_terminal_observation_iff",
-    "unit:center_service::lifecycle_dispatch#decide_reconcile_terminal_confirm_iff",
-    "unit:center_service::lifecycle_dispatch#decide_wait_terminal_present_iff",
-    "unit:center_service::lifecycle_dispatch#decide_wait_terminal_absent_iff",
-    "unit:center_core::lifecycle_state#permits_followup_operation_slot_exact",
-    "unit:center_core::lifecycle_state#decide_settled_cycle_compaction_exhaustive",
-    "unit:center_core::lifecycle_state#valid_compacted_version_link_exact",
-    "unit:center_core::lifecycle_state#next_capture_with_highwater_monotone",
-    "unit:host_service::idle_policy#decide_idle_action_exhaustive",
-    "unit:host_service::idle_policy#active_lease_forbids_idle_unload",
-    "unit:center_service::auto_resume#decide_auto_resume_gate_exhaustive",
-    "unit:center_core::lifecycle_state#resume_node_fits_free_exact",
-    "unit:center_core::lifecycle_state#valid_create_refusal_session_exact",
-    "unit:center_core::lifecycle_state#permits_unload_record_clock_domain_exact",
-    "unit:center_core::transitions#unload_outcome_lifetime_valid_exact",
-    "unit:center_core::transitions#decide_unload_observation_rejects_stale_or_terminating",
-    "unit:center_core::transitions#decide_unload_observation_saved_idempotent_or_conflict",
-    "unit:center_core::transitions#permits_resume_admission_guards",
-    "unit:center_core::transitions#decide_resume_observation_lost_vs_observed",
-    "unit:center_core::transitions#decide_resume_observation_state_lost_irreversible",
-    "unit:center_core::transitions#decide_terminal_observation_guards",
-    "unit:center_core::leaf#sandbox_phase_unload_variants",
-    "unit:center_core::leaf#sandbox_phase_state_lost_dominates"
+    "prop:cross_service_liveness::cross_service_liveness#cross_service_capacity_full_lane_paused",
+    "prop:cross_service_liveness::cross_service_liveness#cross_service_capacity_physically_full",
+    "prop:cross_service_liveness::cross_service_liveness#cross_service_capacity_round_trip_equiv",
+    "prop:cross_service_liveness::cross_service_liveness#cross_service_create_observation_convergence",
+    "prop:cross_service_liveness::cross_service_liveness#cross_service_unload_unloaded_convergence",
+    "prop:cross_service_liveness::cross_service_liveness#cross_service_unload_continued_convergence",
+    "prop:cross_service_liveness::cross_service_liveness#cross_service_resume_observation_convergence",
+    "prop:cross_service_liveness::cross_service_liveness#cross_service_terminal_observation_convergence",
+    "prop:cross_service_liveness::cross_service_liveness#cross_service_followup_slot_resume_equiv",
+    "prop:cross_service_liveness::cross_service_liveness#cross_service_destroy_slot_reserved_at_boundary",
+    "prop:cross_service_liveness::cross_service_liveness#cross_service_destroy_boundary_converges",
+    "prop:cross_service_liveness::cross_service_liveness#idle_unload_then_auto_resume_preserves_liveness",
+    "prop:cross_service_liveness::cross_service_liveness#idle_unload_never_preempts_inflight_write",
+    "prop:cross_service_liveness::cross_service_liveness#rolling_idle_cycle_preserves_destroy_slot_and_monotonicity",
+    "prop:cross_service_liveness::cross_service_liveness#cross_service_fast_commit_unload_convergence"
   ],
   stack := "pure_lean"]
 def CrossServiceLivenessMaster : Prop :=
@@ -2019,7 +2166,8 @@ def CrossServiceLivenessMaster : Prop :=
   CrossServiceDestroyBoundaryConverges ∧
   IdleUnloadThenAutoResumePreservesLiveness ∧
   IdleUnloadNeverPreemptsInflightWrite ∧
-  RollingIdleCyclePreservesDestroySlotAndMonotonicity
+  RollingIdleCyclePreservesDestroySlotAndMonotonicity ∧
+  CrossServiceFastCommitUnloadConvergence
 
 @[qedup.proof of := CrossServiceLivenessMaster]
 theorem cross_service_liveness_master_ok : CrossServiceLivenessMaster :=
@@ -2036,6 +2184,7 @@ theorem cross_service_liveness_master_ok : CrossServiceLivenessMaster :=
    cross_service_destroy_boundary_converges_ok,
    idle_unload_then_auto_resume_preserves_liveness_ok,
    idle_unload_never_preempts_inflight_write_ok,
-   rolling_idle_cycle_preserves_destroy_slot_and_monotonicity_ok⟩
+   rolling_idle_cycle_preserves_destroy_slot_and_monotonicity_ok,
+   cross_service_fast_commit_unload_convergence_ok⟩
 
 end Proofs.Properties.CrossServiceLiveness

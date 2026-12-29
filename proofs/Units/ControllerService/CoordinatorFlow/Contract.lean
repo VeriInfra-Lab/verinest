@@ -280,7 +280,7 @@ def ClassifyCommandBarrierExhaustive : Prop :=
     let coalesce :=
       match cmd with
       | Command.InstallFence _ _ false =>
-          sandbox_terminal = false ∧ phase = Phase.Starting
+          sandbox_terminal = false ∧ (phase = Phase.Starting ∨ phase = Phase.Pausing)
       | Command.InstallFence _ _ true =>
           sandbox_terminal = true ∧ phase = Phase.Revoking
       | Command.ConfigureNetwork _ _ _ _ _ NetworkPolicy.DenyAll
@@ -331,5 +331,45 @@ def ShouldPollCaptureEndsIff : Prop :=
   ∀ (phase : Phase) (sandbox_terminal : Bool),
     should_poll_capture_ends phase sandbox_terminal = ok true ↔
       (sandbox_terminal = false ∧ phase = Phase.Pausing)
+
+/-- Exact exhaustive 4-way classification of `decide_workflow_batch_transition`:
+partitions every input combination across `CoalesceNextStutter`, `CommitNextBarrier`,
+`FlushCurrentBatch`, and `StopBlocked` with exact `↔` conditions. -/
+@[qedup.spec id := "decide_workflow_batch_transition_exhaustive", root := "sandproof_controller_service::application::coordinator::stuttering::decide_workflow_batch_transition"]
+def DecideWorkflowBatchTransitionExhaustive : Prop :=
+  ∀ (next_barrier_class : CommandBarrierClass)
+    (allow_claim_next has_input_room progressed : Bool)
+    (batch_len max_batch_steps : Std.U64),
+    let coalesce_next :=
+      next_barrier_class = CommandBarrierClass.CoalesceStutteringStep ∧
+      allow_claim_next = true ∧
+      has_input_room = true ∧
+      batch_len.val < max_batch_steps.val
+    let commit_next :=
+      next_barrier_class = CommandBarrierClass.MustCommitBeforeExecute ∧
+      allow_claim_next = true ∧
+      has_input_room = true
+    let flush_current :=
+      next_barrier_class ≠ CommandBarrierClass.RejectInvalid ∧
+      ((allow_claim_next = false ∧ progressed = true) ∨
+       (allow_claim_next = true ∧ has_input_room = false) ∨
+       (next_barrier_class = CommandBarrierClass.CoalesceStutteringStep ∧
+        allow_claim_next = true ∧ has_input_room = true ∧
+        max_batch_steps.val ≤ batch_len.val))
+    let stop_blocked :=
+      next_barrier_class = CommandBarrierClass.RejectInvalid ∨
+      (allow_claim_next = false ∧ progressed = false)
+    (decide_workflow_batch_transition next_barrier_class allow_claim_next has_input_room
+        progressed batch_len max_batch_steps =
+        ok WorkflowBatchTransitionDecision.CoalesceNextStutter ↔ coalesce_next) ∧
+    (decide_workflow_batch_transition next_barrier_class allow_claim_next has_input_room
+        progressed batch_len max_batch_steps =
+        ok WorkflowBatchTransitionDecision.CommitNextBarrier ↔ commit_next) ∧
+    (decide_workflow_batch_transition next_barrier_class allow_claim_next has_input_room
+        progressed batch_len max_batch_steps =
+        ok WorkflowBatchTransitionDecision.FlushCurrentBatch ↔ flush_current) ∧
+    (decide_workflow_batch_transition next_barrier_class allow_claim_next has_input_room
+        progressed batch_len max_batch_steps =
+        ok WorkflowBatchTransitionDecision.StopBlocked ↔ stop_blocked)
 
 end Proofs.Units.ControllerService.CoordinatorFlow

@@ -1,6 +1,5 @@
 import Qedup
 import Aeneas
-import Proofs.Models.LifecycleKernel
 import Proofs.Units.ControllerService.CoordinatorFlow.Proof.CoordinatorFlow
 import Proofs.Units.ControllerService.CrashDispatch.Proof.CrashDispatch
 
@@ -8,7 +7,7 @@ import Proofs.Units.ControllerService.CrashDispatch.Proof.CrashDispatch
 # PR-7 Transaction Fusion & Stuttering-Equivalence Coalescing
 
 Composes the 3 PR-7 `stuttering.rs` coordinator barrier/batching contracts with `CrashDispatch`
-and `LifecycleKernel` to establish:
+to establish:
 1. **`StutteringBarrierPreservation`**: over the real Aeneas-extracted `classify_command_barrier`
    and `decide_stutter_batch_flush`, all 3 linearization barriers (`ActivateVm`, `CommitSnapshot`,
    `StopVm`) plus `PrepareVm`, `ConfigureNetwork(Ipv4)`, `SealSnapshot`, and `AbortPrepare`
@@ -24,13 +23,14 @@ and `LifecycleKernel` to establish:
    `all12_commands_crash_progress_ok` on every actionable crash state), never coalesces
    `StaticAllowlist` or out-of-phase commands, and preserves launch-option recovery during
    coalesced `CleanupSlot` crash windows (`host_slot_requires_launch_options`).
-3. **`StutteringRefinementToLifecycleKernel`**: defines `CoalescedDriverStep` /
-   `CoalescedDriverStar` over `Proofs.Models.LifecycleKernel.KernelState` (gated by extracted
-   `classify_command_barrier` and `decide_stutter_batch_flush`), mapping coalesced stuttering
-   prefixes and mid-batch crash rollbacks to abstract stutter `s → s` and barrier commits to
-   `KernelStep`; proves single-step stuttering simulation, multi-step trace refinement
-   `CoalescedDriverStar s s' → KernelStar s s'`, and full safety/monotonicity preservation
-   (`LC-G1..G4`).
+
+The real PR-7 stuttering refinement against the extracted Rust state machine lives in
+`Proofs.Properties.EndToEndTcbEnvelope` (`accumulateStutterStep` and `flushAndCommitBarrier`
+gated by `classify_command_barrier` and `decide_stutter_batch_flush`).
+
+Note (Stage 2 integration): P1 is updating `ClassifyCommandBarrierExhaustive` and
+`OpenFenceCrashRouteExhaustive` for `InstallFence(false)` in `Phase.Pausing`; this module
+remains compatible because it consumes both theorems strictly through their public `↔` interfaces.
 
 All theorems are pure `L3:KernelProved`, zero `sorry`/`admit`/`native_decide`, zero custom axioms.
 -/
@@ -38,7 +38,6 @@ All theorems are pure `L3:KernelProved`, zero `sorry`/`admit`/`native_decide`, z
 namespace Proofs.Properties.StutteringCoalescing
 
 open Aeneas Aeneas.Std Result
-open Proofs.Models.LifecycleKernel
 open Proofs.Units.ControllerService.CoordinatorFlow
 open Proofs.Units.ControllerService.CrashDispatch
 open Extracted.SandproofControllerService
@@ -359,187 +358,24 @@ theorem stuttering_crash_recovery_alignment_ok : StutteringCrashRecoveryAlignmen
     exact (host_slot_requires_launch_options_iff_ok durable_phase
       (some HostSlotPhase.Occupied)).mpr ⟨hDur, rfl⟩
 
-/-! ## 3. Stuttering Refinement to `LifecycleKernel` -/
+/-! ## 3. Combined Master Property -/
 
-/-- Reflexive-transitive closure of `Proofs.Models.LifecycleKernel.KernelStep`. -/
-inductive KernelStar : KernelState → KernelState → Prop where
-  | refl (s : KernelState) : KernelStar s s
-  | step {s s1 s2 : KernelState} :
-      KernelStep s s1 → KernelStar s1 s2 → KernelStar s s2
-
-/-- Canonical safe initial `KernelState` (running single VM `0`, not crashed, idle promote). -/
-def initialKernelState : KernelState :=
-  { phase := .Running
-    activeVms := [0]
-    dataDigest := 0
-    savedCapture := none
-    savedDigest := none
-    captureBarrier := .NeverActivated
-    materialPhase := .Held
-    openPins := 0
-    successorAdopted := false
-    centerVersion := 0
-    durableVersion := 0
-    crashed := false
-    promotePhase := .Idle
-    winnerPinnedMode2 := false
-    mode1PromoteDurable := false }
-
-theorem initialKernelState_safe : KernelSafe initialKernelState := by
-  simp [KernelSafe, StateContinuityInv, UniqueExecutionInv, SafeMaterialRetentionInv,
-    DurableCoherenceInv, initialKernelState]
-
-/-- Single step of the PR-7 transaction-coalescing driver over `KernelState`, gated directly
-by the Aeneas-extracted `classify_command_barrier` and `decide_stutter_batch_flush`:
-- `accumulateStutter`: a `CoalesceStutteringStep` command passing `AccumulateInBatch` stays in
-  the uncommitted WAL transaction and stutters on the abstract kernel state (`s → s`).
-- `midBatchCrashRollback`: a crash with a non-empty uncommitted batch rolls back the WAL
-  transaction cleanly to its pre-batch durable state (`s → s`).
-- `commitStutterBatch`: flushing an open stuttering batch without a lifecycle transition
-  commits durably as a pure abstract stutter (`s → s`).
-- `commitBarrier`: a `MustCommitBeforeExecute` command forces `FlushAndCommitBarrier` before
-  applying the abstract `KernelStep s s'`.
-- `crashOrRecover`: an asynchronous crash or durable recovery step (`s.crashed ≠ s'.crashed`)
-  executes the corresponding `KernelStep s s'`. -/
-inductive CoalescedDriverStep : KernelState → KernelState → Prop where
-  | accumulateStutter (s : KernelState)
-      (cmd : Command) (phase : Phase) (sandbox_terminal : Bool)
-      (capture_commit : Option CaptureCommit)
-      (pending_inputs next_input_cost max_tx_inputs : Std.U64) :
-      classify_command_barrier cmd phase sandbox_terminal capture_commit =
-        ok CommandBarrierClass.CoalesceStutteringStep →
-      decide_stutter_batch_flush CommandBarrierClass.CoalesceStutteringStep
-        false false pending_inputs next_input_cost max_tx_inputs =
-        ok StutterBatchFlushDecision.AccumulateInBatch →
-      CoalescedDriverStep s s
-  | midBatchCrashRollback (s : KernelState) (pending_inputs : Std.U64) :
-      0 < pending_inputs.val →
-      CoalescedDriverStep s s
-  | commitStutterBatch (s : KernelState)
-      (barrier : CommandBarrierClass) (is_pub_or_end has_branch_freeze : Bool)
-      (pending_inputs next_input_cost max_tx_inputs : Std.U64) :
-      decide_stutter_batch_flush barrier is_pub_or_end has_branch_freeze
-        pending_inputs next_input_cost max_tx_inputs =
-        ok StutterBatchFlushDecision.FlushAndCommitBarrier →
-      CoalescedDriverStep s s
-  | commitBarrier (s s' : KernelState)
-      (cmd : Command) (phase : Phase) (sandbox_terminal : Bool)
-      (capture_commit : Option CaptureCommit)
-      (is_pub_or_end has_branch_freeze : Bool)
-      (pending_inputs next_input_cost max_tx_inputs : Std.U64) :
-      classify_command_barrier cmd phase sandbox_terminal capture_commit =
-        ok CommandBarrierClass.MustCommitBeforeExecute →
-      decide_stutter_batch_flush CommandBarrierClass.MustCommitBeforeExecute
-        is_pub_or_end has_branch_freeze pending_inputs next_input_cost max_tx_inputs =
-        ok StutterBatchFlushDecision.FlushAndCommitBarrier →
-      KernelStep s s' →
-      CoalescedDriverStep s s'
-  | crashOrRecover (s s' : KernelState) :
-      s.crashed ≠ s'.crashed →
-      KernelStep s s' →
-      CoalescedDriverStep s s'
-
-/-- Reflexive-transitive closure of `CoalescedDriverStep`. -/
-inductive CoalescedDriverStar : KernelState → KernelState → Prop where
-  | refl (s : KernelState) : CoalescedDriverStar s s
-  | step {s s1 s2 : KernelState} :
-      CoalescedDriverStep s s1 → CoalescedDriverStar s1 s2 → CoalescedDriverStar s s2
-
-private theorem coalesced_driver_step_refines_kernel
-    {s s' : KernelState} (h : CoalescedDriverStep s s') :
-    s' = s ∨ KernelStep s s' := by
-  cases h with
-  | accumulateStutter _ _ _ _ _ _ _ _ _ => exact Or.inl rfl
-  | midBatchCrashRollback _ _ => exact Or.inl rfl
-  | commitStutterBatch _ _ _ _ _ _ _ => exact Or.inl rfl
-  | commitBarrier _ _ _ _ _ _ _ _ _ _ _ _ hStep => exact Or.inr hStep
-  | crashOrRecover _ _ hStep => exact Or.inr hStep
-
-private theorem coalesced_driver_star_refines_kernel
-    {s s' : KernelState} (h : CoalescedDriverStar s s') :
-    KernelStar s s' := by
-  induction h with
-  | refl s => exact KernelStar.refl s
-  | step hStep _ ih =>
-    rcases coalesced_driver_step_refines_kernel hStep with rfl | hKStep
-    · exact ih
-    · exact KernelStar.step hKStep ih
-
-private theorem kernel_star_preserves_safe_and_lc_g4
-    {s₀ s : KernelState} (hSafe : KernelSafe s₀) (hStar : KernelStar s₀ s) :
-    KernelSafe s ∧
-    (s₀.phase = .Terminated → s.phase = .Terminated) ∧
-    s₀.durableVersion ≤ s.durableVersion := by
-  induction hStar with
-  | refl s => exact ⟨hSafe, id, Nat.le_refl _⟩
-  | step hStep _ ih =>
-    have h1 := lc_g1_state_continuity_ok _ _ hSafe hStep
-    have h2 := lc_g2_unique_execution_ok _ _ hSafe hStep
-    have h3 := lc_g3_safe_material_retention_ok _ _ hSafe hStep
-    have h4 := lc_g4_destroy_absorbing_and_monotone_ok _ _ hSafe hStep
-    rcases ih ⟨h1, h2, h3, h4.1⟩ with ⟨hSafeEnd, hTermEnd, hVerEnd⟩
-    exact ⟨hSafeEnd, fun hT => hTermEnd (h4.2.1 hT), Nat.le_trans h4.2.2 hVerEnd⟩
-
-/-- **Stuttering Refinement to `LifecycleKernel`**:
-1. Every `CoalescedDriverStep` either stutters (`s' = s`) or performs a valid `KernelStep`.
-2. Every multi-step `CoalescedDriverStar` trace refines to a `KernelStar` trace.
-3. Every reachable state from any `KernelSafe` initial state preserves `KernelSafe`
-   (`LC-G1 ∧ LC-G2 ∧ LC-G3 ∧ LC-G4`), keeps `Terminated` permanently absorbing, and preserves
-   non-decreasing `durableVersion`.
-4. Instantiation at `initialKernelState` witnesses non-vacuity and safety of all reachable states. -/
-@[qedup.property id := "stuttering_refinement_to_lifecycle_kernel",
-  uses := [
-    "unit:controller_service::coordinator_flow#classify_command_barrier_exhaustive",
-    "unit:controller_service::coordinator_flow#decide_stutter_batch_flush_iff",
-    "model:lifecycle_kernel#lc_g1_state_continuity",
-    "model:lifecycle_kernel#lc_g2_unique_execution",
-    "model:lifecycle_kernel#lc_g3_safe_material_retention",
-    "model:lifecycle_kernel#lc_g4_destroy_absorbing_and_monotone"
-  ],
-  stack := "pure_lean"]
-def StutteringRefinementToLifecycleKernel : Prop :=
-  (∀ s s', CoalescedDriverStep s s' → s' = s ∨ KernelStep s s') ∧
-  (∀ s s', CoalescedDriverStar s s' → KernelStar s s') ∧
-  (∀ s₀ s, KernelSafe s₀ → CoalescedDriverStar s₀ s →
-    KernelSafe s ∧
-    (s₀.phase = .Terminated → s.phase = .Terminated) ∧
-    s₀.durableVersion ≤ s.durableVersion) ∧
-  (KernelSafe initialKernelState ∧
-    ∀ s, CoalescedDriverStar initialKernelState s → KernelSafe s)
-
-@[qedup.proof of := StutteringRefinementToLifecycleKernel]
-theorem stuttering_refinement_to_lifecycle_kernel_ok : StutteringRefinementToLifecycleKernel := by
-  refine ⟨?_, ?_, ?_, initialKernelState_safe, ?_⟩
-  · intro _ _ hStep
-    exact coalesced_driver_step_refines_kernel hStep
-  · intro _ _ hStar
-    exact coalesced_driver_star_refines_kernel hStar
-  · intro _ _ hSafe hStar
-    exact kernel_star_preserves_safe_and_lc_g4 hSafe (coalesced_driver_star_refines_kernel hStar)
-  · intro _ hStar
-    exact (kernel_star_preserves_safe_and_lc_g4 initialKernelState_safe
-      (coalesced_driver_star_refines_kernel hStar)).1
-
-/-! ## 4. Combined Master Property -/
-
-/-- Master PR-7 property bundling barrier preservation, `CrashDispatch`/`StartupInventory`
-alignment, and stuttering refinement to `LifecycleKernel` (`LC-G1..G4`). -/
+/-- Master PR-7 property bundling barrier preservation and `CrashDispatch`/`StartupInventory`
+alignment. Real PR-7 in-batch stuttering refinement lives in
+`Proofs.Properties.EndToEndTcbEnvelope` (`accumulateStutterStep`, `flushAndCommitBarrier`). -/
 @[qedup.property id := "stuttering_coalescing_master",
   uses := [
     "prop:stuttering_coalescing::stuttering_coalescing#stuttering_barrier_preservation",
-    "prop:stuttering_coalescing::stuttering_coalescing#stuttering_crash_recovery_alignment",
-    "prop:stuttering_coalescing::stuttering_coalescing#stuttering_refinement_to_lifecycle_kernel"
+    "prop:stuttering_coalescing::stuttering_coalescing#stuttering_crash_recovery_alignment"
   ],
   stack := "pure_lean"]
 def StutteringCoalescingMaster : Prop :=
   StutteringBarrierPreservation ∧
-  StutteringCrashRecoveryAlignment ∧
-  StutteringRefinementToLifecycleKernel
+  StutteringCrashRecoveryAlignment
 
 @[qedup.proof of := StutteringCoalescingMaster]
 theorem stuttering_coalescing_master_ok : StutteringCoalescingMaster :=
   ⟨stuttering_barrier_preservation_ok,
-   stuttering_crash_recovery_alignment_ok,
-   stuttering_refinement_to_lifecycle_kernel_ok⟩
+   stuttering_crash_recovery_alignment_ok⟩
 
 end Proofs.Properties.StutteringCoalescing

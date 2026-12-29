@@ -38,7 +38,7 @@ theorem permits_capture_after_end_blocks_freeze_and_seal_ok :
       simp [permits_capture_after_end, core.option.Option.is_none,
         core.option.Option.is_some, bind_tc_ok]
 
-private theorem row_ready_for_unloaded_total
+theorem row_ready_for_unloaded_total
     (row : SandboxRecord) (op : OperationId) (plan : OperationPlan) :
     ∃ b : Bool, row_ready_for_unloaded row op plan = ok b := by
   cases ht : row.terminal

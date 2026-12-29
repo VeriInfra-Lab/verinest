@@ -27,7 +27,7 @@ open Extracted.SandproofControllerService.application.coordinator.internal_healt
 
 /-- Exact bidirectional characterization of `config_bounds_valid`: deployment and host epoch
 validity hold, all session/operation/byte bounds are within limits, and `config_required_bytes`
-evaluates without overflow to at most 16 MiB (`16777216`). -/
+evaluates without overflow to at most 64 MiB (`67108864`). -/
 @[qedup.spec id := "config_bounds_valid_iff", root := "sandproof_controller_service::controller::lifecycle_inbox::model::config_bounds_valid"]
 def ConfigBoundsValidIff : Prop :=
   ∀ (deployment_matches host_epoch_valid : Bool)
@@ -47,7 +47,7 @@ def ConfigBoundsValidIff : Prop :=
           max_operations_per_session.val * 8192 +
           2 * max_manifest_bytes.val +
           max_profile_bytes.val +
-          32768) + 8192 ≤ 16777216)
+          32768) + 8192 ≤ 67108864)
 
 /-- Exhaustive 3-way classification of `retention_slot_decision`: rejects with `RejectConflict`
 iff the identity was recently retired, the slot is out of `1..=max_sessions`, or the lane window
@@ -89,7 +89,7 @@ def SqlI64Iff : Prop :=
 
 /-- Exact bidirectional characterization of `source_work_rows_valid`: SQLite
 `controller_source_work_records` integrity holds iff `reserve` fits within `max_sql_value_bytes`
-and 16 MiB, row count and min/max IDs span `1..=expected_rows_sql`, all reserve sizes equal
+and 64 MiB, row count and min/max IDs span `1..=expected_rows_sql`, all reserve sizes equal
 `reserve_sql`, and `0 ≤ max_len ≤ reserve`. -/
 @[qedup.spec id := "source_work_rows_valid_iff", root := "sandproof_controller_service::controller::lifecycle_inbox::source_work::codec::source_work_rows_valid"]
 def SourceWorkRowsValidIff : Prop :=
@@ -98,7 +98,7 @@ def SourceWorkRowsValidIff : Prop :=
     source_work_rows_valid expected_rows_sql reserve reserve_sql max_sql_value_bytes
       row_count min_id max_id min_reserve max_reserve max_len = ok true ↔
       (reserve.val ≤ max_sql_value_bytes.val ∧
-       reserve.val ≤ 16777216 ∧
+       reserve.val ≤ 67108864 ∧
        row_count = expected_rows_sql ∧
        min_id.val = 1 ∧
        max_id = expected_rows_sql ∧
@@ -108,7 +108,7 @@ def SourceWorkRowsValidIff : Prop :=
        max_len.val ≤ (reserve.val : Int))
 
 /-- Exact bidirectional characterization of `inbox_row_bounds_valid`: SQLite inbox row bounds
-hold iff both `length` and `reserve` are non-negative and `length ≤ reserve ≤ min(max_sql_value_bytes, 16 MiB)`. -/
+hold iff both `length` and `reserve` are non-negative and `length ≤ reserve ≤ min(max_sql_value_bytes, 64 MiB)`. -/
 @[qedup.spec id := "inbox_row_bounds_valid_iff", root := "sandproof_controller_service::controller::lifecycle_inbox::codec::inbox_row_bounds_valid"]
 def InboxRowBoundsValidIff : Prop :=
   ∀ (length reserve : Std.I64) (max_sql_value_bytes : Std.U64),
@@ -117,7 +117,7 @@ def InboxRowBoundsValidIff : Prop :=
        0 ≤ reserve.val ∧
        length.val ≤ reserve.val ∧
        reserve.val ≤ (max_sql_value_bytes.val : Int) ∧
-       reserve.val ≤ 16777216)
+       reserve.val ≤ 67108864)
 
 /-- Exhaustive 3-way classification of `compute_charged_bytes`: returns `CorruptStore` iff
 `future_sql < 0`, `future < length`, or `future > max_sql_value_bytes`; returns
@@ -288,7 +288,7 @@ def DecideLifecycleLocalAccessClassified : Prop :=
       session_current_version = identity_accepted_version ∧
       session_incarnation = some identity_incarnation
     let op_ok := match operation with
-      | LifecycleOperation.Create _ _ => entry_local_operation = some local_operation
+      | LifecycleOperation.Create _ _ _ => entry_local_operation = some local_operation
       | LifecycleOperation.Resume _ _ _ _ => entry_local_operation = some local_operation
       | LifecycleOperation.Renew _ _ _ => applied_deadline.isSome = true
       | LifecycleOperation.Unload _ _ => unload_resolved = true

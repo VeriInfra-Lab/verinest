@@ -118,4 +118,27 @@ def SuccessorCaptureEligibleRequiresRegisteredPause : Prop :=
        operation.operation.status = OperationStatus.Succeeded ∧
        writer_closed = true)
 
+/-- Exact bidirectional characterization of `permits_parent_material_retirement_with_fork_pins`:
+permits retiring parent snapshot materials iff release is complete, writer is closed,
+retirement preconditions hold, and there are zero active fork pins. -/
+@[qedup.spec id := "permits_parent_material_retirement_with_fork_pins_iff", root := "sandproof_controller_service::controller::lifecycle_inbox::source_work::retirement::closure::permits_parent_material_retirement_with_fork_pins"]
+def PermitsParentMaterialRetirementWithForkPinsIff : Prop :=
+  ∀ (release_complete writer_closed retirement_preconditions_met : Bool)
+    (active_fork_pins : Std.U64),
+    permits_parent_material_retirement_with_fork_pins release_complete writer_closed
+      retirement_preconditions_met active_fork_pins = ok true ↔
+      (release_complete = true ∧
+       writer_closed = true ∧
+       retirement_preconditions_met = true ∧
+       active_fork_pins.val = 0)
+
+/-- Any nonzero active fork pin strictly blocks parent material retirement. -/
+@[qedup.spec id := "permits_parent_material_retirement_blocks_nonzero_fork_pins", root := "sandproof_controller_service::controller::lifecycle_inbox::source_work::retirement::closure::permits_parent_material_retirement_with_fork_pins"]
+def PermitsParentMaterialRetirementBlocksNonzeroForkPins : Prop :=
+  ∀ (release_complete writer_closed retirement_preconditions_met : Bool)
+    (active_fork_pins : Std.U64),
+    0 < active_fork_pins.val →
+    permits_parent_material_retirement_with_fork_pins release_complete writer_closed
+      retirement_preconditions_met active_fork_pins = ok false
+
 end Proofs.Units.ControllerService.Retirement

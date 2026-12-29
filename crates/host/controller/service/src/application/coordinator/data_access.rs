@@ -245,28 +245,6 @@ pub(crate) fn permits_relay_spawn(
     }
 }
 
-fn verify_egress_allowlist(
-    world: &core::World,
-    sandbox: core::SandboxId,
-    vm: core::VmId,
-    slot: core::NetSlotId,
-    endpoints: &[core::Endpoint],
-) -> Result<(), ApplicationError> {
-    for endpoint in endpoints {
-        core::handle_controller(
-            world,
-            core::ControllerInput::Access(core::AccessInput::Egress(
-                sandbox,
-                vm,
-                slot,
-                endpoint.clone(),
-            )),
-        )
-        .map_err(|_| ApplicationError::NotFound)?;
-    }
-    Ok(())
-}
-
 impl<H: ControllerHost> ControllerApplication<H> {
     fn verify_relay_permit_authority(
         &self,
@@ -355,9 +333,8 @@ impl<H: ControllerHost> ControllerApplication<H> {
             )),
         )
         .map_err(|_| ApplicationError::NotFound)?;
-        if let core::NetworkPolicy::StaticAllowlist(endpoints) = &record.policy {
-            verify_egress_allowlist(&world, permit.sandbox, permit.target.vm, slot, endpoints)?;
-        }
+        core::egress_admission_gate(&world, permit.sandbox, permit.target.vm, slot)
+            .map_err(|_| ApplicationError::NotFound)?;
         Ok(())
     }
 

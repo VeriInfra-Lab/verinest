@@ -202,12 +202,12 @@ theorem config_bounds_valid_iff_ok : ConfigBoundsValidIff := by
   obtain ⟨r, hr, hrv⟩ := config_required_bytes_bounded
     max_sessions max_ops max_opts max_prof max_man
     hSessHi' hOpsHi' hOptsHi' hProfHi' hManHi'
-  obtain ⟨m1, hm1, hmv1⟩ := u64_mul_ok (x := 16#u64) (y := 1024#u64) (by scalar_tac)
+  obtain ⟨m1, hm1, hmv1⟩ := u64_mul_ok (x := 64#u64) (y := 1024#u64) (by scalar_tac)
   obtain ⟨m2, hm2, hmv2⟩ := u64_mul_ok (x := m1) (y := 1024#u64) (by scalar_tac)
-  have hm16 : m2.val = 16777216 := by
-    have h16 : (16#u64 : Std.U64).val = 16 := rfl
+  have hm64 : m2.val = 67108864 := by
+    have h64 : (64#u64 : Std.U64).val = 64 := rfl
     have h1k : (1024#u64 : Std.U64).val = 1024 := rfl
-    rw [hmv2, hmv1, h16, h1k]
+    rw [hmv2, hmv1, h64, h1k]
   simp only [hSessLo, hSessHi, hOpsLo, hOpsHi, hOptsLo, hOptsHi,
     hProfLo, hProfHi, hManLo, hManHi, ↓reduceIte, hr, hm1, hm2, bind_tc_ok,
     ok.injEq, decide_eq_true_eq, true_and]
@@ -297,18 +297,18 @@ theorem sql_i64_iff_ok : SqlI64Iff := by
 theorem source_work_rows_valid_iff_ok : SourceWorkRowsValidIff := by
   intro expected_rows_sql reserve reserve_sql max_sql_value_bytes
     row_count min_id max_id min_reserve max_reserve max_len
-  have hlim : VALUE_LIMIT = ok 16777216#u64 := by
+  have hlim : VALUE_LIMIT = ok 67108864#u64 := by
     unfold VALUE_LIMIT
-    obtain ⟨r, hr, _⟩ := u64_mul_ok (x := 16#u64) (y := 1024#u64) (by scalar_tac)
+    obtain ⟨r, hr, _⟩ := u64_mul_ok (x := 64#u64) (y := 1024#u64) (by scalar_tac)
     obtain ⟨r2, hr2, _⟩ := u64_mul_ok (x := r) (y := 1024#u64) (by scalar_tac)
-    have hr2eq : r2 = 16777216#u64 := by apply UScalar.eq_of_val_eq; scalar_tac
+    have hr2eq : r2 = 67108864#u64 := by apply UScalar.eq_of_val_eq; scalar_tac
     subst hr2eq
     simp [hr, hr2, bind_tc_ok]
   unfold source_work_rows_valid
   rw [hlim, bind_tc_ok]
   by_cases h1 : reserve ≤ max_sql_value_bytes
   swap; · simp [h1]; scalar_tac
-  by_cases h2 : reserve ≤ 16777216#u64
+  by_cases h2 : reserve ≤ 67108864#u64
   swap; · simp [h1, h2]; scalar_tac
   by_cases h3 : row_count = expected_rows_sql
   swap; · simp [h1, h2, h3]
@@ -325,7 +325,7 @@ theorem source_work_rows_valid_iff_ok : SourceWorkRowsValidIff := by
   have hcast := hcast_i64_to_u64_val max_len (by scalar_tac)
   simp only [h1, h2, h3, h4, h5, h6, h7, h8, ↓reduceIte, lift, bind_tc_ok,
     ok.injEq, decide_eq_true_eq]
-  have h2' : reserve.val ≤ 16777216 := h2
+  have h2' : reserve.val ≤ 67108864 := h2
   have h4' : min_id.val = 1 := by scalar_tac
   have h8' : 0 ≤ max_len.val := h8
   constructor
@@ -351,12 +351,12 @@ theorem inbox_row_bounds_valid_iff_ok : InboxRowBoundsValidIff := by
   swap; · simp [hle]; scalar_tac
   by_cases hcap : IScalar.hcast .U64 reserve ≤ max_sql_value_bytes
   swap; · simp [hle, hcap]; scalar_tac
-  obtain ⟨m1, hm1, hmv1⟩ := u64_mul_ok (x := 16#u64) (y := 1024#u64) (by scalar_tac)
+  obtain ⟨m1, hm1, hmv1⟩ := u64_mul_ok (x := 64#u64) (y := 1024#u64) (by scalar_tac)
   obtain ⟨m2, hm2, hmv2⟩ := u64_mul_ok (x := m1) (y := 1024#u64) (by scalar_tac)
-  have hm16 : m2.val = 16777216 := by
-    have h16 : (16#u64 : Std.U64).val = 16 := rfl
+  have hm64 : m2.val = 67108864 := by
+    have h64 : (64#u64 : Std.U64).val = 64 := rfl
     have h1k : (1024#u64 : Std.U64).val = 1024 := rfl
-    rw [hmv2, hmv1, h16, h1k]
+    rw [hmv2, hmv1, h64, h1k]
   simp only [hle, hcap, hm1, hm2, ↓reduceIte, bind_tc_ok, ok.injEq, decide_eq_true_eq]
   have hl0 : 0 ≤ length.val := by scalar_tac
   have hr0 : 0 ≤ reserve.val := by scalar_tac
@@ -899,7 +899,7 @@ theorem decide_lifecycle_local_access_classified_ok :
         rw [local_access_some_record r local_owner]
         by_cases h : r.owner = local_owner ∧ r.terminal = false ∧ r.phase = Phase.Running <;>
           simp [h]
-  | Create _ _ =>
+  | Create _ _ _ =>
     rw [option_opid_eq_spec, bind_tc_ok]
     by_cases hop : entry_local_operation = some local_operation
     swap; · simp [hop]

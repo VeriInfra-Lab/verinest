@@ -753,7 +753,7 @@ theorem next_capture_step_exact_ok :
   · intro hNotUnload
     unfold next_capture_step
     cases op with
-    | Create _ _ => rfl
+    | Create _ _ _ => rfl
     | Unload inc cap => exact absurd rfl (hNotUnload inc cap)
     | Resume _ _ _ _ => rfl
     | Renew _ _ _ => rfl
@@ -1199,5 +1199,31 @@ theorem next_capture_with_highwater_monotone_ok :
     · intro hLt
       rcases hNext.2 hLt with ⟨next, hOk, hVal⟩
       exact ⟨next, hOk, hVal, by scalar_tac, by omega⟩
+
+@[qedup.proof of := PermitsForkSnapshotAdmissionExhaustive]
+theorem permits_fork_snapshot_admission_exhaustive_ok :
+    PermitsForkSnapshotAdmissionExhaustive := by
+  intro owner_matches parent_phase parent_terminating has_committed_snapshot
+    expected_parent_version_matches node_reachable node_fits_child child_is_fresh_session
+  unfold fork.permits_fork_snapshot_admission
+  cases owner_matches
+  · simp
+  · cases expected_parent_version_matches
+    · simp
+    · cases parent_phase <;> cases parent_terminating <;> cases has_committed_snapshot <;>
+        cases node_reachable <;> cases node_fits_child <;> cases child_is_fresh_session <;>
+        simp [core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
+          SessionPhase.Insts.CoreCmpPartialEqSessionPhase.eq,
+          SessionPhase.read_discriminant, bind_tc_ok]
+
+@[qedup.proof of := PermitsForkSnapshotAdmissionPreservesParentUnloaded]
+theorem permits_fork_snapshot_admission_preserves_parent_unloaded_ok :
+    PermitsForkSnapshotAdmissionPreservesParentUnloaded := by
+  intro owner_matches parent_phase parent_terminating has_committed_snapshot
+    expected_parent_version_matches node_reachable node_fits_child child_is_fresh_session hOk
+  have h := (permits_fork_snapshot_admission_exhaustive_ok owner_matches parent_phase
+    parent_terminating has_committed_snapshot expected_parent_version_matches
+    node_reachable node_fits_child child_is_fresh_session).1.mp hOk
+  exact ⟨h.1, h.2.2.1, h.2.2.2.1, h.2.2.2.2.1, h.2.2.2.2.2.2.2⟩
 
 end Proofs.Units.CenterCore.LifecycleState

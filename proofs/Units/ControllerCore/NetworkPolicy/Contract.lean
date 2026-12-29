@@ -108,10 +108,4 @@ def DecideIpv4EgressDenyAllEmpty : Prop :=
   ∀ (deny_out : Slice Ipv4Cidr) (addr : Std.U32),
     decide_ipv4_egress false (Slice.new Ipv4Cidr) deny_out addr = ok false
 
-/-- `NetworkPolicy::DenyAll` always rejects every endpoint regardless of parsed IPv4 value. -/
-@[qedup.spec id := "network_policy_deny_all_always_false", root := "sandbox_controller_core::auxiliary::handle_egress_with_parsed_ipv4"]
-def NetworkPolicyDenyAllAlwaysFalse : Prop :=
-  ∀ (dest : Endpoint) (parsed : Option Std.U32),
-    network.NetworkPolicy.destination_allowed_with_parsed_ipv4 NetworkPolicy.DenyAll dest parsed = ok false
-
 end Proofs.Units.ControllerCore.NetworkPolicy

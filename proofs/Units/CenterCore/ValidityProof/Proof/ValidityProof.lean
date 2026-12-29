@@ -39,12 +39,12 @@ private lemma cast_usize_u32_val (x : Std.U32) :
     (UScalar.cast .Usize x).val = x.val := by
   scalar_tac
 
-private lemma mul_16_1024_ok :
-    ∃ i3 : Std.Usize, (16#usize * 1024#usize : Result Std.Usize) = ok i3 ∧ i3.val = 16384 := by
-  have h1 : (16#usize : Std.Usize).val * (1024#usize : Std.Usize).val ≤ UScalar.max .Usize := by
+private lemma mul_64_1024_ok :
+    ∃ i3 : Std.Usize, (64#usize * 1024#usize : Result Std.Usize) = ok i3 ∧ i3.val = 65536 := by
+  have h1 : (64#usize : Std.Usize).val * (1024#usize : Std.Usize).val ≤ UScalar.max .Usize := by
     scalar_tac
-  have hSpec := UScalar.mul_bv_spec (x := (16#usize : Std.Usize)) (y := (1024#usize : Std.Usize)) h1
-  cases hm : (16#usize * 1024#usize : Result Std.Usize) using Result.cases with
+  have hSpec := UScalar.mul_bv_spec (x := (64#usize : Std.Usize)) (y := (1024#usize : Std.Usize)) h1
+  cases hm : (64#usize * 1024#usize : Result Std.Usize) using Result.cases with
   | ret v =>
     rw [hm] at hSpec
     simp at hSpec
@@ -52,8 +52,8 @@ private lemma mul_16_1024_ok :
   | vis i k => rw [hm] at hSpec; simp at hSpec
   | div => rw [hm] at hSpec; simp at hSpec
 
-private lemma mul_16k_1024_ok {i3 : Std.Usize} (hi3 : i3.val = 16384) :
-    ∃ i4 : Std.Usize, (i3 * 1024#usize : Result Std.Usize) = ok i4 ∧ i4.val = 16 * 1024 * 1024 := by
+private lemma mul_64k_1024_ok {i3 : Std.Usize} (hi3 : i3.val = 65536) :
+    ∃ i4 : Std.Usize, (i3 * 1024#usize : Result Std.Usize) = ok i4 ∧ i4.val = 64 * 1024 * 1024 := by
   have h2 : i3.val * (1024#usize : Std.Usize).val ≤ UScalar.max .Usize := by scalar_tac
   have hSpec := UScalar.mul_bv_spec (x := i3) (y := (1024#usize : Std.Usize)) h2
   cases hm : (i3 * 1024#usize : Result Std.Usize) using Result.cases with
@@ -106,10 +106,10 @@ theorem check_center_bounds_sound_ok : CheckCenterBoundsSound := by
     rw [if_neg h16] at hOk
     by_cases h17 : sandboxes_len > core.convert.num.FromUsizeU16.from b.max_sandboxes; · simp [h17] at hOk
     rw [if_neg h17] at hOk
-    rcases mul_16_1024_ok with ⟨vA, hA, hvA⟩
-    rcases mul_16k_1024_ok hvA with ⟨r16m, hr16m, hr16m_val⟩
-    rw [hA, bind_tc_ok, hr16m, bind_tc_ok] at hOk
-    by_cases h18 : required_bytes > r16m; · simp [h18] at hOk
+    rcases mul_64_1024_ok with ⟨vA, hA, hvA⟩
+    rcases mul_64k_1024_ok hvA with ⟨r64m, hr64m, hr64m_val⟩
+    rw [hA, bind_tc_ok, hr64m, bind_tc_ok] at hOk
+    by_cases h18 : required_bytes > r64m; · simp [h18] at hOk
     rw [if_neg h18] at hOk
     simp only [ok.injEq] at hOk
     have hHw := (checked_add_u64_is_some_iff operation_highwater future_live).mp hOk
@@ -122,8 +122,8 @@ theorem check_center_bounds_sound_ok : CheckCenterBoundsSound := by
     subst hPlat
     have hCastNodes := from_usize_u16_val b.max_nodes
     have hCastSb := from_usize_u16_val b.max_sandboxes
-    rcases mul_16_1024_ok with ⟨vA, hA, hvA⟩
-    rcases mul_16k_1024_ok hvA with ⟨r16m, hr16m, hr16m_val⟩
+    rcases mul_64_1024_ok with ⟨vA, hA, hvA⟩
+    rcases mul_64k_1024_ok hvA with ⟨r64m, hr64m, hr64m_val⟩
     have hSome := (checked_add_u64_is_some_iff operation_highwater future_live).mpr hHw
     have hn1 : ¬(b.max_nodes < 1#u16) := by scalar_tac
     have hn2 : ¬(b.max_nodes > 256#u16) := by scalar_tac
@@ -150,11 +150,11 @@ theorem check_center_bounds_sound_ok : CheckCenterBoundsSound := by
       omega
     have hn16 : ¬(tenants_len > core.convert.num.FromUsizeU16.from b.max_sandboxes) := by scalar_tac
     have hn17 : ¬(sandboxes_len > core.convert.num.FromUsizeU16.from b.max_sandboxes) := by scalar_tac
-    have hn18 : ¬(required_bytes > r16m) := by scalar_tac
+    have hn18 : ¬(required_bytes > r64m) := by scalar_tac
     unfold check_center_bounds
     simp only [lift, bind_tc_ok, core.option.Option.is_some,
       hn1, hn2, hn3, hn4, hn5, hn6, hn7, hn8, hn9, hn10, hn11, hn13, hn14, hn15, hn16, hn17,
-      hA, hr16m, hn18, hSome, ↓reduceIte]
+      hA, hr64m, hn18, hSome, ↓reduceIte]
 
 @[qedup.proof of := CheckCenterBoundsRejectsHighwaterOverflow]
 theorem check_center_bounds_rejects_highwater_overflow_ok :
@@ -202,10 +202,10 @@ theorem check_center_bounds_rejects_highwater_overflow_ok :
   rw [if_neg h16]
   by_cases h17 : sandboxes_len > core.convert.num.FromUsizeU16.from b.max_sandboxes; · simp [h17]
   rw [if_neg h17]
-  rcases mul_16_1024_ok with ⟨vA, hA, hvA⟩
-  rcases mul_16k_1024_ok hvA with ⟨r16m, hr16m, _⟩
-  rw [hA, bind_tc_ok, hr16m, bind_tc_ok]
-  by_cases h18 : required_bytes > r16m <;> simp [h18, hNone]
+  rcases mul_64_1024_ok with ⟨vA, hA, hvA⟩
+  rcases mul_64k_1024_ok hvA with ⟨r64m, hr64m, _⟩
+  rw [hA, bind_tc_ok, hr64m, bind_tc_ok]
+  by_cases h18 : required_bytes > r64m <;> simp [h18, hNone]
 
 @[qedup.proof of := CheckAllocationInputGuards]
 theorem check_allocation_input_guards_ok : CheckAllocationInputGuards := by
@@ -337,7 +337,7 @@ theorem reserve_allocation_numbers_monotone_and_safe_ok :
               have hv1 : v1 = snum := UScalar.eq_of_val_eq (by scalar_tac)
               have hv2 : v2 = onum := UScalar.eq_of_val_eq (by scalar_tac)
               subst hv1; subst hv2
-              simp [h1, h2, h3, h4, bind_tc_ok]
+              simp [h4, bind_tc_ok]
   · constructor
     · intro hErr
       unfold reserve_allocation_numbers at hErr

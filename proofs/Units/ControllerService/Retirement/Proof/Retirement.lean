@@ -88,7 +88,7 @@ private theorem material_retirement_reason_eq_true {r1 r2 : MaterialRetirementRe
   unfold MaterialRetirementReason.Insts.CoreCmpPartialEqMaterialRetirementReason.eq at h
   cases r1 <;> cases r2
   · rename_i s0 s1 s2 a0 a1 a2
-    simp only [read_discriminant, MaterialRetirementReason.read_discriminant, ↓reduceIte,
+    simp only [MaterialRetirementReason.read_discriminant, ↓reduceIte,
       _root_.sandbox_controller_core.model.OperationKey.Insts.CoreCmpPartialEqOperationKey.eq,
       bind_tc_ok] at h
     by_cases h0 : s0 = a0
@@ -107,10 +107,10 @@ private theorem material_retirement_reason_eq_true {r1 r2 : MaterialRetirementRe
         subst h1 h2
         rfl
     · simp [h0] at h
-  · simp [read_discriminant, MaterialRetirementReason.read_discriminant] at h
-  · simp [read_discriminant, MaterialRetirementReason.read_discriminant] at h
+  · simp [MaterialRetirementReason.read_discriminant] at h
+  · simp [MaterialRetirementReason.read_discriminant] at h
   · rename_i s0 s1 s2 a0 a1 a2
-    simp only [read_discriminant, MaterialRetirementReason.read_discriminant, ↓reduceIte,
+    simp only [MaterialRetirementReason.read_discriminant, ↓reduceIte,
       sandproof_protocol.lifecycle.digest.ContentDigest.Insts.CoreCmpPartialEqContentDigest.eq,
       bind_tc_ok] at h
     by_cases h0 : s0 = a0
@@ -344,10 +344,10 @@ private theorem preserves_saved_facts_split (old new : SourceWorkRecord)
             cases mrs' with
             | Retiring p' =>
               simp [MaterialRetirementState.Insts.CoreCmpPartialEqMaterialRetirementState.eq,
-                read_discriminant, MaterialRetirementState.read_discriminant] at hPres
+                MaterialRetirementState.read_discriminant] at hPres
             | Settled p' s' =>
               simp only [MaterialRetirementState.Insts.CoreCmpPartialEqMaterialRetirementState.eq,
-                read_discriminant, MaterialRetirementState.read_discriminant, ↓reduceIte] at hPres
+                MaterialRetirementState.read_discriminant, ↓reduceIte] at hPres
               rcases bind_eq_ok hPres with ⟨bPlan, hbPlan, hPres⟩
               cases bPlan
               · simp at hPres
@@ -468,7 +468,7 @@ theorem successor_capture_eligible_requires_registered_pause_ok :
   · simp [core.option.Option.is_some]
   · simp [core.option.Option.is_some]
   · simp [core.option.Option.is_some]
-  · simp only [core.option.Option.is_some, ↓reduceIte]
+  · simp only [core.option.Option.is_some]
     cases hCap : plan.capture with
     | none =>
       simp [core.option.Option.is_some_and]
@@ -476,18 +476,15 @@ theorem successor_capture_eligible_requires_registered_pause_ok :
       simp only [core.option.Option.is_some_and,
         successor_capture_eligible.closure.Insts.CoreOpsFunctionFnOnceTupleCaptureHandoffBool.call_once,
         _root_.sandbox_controller_core.capture.CaptureHandoff.commit,
-        _root_.sandbox_controller_core.capture.CaptureCommit.Insts.CoreCmpPartialEqCaptureCommit.eq,
-        bind_tc_ok]
+        _root_.sandbox_controller_core.capture.CaptureCommit.Insts.CoreCmpPartialEqCaptureCommit.eq]
       cases hCommit : ch.commit_val
-      · simp [hCap, hCommit]
-      · simp [hCap, hCommit]
-      · simp only [hCommit, ↓reduceIte]
-        cases hTarget : plan.target_snapshot with
+      · simp [hCommit]
+      · simp [hCommit]
+      · cases hTarget : plan.target_snapshot with
         | none =>
-          simp [core.option.Option.is_some]
+          simp
         | some rs =>
-          simp only [core.option.Option.is_some, ↓reduceIte,
-            _root_.sandbox_controller_core.model.OperationKind.Insts.CoreCmpPartialEqOperationKind.eq,
+          simp only [_root_.sandbox_controller_core.model.OperationKind.Insts.CoreCmpPartialEqOperationKind.eq,
             _root_.sandbox_controller_core.model.OperationStatus.Insts.CoreCmpPartialEqOperationStatus.eq,
             bind_tc_ok]
           cases hk : operation.operation.kind <;>
@@ -504,9 +501,34 @@ theorem successor_capture_eligible_requires_registered_pause_ok :
             · cases writer_closed <;>
                 simp [core.option.Option.Insts.CoreCmpPartialEqOption.eq,
                   _root_.sandbox_controller_core.model.OperationResult.Insts.CoreCmpPartialEqOperationResult.eq,
-                  hComp, hBytes, hCap, hCommit, hTarget, hk, hs, hRes, hEq]
+                  hCommit, hEq]
             · simp [core.option.Option.Insts.CoreCmpPartialEqOption.eq,
                 _root_.sandbox_controller_core.model.OperationResult.Insts.CoreCmpPartialEqOperationResult.eq,
                 hEq]
+
+@[qedup.proof of := PermitsParentMaterialRetirementWithForkPinsIff]
+theorem permits_parent_material_retirement_with_fork_pins_iff_ok :
+    PermitsParentMaterialRetirementWithForkPinsIff := by
+  intro release_complete writer_closed retirement_preconditions_met active_fork_pins
+  unfold permits_parent_material_retirement_with_fork_pins
+  cases release_complete <;> cases writer_closed <;> cases retirement_preconditions_met
+  all_goals try (simp; done)
+  simp only [↓reduceIte, ok.injEq, decide_eq_true_eq, true_and]
+  constructor
+  · intro h; subst h; rfl
+  · intro h; exact UScalar.eq_of_val_eq h
+
+@[qedup.proof of := PermitsParentMaterialRetirementBlocksNonzeroForkPins]
+theorem permits_parent_material_retirement_blocks_nonzero_fork_pins_ok :
+    PermitsParentMaterialRetirementBlocksNonzeroForkPins := by
+  intro release_complete writer_closed retirement_preconditions_met active_fork_pins hPos
+  unfold permits_parent_material_retirement_with_fork_pins
+  cases release_complete <;> cases writer_closed <;> cases retirement_preconditions_met
+  all_goals try (simp; done)
+  have hNe : active_fork_pins ≠ 0#u64 := by
+    intro h0
+    have : active_fork_pins.val = 0 := congrArg UScalar.val h0
+    omega
+  simp [hNe]
 
 end Proofs.Units.ControllerService.Retirement

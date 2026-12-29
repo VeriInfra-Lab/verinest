@@ -24,11 +24,11 @@ Composes the 5 PR-6 pure decision contracts with existing `FullCapture`, `Lifecy
      `paused_reclaim_pending = true`, preventing `released_execution` `CorruptStore`;
    - Any fast-committed sandbox with unfinished reclaim satisfies
      `unload_execution_committed_locally = true ∧ unload_completed_locally = false`.
-3. **`BackgroundReclaimBoundedConvergence`**: explicit well-founded `Nat` rank function
-   `reclaimRank : ReclaimStage → Nat` (`4 → 3 → 2 → 1 → 0`), strict decrease along every
-   normal progression step, crash-restart resumption of `CleanupVm`/`CleanupSlot` via
-   `reconcile_dispatched_post_commit_action = ok ResumePostCommitUnload`, and legal cold-start
-   admission of all post-release WAL lag pairs via `audit_host_slot_context_pair`.
+3. **`BackgroundReclaimCrashRecoveryAndWalLag`**: crash-restart resumption of
+   `CleanupVm`/`CleanupSlot` via `reconcile_dispatched_post_commit_action = ok ResumePostCommitUnload`,
+   and legal cold-start admission of all post-release WAL lag pairs via `audit_host_slot_context_pair`.
+   (Real well-founded `Nat` convergence over `ConcreteWorld` lives in
+   `Proofs.Properties.SystemRefinement.V9RefinementLazyReclaimConvergence`.)
 
 All theorems are pure `L3:KernelProved`, zero `sorry`/`admit`/`native_decide`, zero custom axioms.
 -/
@@ -260,61 +260,29 @@ theorem fast_commit_disjointness_and_ordering_ok : FastCommitDisjointnessAndOrde
             Extracted.SandproofControllerService.controller.lifecycle_inbox.pending.unload_completed_locally]
       exact hEq.resolve_right hNotTrue
 
-/-! ## 3. Bounded Convergence & Crash-Restart Recovery -/
+/-! ## 3. Crash-Restart Recovery & Post-Release WAL Lag Admission -/
 
-/-- Abstract discrete background reclamation lifecycle stages after fast-commit `Unloaded`.
-NOTE: This is an abstract stage-progression measure documenting the 4-step pipeline bound;
-it is NOT a refinement proof over extracted `core::workflow::next_step`, `HostSlotPhase`, or
-`ControllerJournal`. Conjuncts (2) and (3) of `BackgroundReclaimBoundedConvergence` below prove
-crash-restart recovery and WAL lag admission directly over extracted Rust functions. -/
-inductive ReclaimStage where
-  | CleanupVm
-  | CleanupSlot
-  | BeginRelease
-  | ConfirmRelease
-  | Reclaimed
-deriving DecidableEq, Repr
-
-/-- Explicit well-founded `Nat` rank function decreasing strictly to `0` (`Reclaimed`). -/
-def reclaimRank : ReclaimStage → Nat
-  | .CleanupVm      => 4
-  | .CleanupSlot    => 3
-  | .BeginRelease   => 2
-  | .ConfirmRelease => 1
-  | .Reclaimed      => 0
-
-/-- Single forward transition along the background physical reclamation pipeline. -/
-inductive ReclaimStep : ReclaimStage → ReclaimStage → Prop where
-  | cleanupVmDone      : ReclaimStep .CleanupVm      .CleanupSlot
-  | cleanupSlotDone    : ReclaimStep .CleanupSlot    .BeginRelease
-  | beginReleaseDone   : ReclaimStep .BeginRelease   .ConfirmRelease
-  | confirmReleaseDone : ReclaimStep .ConfirmRelease .Reclaimed
-
-/-- **Background Reclaim Bounded Convergence**:
-1. Abstract stage-progression measure (NOT a refinement over extracted `core::workflow::next_step`):
-   every stage in `ReclaimStage` has `reclaimRank s ≤ 4` and every `ReclaimStep` strictly decreases
-   `reclaimRank` (terminating in at most 4 steps at `Reclaimed` with rank `0`).
-2. (Extracted Rust) Crash-restart recovery during `CleanupVm` or `CleanupSlot` (uncertain
+/-- **Background Reclaim Crash Recovery & WAL Lag Admission**:
+1. (Extracted Rust) Crash-restart recovery during `CleanupVm` or `CleanupSlot` (uncertain
    `Dispatched` / `OutcomeUnknown`, non-terminal `Paused`, `CaptureCommit.Registered`, committed
    expectation and action identity matched) unconditionally routes to `ResumePostCommitUnload`.
-3. (Extracted Rust) Crash-restart recovery during `BeginRelease`, `ConfirmRelease`, and
+2. (Extracted Rust) Crash-restart recovery during `BeginRelease`, `ConfirmRelease`, and
    `Reclaimed` legally admits all post-release WAL lag pairs via `audit_host_slot_context_pair`:
    `(Releasing, some (durable, Occupied)) → AdmitReleaseLagOccupied`,
    `(Releasing, some (durable, Releasing | Free)) → AdmitReleaseLagRetiring`, and
-   `(Free, some (durable, Free)) → AdmitFreeTombstone`. -/
-@[qedup.property id := "background_reclaim_bounded_convergence",
+   `(Free, some (durable, Free)) → AdmitFreeTombstone`.
+
+The real well-founded `Nat`-ranked background reclaim convergence theorem over extracted
+`ConcreteWorld` state (`V9RefinementLazyReclaimConvergence`) lives in
+`Proofs.Properties.SystemRefinement.Contract`. -/
+@[qedup.property id := "background_reclaim_crash_recovery_and_wal_lag",
   uses := [
     "unit:controller_service::coordinator_flow#reconcile_dispatched_post_commit_action_exhaustive",
     "unit:controller_service::startup_inventory#audit_host_slot_context_pair_exhaustive"
   ],
   stack := "pure_lean"]
-def BackgroundReclaimBoundedConvergence : Prop :=
-  -- (1) Well-founded rank bounded by 4 with strict decrease on every progression step
-  (∀ s : ReclaimStage, reclaimRank s ≤ 4) ∧
-  (∀ s s' : ReclaimStage, ReclaimStep s s' → reclaimRank s' < reclaimRank s) ∧
-  (∀ s : ReclaimStage, s ≠ .Reclaimed → ∃ s' : ReclaimStage, ReclaimStep s s' ∧ reclaimRank s' < reclaimRank s) ∧
-  reclaimRank .Reclaimed = 0 ∧
-  -- (2) Crash-restart recovery resumes post-commit CleanupVm / CleanupSlot
+def BackgroundReclaimCrashRecoveryAndWalLag : Prop :=
+  -- (1) Crash-restart recovery resumes post-commit CleanupVm / CleanupSlot
   (∀ (cmd : Command) (status : Option EffectStatus) (terminal_cleanup_matched : Bool),
     ((∃ s g v, cmd = Command.CleanupVm s g v) ∨
      (∃ s g sl, cmd = Command.CleanupSlot s g sl)) →
@@ -322,7 +290,7 @@ def BackgroundReclaimBoundedConvergence : Prop :=
     hostReconcilePostCommit cmd status Phase.Paused false
         (some CaptureCommit.Registered) true true terminal_cleanup_matched =
       ok DispatchedRecoveryAction.ResumePostCommitUnload) ∧
-  -- (3) Crash-restart recovery legally admits all post-release WAL lag pairs
+  -- (2) Crash-restart recovery legally admits all post-release WAL lag pairs
   (∀ (durable : HostSlotContext) (can_install : Bool),
     hostAuditSlotPair durable HostSlotPhase.Releasing
         (some (durable, HostSlotPhase.Occupied)) can_install =
@@ -337,20 +305,10 @@ def BackgroundReclaimBoundedConvergence : Prop :=
         (some (durable, HostSlotPhase.Free)) can_install =
       ok ContextPairAdmission.AdmitFreeTombstone)
 
-@[qedup.proof of := BackgroundReclaimBoundedConvergence]
-theorem background_reclaim_bounded_convergence_ok : BackgroundReclaimBoundedConvergence := by
-  refine ⟨?_, ?_, ?_, rfl, ?_, ?_⟩
-  · intro s
-    cases s <;> decide
-  · intro s s' hStep
-    cases hStep <;> decide
-  · intro s hNe
-    cases s with
-    | CleanupVm => exact ⟨.CleanupSlot, .cleanupVmDone, by decide⟩
-    | CleanupSlot => exact ⟨.BeginRelease, .cleanupSlotDone, by decide⟩
-    | BeginRelease => exact ⟨.ConfirmRelease, .beginReleaseDone, by decide⟩
-    | ConfirmRelease => exact ⟨.Reclaimed, .confirmReleaseDone, by decide⟩
-    | Reclaimed => exact absurd rfl hNe
+@[qedup.proof of := BackgroundReclaimCrashRecoveryAndWalLag]
+theorem background_reclaim_crash_recovery_and_wal_lag_ok :
+    BackgroundReclaimCrashRecoveryAndWalLag := by
+  refine ⟨?_, ?_⟩
   · intro cmd status terminal_cleanup_matched hCleanup hUncertain
     exact (reconcile_dispatched_post_commit_action_exhaustive_ok cmd status Phase.Paused false
       (some CaptureCommit.Registered) true true terminal_cleanup_matched).1.mpr
@@ -371,23 +329,23 @@ theorem background_reclaim_bounded_convergence_ok : BackgroundReclaimBoundedConv
 /-! ## 4. Combined Master Property -/
 
 /-- Master PR-6 property bundling fast-commit unloaded safety (`LC-G1..G3`), disjointness and
-ordering invariants, and bounded background reclamation convergence. -/
+ordering invariants, and post-commit crash-recovery / WAL-lag admission. -/
 @[qedup.property id := "fast_commit_lazy_reclaim_master",
   uses := [
     "prop:fast_commit_lazy_reclaim::fast_commit_lazy_reclaim#fast_commit_unloaded_safety",
     "prop:fast_commit_lazy_reclaim::fast_commit_lazy_reclaim#fast_commit_disjointness_and_ordering",
-    "prop:fast_commit_lazy_reclaim::fast_commit_lazy_reclaim#background_reclaim_bounded_convergence"
+    "prop:fast_commit_lazy_reclaim::fast_commit_lazy_reclaim#background_reclaim_crash_recovery_and_wal_lag"
   ],
   stack := "pure_lean"]
 def FastCommitLazyReclaimMaster : Prop :=
   FastCommitUnloadedSafety ∧
   FastCommitDisjointnessAndOrdering ∧
-  BackgroundReclaimBoundedConvergence
+  BackgroundReclaimCrashRecoveryAndWalLag
 
 @[qedup.proof of := FastCommitLazyReclaimMaster]
 theorem fast_commit_lazy_reclaim_master_ok : FastCommitLazyReclaimMaster :=
   ⟨fast_commit_unloaded_safety_ok,
    fast_commit_disjointness_and_ordering_ok,
-   background_reclaim_bounded_convergence_ok⟩
+   background_reclaim_crash_recovery_and_wal_lag_ok⟩
 
 end Proofs.Properties.FastCommitLazyReclaim

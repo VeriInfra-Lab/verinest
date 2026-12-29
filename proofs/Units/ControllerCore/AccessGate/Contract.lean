@@ -169,21 +169,52 @@ def HandleIngressCapabilityIff : Prop :=
       ∃ (ws : ids.FsId) (acc : WorkspaceApiAccess),
         rec.effective = Authority.Running sid rec.generation vm ws acc slot rec.policy)
 
-/-- Exact egress admission characterization for `handle_egress_with_parsed_ipv4` (wrapped by
-`handle_egress`): succeeds iff `egress_admission_gate` admits and `destination_allowed_with_parsed_ipv4`
-returns `true`; when the gate admits and policy denies, strictly returns `DestinationDenied`. -/
-@[qedup.spec id := "handle_egress_admits_iff_gate_and_policy", root := "sandbox_controller_core::auxiliary::handle_egress_with_parsed_ipv4"]
-def HandleEgressAdmitsIffGateAndPolicy : Prop :=
-  ∀ (w : World) (sid : ids.SandboxId) (vm : ids.VmId) (slot : ids.NetSlotId)
-    (dest : Endpoint) (parsed : Option Std.U32) (rec : SandboxRecord),
+/-- Exact capability characterization for `handle_file_read`: for a `Running`, non-terminal
+sandbox at matching generation with an authorized actor, `handle_file_read` succeeds iff
+`rec.effective` is `Authority.Running` bound to `(sid, rec.generation, _, rec.workspace,
+rec.workspace_access, _, _)`. -/
+@[qedup.spec id := "handle_file_read_capability_iff", root := "sandbox_controller_core::auxiliary::handle_file_read"]
+def HandleFileReadCapabilityIff : Prop :=
+  ∀ (w : World) (actor : Actor) (sid : ids.SandboxId) (gen : Std.U64) (rec : SandboxRecord),
     store.Store.get ids.SandboxId.Insts.CoreCmpPartialEqSandboxId w.sandboxes sid = ok (some rec) →
-    ((∃ dec, handle_egress_with_parsed_ipv4 w sid vm slot dest parsed =
-        ok (core.result.Result.Ok dec)) ↔
-      (egress_admission_gate w sid vm slot = ok (core.result.Result.Ok ()) ∧
-       network.NetworkPolicy.destination_allowed_with_parsed_ipv4 rec.policy dest parsed = ok true)) ∧
-    (egress_admission_gate w sid vm slot = ok (core.result.Result.Ok ()) →
-      network.NetworkPolicy.destination_allowed_with_parsed_ipv4 rec.policy dest parsed = ok false →
-      handle_egress_with_parsed_ipv4 w sid vm slot dest parsed =
-        ok (core.result.Result.Err AuxiliaryReject.DestinationDenied))
+    rec.phase = Phase.Running →
+    rec.terminal = false →
+    gen = rec.generation →
+    (actor = Actor.Tenant rec.owner ∨ actor = Actor.SystemController) →
+    ((∃ dec, handle_file_read w actor sid gen = ok (core.result.Result.Ok dec)) ↔
+      ∃ (vm : ids.VmId) (slot : ids.NetSlotId) (pol : NetworkPolicy),
+        rec.effective =
+          Authority.Running sid rec.generation vm rec.workspace rec.workspace_access slot pol)
+
+/-- Exact capability characterization for `handle_file_write`: for a `Running`, non-terminal
+sandbox at matching generation with an authorized actor, `handle_file_write` succeeds iff
+`rec.effective` is `Authority.Running` bound to `(sid, rec.generation, _, rec.workspace,
+rec.workspace_access, _, _)`. -/
+@[qedup.spec id := "handle_file_write_capability_iff", root := "sandbox_controller_core::auxiliary::handle_file_write"]
+def HandleFileWriteCapabilityIff : Prop :=
+  ∀ (w : World) (actor : Actor) (sid : ids.SandboxId) (gen : Std.U64) (rec : SandboxRecord),
+    store.Store.get ids.SandboxId.Insts.CoreCmpPartialEqSandboxId w.sandboxes sid = ok (some rec) →
+    rec.phase = Phase.Running →
+    rec.terminal = false →
+    gen = rec.generation →
+    (actor = Actor.Tenant rec.owner ∨ actor = Actor.SystemController) →
+    ((∃ dec, handle_file_write w actor sid gen = ok (core.result.Result.Ok dec)) ↔
+      ∃ (vm : ids.VmId) (slot : ids.NetSlotId) (pol : NetworkPolicy),
+        rec.effective =
+          Authority.Running sid rec.generation vm rec.workspace rec.workspace_access slot pol)
+
+/-- Exact egress admission gate characterization: `egress_admission_gate` admits iff the sandbox
+is non-terminal `Running` and `rec.effective` is `Authority.Running` bound to the exact
+`(sid, rec.generation, vm, slot, rec.policy)` tuple. -/
+@[qedup.spec id := "egress_admission_gate_iff", root := "sandbox_controller_core::auxiliary::egress_admission_gate"]
+def EgressAdmissionGateIff : Prop :=
+  ∀ (w : World) (sid : ids.SandboxId) (vm : ids.VmId) (slot : ids.NetSlotId)
+    (rec : SandboxRecord),
+    store.Store.get ids.SandboxId.Insts.CoreCmpPartialEqSandboxId w.sandboxes sid = ok (some rec) →
+    (egress_admission_gate w sid vm slot = ok (core.result.Result.Ok ()) ↔
+      (rec.phase = Phase.Running ∧
+       rec.terminal = false ∧
+       ∃ (ws : ids.FsId) (acc : WorkspaceApiAccess),
+         rec.effective = Authority.Running sid rec.generation vm ws acc slot rec.policy))
 
 end Proofs.Units.ControllerCore.AccessGate

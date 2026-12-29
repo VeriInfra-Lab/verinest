@@ -330,4 +330,26 @@ theorem should_poll_capture_ends_iff_ok : ShouldPollCaptureEndsIff := by
   intro phase sandbox_terminal
   cases sandbox_terminal <;> cases phase <;> simp [should_poll_capture_ends]
 
+@[qedup.proof of := DecideWorkflowBatchTransitionExhaustive]
+theorem decide_workflow_batch_transition_exhaustive_ok :
+    DecideWorkflowBatchTransitionExhaustive := by
+  intro next_barrier_class allow_claim_next has_input_room progressed batch_len max_batch_steps
+  unfold decide_workflow_batch_transition
+  cases next_barrier_class with
+  | RejectInvalid =>
+    simp
+  | MustCommitBeforeExecute =>
+    cases allow_claim_next <;> cases has_input_room <;> cases progressed <;> simp
+  | CoalesceStutteringStep =>
+    cases allow_claim_next <;> cases has_input_room <;> cases progressed
+    all_goals try (simp; done)
+    all_goals
+      by_cases hLt : batch_len < max_batch_steps
+      · have hValLt : batch_len.val < max_batch_steps.val := by scalar_tac
+        have hNotLe : ¬(max_batch_steps.val ≤ batch_len.val) := by omega
+        simp [hLt, hValLt, hNotLe]
+      · have hValLe : max_batch_steps.val ≤ batch_len.val := by scalar_tac
+        have hNotLt : ¬(batch_len.val < max_batch_steps.val) := by omega
+        simp [hLt, hValLe, hNotLt]
+
 end Proofs.Units.ControllerService.CoordinatorFlow
