@@ -739,6 +739,7 @@ mod tests {
                         max_lifetime_ms: 120_000,
                     },
                     target_incarnation: 1.try_into().unwrap(),
+                    fork_source: None,
                 },
             },
         }

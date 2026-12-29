@@ -200,7 +200,7 @@ pub(super) fn require_input_room(
     Ok(())
 }
 
-pub(super) fn namespace(connection: &Connection) -> Result<String, JournalError> {
+pub(in crate::controller) fn namespace(connection: &Connection) -> Result<String, JournalError> {
     Ok(connection.query_row(
         "SELECT namespace FROM controller_meta WHERE id=1",
         [],

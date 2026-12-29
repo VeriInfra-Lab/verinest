@@ -360,6 +360,37 @@ class Sandbox:
         self.envd_version = resumed.envd_version or self.envd_version
         return self
 
+    def fork(
+        self,
+        *,
+        expected_parent_version: int | None = None,
+        timeout: int | None = None,
+        max_lifetime: int | None = None,
+        startup_timeout: int | None = None,
+        env_vars: dict[str, str] | None = None,
+        metadata: dict[str, str] | None = None,
+        idle_policy: IdlePolicy | dict[str, Any] | None = None,
+        wait: bool = True,
+        poll_timeout: float = 120.0,
+    ) -> Sandbox:
+        """Mode 1: fork this committed, unloaded sandbox into a fresh sandbox."""
+        return self.client.fork(
+            self.sandbox_id,
+            expected_parent_version=(
+                self.current_version
+                if expected_parent_version is None
+                else expected_parent_version
+            ),
+            timeout=timeout,
+            max_lifetime=max_lifetime,
+            startup_timeout=startup_timeout,
+            env_vars=env_vars,
+            metadata=metadata,
+            idle_policy=idle_policy,
+            wait=wait,
+            poll_timeout=poll_timeout,
+        )
+
     def destroy(
         self,
         *,
@@ -1336,6 +1367,136 @@ class VeriNestClient:
         )
         try:
             detail = self.get_detail(sandbox_id)
+            sb.envd_access_token = detail.get("envdAccessToken")
+            sb.domain = str(detail.get("domain", ""))
+            sb.envd_version = str(detail.get("envdVersion", ""))
+            sb.template_id = str(detail.get("templateID", ""))
+            sb.client_id = str(detail.get("clientID", ""))
+            lifecycle = detail.get("lifecycle")
+            if isinstance(lifecycle, dict) and "auto_resume" in lifecycle:
+                sb.auto_resume = bool(lifecycle["auto_resume"])
+        except VeriNestNotFoundError:
+            pass
+        return sb
+
+    def fork(
+        self,
+        parent_sandbox_id: str,
+        *,
+        expected_parent_version: int | None = None,
+        timeout: int | None = None,
+        max_lifetime: int | None = None,
+        startup_timeout: int | None = None,
+        env_vars: dict[str, str] | None = None,
+        metadata: dict[str, str] | None = None,
+        idle_policy: IdlePolicy | dict[str, Any] | None = None,
+        wait: bool = True,
+        poll_timeout: float = 120.0,
+    ) -> Sandbox:
+        """Fork a committed, unloaded Mode 1 sandbox via ``POST /sandproof/lifecycle/sessions/{id}/fork``."""
+        seg = _path_segment(parent_sandbox_id, "parent_sandbox_id")
+        resolved_idle_policy: IdlePolicy | None = None
+        if idle_policy is not None:
+            if isinstance(idle_policy, IdlePolicy):
+                resolved_idle_policy = idle_policy
+            elif isinstance(idle_policy, dict):
+                resolved_idle_policy = IdlePolicy.from_dict(idle_policy)
+            else:
+                raise ValueError(
+                    f"idle_policy must be IdlePolicy or dict, got {type(idle_policy).__name__}"
+                )
+
+        window, sequence = self._allocate_key()
+        payload: dict[str, Any] = {
+            "window": window,
+            "sequence": sequence,
+        }
+        if expected_parent_version is not None:
+            ver = int(expected_parent_version)
+            if ver <= 0:
+                raise ValueError(f"expected_parent_version must be positive, got {ver!r}")
+            payload["expected_parent_version"] = ver
+        if timeout is not None:
+            secs = int(timeout)
+            if secs <= 0:
+                raise ValueError(f"timeout must be positive seconds, got {secs!r}")
+            payload["timeout_ms"] = secs * 1000
+        if max_lifetime is not None:
+            secs = int(max_lifetime)
+            if secs <= 0:
+                raise ValueError(f"max_lifetime must be positive seconds, got {secs!r}")
+            payload["max_lifetime_ms"] = secs * 1000
+        if startup_timeout is not None:
+            secs = int(startup_timeout)
+            if secs <= 0:
+                raise ValueError(f"startup_timeout must be positive seconds, got {secs!r}")
+            payload["startup_timeout_ms"] = secs * 1000
+        if env_vars is not None:
+            payload["env_vars"] = dict(env_vars)
+        if metadata is not None:
+            payload["metadata"] = dict(metadata)
+        if resolved_idle_policy is not None:
+            payload["idle_policy"] = resolved_idle_policy.to_dict()
+
+        _, _, accepted_raw = self.transport.request_json(
+            "POST",
+            f"{LIFECYCLE_PREFIX}/sessions/{seg}/fork",
+            headers=self._mgmt_headers(),
+            json_body=payload,
+            idempotent=True,
+            expected_statuses=(202,),
+        )
+        accepted = PublicAcceptance.from_dict(accepted_raw)
+        sb = Sandbox(
+            self,
+            sandbox_id=accepted.session,
+            current_version=accepted.accepted_version,
+            phase="creating",
+            auto_resume=resolved_idle_policy.auto_resume if resolved_idle_policy is not None else False,
+            idle_policy=resolved_idle_policy,
+        )
+        if not wait:
+            return sb
+
+        deadline = self._clock() + poll_timeout
+        expected_phase = ["creating"]
+
+        def _poll_fork() -> tuple[bool, SessionStatus | None]:
+            view = self.status(
+                accepted.session,
+                wait_ms=self._long_poll_wait_ms(deadline),
+                while_phase=expected_phase[0],
+            )
+            if view.create_refusal is not None:
+                raise VeriNestCapacityError(
+                    f"sandbox fork refused: {view.create_refusal}",
+                    status_code=429,
+                    reason="capacity_exhausted",
+                    body=view.to_dict(),
+                )
+            if view.phase == "running":
+                return True, view
+            if view.phase in ("creating", "renewing"):
+                expected_phase[0] = view.phase
+                return False, None
+            raise VeriNestError(
+                f"sandbox {accepted.session!r} entered unexpected phase {view.phase!r} during fork",
+                body=view.to_dict(),
+            )
+
+        view = poll_until(
+            _poll_fork,
+            timeout_s=poll_timeout,
+            interval_s=self.poll_interval,
+            long_poll=True,
+            description=f"sandbox {accepted.session} fork from {parent_sandbox_id}",
+            clock=self._clock,
+            sleep=self._sleep,
+        )
+        sb.current_version = view.current_version
+        sb.phase = view.phase
+        try:
+            detail = self.get_detail(accepted.session)
             sb.envd_access_token = detail.get("envdAccessToken")
             sb.domain = str(detail.get("domain", ""))
             sb.envd_version = str(detail.get("envdVersion", ""))

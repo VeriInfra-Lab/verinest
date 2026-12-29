@@ -19,8 +19,8 @@ use sandproof_protocol::{
     lifecycle::{
         AcceptedLifecycleIntent, CreateObservation, CurrentCreateReadiness, CurrentResumeReadiness,
         LifecycleOperation, OperationKey, PublicCreateRequest, PublicDestroyRequest,
-        PublicResumeRequest, PublicSessionPhase, PublicSessionView, PublicUnloadRequest,
-        ResumeObservation, SessionId, TimeoutAction,
+        PublicForkRequest, PublicResumeRequest, PublicSessionPhase, PublicSessionView,
+        PublicUnloadRequest, ResumeObservation, SessionId, TimeoutAction,
     },
 };
 
@@ -54,12 +54,14 @@ impl SharedBusinessAuthority {
         let record = public_record(&current, owner, session)?;
         if record.phase() != SessionPhase::Unloaded {
             return Ok(LifecycleQuery::Current {
-                intent: record
-                    .operations()
-                    .last()
-                    .ok_or(PortError::OutcomeUnknown)?
-                    .intent()
-                    .clone(),
+                intent: Box::new(
+                    record
+                        .operations()
+                        .last()
+                        .ok_or(PortError::OutcomeUnknown)?
+                        .intent()
+                        .clone(),
+                ),
                 phase: record.phase(),
             });
         }
@@ -331,68 +333,90 @@ impl SharedBusinessAuthority {
                 if let Some(intent) = current.center.replay_lifecycle(owner, &submission)? {
                     return Ok((current.clone(), intent));
                 }
-                let template = current
+                validate_create_parameters(current, owner, parameters, policy)?;
+                let (center, intent) = current.center.accept_lifecycle(
+                    owner,
+                    &submission,
+                    now().map_err(to_authority)?,
+                )?;
+                Ok((current.with_center(center), intent))
+            })
+            .map_err(authority_error)
+    }
+
+    /// Accept a single-layer Mode 1 live fork from a committed `Unloaded`
+    /// parent session. Replay precedes current parent phase/version checks.
+    ///
+    /// # Errors
+    /// Rejects invalid window/options/policy, missing/foreign parent, stale
+    /// `expected_parent_version`, non-`Unloaded` parent, unreachable node, or
+    /// insufficient node/tenant capacity.
+    pub fn accept_public_fork(
+        &self,
+        owner: &TenantId,
+        parent_session: SessionId,
+        request: &PublicForkRequest,
+        policy: LifecyclePolicy,
+        now: impl FnOnce() -> Result<u64, PortError>,
+    ) -> Result<AcceptedLifecycleIntent, PortError> {
+        check_public_window(request.window)?;
+        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        authority.snapshot_envelope().map_err(authority_error)?;
+        authority
+            .decide(|current| {
+                if current
                     .metadata
-                    .bound(&parameters.template_revision, &parameters.template_digest)
-                    .map_err(to_authority)?;
-                let descriptor = current
-                    .metadata
-                    .artifact_binding(&parameters.template_revision, &parameters.template_digest)
-                    .map_err(to_authority)?;
-                let owner_number = owner
-                    .as_str()
-                    .parse::<u64>()
-                    .map_err(|_| DecisionError::Invalid)?;
-                if descriptor
-                    .owner
-                    .is_some_and(|registered| registered != owner_number)
-                    || current.metadata.builder_revision() == Some(&parameters.template_revision)
+                    .private_sandboxes()
+                    .contains(parent_session.as_protocol_id())
                 {
                     return Err(DecisionError::NotFound.into());
                 }
-                let shape = template.resources();
-                let millis = |seconds: u64| {
-                    sandproof_protocol::numeric::seconds_to_milliseconds(seconds)
-                        .ok_or(DecisionError::Invalid)
+                let fork_key = key(&current.center, owner, request.window, request.sequence);
+                if current.metadata.has_training_key(&fork_key) {
+                    return Err(DecisionError::Conflict.into());
+                }
+                let request_digest = Some(fork_request_digest(request)?);
+                if let Some(existing) = current.center.sandboxes().iter().find_map(|record| {
+                    record
+                        .operations()
+                        .iter()
+                        .find(|op| op.intent().request.binding.key == fork_key)
+                }) {
+                    if let Some(parent) = current.center.lifecycle_session(owner, &parent_session) {
+                        let parent_params = parent_create_parameters(parent)?;
+                        let merged = merge_fork_parameters(parent_params, request)?;
+                        let submission = LifecycleSubmission::Fork {
+                            key: fork_key,
+                            parent_session: parent_session.clone(),
+                            expected_parent_version: request.expected_parent_version,
+                            parameters: merged,
+                            request_digest,
+                        };
+                        if let Some(intent) = current.center.replay_lifecycle(owner, &submission)? {
+                            return Ok((current.clone(), intent));
+                        }
+                        return Err(DecisionError::Conflict.into());
+                    }
+                    // Parent has already been cleaned and pruned: require exact
+                    // canonical request digest match against the saved fork.
+                    return replay_fork_without_parent(existing, &parent_session, request)
+                        .map(|intent| (current.clone(), intent))
+                        .map_err(Into::into);
+                }
+                let parent = current
+                    .center
+                    .lifecycle_session(owner, &parent_session)
+                    .ok_or(DecisionError::NotFound)?;
+                let parent_params = parent_create_parameters(parent)?;
+                let parameters = merge_fork_parameters(parent_params, request)?;
+                validate_create_parameters(current, owner, &parameters, policy)?;
+                let submission = LifecycleSubmission::Fork {
+                    key: fork_key,
+                    parent_session,
+                    expected_parent_version: request.expected_parent_version,
+                    parameters,
+                    request_digest,
                 };
-                if !policy.is_valid()
-                    || parameters.startup_timeout_ms > millis(policy.startup_timeout_secs)?
-                    || parameters.timeout_ms > millis(policy.max_timeout_secs)?
-                    || parameters.max_lifetime_ms > millis(policy.max_lifetime_secs)?
-                    || parameters.resources.instances != 1
-                    || parameters.resources.cpu != u64::from(shape.cpu_count)
-                    || parameters.resources.memory_bytes != shape.host_memory_bytes
-                    || parameters.resources.disk_bytes != shape.disk_bytes
-                {
-                    return Err(DecisionError::Invalid.into());
-                }
-                let options: CreateOptions = serde_json::from_slice(&parameters.options)
-                    .map_err(|_| DecisionError::Invalid)?;
-                if options.template.is_some()
-                    || options.validate().is_err()
-                    || options
-                        .metadata
-                        .keys()
-                        .any(|key| key.starts_with("_sandproof_"))
-                {
-                    return Err(DecisionError::Invalid.into());
-                }
-                let networking = options.networking.as_ref();
-                let command = CreateCommand {
-                    template_id: template.template_id().to_owned(),
-                    timeout: None,
-                    allow_internet_access: networking.and_then(|n| n.allow_internet_access),
-                    network: networking.and_then(|n| n.network.clone()),
-                    metadata: None,
-                    env_vars: None,
-                    idle_policy: options.idle_policy,
-                };
-                if selected_policy(&command).map_err(to_authority)?
-                    != sandbox_controller_core::NetworkPolicy::DenyAll
-                    && !policy.public_ipv4_enabled
-                {
-                    return Err(DecisionError::Invalid.into());
-                }
                 let (center, intent) = current.center.accept_lifecycle(
                     owner,
                     &submission,
@@ -1008,6 +1032,152 @@ enum CreateKeySource {
         sandproof_protocol::lifecycle::RequestSequence,
     ),
     AllocatedSdk,
+}
+
+fn parent_create_parameters(
+    parent: &sandproof_center_core::Sandbox,
+) -> Result<&sandproof_protocol::lifecycle::CreateParameters, DecisionError> {
+    let first = parent.operations().first().ok_or(DecisionError::Invalid)?;
+    match first.submission() {
+        LifecycleSubmission::Create { parameters, .. }
+        | LifecycleSubmission::Fork { parameters, .. } => Ok(parameters),
+        _ => Err(DecisionError::Invalid),
+    }
+}
+
+fn merge_fork_parameters(
+    parent_params: &sandproof_protocol::lifecycle::CreateParameters,
+    request: &PublicForkRequest,
+) -> Result<sandproof_protocol::lifecycle::CreateParameters, DecisionError> {
+    let mut params = parent_params.clone();
+    if let Some(timeout_ms) = request.timeout_ms {
+        params.timeout_ms = timeout_ms;
+    }
+    if let Some(max_lifetime_ms) = request.max_lifetime_ms {
+        params.max_lifetime_ms = max_lifetime_ms;
+    }
+    if let Some(startup_timeout_ms) = request.startup_timeout_ms {
+        params.startup_timeout_ms = startup_timeout_ms;
+    }
+    if request.env_vars.is_some() || request.metadata.is_some() || request.idle_policy.is_some() {
+        let mut options: CreateOptions =
+            serde_json::from_slice(&params.options).map_err(|_| DecisionError::Invalid)?;
+        if let Some(env_vars) = &request.env_vars {
+            for (k, v) in env_vars {
+                options.env_vars.insert(k.clone(), v.clone());
+            }
+        }
+        if let Some(metadata) = &request.metadata {
+            for (k, v) in metadata {
+                options.metadata.insert(k.clone(), v.clone());
+            }
+        }
+        if let Some(idle_policy) = request.idle_policy {
+            options.idle_policy = Some(idle_policy);
+        }
+        params.options = serde_json::to_vec(&options).map_err(|_| DecisionError::Invalid)?;
+    }
+    Ok(params)
+}
+
+fn fork_request_digest(request: &PublicForkRequest) -> Result<[u8; 32], DecisionError> {
+    use sha2::{Digest as _, Sha256};
+    let encoded = serde_json::to_vec(request).map_err(|_| DecisionError::Invalid)?;
+    Ok(Sha256::digest(encoded).into())
+}
+
+fn replay_fork_without_parent(
+    existing: &sandproof_center_core::LifecycleOperationRecord,
+    parent_session: &SessionId,
+    request: &PublicForkRequest,
+) -> Result<AcceptedLifecycleIntent, DecisionError> {
+    let LifecycleSubmission::Fork {
+        parent_session: orig_parent,
+        expected_parent_version: orig_version,
+        request_digest: orig_digest,
+        ..
+    } = existing.submission()
+    else {
+        return Err(DecisionError::Conflict);
+    };
+    let digest = fork_request_digest(request)?;
+    if orig_parent != parent_session
+        || *orig_version != request.expected_parent_version
+        || *orig_digest != Some(digest)
+    {
+        return Err(DecisionError::Conflict);
+    }
+    Ok(existing.intent().clone())
+}
+
+fn validate_create_parameters(
+    current: &Envelope,
+    owner: &TenantId,
+    parameters: &sandproof_protocol::lifecycle::CreateParameters,
+    policy: LifecyclePolicy,
+) -> Result<(), sandproof_center_store::authority::AuthorityError> {
+    let template = current
+        .metadata
+        .bound(&parameters.template_revision, &parameters.template_digest)
+        .map_err(to_authority)?;
+    let descriptor = current
+        .metadata
+        .artifact_binding(&parameters.template_revision, &parameters.template_digest)
+        .map_err(to_authority)?;
+    let owner_number = owner
+        .as_str()
+        .parse::<u64>()
+        .map_err(|_| DecisionError::Invalid)?;
+    if descriptor
+        .owner
+        .is_some_and(|registered| registered != owner_number)
+        || current.metadata.builder_revision() == Some(&parameters.template_revision)
+    {
+        return Err(DecisionError::NotFound.into());
+    }
+    let shape = template.resources();
+    let millis = |seconds: u64| {
+        sandproof_protocol::numeric::seconds_to_milliseconds(seconds).ok_or(DecisionError::Invalid)
+    };
+    if !policy.is_valid()
+        || parameters.startup_timeout_ms > millis(policy.startup_timeout_secs)?
+        || parameters.timeout_ms > millis(policy.max_timeout_secs)?
+        || parameters.max_lifetime_ms > millis(policy.max_lifetime_secs)?
+        || parameters.resources.instances != 1
+        || parameters.resources.cpu != u64::from(shape.cpu_count)
+        || parameters.resources.memory_bytes != shape.host_memory_bytes
+        || parameters.resources.disk_bytes != shape.disk_bytes
+    {
+        return Err(DecisionError::Invalid.into());
+    }
+    let options: CreateOptions =
+        serde_json::from_slice(&parameters.options).map_err(|_| DecisionError::Invalid)?;
+    if options.template.is_some()
+        || options.validate().is_err()
+        || options
+            .metadata
+            .keys()
+            .any(|key| key.starts_with("_sandproof_"))
+    {
+        return Err(DecisionError::Invalid.into());
+    }
+    let networking = options.networking.as_ref();
+    let command = CreateCommand {
+        template_id: template.template_id().to_owned(),
+        timeout: None,
+        allow_internet_access: networking.and_then(|n| n.allow_internet_access),
+        network: networking.and_then(|n| n.network.clone()),
+        metadata: None,
+        env_vars: None,
+        idle_policy: options.idle_policy,
+    };
+    if selected_policy(&command).map_err(to_authority)?
+        != sandbox_controller_core::NetworkPolicy::DenyAll
+        && !policy.public_ipv4_enabled
+    {
+        return Err(DecisionError::Invalid.into());
+    }
+    Ok(())
 }
 
 fn check_public_window(

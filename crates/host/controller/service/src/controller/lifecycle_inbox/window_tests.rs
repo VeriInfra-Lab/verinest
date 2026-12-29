@@ -1031,6 +1031,7 @@ fn full_operation_history_preserves_destroy_confirmation_and_recent_stamp_capaci
     let LifecycleOperation::Create {
         create: parameters,
         target_incarnation,
+        ..
     } = &mut create.request.operation
     else {
         panic!()
@@ -1193,6 +1194,7 @@ fn fenced_restore_closes_only_the_original_reader_after_native_retirement() {
         let LifecycleOperation::Create {
             target_incarnation,
             create: template,
+            ..
         } = &create.request.operation
         else {
             unreachable!()

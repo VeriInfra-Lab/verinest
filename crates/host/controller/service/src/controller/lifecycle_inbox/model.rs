@@ -767,6 +767,7 @@ impl Inbox {
             LifecycleOperation::Create {
                 create,
                 target_incarnation,
+                ..
             } if create.options.len() <= self.config.max_options_bytes as usize => {
                 (false, Some(*target_incarnation))
             }

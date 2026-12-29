@@ -1499,6 +1499,7 @@ fn whole_root_ledger_scenario(scenario: WholeRootLedgerScenario) {
         let LifecycleOperation::Create {
             create: binding,
             target_incarnation,
+            ..
         } = &initial.request.operation
         else {
             unreachable!()

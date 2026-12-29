@@ -15,8 +15,8 @@ use axum::{
 };
 use sandproof_protocol::lifecycle::{
     PROMOTE_BODY_BYTES, PublicAcceptance, PublicCreateRequest, PublicDestroyRequest,
-    PublicPromoteRequest, PublicPromoteView, PublicRequestWindow, PublicResumeRequest,
-    PublicSessionPhase, PublicSessionView, PublicUnloadRequest, SessionId,
+    PublicForkRequest, PublicPromoteRequest, PublicPromoteView, PublicRequestWindow,
+    PublicResumeRequest, PublicSessionPhase, PublicSessionView, PublicUnloadRequest, SessionId,
     valid_promote_key_for_session,
 };
 use std::sync::Arc;
@@ -42,6 +42,16 @@ pub trait LifecyclePort: Send + Sync + 'static {
         owner: &str,
         request: PublicCreateRequest,
     ) -> Result<PublicAcceptance, PortError>;
+    /// # Errors
+    /// Forks a committed, unloaded Mode 1 parent session into a fresh sandbox.
+    fn fork_lifecycle(
+        &self,
+        _owner: &str,
+        _parent_session: SessionId,
+        _request: PublicForkRequest,
+    ) -> Result<PublicAcceptance, PortError> {
+        Err(PortError::NotFound)
+    }
     /// # Errors
     /// Full request replay precedes current phase/version checks.
     fn unload_lifecycle(
@@ -142,6 +152,10 @@ pub fn router_with_admission<P: LifecyclePort>(
             post(unload::<P>),
         )
         .route(
+            "/sandproof/lifecycle/sessions/{session}/fork",
+            post(fork::<P>),
+        )
+        .route(
             "/sandproof/lifecycle/sessions/{session}/resume",
             post(resume::<P>),
         )
@@ -184,6 +198,22 @@ async fn create<P: LifecyclePort>(
     let Json(request) = request.map_err(|_| ApiFailure::BadRequest)?;
     let result = blocking(state.admission, RequestClass::Ordinary, move || {
         state.port.create_lifecycle(&owner, request)
+    })
+    .await?;
+    Ok((StatusCode::ACCEPTED, Json(result)))
+}
+
+async fn fork<P: LifecyclePort>(
+    State(state): State<ApiState<P>>,
+    headers: HeaderMap,
+    Path(session): Path<String>,
+    request: Result<Json<PublicForkRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<PublicAcceptance>), ApiFailure> {
+    let owner = authenticate(&state, &headers)?;
+    let session = SessionId::try_from(session.as_str()).map_err(|_| PortError::NotFound)?;
+    let Json(request) = request.map_err(|_| ApiFailure::BadRequest)?;
+    let result = blocking(state.admission, RequestClass::Ordinary, move || {
+        state.port.fork_lifecycle(&owner, session, request)
     })
     .await?;
     Ok((StatusCode::ACCEPTED, Json(result)))

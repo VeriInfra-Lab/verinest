@@ -66,6 +66,7 @@ impl Bounds {
                     // Recent closed stamps are future state, not free old slack.
                     + usize::from(self.max_sandboxes).saturating_mul(RETENTION_LANE_BYTES),
             ))
+            .saturating_add(usize::from(self.max_sandboxes).saturating_mul(256))
             .saturating_add(8192)
     }
 }
@@ -261,6 +262,8 @@ pub struct CenterState {
     pub(crate) operation_highwater: u64,
     pub(crate) sandboxes: Vec<Sandbox>,
     pub(crate) lifecycle: crate::LifecycleProfile,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fork_snapshot_pins: Vec<crate::ForkSnapshotPin>,
     #[serde(default, skip_serializing_if = "is_false")]
     host_supports_cycle_compaction: bool,
 }
@@ -309,6 +312,7 @@ impl CenterState {
             operation_highwater: 0,
             sandboxes: vec![],
             lifecycle,
+            fork_snapshot_pins: Vec::new(),
             host_supports_cycle_compaction: false,
         };
         if state.is_valid() {

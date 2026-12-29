@@ -28,7 +28,7 @@ from .ops import (
     run_doctor,
     up_deployment,
 )
-from .protocol import PromoteDiffManifest, VeriNestError
+from .protocol import IdlePolicy, PromoteDiffManifest, VeriNestError
 
 
 def _parse_kv_pairs(items: list[str] | None, *, flag: str) -> dict[str, str]:
@@ -385,6 +385,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_resume.add_argument("--timeout", type=float, default=120.0)
     p_resume.add_argument("--json", action="store_true", dest="cmd_json")
 
+    p_fork = sub.add_parser("fork", help="Fork a committed, unloaded sandbox into a fresh sandbox")
+    p_fork.add_argument("parent_id")
+    p_fork.add_argument("--expected-parent-version", type=int, default=None)
+    p_fork.add_argument("--timeout", type=int, default=None, help="Child idle timeout in seconds")
+    p_fork.add_argument("--max-lifetime", type=int, default=None, help="Child max lifetime in seconds")
+    p_fork.add_argument("--startup-timeout", type=int, default=None, help="Child startup timeout in seconds")
+    p_fork.add_argument("--env", action="append", default=[], help="Environment variable override KEY=VALUE")
+    p_fork.add_argument("--meta", action="append", default=[], help="Metadata override KEY=VALUE")
+    p_fork.add_argument("--idle-timeout-s", type=int, default=None, help="Child idle policy timeout in seconds")
+    p_fork.add_argument("--on-timeout", choices=("pause", "destroy"), default=None)
+    p_fork.add_argument("--auto-resume", action=argparse.BooleanOptionalAction, default=None)
+    p_fork.add_argument("--no-wait", action="store_true")
+    p_fork.add_argument("--poll-timeout", type=float, default=120.0)
+    p_fork.add_argument("--json", action="store_true", dest="cmd_json")
+
     p_destroy = sub.add_parser("destroy", help="Destroy a sandbox or branch")
     p_destroy.add_argument("sandbox_id")
     p_destroy.add_argument("--no-wait", action="store_true")
@@ -602,6 +617,36 @@ def main(argv: list[str] | None = None) -> int:
                 poll_timeout=args.timeout,
             )
             _emit(sb.to_dict(), as_json=as_json)
+            return 0
+
+        if cmd == "fork":
+            envs = _parse_kv_pairs(args.env, flag="--env") or None
+            meta = _parse_kv_pairs(args.meta, flag="--meta") or None
+            idle_policy: IdlePolicy | None = None
+            if args.idle_timeout_s is not None:
+                idle_policy = IdlePolicy.from_seconds(
+                    args.idle_timeout_s,
+                    on_timeout="pause" if args.on_timeout is None else args.on_timeout,
+                    auto_resume=True if args.auto_resume is None else args.auto_resume,
+                )
+            elif args.on_timeout is not None or args.auto_resume is not None:
+                raise ValueError("--on-timeout and --auto-resume require --idle-timeout-s")
+            sb = client.fork(
+                args.parent_id,
+                expected_parent_version=args.expected_parent_version,
+                timeout=args.timeout,
+                max_lifetime=args.max_lifetime,
+                startup_timeout=args.startup_timeout,
+                env_vars=envs,
+                metadata=meta,
+                idle_policy=idle_policy,
+                wait=not args.no_wait,
+                poll_timeout=args.poll_timeout,
+            )
+            if as_json:
+                print(json.dumps(sb.to_dict(), indent=2))
+            else:
+                print(sb.sandbox_id)
             return 0
 
         if cmd == "destroy":

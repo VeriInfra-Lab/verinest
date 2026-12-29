@@ -14,6 +14,7 @@ mod branch_cleanup;
 mod continue_application;
 mod continued_exit;
 mod end_pipeline;
+mod fork_pins;
 mod material_quota;
 mod material_retirement;
 mod original_continue;

@@ -52,11 +52,11 @@ pub use promote_diff::{
 };
 pub use public::{
     CreateParameters, PublicAcceptance, PublicCreateRequest, PublicDestroyRequest,
-    PublicRequestWindow, PublicResumeRequest, PublicSessionPhase, PublicSessionView,
-    PublicUnloadRequest,
+    PublicForkRequest, PublicRequestWindow, PublicResumeRequest, PublicSessionPhase,
+    PublicSessionView, PublicUnloadRequest,
 };
 pub use renewal::{ConfirmedRenewal, RenewalConfirmation};
-pub use request::{LifecycleOperation, LifecycleRequest, ValidationError};
+pub use request::{ForkSnapshotSource, LifecycleOperation, LifecycleRequest, ValidationError};
 pub use resume::{CurrentResumeReadiness, ResumeObservation};
 pub use terminal::{TerminalLifecycleObservation, TerminalStatus};
 pub use unload::{UnloadObservation, UnloadOutcome, UnloadedFacts};

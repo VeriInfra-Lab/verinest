@@ -89,11 +89,32 @@ impl LinuxWorker {
                         },
                     });
                 }
-                let observed = self.running(*sandbox, *vm)?;
-                ObservedResult::Prepared {
-                    pid: observed.pid,
-                    start_ticks: observed.start_time_ticks,
-                    boot_id: self.source_boot_id(*sandbox, *vm, &observed)?,
+                if let Some(fork_target) = self.secret(*sandbox, *generation)?.fork_target {
+                    let runtime = self.runtime(*sandbox, *vm)?;
+                    let observed = runtime.observe_loaded_snapshot(
+                        &self.vm_name(*vm),
+                        *fork_target.manifest_digest.as_bytes(),
+                        *fork_target.work_binding.as_bytes(),
+                    )?;
+                    if !matches!(
+                        observed.state,
+                        sandbox_runtime::LoadedSnapshotState::Paused
+                            | sandbox_runtime::LoadedSnapshotState::Running
+                    ) {
+                        return Err("fork candidate state does not prove prepared VM".into());
+                    }
+                    ObservedResult::Prepared {
+                        pid: observed.process.pid,
+                        start_ticks: observed.process.start_time_ticks,
+                        boot_id: observed.process.boot_id,
+                    }
+                } else {
+                    let observed = self.running(*sandbox, *vm)?;
+                    ObservedResult::Prepared {
+                        pid: observed.pid,
+                        start_ticks: observed.start_time_ticks,
+                        boot_id: self.source_boot_id(*sandbox, *vm, &observed)?,
+                    }
                 }
             }
             core::Command::ConfigureNetwork {
@@ -146,47 +167,88 @@ impl LinuxWorker {
                         "activation VM binding mismatch".into(),
                     ));
                 }
-                let observed = self
-                    .running(*sandbox, *vm)
-                    .during(ActivationCheck::RunningVm)?;
                 let name = self.vm_name(*vm);
-                if let Some(selected) = selected {
-                    let status = self
-                        .guest_file_status_on(
-                            &name,
-                            selected.port().nonzero().get(),
-                            selected.credential(),
-                        )
-                        .during(ActivationCheck::EnvdFileAccess)?;
-                    if status != "200" {
-                        return Err(super::execution::guest_status_error(
-                            ActivationCheck::EnvdFileAccess,
-                            &status,
+                let secret = self
+                    .secret(*sandbox, *generation)
+                    .during(ActivationCheck::GuestCredential)?;
+                if selected.is_some() && secret.fork_target.is_some() {
+                    return Err(activation_error(
+                        ActivationCheck::GuestCredential,
+                        "fork target cannot use a checkpoint listener".into(),
+                    ));
+                }
+                if let (None, Some(fork_target)) = (selected, secret.fork_target.as_ref()) {
+                    let runtime = self
+                        .runtime(*sandbox, *vm)
+                        .during(ActivationCheck::SourceIdentity)?;
+                    let manifest = *fork_target.manifest_digest.as_bytes();
+                    let work_digest = *fork_target.work_binding.as_bytes();
+                    let observed = runtime
+                        .observe_loaded_snapshot(&name, manifest, work_digest)
+                        .during(ActivationCheck::RunningVm)?;
+                    if observed.state != sandbox_runtime::LoadedSnapshotState::Running {
+                        return Err(activation_error(
+                            ActivationCheck::RunningVm,
+                            "fork candidate is not running".into(),
                         ));
                     }
-                    let after = self
-                        .running(*sandbox, *vm)
+                    self.require_guest_file_access(&name, &secret.token)?;
+                    let after = runtime
+                        .observe_loaded_snapshot(&name, manifest, work_digest)
                         .during(ActivationCheck::RunningVm)?;
-                    if !super::decisions::process_identity_matches(&observed, &after) {
+                    if after.process != observed.process
+                        || after.state != sandbox_runtime::LoadedSnapshotState::Running
+                    {
                         return Err(activation_error(
                             ActivationCheck::SourceIdentity,
-                            "VM changed while observing the selected guest listener".into(),
+                            "fork candidate changed while observing guest access".into(),
                         ));
                     }
+                    ObservedResult::Activated {
+                        pid: after.process.pid,
+                        start_ticks: after.process.start_time_ticks,
+                        boot_id: after.process.boot_id,
+                        branch_install: None,
+                    }
                 } else {
-                    let secret = self
-                        .secret(*sandbox, *generation)
-                        .during(ActivationCheck::GuestCredential)?;
-                    self.require_guest_file_access(&name, &secret.token)?;
-                    self.observe_initial_guest_binding(&binding, &secret, &observed)?;
-                }
-                ObservedResult::Activated {
-                    pid: observed.pid,
-                    start_ticks: observed.start_time_ticks,
-                    boot_id: self
-                        .source_boot_id(*sandbox, *vm, &observed)
-                        .during(ActivationCheck::SourceIdentity)?,
-                    branch_install: None,
+                    let observed = self
+                        .running(*sandbox, *vm)
+                        .during(ActivationCheck::RunningVm)?;
+                    if let Some(selected) = selected {
+                        let status = self
+                            .guest_file_status_on(
+                                &name,
+                                selected.port().nonzero().get(),
+                                selected.credential(),
+                            )
+                            .during(ActivationCheck::EnvdFileAccess)?;
+                        if status != "200" {
+                            return Err(super::execution::guest_status_error(
+                                ActivationCheck::EnvdFileAccess,
+                                &status,
+                            ));
+                        }
+                        let after = self
+                            .running(*sandbox, *vm)
+                            .during(ActivationCheck::RunningVm)?;
+                        if !super::decisions::process_identity_matches(&observed, &after) {
+                            return Err(activation_error(
+                                ActivationCheck::SourceIdentity,
+                                "VM changed while observing the selected guest listener".into(),
+                            ));
+                        }
+                    } else {
+                        self.require_guest_file_access(&name, &secret.token)?;
+                        self.observe_initial_guest_binding(&binding, &secret, &observed)?;
+                    }
+                    ObservedResult::Activated {
+                        pid: observed.pid,
+                        start_ticks: observed.start_time_ticks,
+                        boot_id: self
+                            .source_boot_id(*sandbox, *vm, &observed)
+                            .during(ActivationCheck::SourceIdentity)?,
+                        branch_install: None,
+                    }
                 }
             }
             core::Command::StopVm {
@@ -339,6 +401,27 @@ impl LinuxWorker {
     ) -> NodeResult<ObservedResult> {
         self.require_fence(sandbox, epoch, false)?;
         self.require_slot(sandbox, generation, vm, slot)?;
+        if let Some(fork_target) = self.secret(sandbox, generation)?.fork_target {
+            let runtime = self.runtime(sandbox, vm)?;
+            let name = self.vm_name(vm);
+            let manifest = *fork_target.manifest_digest.as_bytes();
+            let work_digest = *fork_target.work_binding.as_bytes();
+            let before = runtime.observe_loaded_snapshot(&name, manifest, work_digest)?;
+            if !matches!(
+                before.state,
+                sandbox_runtime::LoadedSnapshotState::Paused
+                    | sandbox_runtime::LoadedSnapshotState::Running
+            ) {
+                return Err("fork candidate state does not allow network observation".into());
+            }
+            let observed =
+                self.observe_network_after_candidate(sandbox, generation, vm, slot, policy)?;
+            let after = runtime.observe_loaded_snapshot(&name, manifest, work_digest)?;
+            if after != before {
+                return Err("fork candidate changed while observing network".into());
+            }
+            return Ok(observed);
+        }
         self.running(sandbox, vm)?;
         self.observe_network_after_candidate(sandbox, generation, vm, slot, policy)
     }

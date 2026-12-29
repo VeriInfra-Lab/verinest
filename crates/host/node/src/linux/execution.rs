@@ -212,23 +212,35 @@ impl LinuxWorker {
     /// A diagnostic reports uncertainty, never permission to repeat an effect.
     #[must_use]
     pub fn execute_diagnosed(&self, action: &WorkAction<core::EffectId>) -> ExecutionReport {
-        let (outcome, diagnostic) = match self.perform(action) {
-            Ok(evidence) => (WorkOutcome::ObservedSuccess(evidence), None),
-            Err(error) => {
-                let fault = emit_work_fault(
-                    sandproof_controller_service::application::fault::FaultStage::Execute,
-                    sandproof_controller_service::application::fault::FaultContext::action(action),
-                    error.as_ref(),
-                );
-                (
-                    WorkOutcome::Unknown {
-                        reason: UnknownReason::ObservationUnavailable,
-                        last_observation: None,
-                    },
-                    Some(fault),
-                )
-            }
-        };
+        self.execute_diagnosed_with_capture(action, None, None)
+    }
+
+    pub(crate) fn execute_diagnosed_with_capture(
+        &self,
+        action: &WorkAction<core::EffectId>,
+        capture_profile: Option<&super::ProtectedCaptureProfile>,
+        host_epoch_source: Option<&crate::ProtectedHostEpochSource>,
+    ) -> ExecutionReport {
+        let (outcome, diagnostic) =
+            match self.perform_with_capture(action, capture_profile, host_epoch_source) {
+                Ok(evidence) => (WorkOutcome::ObservedSuccess(evidence), None),
+                Err(error) => {
+                    let fault = emit_work_fault(
+                        sandproof_controller_service::application::fault::FaultStage::Execute,
+                        sandproof_controller_service::application::fault::FaultContext::action(
+                            action,
+                        ),
+                        error.as_ref(),
+                    );
+                    (
+                        WorkOutcome::Unknown {
+                            reason: UnknownReason::ObservationUnavailable,
+                            last_observation: None,
+                        },
+                        Some(fault),
+                    )
+                }
+            };
         ExecutionReport {
             receipt: WorkReceipt {
                 identity: action.identity.clone(),
@@ -238,13 +250,22 @@ impl LinuxWorker {
         }
     }
 
+    pub(super) fn perform(
+        &self,
+        action: &WorkAction<core::EffectId>,
+    ) -> NodeResult<HostObservation> {
+        self.perform_with_capture(action, None, None)
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "closed V1 command dispatch keeps each physical precondition adjacent to its exact observation"
     )]
-    pub(super) fn perform(
+    pub(super) fn perform_with_capture(
         &self,
         action: &WorkAction<core::EffectId>,
+        capture_profile: Option<&super::ProtectedCaptureProfile>,
+        host_epoch_source: Option<&crate::ProtectedHostEpochSource>,
     ) -> NodeResult<HostObservation> {
         let command = action.command.command();
         if matches!(command, core::Command::ActivateVm { .. }) {
@@ -294,126 +315,143 @@ impl LinuxWorker {
                 if secret.restore_target.is_some() {
                     return Err("restored credential cannot authorize a cold boot".into());
                 }
-                let hot_parent = self.require_hot_fanout_pin(&secret)?;
-                let template = secret.template.as_ref();
-                if let Some(template) = template {
-                    self.validate_template(template)?;
-                }
-                self.vm_uid(*vm)?;
-                self.require_fence(*sandbox, *epoch, false)?;
-                let binding = SlotBinding {
-                    owner: action.identity.owner.clone(),
-                    sandbox: *sandbox,
-                    generation: *generation,
-                    vm: *vm,
-                    slot: *slot,
-                };
-                self.write_node_json(&self.slot_path(*slot), &binding)?;
-                let runtime = self.runtime(*sandbox, *vm)?;
-                let name = self.vm_name(*vm);
-                let mut verified_bundle: Option<sandbox_runtime::VerifiedTemplateBundle> = None;
-                let inspection = match (
-                    hot_parent.is_some(),
-                    self.config.template_snapshot_dir.as_deref(),
-                ) {
-                    (false, Some(template_dir)) => {
-                        let (kernel_sha256, rootfs_sha256) = self.image_sha256_digests()?;
-                        match sandbox_runtime::open_and_inspect_template_snapshot_bundle_cached(
-                            template_dir,
-                            0,
-                            self.config.vcpu_count,
-                            self.config.memory_mib,
-                            &kernel_sha256,
-                            &rootfs_sha256,
-                            &self.cached_template_bundle,
-                        ) {
-                            Ok(bundle) => {
-                                let info = bundle.inspection();
-                                verified_bundle = Some(bundle);
-                                Some(info)
-                            }
-                            Err(_) => Some(sandbox_runtime::TemplateBundleInspection::failed()),
-                        }
+                if let Some(fork_target) = secret.fork_target.as_ref() {
+                    self.prepare_fork_vm(
+                        action,
+                        *sandbox,
+                        *epoch,
+                        *generation,
+                        *vm,
+                        *slot,
+                        &secret,
+                        fork_target,
+                        capture_profile,
+                        host_epoch_source,
+                    )?
+                } else {
+                    let hot_parent = self.require_hot_fanout_pin(&secret)?;
+                    let template = secret.template.as_ref();
+                    if let Some(template) = template {
+                        self.validate_template(template)?;
                     }
-                    _ => None,
-                };
-                prepare_vm_launch(
-                    hot_parent,
-                    self.config.template_snapshot_dir.as_deref(),
-                    inspection,
-                    self.config.enable_memory_diff,
-                    || {
-                        let template = template.ok_or("missing sealed hot fan-out template")?;
-                        Ok(runtime.launch_hot_fanout_verified(&name, |disk| {
-                            self.verify_cold_rootfs(&template.rootfs, disk)
-                        })?)
-                    },
-                    |_template_dir, track_dirty_pages| {
-                        let bundle = verified_bundle
-                            .ok_or("missing verified template bundle for fast create")?;
-                        let started = Instant::now();
-                        if let Some(layout) = self.snapshot_layout()
-                            && let Err(err) =
-                                runtime.ensure_template_merkle_leaves(&bundle, &layout)
-                        {
-                            eprintln!(
-                                "[sandproof-warn] stage=ensure_template_merkle_leaves vm={name} error={err}"
-                            );
-                        }
-                        let mut claimed_guard =
-                            super::prewarm_pool::ClaimedPrewarmShellGuard::new(&self.prewarm_pool);
-                        let prewarmed = std::cell::Cell::new(false);
-                        let planned_shell_id = self.prewarm_pool.peek_ready_shell_id();
-                        let result = runtime
-                            .create_from_verified_template_snapshot_with_prewarm_intent(
-                                &name,
-                                &bundle,
-                                None,
-                                track_dirty_pages,
-                                true,
-                                Duration::from_secs(30),
-                                planned_shell_id.clone(),
-                                || {
-                                    let shell = planned_shell_id.as_deref().and_then(|id| {
-                                        self.prewarm_pool.claim_prewarm_shell_by_id(id)
-                                    });
-                                    let handoff = shell.as_ref().map(|shell| {
-                                        sandbox_runtime::PrewarmedNetworkHandoff {
-                                            source_netns: shell.netns_name.clone(),
-                                            expected_inode: shell.netns_inode,
-                                            expected_device: shell.netns_device,
-                                        }
-                                    });
-                                    if handoff.is_some() {
-                                        prewarmed.set(true);
-                                    }
-                                    claimed_guard.set(shell);
-                                    handoff
-                                },
-                            );
-                        drop(claimed_guard);
-                        match result {
-                            Ok(loaded) => {
-                                if sandbox_runtime::timing_log_enabled() {
-                                    eprintln!(
-                                        "[sandproof-timing] stage=prepare_template vm={name} prewarmed={} elapsed_ms={:.3}",
-                                        prewarmed.get(),
-                                        started.elapsed().as_secs_f64() * 1_000.0
-                                    );
+                    self.vm_uid(*vm)?;
+                    self.require_fence(*sandbox, *epoch, false)?;
+                    let binding = SlotBinding {
+                        owner: action.identity.owner.clone(),
+                        sandbox: *sandbox,
+                        generation: *generation,
+                        vm: *vm,
+                        slot: *slot,
+                    };
+                    self.write_node_json(&self.slot_path(*slot), &binding)?;
+                    let runtime = self.runtime(*sandbox, *vm)?;
+                    let name = self.vm_name(*vm);
+                    let mut verified_bundle: Option<sandbox_runtime::VerifiedTemplateBundle> = None;
+                    let inspection = match (
+                        hot_parent.is_some(),
+                        self.config.template_snapshot_dir.as_deref(),
+                    ) {
+                        (false, Some(template_dir)) => {
+                            let (kernel_sha256, rootfs_sha256) = self.image_sha256_digests()?;
+                            match sandbox_runtime::open_and_inspect_template_snapshot_bundle_cached(
+                                template_dir,
+                                0,
+                                self.config.vcpu_count,
+                                self.config.memory_mib,
+                                &kernel_sha256,
+                                &rootfs_sha256,
+                                &self.cached_template_bundle,
+                            ) {
+                                Ok(bundle) => {
+                                    let info = bundle.inspection();
+                                    verified_bundle = Some(bundle);
+                                    Some(info)
                                 }
-                                Ok(loaded)
+                                Err(_) => Some(sandbox_runtime::TemplateBundleInspection::failed()),
                             }
-                            Err(err) => Err(err.into()),
                         }
-                    },
-                    || {
-                        Ok(runtime.launch_verified(&name, |disk| match template {
-                            Some(template) => self.verify_cold_rootfs(&template.rootfs, disk),
-                            None => Ok(()),
-                        })?)
-                    },
-                    |observation| self.source_boot_id(*sandbox, *vm, observation),
-                )?
+                        _ => None,
+                    };
+                    prepare_vm_launch(
+                        hot_parent,
+                        self.config.template_snapshot_dir.as_deref(),
+                        inspection,
+                        self.config.enable_memory_diff,
+                        || {
+                            let template = template.ok_or("missing sealed hot fan-out template")?;
+                            Ok(runtime.launch_hot_fanout_verified(&name, |disk| {
+                                self.verify_cold_rootfs(&template.rootfs, disk)
+                            })?)
+                        },
+                        |_template_dir, track_dirty_pages| {
+                            let bundle = verified_bundle
+                                .ok_or("missing verified template bundle for fast create")?;
+                            let started = Instant::now();
+                            if let Some(layout) = self.snapshot_layout()
+                                && let Err(err) =
+                                    runtime.ensure_template_merkle_leaves(&bundle, &layout)
+                            {
+                                eprintln!(
+                                    "[sandproof-warn] stage=ensure_template_merkle_leaves vm={name} error={err}"
+                                );
+                            }
+                            let mut claimed_guard =
+                                super::prewarm_pool::ClaimedPrewarmShellGuard::new(
+                                    &self.prewarm_pool,
+                                );
+                            let prewarmed = std::cell::Cell::new(false);
+                            let planned_shell_id = self.prewarm_pool.peek_ready_shell_id();
+                            let result = runtime
+                                .create_from_verified_template_snapshot_with_prewarm_intent(
+                                    &name,
+                                    &bundle,
+                                    None,
+                                    track_dirty_pages,
+                                    true,
+                                    Duration::from_secs(30),
+                                    planned_shell_id.clone(),
+                                    || {
+                                        let shell = planned_shell_id.as_deref().and_then(|id| {
+                                            self.prewarm_pool.claim_prewarm_shell_by_id(id)
+                                        });
+                                        let handoff = shell.as_ref().map(|shell| {
+                                            sandbox_runtime::PrewarmedNetworkHandoff {
+                                                source_netns: shell.netns_name.clone(),
+                                                expected_inode: shell.netns_inode,
+                                                expected_device: shell.netns_device,
+                                            }
+                                        });
+                                        if handoff.is_some() {
+                                            prewarmed.set(true);
+                                        }
+                                        claimed_guard.set(shell);
+                                        handoff
+                                    },
+                                );
+                            drop(claimed_guard);
+                            match result {
+                                Ok(loaded) => {
+                                    if sandbox_runtime::timing_log_enabled() {
+                                        eprintln!(
+                                            "[sandproof-timing] stage=prepare_template vm={name} prewarmed={} elapsed_ms={:.3}",
+                                            prewarmed.get(),
+                                            started.elapsed().as_secs_f64() * 1_000.0
+                                        );
+                                    }
+                                    Ok(loaded)
+                                }
+                                Err(err) => Err(err.into()),
+                            }
+                        },
+                        || {
+                            Ok(runtime.launch_verified(&name, |disk| match template {
+                                Some(template) => self.verify_cold_rootfs(&template.rootfs, disk),
+                                None => Ok(()),
+                            })?)
+                        },
+                        |observation| self.source_boot_id(*sandbox, *vm, observation),
+                    )?
+                }
             }
             core::Command::AbortPrepare {
                 sandbox,
@@ -464,12 +502,38 @@ impl LinuxWorker {
             } => {
                 self.require_fence(*sandbox, *epoch, false)?;
                 self.require_slot(*sandbox, *generation, *vm, *slot)?;
-                self.running(*sandbox, *vm)?;
-                if !matches!(policy, core::NetworkPolicy::DenyAll) {
-                    self.runtime(*sandbox, *vm)?
-                        .configure_ipv4_uplink(&self.vm_name(*vm), policy)?;
+                if let Some(fork_target) = self.secret(*sandbox, *generation)?.fork_target {
+                    let runtime = self.runtime(*sandbox, *vm)?;
+                    let name = self.vm_name(*vm);
+                    let manifest = *fork_target.manifest_digest.as_bytes();
+                    let work_digest = *fork_target.work_binding.as_bytes();
+                    let before = runtime.observe_loaded_snapshot(&name, manifest, work_digest)?;
+                    if before.state != sandbox_runtime::LoadedSnapshotState::Paused {
+                        return Err("fork network configuration requires paused candidate".into());
+                    }
+                    if !matches!(policy, core::NetworkPolicy::DenyAll) {
+                        runtime.configure_ipv4_uplink(&name, policy)?;
+                    }
+                    let observed = self.observe_network_after_candidate(
+                        *sandbox,
+                        *generation,
+                        *vm,
+                        *slot,
+                        policy,
+                    )?;
+                    let after = runtime.observe_loaded_snapshot(&name, manifest, work_digest)?;
+                    if after != before {
+                        return Err("fork candidate changed while configuring network".into());
+                    }
+                    observed
+                } else {
+                    self.running(*sandbox, *vm)?;
+                    if !matches!(policy, core::NetworkPolicy::DenyAll) {
+                        self.runtime(*sandbox, *vm)?
+                            .configure_ipv4_uplink(&self.vm_name(*vm), policy)?;
+                    }
+                    self.observe_network(*sandbox, *epoch, *generation, *vm, *slot, policy)?
                 }
-                self.observe_network(*sandbox, *epoch, *generation, *vm, *slot, policy)?
             }
             core::Command::ApplyFilePolicy {
                 sandbox,
@@ -531,6 +595,108 @@ impl LinuxWorker {
         })
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "fork prepare binds explicit action, slot, secret, and host capture profile"
+    )]
+    fn prepare_fork_vm(
+        &self,
+        action: &WorkAction<core::EffectId>,
+        sandbox: core::SandboxId,
+        epoch: core::Epoch,
+        generation: core::Generation,
+        vm: core::VmId,
+        slot: core::NetSlotId,
+        secret: &super::GuestSecret,
+        fork_target: &sandproof_controller_service::capture::ForkLaunchTarget,
+        capture_profile: Option<&super::ProtectedCaptureProfile>,
+        host_epoch_source: Option<&crate::ProtectedHostEpochSource>,
+    ) -> NodeResult<ObservedResult> {
+        let profile = capture_profile.ok_or("fork prepare requires protected capture profile")?;
+        let provider =
+            host_epoch_source.ok_or("fork prepare requires protected host epoch source")?;
+        if secret.restore_target.is_some()
+            || secret.hot_fanout.is_some()
+            || self.require_hot_fanout_pin(secret)?.is_some()
+        {
+            return Err("fork launch target forbids restore and hot fan-out pins".into());
+        }
+        if let Some(template) = secret.template.as_ref() {
+            self.validate_template(template)?;
+        }
+        self.vm_uid(vm)?;
+        self.require_fence(sandbox, epoch, false)?;
+        let expected_memory = u64::from(self.config.memory_mib) * 1_048_576;
+        if fork_target.work.memory_bytes != expected_memory
+            || fork_target.work.pause.node != *profile.epoch.node()
+            || !fork_target.work.valid()
+            || fork_target.committed().branch_freeze().is_some()
+            || fork_target.work.compatibility.cpu != profile.epoch.registration().policy
+        {
+            return Err("fork target violates protected Mode 1 capture compatibility".into());
+        }
+        provider.observe_original(
+            profile.epoch.node(),
+            profile.epoch.registration(),
+            self.host_bootstrap_inputs(),
+        )?;
+        let expected_tool = provider.original_tool_digest(
+            profile.epoch.node(),
+            profile.epoch.registration(),
+            self.host_bootstrap_inputs(),
+        )?;
+        if *fork_target.work.compatibility.tool.as_bytes() != expected_tool {
+            return Err("fork source tool digest differs from protected host registration".into());
+        }
+        let runtime = self.runtime(sandbox, vm)?;
+        let expected_devices = runtime.boot_plan_digest()?;
+        if *fork_target.work.compatibility.devices.as_bytes() != expected_devices {
+            return Err("fork source device boot plan differs from child runtime".into());
+        }
+        let stored =
+            super::full_capture::observe_committed_capture(profile, &fork_target.committed())?;
+        let binding = SlotBinding {
+            owner: action.identity.owner.clone(),
+            sandbox,
+            generation,
+            vm,
+            slot,
+        };
+        self.write_node_json(&self.slot_path(slot), &binding)?;
+        let name = self.vm_name(vm);
+        let started = Instant::now();
+        let (loaded, prewarmed) = super::restore::load_restore_with_prewarm(
+            &self.prewarm_pool,
+            |prewarm_shell_id, claim| {
+                runtime.load_paused_snapshot_with_prewarm_intent(
+                    &name,
+                    stored.bundle(),
+                    &profile.layout,
+                    *fork_target.manifest_digest.as_bytes(),
+                    *fork_target.work_binding.as_bytes(),
+                    sandbox_runtime::SnapshotRestoreOptions {
+                        timeout: profile.api_timeout,
+                        track_dirty_pages: self.config.enable_memory_diff,
+                        protected_boot_plan: None,
+                    },
+                    prewarm_shell_id,
+                    claim,
+                )
+            },
+        )?;
+        if sandbox_runtime::timing_log_enabled() {
+            eprintln!(
+                "[sandproof-timing] stage=fork_prepare vm={name} prewarmed={prewarmed} elapsed_ms={:.3}",
+                started.elapsed().as_secs_f64() * 1_000.0
+            );
+        }
+        Ok(ObservedResult::Prepared {
+            pid: loaded.process.pid,
+            start_ticks: loaded.process.start_time_ticks,
+            boot_id: loaded.process.boot_id,
+        })
+    }
+
     pub(super) fn complete_guest_activation(
         &self,
         sandbox: core::SandboxId,
@@ -548,6 +714,57 @@ impl LinuxWorker {
                 ActivationCheck::SlotBinding,
                 "activation VM binding mismatch".into(),
             ));
+        }
+        let secret = self
+            .secret_for_vm(sandbox, vm)
+            .during(ActivationCheck::GuestCredential)?;
+        if let Some(fork_target) = secret.fork_target.as_ref() {
+            let name = self.vm_name(vm);
+            let runtime = self
+                .runtime(sandbox, vm)
+                .during(ActivationCheck::SourceIdentity)?;
+            let manifest = *fork_target.manifest_digest.as_bytes();
+            let work_digest = *fork_target.work_binding.as_bytes();
+            let before = runtime
+                .observe_loaded_snapshot(&name, manifest, work_digest)
+                .during(ActivationCheck::RunningVm)?;
+            if before.state == sandbox_runtime::LoadedSnapshotState::Exited {
+                return Err(activation_error(
+                    ActivationCheck::RunningVm,
+                    "fork candidate exited before activation".into(),
+                ));
+            }
+            let activated = runtime
+                .activate_loaded_snapshot(&name, manifest, work_digest, &before.process)
+                .during(ActivationCheck::RunningVm)?;
+            if activated.process != before.process
+                || activated.state != sandbox_runtime::LoadedSnapshotState::Running
+            {
+                return Err(activation_error(
+                    ActivationCheck::SourceIdentity,
+                    "fork activation changed its original candidate".into(),
+                ));
+            }
+            // RAM already holds parent state; rotate guest identity/token and
+            // skip start_template_once.
+            self.initialize_guest_authorization(&name, &secret)?;
+            let after = runtime
+                .observe_loaded_snapshot(&name, manifest, work_digest)
+                .during(ActivationCheck::RunningVm)?;
+            if after.process != before.process
+                || after.state != sandbox_runtime::LoadedSnapshotState::Running
+            {
+                return Err(activation_error(
+                    ActivationCheck::SourceIdentity,
+                    "VM changed while activating forked guest service".into(),
+                ));
+            }
+            return Ok(Observation {
+                resource_id: name,
+                pid: after.process.pid,
+                start_time_ticks: after.process.start_time_ticks,
+                state: VmState::VmmRunning,
+            });
         }
         let before = self
             .running(sandbox, vm)

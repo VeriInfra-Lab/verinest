@@ -823,6 +823,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             {
                 Ok(_) => {
                     self.notify_session_state_changed(&intent.request.binding.session);
+                    self.wake_lifecycle();
                     Ok(true)
                 }
                 Err(AuthorityError::Decision(
@@ -841,6 +842,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         match saved {
             Ok(()) => {
                 self.notify_session_state_changed(&intent.request.binding.session);
+                self.wake_lifecycle();
                 match self.confirm_pending_sdk_renewal_before(
                     &intent.request.binding.key.owner,
                     &intent.request.binding.session,
@@ -1125,6 +1127,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             Ok(()) => {
                 self.evict_recorded_lifecycle_intent(intent);
                 self.notify_session_state_changed(&intent.request.binding.session);
+                self.wake_lifecycle();
                 (AuthoritySaveOutcome::Ok, None)
             }
             Err(AuthorityError::Decision(

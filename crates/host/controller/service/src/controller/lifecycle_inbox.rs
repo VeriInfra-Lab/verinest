@@ -3,6 +3,7 @@
 mod access;
 pub(in crate::controller) mod audit;
 mod codec;
+pub(in crate::controller) mod fork_pins;
 pub(in crate::controller) mod native_retirement;
 mod renewal;
 mod renewal_confirmation;
@@ -39,7 +40,10 @@ use sandproof_protocol::lifecycle::{
     AcceptedLifecycleIntent, AuthenticatedCenterContext, LifecycleOperation,
 };
 use sha2::{Digest, Sha256};
-pub use source_work::{MaterialRetirementQuestion, SourceWork, SourceWorkRecord};
+pub use source_work::{
+    MaterialRetirementQuestion, SourceWork, SourceWorkRecord,
+    permits_parent_material_retirement_with_fork_pins,
+};
 
 #[cfg(test)]
 thread_local! {
@@ -534,7 +538,12 @@ impl ControllerJournal {
         crashes: &mut impl CrashInjector,
     ) -> Result<LifecycleWorkState, AdmissionError> {
         let state = self.lifecycle_work_state(intent, context)?;
-        let LifecycleOperation::Create { create, .. } = &intent.request.operation else {
+        let LifecycleOperation::Create {
+            create,
+            fork_source,
+            ..
+        } = &intent.request.operation
+        else {
             return Err(JournalError::UnsupportedInput.into());
         };
         if !state.current || state.terminal || state.refusal.is_some() || state.local.is_some() {
@@ -607,6 +616,16 @@ impl ControllerJournal {
             // refusal only after rechecking the same current full Create in
             // the original writer transaction. Unknown commits never enter it.
             Err(AdmissionError::QuotaExceeded) => {
+                return self
+                    .refuse_lifecycle_create_capacity(intent, context, crashes)
+                    .map_err(AdmissionError::from);
+            }
+            Err(AdmissionError::Journal(JournalError::Conflict))
+                if fork_source.as_ref().is_some_and(|src| {
+                    fork_pins::parent_retired_or_missing(&self.journal.connection, intent, src)
+                        .unwrap_or(false)
+                }) =>
+            {
                 return self
                     .refuse_lifecycle_create_capacity(intent, context, crashes)
                     .map_err(AdmissionError::from);
@@ -934,7 +953,26 @@ pub(super) fn attach_create(
         &mut StandardCreateAttachment { tx, connection },
         namespace,
         a,
-    )
+    )?;
+    if let LifecycleOperation::Create {
+        fork_source: Some(src),
+        ..
+    } = &a.intent.request.operation
+    {
+        let inbox = codec::load(tx)?.ok_or(JournalError::UnsupportedStore)?;
+        let workspace = access::create_workspace(&a.intent)?;
+        fork_pins::acquire_for_create_tx(
+            tx,
+            &tx.world(),
+            namespace,
+            &inbox,
+            &a.intent,
+            a.local,
+            src,
+            workspace,
+        )?;
+    }
+    Ok(())
 }
 
 fn attach_create_using<

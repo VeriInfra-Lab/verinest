@@ -135,6 +135,37 @@ impl CommittedCaptureExpectation {
     }
 }
 
+/// Durable host launch payload for a single-layer Mode 1 forked child sandbox.
+///
+/// Stores the committed parent snapshot coordinates directly rather than
+/// deserializing [`CommittedCaptureExpectation`], guaranteeing `branch_freeze`
+/// stays `None` on Mode 1 fork clones.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForkLaunchTarget {
+    pub workspace: sandproof_protocol::checkpoint::host::InitialWorkspaceTarget,
+    pub parent_session: sandproof_protocol::lifecycle::SessionId,
+    pub parent_sandbox: sandbox_controller_core::SandboxId,
+    pub work: FullCaptureWorkRequest,
+    pub manifest_digest: sandproof_protocol::lifecycle::ContentDigest,
+    pub seal_action: sandproof_protocol::WorkAction<sandbox_controller_core::EffectId>,
+    pub work_binding: sandproof_protocol::lifecycle::ContentDigest,
+}
+
+impl ForkLaunchTarget {
+    /// Reconstruct the strictly Mode 1 (`branch_freeze == None`) committed
+    /// capture expectation for read-only parent bundle verification.
+    #[must_use]
+    pub fn committed(&self) -> CommittedCaptureExpectation {
+        CommittedCaptureExpectation {
+            work: self.work.clone(),
+            manifest_digest: self.manifest_digest,
+            seal_action: self.seal_action.clone(),
+            branch_freeze: None,
+        }
+    }
+}
+
 /// Reference to the protected, versioned `HostBootstrap` payload registered before
 /// the first V3 VM starts. `policy` hashes that actual immutable registration
 /// (node/boot/kernel/CPU set and details/microcode/fixed tool and CPU template),

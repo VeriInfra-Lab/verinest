@@ -33,6 +33,7 @@ fn create() -> AcceptedLifecycleIntent {
             operation: LifecycleOperation::Create {
                 create: fixture::binding(),
                 target_incarnation: 1.try_into().unwrap(),
+                fork_source: None,
             },
         },
     }

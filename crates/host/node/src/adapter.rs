@@ -661,7 +661,14 @@ impl WorkExecution for NodeHost {
         time_command(action.command.command(), || {
             #[cfg(debug_assertions)]
             faults::before_execute(action);
-            let result = self.worker.execute(action);
+            let result = Ok(self
+                .worker
+                .execute_diagnosed_with_capture(
+                    action,
+                    self.capture_profile.as_deref(),
+                    self.host_epoch_source.as_ref(),
+                )
+                .receipt);
             #[cfg(debug_assertions)]
             faults::after_execute(action, &result);
             result

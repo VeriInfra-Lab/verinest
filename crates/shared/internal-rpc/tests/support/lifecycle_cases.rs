@@ -439,6 +439,7 @@ async fn lifecycle_rejects_untrusted_binding_and_bounded_wire_before_receiver() 
     let good = accepted(LifecycleOperation::Create {
         create: fixture::binding(),
         target_incarnation: 1.try_into().unwrap(),
+        fork_source: None,
     });
     for request in invalid_requests(&good) {
         let (status, body) = raw_request(
@@ -559,6 +560,7 @@ async fn assert_complete_fields(
         LifecycleOperation::Create {
             create,
             target_incarnation: 17.try_into().unwrap(),
+            fork_source: None,
         },
         LifecycleOperation::Renew {
             incarnation: 17.try_into().unwrap(),

@@ -40,6 +40,7 @@ pub use lifecycle_inbox::{
     LifecycleCreateObservation, LifecycleInboxConfig, LifecycleReadyBasis,
     LifecycleReadyObservation, LifecycleRetentionLane, LifecycleWorkState,
     MaterialRetirementQuestion, NativeCreateSnapshot, SourceWork, SourceWorkRecord,
+    permits_parent_material_retirement_with_fork_pins,
 };
 mod private_build;
 mod promote_journal;
@@ -1277,6 +1278,26 @@ where
     )?;
     lifecycle_inbox::source_work::restore::save_branch_install(transaction, &action, receipt)?;
     let next = apply_outcome(transaction, namespace, &action, receipt, id)?;
+    let command = action.command.command();
+    let sandbox = command.sandbox();
+    let release_fork_pin = match (command, &receipt.outcome) {
+        (
+            core::Command::PrepareVm { .. },
+            WorkOutcome::ObservedSuccess(_)
+            | WorkOutcome::DefinitiveFailure {
+                partial: None,
+                retryable: false,
+                ..
+            },
+        )
+        | (core::Command::AbortPrepare { .. }, WorkOutcome::ObservedSuccess(_)) => true,
+        _ => next
+            .sandbox_record(sandbox)
+            .is_some_and(|r| r.terminal && r.phase == core::Phase::Destroyed),
+    };
+    if release_fork_pin {
+        lifecycle_inbox::fork_pins::release_pin_tx(transaction, namespace, sandbox)?;
+    }
     let before_receipt = capacity::cursors(transaction)?;
     let receipt_sequence = allocators::next_sql(transaction, allocators::SqlId::Receipt)?;
     transaction.execute(

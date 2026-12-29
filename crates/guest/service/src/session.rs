@@ -897,4 +897,86 @@ mod tests {
             Some(ServiceError::Unauthenticated)
         );
     }
+
+    #[tokio::test]
+    async fn fork_rotation_replaces_identity_token_and_rejects_invalid_mmds() {
+        let parent_token = "parent-token-0123456789abcdef";
+        let child_token = "child-token-fedcba9876543210";
+        let meta = MockMetadata::new("parent-1", "tpl-1", parent_token);
+        let session = Session::new(meta, test_limits()).unwrap();
+
+        let parent_body =
+            format!(r#"{{"activationNonce":"n-parent","accessToken":"{parent_token}"}}"#);
+        let out = session.activate(parent_body.as_bytes()).await.unwrap();
+        assert_eq!(&*out.access_token, parent_token);
+        assert!(session.authorize(Some(parent_token)).await.is_ok());
+
+        // Rotate host MMDS to forked child identity and token.
+        session.metadata.set(
+            "child-2",
+            "tpl-1",
+            Sha512::digest(child_token.as_bytes()).into(),
+        );
+
+        // Replaying old parent token against child MMDS must fail closed.
+        let stale_parent_body =
+            format!(r#"{{"activationNonce":"n-child-stale","accessToken":"{parent_token}"}}"#);
+        assert_eq!(
+            session.activate(stale_parent_body.as_bytes()).await.err(),
+            Some(ServiceError::Unauthenticated)
+        );
+
+        // Mismatched template_id must fail closed.
+        session.metadata.set(
+            "child-2",
+            "tpl-other",
+            Sha512::digest(child_token.as_bytes()).into(),
+        );
+        let child_body =
+            format!(r#"{{"activationNonce":"n-child","accessToken":"{child_token}"}}"#);
+        assert_eq!(
+            session.activate(child_body.as_bytes()).await.err(),
+            Some(ServiceError::Unauthenticated)
+        );
+
+        // Template seal instance_id must fail closed.
+        session.metadata.set(
+            crate::startup::TEMPLATE_SEAL_INSTANCE_ID,
+            "tpl-1",
+            Sha512::digest(child_token.as_bytes()).into(),
+        );
+        assert_eq!(
+            session.activate(child_body.as_bytes()).await.err(),
+            Some(ServiceError::Unauthenticated)
+        );
+
+        // Zero MMDS hash must fail closed.
+        session.metadata.set("child-2", "tpl-1", [0_u8; 64]);
+        assert_eq!(
+            session.activate(child_body.as_bytes()).await.err(),
+            Some(ServiceError::Unauthenticated)
+        );
+
+        // Authorized child activation succeeds, rotates env, and invalidates parent token.
+        session.metadata.set(
+            "child-2",
+            "tpl-1",
+            Sha512::digest(child_token.as_bytes()).into(),
+        );
+        let rotated = session.activate(child_body.as_bytes()).await.unwrap();
+        assert_eq!(&*rotated.access_token, child_token);
+        assert_eq!(
+            session.authorize(Some(parent_token)).await.err(),
+            Some(ServiceError::Unauthenticated)
+        );
+        let permit = session.authorize(Some(child_token)).await.unwrap();
+        assert_eq!(
+            permit
+                .defaults()
+                .env
+                .get("E2B_SANDBOX_ID")
+                .map(String::as_str),
+            Some("child-2")
+        );
+    }
 }

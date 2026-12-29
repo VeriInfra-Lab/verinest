@@ -62,6 +62,7 @@ fn create() -> LifecycleRequest {
                 max_lifetime_ms: 2,
             },
             target_incarnation: IncarnationId::try_from(1).unwrap(),
+            fork_source: None,
         },
     }
 }

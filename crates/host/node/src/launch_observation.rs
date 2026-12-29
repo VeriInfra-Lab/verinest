@@ -185,6 +185,7 @@ mod tests {
             hot_fanout: None,
             workspace: None,
             restore_target: None,
+            fork_target: None,
         }
     }
 

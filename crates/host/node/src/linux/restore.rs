@@ -356,7 +356,7 @@ fn prewarm_handoff_from_claimed(
     }
 }
 
-fn load_restore_with_prewarm<T>(
+pub(super) fn load_restore_with_prewarm<T>(
     pool: &super::prewarm_pool::PrewarmPool,
     load: impl FnOnce(
         Option<String>,

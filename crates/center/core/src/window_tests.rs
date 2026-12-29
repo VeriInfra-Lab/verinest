@@ -51,6 +51,7 @@ fn future_envelope_explicitly_reserves_confirmations_and_every_retention_lane() 
                     + TERMINAL_RESULT_BODY_BYTES
                     + 256)
             + usize::from(b.max_nodes) * usize::from(b.max_sandboxes) * RETENTION_LANE_BYTES
+            + usize::from(b.max_sandboxes) * 256
     );
     for slots in [0, b.max_sandboxes + 1] {
         let mut nodes = image.nodes.clone();

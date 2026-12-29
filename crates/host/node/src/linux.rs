@@ -268,6 +268,8 @@ struct GuestSecret {
     workspace: Option<sandproof_protocol::checkpoint::host::InitialWorkspaceTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     restore_target: Option<sandproof_controller_service::capture::RestoreLaunchTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fork_target: Option<sandproof_controller_service::capture::ForkLaunchTarget>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

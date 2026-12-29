@@ -3,6 +3,7 @@ mod codec;
 pub(in crate::controller) mod full;
 pub(in crate::controller) mod restore;
 mod retirement;
+pub use retirement::permits_parent_material_retirement_with_fork_pins;
 pub(in crate::controller) use retirement::record_material_release;
 mod snapshot;
 #[cfg(test)]
@@ -211,6 +212,18 @@ pub(in crate::controller) fn configuration_snapshot(
     Ok(codec::load(connection)?
         .ok_or(JournalError::UnsupportedStore)?
         .config)
+}
+
+impl SourceWorkRecord {
+    pub(in crate::controller) fn is_retiring_or_settled(&self) -> bool {
+        self.retirement.is_some()
+    }
+}
+
+pub(in crate::controller) fn load_records(
+    connection: &rusqlite::Connection,
+) -> Result<Option<Vec<SourceWorkRecord>>, JournalError> {
+    Ok(codec::load(connection)?.map(|sources| sources.records))
 }
 
 // Source metadata remains pinned through byte settlement. Only the original

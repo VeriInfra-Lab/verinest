@@ -59,6 +59,7 @@ pub use controller::{
     LifecycleReadyObservation, LifecycleRetentionLane, LifecycleWorkState, Lifetime,
     MaintenanceConfig, MaterialRetirementQuestion, NativeCreateSnapshot, PromoteBindingMetadata,
     RetirementCandidate, SourceWork, SourceWorkRecord,
+    permits_parent_material_retirement_with_fork_pins,
 };
 
 #[cfg(all(feature = "durable", unix))]

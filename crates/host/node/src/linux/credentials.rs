@@ -201,25 +201,40 @@ fn initial_workspace<'a>(
     }
 }
 
+type LaunchTargets<'a> = (
+    Option<&'a InitialWorkspaceTarget>,
+    Option<&'a sandproof_controller_service::capture::RestoreLaunchTarget>,
+    Option<&'a sandproof_controller_service::capture::ForkLaunchTarget>,
+);
+
 fn launch_targets<'a>(
     pin: Option<&HotFanoutTemplate>,
     target: &'a LifecycleLaunchTarget,
     generation: core::Generation,
-) -> NodeResult<(
-    Option<&'a InitialWorkspaceTarget>,
-    Option<&'a sandproof_controller_service::capture::RestoreLaunchTarget>,
-)> {
+) -> NodeResult<LaunchTargets<'a>> {
     match target {
-        LifecycleLaunchTarget::Unmanaged => Ok((initial_workspace(pin, None)?, None)),
+        LifecycleLaunchTarget::Unmanaged => Ok((initial_workspace(pin, None)?, None, None)),
         LifecycleLaunchTarget::Create(workspace) => {
-            Ok((initial_workspace(pin, Some(workspace))?, None))
+            Ok((initial_workspace(pin, Some(workspace))?, None, None))
         }
         LifecycleLaunchTarget::Resume(restore) => {
             if restore.generation() != generation {
                 return Err("restore launch target belongs to another generation".into());
             }
             let restored = pin.is_some_and(|pin| pin.checkpoint_bootstrap);
-            Ok((None, restored.then_some(restore)))
+            Ok((None, restored.then_some(restore), None))
+        }
+        LifecycleLaunchTarget::Fork(fork) => {
+            if generation != 1 {
+                return Err("fork launch target requires generation 1".into());
+            }
+            if fork.committed().branch_freeze().is_some() {
+                return Err("fork launch target must be single-layer Mode 1".into());
+            }
+            if pin.is_some() {
+                return Err("fork launch target forbids hot fan-out pins".into());
+            }
+            Ok((Some(&fork.workspace), None, Some(fork.as_ref())))
         }
     }
 }
@@ -276,6 +291,7 @@ fn lifecycle_boot_pin<'a>(
     let workspace = match target {
         LifecycleLaunchTarget::Create(workspace) => Some(workspace),
         LifecycleLaunchTarget::Resume(restore) => Some(restore.original_workspace()),
+        LifecycleLaunchTarget::Fork(fork) => Some(&fork.workspace),
         LifecycleLaunchTarget::Unmanaged => None,
     };
     let template =
@@ -296,11 +312,15 @@ fn lifecycle_boot_pin<'a>(
 
 impl GuestSecret {
     pub(super) fn boot_template(&self) -> NodeResult<Option<Cow<'_, TemplateBinding>>> {
-        let workspace = self.workspace.as_ref().or_else(|| {
-            self.restore_target
-                .as_ref()
-                .map(sandproof_controller_service::capture::RestoreLaunchTarget::original_workspace)
-        });
+        let workspace = self
+            .workspace
+            .as_ref()
+            .or_else(|| {
+                self.restore_target.as_ref().map(
+                    sandproof_controller_service::capture::RestoreLaunchTarget::original_workspace,
+                )
+            })
+            .or_else(|| self.fork_target.as_ref().map(|fork| &fork.workspace));
         protected_boot_template(
             self.template.as_ref(),
             workspace,
@@ -332,7 +352,7 @@ fn launch_secret(
     token: &str,
     options: &CreateOptions,
 ) -> NodeResult<GuestSecret> {
-    let (workspace, restore_target) = launch_targets(pin, target, generation)?;
+    let (workspace, restore_target, fork_target) = launch_targets(pin, target, generation)?;
     Ok(GuestSecret {
         generation,
         token: token.to_owned(),
@@ -342,6 +362,7 @@ fn launch_secret(
         hot_fanout: pin.cloned(),
         workspace: workspace.cloned(),
         restore_target: restore_target.cloned(),
+        fork_target: fork_target.cloned(),
     })
 }
 
@@ -531,6 +552,45 @@ pub(super) fn workcheckpoint_boot(
     Ok((true, kernel))
 }
 
+fn validate_secret_record(value: &GuestSecret, generation: core::Generation) -> bool {
+    generation != 0
+        && value.generation == generation
+        && value.token.len() >= 32
+        && !value
+            .restore_target
+            .as_ref()
+            .is_some_and(|restore| restore.generation() != generation || value.workspace.is_some())
+        && !value.fork_target.as_ref().is_some_and(|fork| {
+            generation != 1
+                || value.restore_target.is_some()
+                || value.hot_fanout.is_some()
+                || value.workspace.as_ref() != Some(&fork.workspace)
+                || fork.committed().branch_freeze().is_some()
+        })
+        && value.sha512.len() == 128
+        && hash_token(&value.token) == value.sha512
+        && value
+            .template
+            .as_ref()
+            .is_none_or(TemplateBinding::is_valid)
+}
+
+fn check_lifecycle_launch_targets_match(
+    stored: &GuestSecret,
+    pin: Option<&HotFanoutTemplate>,
+    target: &LifecycleLaunchTarget,
+    generation: core::Generation,
+) -> NodeResult<()> {
+    let (workspace, restore, fork) = launch_targets(pin, target, generation)?;
+    if workspace != stored.workspace.as_ref()
+        || restore != stored.restore_target.as_ref()
+        || fork != stored.fork_target.as_ref()
+    {
+        return Err("stored credential differs from the original launch target".into());
+    }
+    Ok(())
+}
+
 impl LinuxWorker {
     pub(super) fn persistent_unload_parent(&self, secret: &GuestSecret) -> NodeResult<bool> {
         let template = secret.boot_template()?;
@@ -656,6 +716,11 @@ impl LinuxWorker {
             &self.config.retained_hot_fanout_templates,
         )?;
         let value = launch_secret(hot_fanout, target, generation, token, options)?;
+        if value.fork_target.is_some()
+            && (value.restore_target.is_some() || value.hot_fanout.is_some())
+        {
+            return Err("fork launch target cannot be combined with restore or hot fan-out".into());
+        }
         let path = self.secret_path(sandbox, generation);
         self.write_node_json(&path, &value)
     }
@@ -743,11 +808,12 @@ impl LinuxWorker {
         let Some(stored) = self.bound_launch_secret(sandbox, generation, options)? else {
             return Ok(false);
         };
-        let (workspace, restore) =
-            launch_targets(self.require_hot_fanout_pin(&stored)?, target, generation)?;
-        if workspace != stored.workspace.as_ref() || restore != stored.restore_target.as_ref() {
-            return Err("stored credential differs from the original launch target".into());
-        }
+        check_lifecycle_launch_targets_match(
+            &stored,
+            self.require_hot_fanout_pin(&stored)?,
+            target,
+            generation,
+        )?;
         Ok(true)
     }
 
@@ -942,19 +1008,7 @@ impl LinuxWorker {
         let path = self.secret_path(sandbox, generation);
         check_trusted_path(&path)?;
         let value: GuestSecret = crate::json_file::from_reader(File::open(&path)?)?;
-        if generation == 0
-            || value.generation != generation
-            || value.token.len() < 32
-            || value.restore_target.as_ref().is_some_and(|restore| {
-                restore.generation() != generation || value.workspace.is_some()
-            })
-            || value.sha512.len() != 128
-            || hash_token(&value.token) != value.sha512
-            || value
-                .template
-                .as_ref()
-                .is_some_and(|binding| !binding.is_valid())
-        {
+        if !validate_secret_record(&value, generation) {
             return Err("stored guest secret hash mismatch".into());
         }
         Ok(value)
@@ -1977,3 +2031,229 @@ mod hot_fanout_tests {
 #[cfg(test)]
 #[path = "credentials_restore_tests.rs"]
 mod restore_tests;
+
+#[cfg(test)]
+mod fork_target_tests {
+    use super::*;
+    use sandproof_controller_service::capture::{ForkLaunchTarget, FullCaptureWorkRequest};
+    use sandproof_controller_service::templates::ResourceShape;
+    use sandproof_protocol::lifecycle::{
+        ContentDigest, OperationKey, SessionId, VmCompatibility, WritableDrive,
+    };
+    use sandproof_protocol::{
+        ActionIdentity, LogicalActionId, OperationId, PROTOCOL_VERSION, ResourceId, ResourceKind,
+        ResourceRef, SandboxId, TenantId, WorkAction,
+    };
+
+    fn sample_template() -> TemplateBinding {
+        TemplateBinding {
+            template_id: "base-agent".into(),
+            revision: "v1".into(),
+            owner: Some(1),
+            kernel: TemplateArtifact {
+                path: "/protected/vmlinux".into(),
+                sha256: "a".repeat(64),
+                size_bytes: 4096,
+            },
+            rootfs: TemplateArtifact {
+                path: "/protected/rootfs".into(),
+                sha256: "b".repeat(64),
+                size_bytes: 1024 * 1024,
+            },
+            resources: ResourceShape {
+                cpu_count: 2,
+                memory_mib: 128,
+                disk_bytes: 1024 * 1024,
+                host_memory_bytes: 256 * 1024 * 1024,
+            },
+            envd_version: "0.9.0".into(),
+            guest: None,
+            startup: None,
+        }
+    }
+
+    fn sample_workspace(seq: u64) -> InitialWorkspaceTarget {
+        InitialWorkspaceTarget {
+            create: OperationKey {
+                deployment: "deployment".try_into().unwrap(),
+                owner: "1".try_into().unwrap(),
+                window: 1.try_into().unwrap(),
+                sequence: seq.try_into().unwrap(),
+            },
+            session: format!("sandbox-{seq}").as_str().try_into().unwrap(),
+            startup_deadline_ms: None,
+        }
+    }
+
+    fn sample_fork_target(seq: u64, manifest_byte: u8) -> ForkLaunchTarget {
+        let parent_resource = ResourceRef {
+            kind: ResourceKind::Vm,
+            id: ResourceId::try_from("vm-0123456789abcdef-1").unwrap(),
+        };
+        let compatibility = VmCompatibility {
+            snapshot_format: 10,
+            tool: ContentDigest::from_sha256([3; 32]),
+            cpu: ContentDigest::from_sha256([2; 32]),
+            devices: ContentDigest::from_sha256([4; 32]),
+            image_configuration: ContentDigest::from_sha256([5; 32]),
+            writable_drives: vec![WritableDrive {
+                drive_id: ResourceId::try_from("rootfs").unwrap(),
+                jail_relative_path: "rootfs.ext4".into(),
+            }],
+        };
+        let work: FullCaptureWorkRequest = serde_json::from_value(serde_json::json!({
+            "pause": {
+                "binding": {
+                    "operation": {
+                        "protocol_version": sandproof_protocol::lifecycle::PROTOCOL_VERSION,
+                        "node": {
+                            "deployment_id": "deployment",
+                            "node_id": "node-1",
+                            "node_generation": 1
+                        },
+                        "session": "parent-1",
+                        "key": {
+                            "deployment": "deployment",
+                            "owner": "1",
+                            "window": 1,
+                            "sequence": 1
+                        },
+                        "expected": {
+                            "state": "version",
+                            "version": 1
+                        }
+                    },
+                    "source_incarnation": 1,
+                    "capture": 1
+                },
+                "source_work_binding": ContentDigest::from_sha256([7; 32]),
+                "node": {
+                    "deployment_id": "deployment",
+                    "node_id": "node-1",
+                    "node_generation": 1
+                },
+                "source_resource": parent_resource.clone(),
+                "source": {
+                    "pid": 42,
+                    "start_time_ticks": 99,
+                    "boot_id": "01234567-89ab-cdef-0123-456789abcdef"
+                }
+            },
+            "compatibility": compatibility,
+            "state_bytes": 1024,
+            "memory_bytes": 128 * 1_048_576,
+            "disk_bytes": 1024 * 1024,
+            "api_timeout_ms": 5_000,
+            "worker_timeout_ms": 10_000
+        }))
+        .unwrap();
+        let seal_action = WorkAction {
+            identity: ActionIdentity {
+                protocol_version: PROTOCOL_VERSION,
+                owner: TenantId::try_from("tenant-1").unwrap(),
+                sandbox: SandboxId::try_from("sb-0123456789abcdef-1").unwrap(),
+                operation: OperationId::try_from("op-0123456789abcdef-1-1").unwrap(),
+                epoch: 1,
+                generation: 1,
+                logical_action: LogicalActionId::try_from("effect-1").unwrap(),
+                attempt: 0,
+                resource: parent_resource,
+            },
+            command: core::EffectId::initial(core::Command::SealSnapshot {
+                sandbox: core::SandboxId(1),
+                epoch: 1,
+                generation: 1,
+                vm: core::VmId(1),
+                workspace: core::FsId(1),
+                snapshot: core::SnapshotId(1),
+                manifest: core::SnapshotManifestRef {
+                    digest: core::ManifestDigest(u64::from(manifest_byte)),
+                },
+            }),
+        };
+        ForkLaunchTarget {
+            workspace: sample_workspace(seq),
+            parent_session: SessionId::try_from("parent-1").unwrap(),
+            parent_sandbox: core::SandboxId(1),
+            work,
+            manifest_digest: ContentDigest::from_sha256([manifest_byte; 32]),
+            seal_action,
+            work_binding: ContentDigest::from_sha256([9; 32]),
+        }
+    }
+
+    #[test]
+    fn fork_target_roundtrips_validates_and_enforces_mutual_exclusion() {
+        let fork = sample_fork_target(2, 0xaa);
+        assert!(fork.committed().branch_freeze().is_none());
+        let target = LifecycleLaunchTarget::Fork(Box::new(fork.clone()));
+        let options = CreateOptions {
+            template: Some(sample_template()),
+            ..CreateOptions::default()
+        };
+
+        // Valid generation 1, no hot fan-out pin.
+        let secret = launch_secret(None, &target, 1, &"f".repeat(48), &options).unwrap();
+        assert_eq!(secret.fork_target.as_ref(), Some(&fork));
+        assert!(secret.restore_target.is_none());
+        assert!(secret.hot_fanout.is_none());
+        assert_eq!(secret.workspace.as_ref(), Some(&fork.workspace));
+        assert!(validate_secret_record(&secret, 1));
+        assert_eq!(
+            secret.boot_template().unwrap().as_deref(),
+            options.template.as_ref()
+        );
+
+        // Serde round-trip preserves exact fork_target.
+        let json = serde_json::to_vec(&secret).unwrap();
+        let decoded: GuestSecret = serde_json::from_slice(&json).unwrap();
+        assert_eq!(decoded, secret);
+        assert!(validate_secret_record(&decoded, 1));
+
+        // generation != 1 rejected by both launch_targets and validate_secret_record.
+        assert!(launch_targets(None, &target, 2).is_err());
+        assert!(!validate_secret_record(&secret, 2));
+        let mut wrong_gen = secret.clone();
+        wrong_gen.generation = 2;
+        assert!(!validate_secret_record(&wrong_gen, 2));
+
+        // hot_fanout pin rejected by both launch_targets and validate_secret_record.
+        let pin = HotFanoutTemplate {
+            descriptor_digest: [7; 32],
+            checkpoint_id: "cp-1".into(),
+            max_branches: 2,
+            checkpoint_bootstrap: false,
+            checkpoint_scope: None,
+        };
+        assert!(launch_targets(Some(&pin), &target, 1).is_err());
+        let mut with_pin = secret.clone();
+        with_pin.hot_fanout = Some(pin);
+        assert!(!validate_secret_record(&with_pin, 1));
+
+        // restore_target combined with fork_target rejected.
+        let restore: sandproof_controller_service::capture::RestoreLaunchTarget =
+            serde_json::from_value(serde_json::json!({
+                "original_workspace": sample_workspace(1),
+                "generation": 1,
+                "work_binding": ContentDigest::from_sha256([8; 32]),
+            }))
+            .unwrap();
+        let mut with_restore = secret.clone();
+        with_restore.restore_target = Some(restore);
+        assert!(!validate_secret_record(&with_restore, 1));
+
+        // has_lifecycle_launch_secret target check catches mismatch.
+        assert!(check_lifecycle_launch_targets_match(&secret, None, &target, 1).is_ok());
+        let different_fork = LifecycleLaunchTarget::Fork(Box::new(sample_fork_target(2, 0xbb)));
+        assert!(check_lifecycle_launch_targets_match(&secret, None, &different_fork, 1).is_err());
+        assert!(
+            check_lifecycle_launch_targets_match(
+                &secret,
+                None,
+                &LifecycleLaunchTarget::Unmanaged,
+                1,
+            )
+            .is_err()
+        );
+    }
+}

@@ -85,6 +85,7 @@ impl CurrentReadyFacts {
         let LifecycleOperation::Create {
             create,
             target_incarnation,
+            ..
         } = &original.request.operation
         else {
             return false;
@@ -327,6 +328,7 @@ impl CreateObservation {
             LifecycleOperation::Create {
                 create,
                 target_incarnation,
+                ..
             } => (
                 Some(*target_incarnation),
                 create.startup_deadline_ms,

@@ -92,6 +92,7 @@ pub fn request() -> AcceptedLifecycleIntent {
             operation: LifecycleOperation::Create {
                 create: fixture::request().create,
                 target_incarnation: IncarnationId::try_from(101).unwrap(),
+                fork_source: None,
             },
         },
     }

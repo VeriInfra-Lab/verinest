@@ -396,7 +396,19 @@ impl ControllerJournal {
             .ok_or(JournalError::Conflict)?;
         let target = match &entry.intent.request.operation {
             LifecycleOperation::Create {
-                target_incarnation, ..
+                target_incarnation,
+                fork_source: Some(_),
+                ..
+            } if session.incarnation == Some(*target_incarnation) => {
+                let target =
+                    super::fork_pins::load_launch_target(&tx, &self.namespace, key.sandbox)?
+                        .ok_or(JournalError::CorruptStore)?;
+                LifecycleLaunchTarget::Fork(Box::new(target))
+            }
+            LifecycleOperation::Create {
+                target_incarnation,
+                fork_source: None,
+                ..
             } if session.incarnation == Some(*target_incarnation) => {
                 LifecycleLaunchTarget::Create(create_workspace(&entry.intent)?)
             }
@@ -429,7 +441,7 @@ impl ControllerJournal {
     }
 }
 
-fn create_workspace(
+pub(super) fn create_workspace(
     intent: &sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
 ) -> Result<sandproof_protocol::checkpoint::host::InitialWorkspaceTarget, JournalError> {
     let LifecycleOperation::Create { create, .. } = &intent.request.operation else {

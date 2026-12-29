@@ -9,6 +9,7 @@ use sandproof_protocol::lifecycle::{
 use sandproof_protocol::{SandboxId, TenantId, internal::NodeIdentity};
 use serde::{Deserialize, Serialize};
 mod cycle_compaction;
+mod fork;
 mod key;
 mod ready;
 mod renewal;
@@ -19,6 +20,7 @@ pub use cycle_compaction::{
     CycleCompactionDecision, decide_settled_cycle_compaction, next_capture_with_highwater,
     valid_compacted_version_link,
 };
+pub use fork::{ForkSnapshotPin, permits_fork_snapshot_admission};
 pub use sandproof_protocol::lifecycle::CreateParameters;
 
 /// One supported current format. Missing registration is not a legacy profile.
@@ -46,6 +48,16 @@ pub enum LifecycleSubmission {
     Create {
         key: OperationKey,
         parameters: CreateParameters,
+    },
+    Fork {
+        key: OperationKey,
+        parent_session: SessionId,
+        expected_parent_version: Option<u64>,
+        parameters: CreateParameters,
+        /// Canonical SHA-256 digest of the original public fork request so
+        /// replay after parent pruning rejects any omitted or altered override.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_digest: Option<[u8; 32]>,
     },
     Unload {
         key: OperationKey,
@@ -75,6 +87,7 @@ impl LifecycleSubmission {
     pub const fn key(&self) -> &OperationKey {
         match self {
             Self::Create { key, .. }
+            | Self::Fork { key, .. }
             | Self::Unload { key, .. }
             | Self::Resume { key, .. }
             | Self::Renew { key, .. }
@@ -181,6 +194,10 @@ impl LifecycleOperationRecord {
         }
     }
 
+    #[must_use]
+    pub const fn submission(&self) -> &LifecycleSubmission {
+        &self.submission
+    }
     #[must_use]
     pub const fn intent(&self) -> &AcceptedLifecycleIntent {
         &self.intent
@@ -594,6 +611,7 @@ impl CenterState {
                     .saturating_add(8192),
             )
             .saturating_add(self.tenants.len().saturating_mul(2 * 512))
+            .saturating_add(usize::from(self.bounds.max_sandboxes).saturating_mul(256))
             .saturating_add(8192)
     }
     #[must_use]
@@ -607,7 +625,8 @@ impl CenterState {
     }
     #[must_use]
     pub fn pending_lifecycle(&self) -> Vec<AcceptedLifecycleIntent> {
-        self.sandboxes
+        let mut intents: Vec<AcceptedLifecycleIntent> = self
+            .sandboxes
             .iter()
             .filter_map(|record| {
                 let operation = record.operations.last()?;
@@ -630,7 +649,19 @@ impl CenterState {
                 }
                 Some(operation.intent.clone())
             })
-            .collect()
+            .collect();
+        intents.sort_by_key(|intent| match &intent.request.operation {
+            LifecycleOperation::Create {
+                fork_source: Some(_),
+                ..
+            } => 0_u8,
+            LifecycleOperation::Create {
+                fork_source: None, ..
+            } => 1_u8,
+            LifecycleOperation::Destroy {} => 3_u8,
+            _ => 2_u8,
+        });
+        intents
     }
     #[must_use]
     pub fn has_lifecycle_key(&self, key: &OperationKey) -> bool {
@@ -739,6 +770,19 @@ impl CenterState {
             LifecycleSubmission::Create { parameters, .. } => {
                 self.accept_lifecycle_create(submission, parameters, now_ms, role, required_node)
             }
+            LifecycleSubmission::Fork {
+                parent_session,
+                expected_parent_version,
+                parameters,
+                ..
+            } => self.accept_lifecycle_fork(
+                owner,
+                submission,
+                parent_session,
+                *expected_parent_version,
+                parameters,
+                now_ms,
+            ),
             LifecycleSubmission::Unload {
                 session,
                 expected_version,
@@ -805,6 +849,7 @@ impl CenterState {
                     create,
                     target_incarnation: IncarnationId::try_from(1)
                         .map_err(|_| DecisionError::Invalid)?,
+                    fork_source: None,
                 },
             },
         };
@@ -918,7 +963,9 @@ impl CenterState {
                     extend_only: *extend_only,
                 }
             }
-            LifecycleSubmission::Create { .. } | LifecycleSubmission::Resume { .. } => {
+            LifecycleSubmission::Create { .. }
+            | LifecycleSubmission::Fork { .. }
+            | LifecycleSubmission::Resume { .. } => {
                 return Err(DecisionError::Invalid);
             }
         };

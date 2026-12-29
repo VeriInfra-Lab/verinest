@@ -45,6 +45,7 @@ pub enum LifecycleLaunchTarget {
     Unmanaged,
     Create(sandproof_protocol::checkpoint::host::InitialWorkspaceTarget),
     Resume(crate::capture::RestoreLaunchTarget),
+    Fork(Box<crate::capture::ForkLaunchTarget>),
 }
 
 /// A secret-bearing assignment for the protected native listener only.

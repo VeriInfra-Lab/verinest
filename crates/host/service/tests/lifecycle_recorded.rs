@@ -79,6 +79,7 @@ fn request() -> AcceptedLifecycleIntent {
             operation: LifecycleOperation::Create {
                 create: local::request().create,
                 target_incarnation: 101.try_into().unwrap(),
+                fork_source: None,
             },
         },
     }

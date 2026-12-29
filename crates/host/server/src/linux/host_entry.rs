@@ -1072,6 +1072,7 @@ mod mode2_cleaner_tests {
         create.request.operation = LifecycleOperation::Create {
             create: test_lifecycle::fixture::request().create,
             target_incarnation: 101.try_into().unwrap(),
+            fork_source: None,
         };
         create
     }

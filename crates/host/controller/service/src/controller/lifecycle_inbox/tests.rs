@@ -348,6 +348,7 @@ pub(super) fn create(owner: &str, session: &str) -> AcceptedLifecycleIntent {
                     max_lifetime_ms: 600_000,
                 },
                 target_incarnation: IncarnationId::try_from(101).unwrap(),
+                fork_source: None,
             },
         },
     }

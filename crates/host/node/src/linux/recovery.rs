@@ -93,7 +93,14 @@ impl LinuxWorker {
         self.ensure_prepare_slot(&action.identity.owner, *sandbox, *generation, *vm, *slot)?;
         let name = self.vm_name(*vm);
         let runtime = self.runtime(*sandbox, *vm)?;
-        if source.is_some() {
+        let is_restore_or_fork = if source.is_some() {
+            true
+        } else if self.has_secret_record(*sandbox, *generation)? {
+            self.secret(*sandbox, *generation)?.fork_target.is_some()
+        } else {
+            false
+        };
+        if is_restore_or_fork {
             if let Some((manifest_sha256, work_sha256)) =
                 runtime.tracked_restore_intent_digests(&name)?
             {

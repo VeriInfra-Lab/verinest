@@ -22,8 +22,9 @@ use sandproof_protocol::{
     internal::NodeIdentity,
     lifecycle::{
         AcceptedLifecycleIntent, CreateObservation, CurrentCreateReadiness, LifecycleOperation,
-        PublicAcceptance, PublicCreateRequest, PublicDestroyRequest, PublicResumeRequest,
-        PublicSessionPhase, PublicSessionView, PublicUnloadRequest, SessionId, TimeoutAction,
+        PublicAcceptance, PublicCreateRequest, PublicDestroyRequest, PublicForkRequest,
+        PublicResumeRequest, PublicSessionPhase, PublicSessionView, PublicUnloadRequest, SessionId,
+        TimeoutAction,
     },
 };
 use std::time::Instant;
@@ -122,6 +123,38 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
             )
         })();
         log_timing("create_lifecycle", started, result.is_ok());
+        result
+    }
+
+    /// Fork a committed, unloaded Mode 1 parent session into a fresh sandbox.
+    /// # Errors
+    /// Rejects invalid parameters, missing/foreign parent, stale version,
+    /// non-`Unloaded` parent, unreachable node, or insufficient capacity.
+    pub fn fork_lifecycle(
+        &self,
+        owner: &str,
+        parent_session: SessionId,
+        request: &PublicForkRequest,
+    ) -> Result<PublicAcceptance, PortError> {
+        let started = timing_log_enabled().then(Instant::now);
+        let result = (|| {
+            let owner = tenant_id(owner)?;
+            let intent = self
+                .authority
+                .lock()
+                .map_err(|_| PortError::OutcomeUnknown)?
+                .accept_public_fork(
+                    &owner,
+                    parent_session,
+                    request,
+                    (&self.config).into(),
+                    || self.now(),
+                )?;
+            self.notify_session_state_changed(&intent.request.binding.session);
+            self.wake_lifecycle();
+            Ok(acceptance(intent))
+        })();
+        log_timing("fork_lifecycle", started, result.is_ok());
         result
     }
 
@@ -477,6 +510,7 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
             ) {
                 Ok(_) => {
                     self.notify_session_state_changed(session);
+                    self.wake_lifecycle();
                 }
                 Err(sandproof_center_store::authority::AuthorityError::Decision(
                     sandproof_center_core::DecisionError::Stale
@@ -507,6 +541,7 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
         ) {
             Ok(()) => {
                 self.notify_session_state_changed(session);
+                self.wake_lifecycle();
             }
             Err(sandproof_center_store::authority::AuthorityError::Decision(
                 sandproof_center_core::DecisionError::Stale
@@ -746,6 +781,15 @@ impl<H: HostPort, T: TemplateProvider> LifecyclePort for CenterPort<SharedBusine
         request: PublicCreateRequest,
     ) -> Result<PublicAcceptance, PortError> {
         self.application().create_lifecycle(owner, &request)
+    }
+    fn fork_lifecycle(
+        &self,
+        owner: &str,
+        parent_session: SessionId,
+        request: PublicForkRequest,
+    ) -> Result<PublicAcceptance, PortError> {
+        self.application()
+            .fork_lifecycle(owner, parent_session, &request)
     }
     fn unload_lifecycle(
         &self,

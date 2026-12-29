@@ -32,7 +32,7 @@ pub use templates::BusinessTemplates;
 pub(crate) enum LifecycleQuery {
     Ready(sandproof_protocol::lifecycle::PublicSessionView),
     Current {
-        intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        intent: Box<sandproof_protocol::lifecycle::AcceptedLifecycleIntent>,
         phase: sandproof_center_core::SessionPhase,
     },
 }

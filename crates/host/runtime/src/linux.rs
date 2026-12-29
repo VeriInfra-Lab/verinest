@@ -1022,7 +1022,11 @@ impl Runtime {
         )
     }
 
-    fn configure_access_metadata(&self, id: &str) -> Result<(), RuntimeError> {
+    /// Configure the VM's MMDS access metadata before resuming.
+    ///
+    /// # Errors
+    /// Returns an error if the Firecracker MMDS request fails.
+    pub fn configure_access_metadata(&self, id: &str) -> Result<(), RuntimeError> {
         if let Some(hash) = &self.config.access_token_hash {
             self.put(
                 id,

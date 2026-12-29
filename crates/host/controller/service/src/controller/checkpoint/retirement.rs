@@ -162,7 +162,18 @@ pub(super) fn record_release(
         input_sequence: sequence,
     };
     store_witness(tx, witness)?;
-    super::super::lifecycle_inbox::source_work::record_material_release(tx, &world, witness)
+    super::super::lifecycle_inbox::source_work::record_material_release(tx, &world, witness)?;
+    if world
+        .sandbox_record(context.binding.sandbox)
+        .is_some_and(|row| row.terminal && row.phase == core::Phase::Destroyed)
+    {
+        super::super::lifecycle_inbox::fork_pins::release_pin_tx(
+            tx,
+            &namespace(tx)?,
+            context.binding.sandbox,
+        )?;
+    }
+    Ok(())
 }
 
 fn pinned(
@@ -205,6 +216,12 @@ pub(in crate::controller) fn material_retirement_pins_closed(
         if super::super::private_build::pinned(connection, world, &namespace, sandbox, &options)? {
             return Ok(false);
         }
+    }
+    if super::super::lifecycle_inbox::fork_pins::active_pins_for_parent_sandbox(
+        connection, &namespace, sandbox,
+    )? != 0
+    {
+        return Ok(false);
     }
     Ok(!projections::publication_pins(connection)?.contains(&sandbox))
 }
@@ -266,6 +283,7 @@ fn delete_details(
 ) -> Result<(), JournalError> {
     let id = super::super::identity::sandbox_id(namespace, sandbox)?;
     super::super::capacity::retire(tx, namespace, sandbox)?;
+    super::super::lifecycle_inbox::fork_pins::delete_child_row_tx(tx, namespace, sandbox)?;
     tx.execute("DELETE FROM controller_receipt_history WHERE outbox_id IN (SELECT id FROM outbox WHERE sandbox_id=?1)", [id.as_str()])?;
     tx.execute("DELETE FROM outbox WHERE sandbox_id=?1", [id.as_str()])?;
     let mut logical = Vec::new();
