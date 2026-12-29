@@ -1021,7 +1021,7 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
 
             # Verify envelope formula for slots=32 directly (exceeds 16 MiB center budget at ops=8).
             env32 = compute_host_metadata_envelope(32, 16, max_live_sandboxes=64)
-            self.assertEqual(env32["envelope_inode_count"], 13 + 97 * 32)
+            self.assertEqual(env32["envelope_inode_count"], 13 + 85 * 32)
             self.assertGreater(env32["host_metadata_inodes"], 2048)
             self.assertGreater(env32["host_metadata_bytes"], 768 * MIB)
             with self.assertRaises(OpsError):

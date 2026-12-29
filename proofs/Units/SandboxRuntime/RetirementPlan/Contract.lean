@@ -8,6 +8,7 @@ namespace Proofs.Units.SandboxRuntime.RetirementPlan
 open Aeneas Aeneas.Std Result
 open Extracted.SandboxRuntime
 open Extracted.SandboxRuntime.linux.retirement
+open Extracted.SandboxRuntime.linux.prepare_intent
 
 /-- Claim directory anti-reuse match accepts iff a claim directory was expected,
 the observed path is a directory, and `(device, inode, owner, mode)` all match. -/
@@ -314,5 +315,183 @@ def DecidePreDeleteNetnsProbeModeLegacyIff : Prop :=
         has_exclusive_vm_uid = true ∧
         all_tracked_helpers_reaped = true ∧
         exclusive_helper_gate_held = true)
+
+/-- Exact 5-way exhaustive characterization of `classify_prepare_crash_cleanup` across
+all five `PrepareCrashCleanupAction` variants. -/
+@[qedup.spec id := "classify_prepare_crash_cleanup_exhaustive", root := "sandbox_runtime::linux::prepare_intent::classify_prepare_crash_cleanup"]
+def ClassifyPrepareCrashCleanupExhaustive : Prop :=
+  ∀ (has_claim_dir has_prepare_intent intent_valid has_record
+     has_restore_loaded has_terminal_marker has_unknown_file
+     any_physical_resource_present : Bool),
+    (classify_prepare_crash_cleanup
+        has_claim_dir has_prepare_intent intent_valid has_record
+        has_restore_loaded has_terminal_marker has_unknown_file
+        any_physical_resource_present =
+        ok PrepareCrashCleanupAction.CleanAbsentClaim ↔
+      (has_claim_dir = false ∧
+       has_prepare_intent = false ∧
+       has_record = false ∧
+       has_restore_loaded = false ∧
+       has_terminal_marker = false ∧
+       has_unknown_file = false ∧
+       any_physical_resource_present = false)) ∧
+    (classify_prepare_crash_cleanup
+        has_claim_dir has_prepare_intent intent_valid has_record
+        has_restore_loaded has_terminal_marker has_unknown_file
+        any_physical_resource_present =
+        ok PrepareCrashCleanupAction.CleanUnlaunchedClaimOnly ↔
+      (has_claim_dir = true ∧
+       has_unknown_file = false ∧
+       has_terminal_marker = false ∧
+       has_restore_loaded = false ∧
+       has_prepare_intent = false ∧
+       has_record = false ∧
+       any_physical_resource_present = false)) ∧
+    (classify_prepare_crash_cleanup
+        has_claim_dir has_prepare_intent intent_valid has_record
+        has_restore_loaded has_terminal_marker has_unknown_file
+        any_physical_resource_present =
+        ok PrepareCrashCleanupAction.CleanUnlaunchedPreparedResources ↔
+      (has_claim_dir = true ∧
+       has_unknown_file = false ∧
+       has_terminal_marker = false ∧
+       has_restore_loaded = false ∧
+       has_prepare_intent = true ∧
+       intent_valid = true ∧
+       has_record = false)) ∧
+    (classify_prepare_crash_cleanup
+        has_claim_dir has_prepare_intent intent_valid has_record
+        has_restore_loaded has_terminal_marker has_unknown_file
+        any_physical_resource_present =
+        ok PrepareCrashCleanupAction.ReconcileLaunchedProcess ↔
+      (has_claim_dir = true ∧
+       has_unknown_file = false ∧
+       has_terminal_marker = false ∧
+       has_restore_loaded = false ∧
+       has_prepare_intent = true ∧
+       intent_valid = true ∧
+       has_record = true)) ∧
+    (classify_prepare_crash_cleanup
+        has_claim_dir has_prepare_intent intent_valid has_record
+        has_restore_loaded has_terminal_marker has_unknown_file
+        any_physical_resource_present =
+        ok PrepareCrashCleanupAction.RejectInvalidOrLoaded ↔
+      ((has_claim_dir = false ∧
+        (has_prepare_intent = true ∨
+         has_record = true ∨
+         has_restore_loaded = true ∨
+         has_terminal_marker = true ∨
+         has_unknown_file = true ∨
+         any_physical_resource_present = true)) ∨
+       (has_claim_dir = true ∧
+        (has_unknown_file = true ∨
+         has_terminal_marker = true ∨
+         has_restore_loaded = true ∨
+         (has_prepare_intent = false ∧
+          (has_record = true ∨ any_physical_resource_present = true)) ∨
+         (has_prepare_intent = true ∧ intent_valid = false)))))
+
+/-- Whenever any physical resource is present (`any_physical_resource_present = true`),
+`classify_prepare_crash_cleanup` never returns `CleanAbsentClaim` or `CleanUnlaunchedClaimOnly`;
+every outcome is either `CleanUnlaunchedPreparedResources` (with valid `prepare-intent.json`,
+no `record.json`, and no loaded/terminal/unknown marker), `ReconcileLaunchedProcess` (with
+valid `prepare-intent.json`, `record.json`, and no loaded/terminal/unknown marker), or
+`RejectInvalidOrLoaded`. -/
+@[qedup.spec id := "prepare_crash_cleanup_never_orphans_physical", root := "sandbox_runtime::linux::prepare_intent::classify_prepare_crash_cleanup"]
+def PrepareCrashCleanupNeverOrphansPhysical : Prop :=
+  ∀ (has_claim_dir has_prepare_intent intent_valid has_record
+     has_restore_loaded has_terminal_marker has_unknown_file
+     any_physical_resource_present : Bool),
+    any_physical_resource_present = true →
+    ((classify_prepare_crash_cleanup
+        has_claim_dir has_prepare_intent intent_valid has_record
+        has_restore_loaded has_terminal_marker has_unknown_file
+        any_physical_resource_present =
+        ok PrepareCrashCleanupAction.CleanUnlaunchedPreparedResources ∧
+      has_claim_dir = true ∧
+      has_prepare_intent = true ∧
+      intent_valid = true ∧
+      has_record = false ∧
+      has_restore_loaded = false ∧
+      has_terminal_marker = false ∧
+      has_unknown_file = false) ∨
+     (classify_prepare_crash_cleanup
+        has_claim_dir has_prepare_intent intent_valid has_record
+        has_restore_loaded has_terminal_marker has_unknown_file
+        any_physical_resource_present =
+        ok PrepareCrashCleanupAction.ReconcileLaunchedProcess ∧
+      has_claim_dir = true ∧
+      has_prepare_intent = true ∧
+      intent_valid = true ∧
+      has_record = true ∧
+      has_restore_loaded = false ∧
+      has_terminal_marker = false ∧
+      has_unknown_file = false) ∨
+     classify_prepare_crash_cleanup
+        has_claim_dir has_prepare_intent intent_valid has_record
+        has_restore_loaded has_terminal_marker has_unknown_file
+        any_physical_resource_present =
+        ok PrepareCrashCleanupAction.RejectInvalidOrLoaded) ∧
+    classify_prepare_crash_cleanup
+        has_claim_dir has_prepare_intent intent_valid has_record
+        has_restore_loaded has_terminal_marker has_unknown_file
+        any_physical_resource_present ≠
+        ok PrepareCrashCleanupAction.CleanAbsentClaim ∧
+    classify_prepare_crash_cleanup
+        has_claim_dir has_prepare_intent intent_valid has_record
+        has_restore_loaded has_terminal_marker has_unknown_file
+        any_physical_resource_present ≠
+        ok PrepareCrashCleanupAction.CleanUnlaunchedClaimOnly
+
+/-- Once a restore-loaded marker, terminal marker, or unknown claim file is present,
+`classify_prepare_crash_cleanup` unconditionally returns `RejectInvalidOrLoaded` and
+never permits any clean or reconcile branch. -/
+@[qedup.spec id := "prepare_crash_cleanup_forbids_reset_after_loaded", root := "sandbox_runtime::linux::prepare_intent::classify_prepare_crash_cleanup"]
+def PrepareCrashCleanupForbidsResetAfterLoaded : Prop :=
+  ∀ (has_claim_dir has_prepare_intent intent_valid has_record
+     has_restore_loaded has_terminal_marker has_unknown_file
+     any_physical_resource_present : Bool),
+    (has_restore_loaded = true ∨ has_terminal_marker = true ∨ has_unknown_file = true) →
+    classify_prepare_crash_cleanup
+        has_claim_dir has_prepare_intent intent_valid has_record
+        has_restore_loaded has_terminal_marker has_unknown_file
+        any_physical_resource_present =
+        ok PrepareCrashCleanupAction.RejectInvalidOrLoaded ∧
+    classify_prepare_crash_cleanup
+        has_claim_dir has_prepare_intent intent_valid has_record
+        has_restore_loaded has_terminal_marker has_unknown_file
+        any_physical_resource_present ≠
+        ok PrepareCrashCleanupAction.CleanAbsentClaim ∧
+    classify_prepare_crash_cleanup
+        has_claim_dir has_prepare_intent intent_valid has_record
+        has_restore_loaded has_terminal_marker has_unknown_file
+        any_physical_resource_present ≠
+        ok PrepareCrashCleanupAction.CleanUnlaunchedClaimOnly ∧
+    classify_prepare_crash_cleanup
+        has_claim_dir has_prepare_intent intent_valid has_record
+        has_restore_loaded has_terminal_marker has_unknown_file
+        any_physical_resource_present ≠
+        ok PrepareCrashCleanupAction.CleanUnlaunchedPreparedResources ∧
+    classify_prepare_crash_cleanup
+        has_claim_dir has_prepare_intent intent_valid has_record
+        has_restore_loaded has_terminal_marker has_unknown_file
+        any_physical_resource_present ≠
+        ok PrepareCrashCleanupAction.ReconcileLaunchedProcess
+
+/-- Exact 3-way exhaustive characterization of `decide_claim_file_deletion_phase`:
+`record.json` is always deleted first (even if `is_prepare_intent = true`), other claim files
+are deleted second, and `prepare-intent.json` (when not `record.json`) is deleted last. -/
+@[qedup.spec id := "decide_claim_file_deletion_phase_exhaustive", root := "sandbox_runtime::linux::prepare_intent::decide_claim_file_deletion_phase"]
+def DecideClaimFileDeletionPhaseExhaustive : Prop :=
+  ∀ (is_record is_prepare_intent : Bool),
+    (decide_claim_file_deletion_phase is_record is_prepare_intent =
+        ok ClaimDeletionPhase.DeleteRecordFirst ↔
+      is_record = true) ∧
+    (decide_claim_file_deletion_phase is_record is_prepare_intent =
+        ok ClaimDeletionPhase.DeleteOtherSecond ↔
+      (is_record = false ∧ is_prepare_intent = false)) ∧
+    (decide_claim_file_deletion_phase is_record is_prepare_intent =
+        ok ClaimDeletionPhase.DeletePrepareIntentLast ↔
+      (is_record = false ∧ is_prepare_intent = true))
 
 end Proofs.Units.SandboxRuntime.RetirementPlan

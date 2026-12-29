@@ -52,12 +52,12 @@ pub enum UnloadedRestoreCleanup {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RestoreIntent {
-    version: u32,
-    resource_id: String,
+    pub(super) version: u32,
+    pub(super) resource_id: String,
     pub(super) config: RuntimeConfig,
-    directory_key: [u8; 32],
-    manifest_sha256: [u8; 32],
-    work_sha256: [u8; 32],
+    pub(super) directory_key: [u8; 32],
+    pub(super) manifest_sha256: [u8; 32],
+    pub(super) work_sha256: [u8; 32],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     protected_boot_plan: Option<[u8; 32]>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -224,12 +224,22 @@ fn plan_claim_file_deletion_phases(names: &[String]) -> [Vec<String>; 3] {
     let mut phase_other = Vec::new();
     let mut phase_intents = Vec::new();
     for name in names {
-        match name.as_str() {
-            "record.json" | ".staging-record.json" => phase_records.push(name.clone()),
-            ".staging-restore-intent.json" | "restore-intent.json" => {
+        let is_record = matches!(name.as_str(), "record.json" | ".staging-record.json");
+        let is_prepare_intent = matches!(
+            name.as_str(),
+            "prepare-intent.json" | ".staging-prepare-intent.json"
+        );
+        match super::prepare_intent::decide_claim_file_deletion_phase(is_record, is_prepare_intent)
+        {
+            super::prepare_intent::ClaimDeletionPhase::DeleteRecordFirst => {
+                phase_records.push(name.clone());
+            }
+            super::prepare_intent::ClaimDeletionPhase::DeleteOtherSecond => {
+                phase_other.push(name.clone());
+            }
+            super::prepare_intent::ClaimDeletionPhase::DeletePrepareIntentLast => {
                 phase_intents.push(name.clone());
             }
-            _ => phase_other.push(name.clone()),
         }
     }
     [phase_records, phase_other, phase_intents]
@@ -403,14 +413,22 @@ impl Runtime {
     ) -> Result<Option<(PathBuf, RestoreIntent)>, RuntimeError> {
         validate_id(id)?;
         let claim = self.config.chroot_base.join(".claims").join(id);
-        match read_trusted_record::<RestoreIntent>(&claim.join("restore-intent.json")) {
-            Ok(intent) if intent.version != 1 || intent.resource_id != id => {
-                Err(invalid("tracked restore intent differs"))
+        match read_trusted_record::<super::prepare_intent::PrepareIntent>(
+            &claim.join(super::prepare_intent::PREPARE_INTENT_FILE),
+        ) {
+            Ok(prepare) if prepare.version != 1 || prepare.resource_id != id => {
+                Err(invalid("tracked restore prepare intent differs"))
             }
-            Ok(intent) => {
-                require_snapshot_boot_plan(&self.config, intent.protected_boot_plan)?;
-                Ok(intent.track_dirty_pages.then_some((claim, intent)))
-            }
+            Ok(prepare) => match prepare.restore {
+                Some(intent) if intent.version != 1 || intent.resource_id != id => {
+                    Err(invalid("tracked restore intent differs"))
+                }
+                Some(intent) => {
+                    require_snapshot_boot_plan(&self.config, intent.protected_boot_plan)?;
+                    Ok(intent.track_dirty_pages.then_some((claim, intent)))
+                }
+                None => Ok(None),
+            },
             Err(RuntimeError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 Ok(None)
             }
@@ -504,7 +522,7 @@ impl Runtime {
     }
 
     /// Issue the only load for a fresh candidate, invoking `claim_prewarm` lazily
-    /// only after claim, jail, cgroup, and `network-intent.json` are durable.
+    /// only after claim, `prepare-intent.json`, jail, and cgroup are durable.
     /// # Errors
     /// Every error preserves the claim, source and partial private materials.
     #[allow(clippy::too_many_arguments)]
@@ -618,7 +636,7 @@ impl Runtime {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn load_paused_snapshot_inner(
         &self,
         id: &str,
@@ -657,14 +675,26 @@ impl Runtime {
             track_dirty_pages,
         };
         let claim = self.claim_resource(id)?;
-        self.write_new_record(&claim.join("restore-intent.json"), &intent)?;
-        self.reserve_jail(id, 0)?;
-        self.prepare_cgroup(id)?;
-        self.prepare_network_with_lazy_handoff(id, &claim, claim_prewarm)?;
+        let prepare_intent = self.build_prepare_intent(id, 0, None, Some(intent.clone()))?;
+        self.write_new_record(
+            &claim.join(super::prepare_intent::PREPARE_INTENT_FILE),
+            &prepare_intent,
+        )?;
+        let jail = self.reserve_jail(id, 0, &prepare_intent.jail)?;
+        let cgroup = self.prepare_cgroup(id, prepare_intent.cgroup.as_ref())?;
+        let network = self.prepare_network_with_lazy_handoff(id, &claim, claim_prewarm)?;
         // Network helpers have completed; hold the original exclusive gate
         // across process launch, private clones and the load API exchange.
         let _gate = self.acquire_helper_gate()?;
-        let record = self.spawn_jailer(id, &claim)?;
+        let record = self.spawn_jailer(
+            id,
+            &claim,
+            super::PreparedResources {
+                jail,
+                cgroup,
+                network,
+            },
+        )?;
         self.wait_api_socket(id, record.pid)?;
         self.require_launch_jail(id, 0)?;
         let root = File::from(
@@ -737,9 +767,9 @@ impl Runtime {
     ///
     /// - Window W1 (no `.claims/<id>`): verifies jail, netns, cgroup, and uplink are absent.
     /// - Window W2 (`.claims/<id>` without `record.json`): verifies no loaded/abort/failed
-    ///   marker, validates any `restore-intent.json`, cleans jail/netns/cgroup, and removes
+    ///   marker, validates any `prepare-intent.json`, cleans jail/netns/cgroup, and removes
     ///   only known claim files before removing the claim directory.
-    /// - Window W3 (`record.json` present): requires matching `restore-intent.json`; returns
+    /// - Window W3 (`record.json` present): requires matching `prepare-intent.json`; returns
     ///   `AlreadyLoaded` if Firecracker reports `"Paused"` or `"Running"`; stops and cleans
     ///   only if definitively `"Exited"` or `"Not started"`. Any ambiguous state fails closed.
     /// # Errors
@@ -753,6 +783,7 @@ impl Runtime {
         self.reset_unloaded_restore_staging_for_owner(id, manifest_sha256, work_sha256, 0)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn reset_unloaded_restore_staging_for_owner(
         &self,
         id: &str,
@@ -769,68 +800,155 @@ impl Runtime {
             .chroot_base
             .join(self.firecracker_name())
             .join(id);
-        if !super::path_present(&claim)? {
-            if super::path_present(&jail)? {
-                return Err(invalid("restore jail exists without claim directory"));
+        let has_claim_dir = super::path_present(&claim)?;
+        let (
+            has_prepare_intent,
+            intent_valid,
+            has_record,
+            has_restore_loaded,
+            has_terminal_marker,
+            has_unknown_file,
+        ) = if has_claim_dir {
+            super::check_trusted_path_for_owner(&claim, owner)?;
+            let claim_meta = std::fs::symlink_metadata(&claim)?;
+            if !claim_meta.is_dir() || claim_meta.permissions().mode() & 0o077 != 0 {
+                return Err(invalid("restore claim directory permissions"));
             }
-            if let Some(namespace) = &self.config.private_netns
-                && super::path_present(namespace)?
-            {
-                return Err(invalid("restore netns exists without claim directory"));
-            }
-            self.require_cgroup_absent(id)?;
-            if self.config.private_netns.is_some() && !self.uplink_resources_absent(id)? {
-                return Err(invalid("restore uplink exists without claim directory"));
-            }
-            return Ok(UnloadedRestoreCleanup::ReadyToLoad);
-        }
-        super::check_trusted_path_for_owner(&claim, owner)?;
-        let claim_meta = std::fs::symlink_metadata(&claim)?;
-        if !claim_meta.is_dir() || claim_meta.permissions().mode() & 0o077 != 0 {
-            return Err(invalid("restore claim directory permissions"));
-        }
-        for forbidden in ["restore-loaded.json", "aborted.json", "failed-prepare.json"] {
-            if super::path_present(&claim.join(forbidden))? {
-                return Err(RuntimeError::InvalidConfiguration(
-                    "restore claim already has loaded or terminal marker",
-                ));
-            }
-        }
-        // Validate every entry in `.claims/<id>` BEFORE any destructive cleanup
-        // of jail, network namespace, or cgroup resources.
-        let _ = open_and_validate_claim_entries(&claim)?;
-        let has_intent = super::path_present(&claim.join("restore-intent.json"))?;
-        if has_intent {
-            let intent_path = claim.join("restore-intent.json");
-            super::check_trusted_path_for_owner(&intent_path, owner)?;
-            let intent: RestoreIntent = super::read_bounded_record_fd(&intent_path, Some(owner))?;
-            intent.require(self, id, manifest_sha256, work_sha256)?;
-        }
-        if super::path_present(&claim.join("record.json"))? {
-            if !has_intent {
-                return Err(RuntimeError::InvalidConfiguration(
-                    "restore process record exists without restore-intent.json",
-                ));
-            }
-            let record = self.read_record(id)?;
-            let process = record.source_identity()?;
-            match self.observe_restore_startup_process_state(id, &process)? {
-                super::snapshot::RestoreStartupProcessState::Paused
-                | super::snapshot::RestoreStartupProcessState::Running => {
-                    return Ok(UnloadedRestoreCleanup::AlreadyLoaded);
+            let has_restore_loaded = super::path_present(&claim.join("restore-loaded.json"))?;
+            let has_terminal_marker = super::path_present(&claim.join("aborted.json"))?
+                || super::path_present(&claim.join("failed-prepare.json"))?;
+            // Validate every entry in `.claims/<id>` BEFORE any destructive cleanup
+            // of jail, network namespace, or cgroup resources.
+            let has_unknown_file = match open_and_validate_claim_entries(&claim) {
+                Ok(_) => false,
+                Err(RuntimeError::InvalidConfiguration(_) | RuntimeError::IdentityMismatch(_)) => {
+                    true
                 }
-                super::snapshot::RestoreStartupProcessState::NotStarted => {
-                    if self.stop(id)?.state != super::VmState::Stopped {
-                        return Err(invalid("unloaded restore VMM did not stop"));
+                Err(err) => return Err(err),
+            };
+            let intent_path = claim.join(super::prepare_intent::PREPARE_INTENT_FILE);
+            let has_prepare_intent = super::path_present(&intent_path)?;
+            let intent_valid = if has_prepare_intent && !has_unknown_file {
+                match super::check_trusted_path_for_owner(&intent_path, owner).and_then(|()| {
+                    super::read_bounded_record_fd::<super::prepare_intent::PrepareIntent>(
+                        &intent_path,
+                        Some(owner),
+                    )
+                }) {
+                    Ok(prepare) => {
+                        prepare
+                            .validate_for_claim(
+                                id,
+                                self.jail_slot(),
+                                self.config.private_netns.is_some(),
+                            )
+                            .is_ok()
+                            && prepare.restore.as_ref().is_some_and(|restore| {
+                                restore
+                                    .require(self, id, manifest_sha256, work_sha256)
+                                    .is_ok()
+                            })
                     }
+                    Err(_) => false,
                 }
-                super::snapshot::RestoreStartupProcessState::Exited => {}
-            }
-            self.cleanup_for_owner(id, owner)?;
+            } else {
+                false
+            };
+            let has_record = super::path_present(&claim.join("record.json"))?;
+            (
+                has_prepare_intent,
+                intent_valid,
+                has_record,
+                has_restore_loaded,
+                has_terminal_marker,
+                has_unknown_file,
+            )
         } else {
-            self.cleanup_jail(id, owner, true)?;
-            self.reclaim_unlaunched_network(id, &claim)?;
-            self.cleanup_cgroup(id, true)?;
+            (false, false, false, false, false, false)
+        };
+        let jail_present = super::path_present(&jail)?;
+        let netns_present = match &self.config.private_netns {
+            Some(namespace) => super::path_present(namespace)?,
+            None => false,
+        };
+        let cgroup_present = match self.require_cgroup_absent(id) {
+            Ok(()) => false,
+            Err(RuntimeError::IdentityMismatch(_)) => true,
+            Err(error) => return Err(error),
+        };
+        let uplink_present = if self.config.private_netns.is_some() {
+            !self.uplink_resources_absent(id)?
+        } else {
+            false
+        };
+        let any_physical_resource_present =
+            jail_present || netns_present || cgroup_present || uplink_present;
+
+        let action = super::prepare_intent::classify_prepare_crash_cleanup(
+            has_claim_dir,
+            has_prepare_intent,
+            intent_valid,
+            has_record,
+            has_restore_loaded,
+            has_terminal_marker,
+            has_unknown_file,
+            any_physical_resource_present,
+        );
+        match action {
+            super::prepare_intent::PrepareCrashCleanupAction::CleanAbsentClaim => {
+                return Ok(UnloadedRestoreCleanup::ReadyToLoad);
+            }
+            super::prepare_intent::PrepareCrashCleanupAction::RejectInvalidOrLoaded => {
+                if has_restore_loaded || has_terminal_marker {
+                    return Err(RuntimeError::InvalidConfiguration(
+                        "restore claim already has loaded or terminal marker",
+                    ));
+                }
+                if has_unknown_file {
+                    return Err(invalid("restore claim contains unexpected entry"));
+                }
+                if !has_claim_dir {
+                    return Err(invalid(
+                        "restore physical resource exists without claim directory",
+                    ));
+                }
+                if !has_prepare_intent && has_record {
+                    return Err(RuntimeError::InvalidConfiguration(
+                        "restore process record exists without prepare-intent.json",
+                    ));
+                }
+                if has_prepare_intent && !intent_valid {
+                    return Err(invalid("restore candidate intent differs"));
+                }
+                return Err(invalid("restore staging invalid or loaded"));
+            }
+            super::prepare_intent::PrepareCrashCleanupAction::CleanUnlaunchedClaimOnly => {}
+            super::prepare_intent::PrepareCrashCleanupAction::CleanUnlaunchedPreparedResources => {
+                // Single-allocator / never-reused resource-ID invariant guarantees
+                // retries after a crash between deleting a physical resource and
+                // removing `.claims/<id>` never adopt or delete a foreign resource
+                // (empty-dir and intent checks guard against pre-existing objects).
+                self.cleanup_jail(id, owner, true)?;
+                self.reclaim_unlaunched_network(id, &claim)?;
+                self.cleanup_cgroup(id, true)?;
+            }
+            super::prepare_intent::PrepareCrashCleanupAction::ReconcileLaunchedProcess => {
+                let record = self.read_record(id)?;
+                let process = record.source_identity()?;
+                match self.observe_restore_startup_process_state(id, &process)? {
+                    super::snapshot::RestoreStartupProcessState::Paused
+                    | super::snapshot::RestoreStartupProcessState::Running => {
+                        return Ok(UnloadedRestoreCleanup::AlreadyLoaded);
+                    }
+                    super::snapshot::RestoreStartupProcessState::NotStarted => {
+                        if self.stop(id)?.state != super::VmState::Stopped {
+                            return Err(invalid("unloaded restore VMM did not stop"));
+                        }
+                    }
+                    super::snapshot::RestoreStartupProcessState::Exited => {}
+                }
+                self.cleanup_for_owner(id, owner)?;
+            }
         }
         remove_claim_files_in_crash_safe_order(&claim)?;
         std::fs::remove_dir(&claim)?;
@@ -945,7 +1063,11 @@ impl Runtime {
     ) -> Result<LoadedSnapshotObservation, RuntimeError> {
         validate_id(id)?;
         let claim = self.config.chroot_base.join(".claims").join(id);
-        let intent: RestoreIntent = read_trusted_record(&claim.join("restore-intent.json"))?;
+        let prepare: super::prepare_intent::PrepareIntent =
+            read_trusted_record(&claim.join(super::prepare_intent::PREPARE_INTENT_FILE))?;
+        let intent = prepare
+            .restore
+            .ok_or_else(|| invalid("prepare intent missing restore section"))?;
         intent.require(self, id, manifest_sha256, work_sha256)?;
         let record = self.read_record(id)?;
         let process = record.source_identity()?;
@@ -1060,8 +1182,33 @@ pub(super) fn write_tracked_restore_fixture(
         protected_boot_plan: None,
         track_dirty_pages: true,
     };
+    let prepare = super::prepare_intent::PrepareIntent {
+        version: super::prepare_intent::PREPARE_INTENT_VERSION,
+        resource_id: resource_id.into(),
+        host_slot: runtime.jail_slot(),
+        jail: super::jail::JailIntent {
+            version: 1,
+            resource_id: resource_id.into(),
+            vm_uid: runtime.config.vm_uid,
+            vm_gid: runtime.config.vm_gid,
+            host_slot: runtime.jail_slot(),
+            parent: super::jail::DirectoryIdentity {
+                device: 1,
+                inode: 1,
+                birth_seconds: 0,
+                birth_nanoseconds: 0,
+            },
+        },
+        cgroup: None,
+        private_netns: runtime.config.private_netns.is_some(),
+        prewarm_shell_id: None,
+        restore: Some(intent.clone()),
+    };
     runtime
-        .write_new_record(&claim.join("restore-intent.json"), &intent)
+        .write_new_record(
+            &claim.join(super::prepare_intent::PREPARE_INTENT_FILE),
+            &prepare,
+        )
         .unwrap();
     runtime
         .write_new_record(
@@ -1078,6 +1225,7 @@ pub(super) fn write_tracked_restore_fixture(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::linux::{jail, prepare_intent};
     use std::cell::Cell;
 
     fn candidate(state: LoadedSnapshotState) -> LoadedSnapshotObservation {
@@ -1185,6 +1333,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn sync_restore_staging_syncs_directories_without_syncfs() {
         let dir = tempfile::tempdir().unwrap();
         let sub = dir.path().join("restore");
@@ -1239,7 +1388,7 @@ mod tests {
         );
         assert!(sync_restore_staging(&opath_root, &backing_fd, &rootfs_fd, None).is_err());
 
-        // Targeted fsync via write_new_record remains intact for restore-intent.json and restore-loaded.json.
+        // Targeted fsync via write_new_record remains intact for prepare-intent.json and restore-loaded.json.
         let claim = dir.path().join("claim");
         std::fs::create_dir(&claim).unwrap();
         let intent = RestoreIntent {
@@ -1270,8 +1419,30 @@ mod tests {
             protected_boot_plan: None,
             track_dirty_pages: false,
         };
-        let intent_path = claim.join("restore-intent.json");
-        crate::linux::write_new_record(&intent_path, &intent).unwrap();
+        let prepare = prepare_intent::PrepareIntent {
+            version: prepare_intent::PREPARE_INTENT_VERSION,
+            resource_id: "vm-sync-test".into(),
+            host_slot: None,
+            jail: jail::JailIntent {
+                version: 1,
+                resource_id: "vm-sync-test".into(),
+                vm_uid: 10001,
+                vm_gid: 10001,
+                host_slot: None,
+                parent: jail::DirectoryIdentity {
+                    device: 1,
+                    inode: 1,
+                    birth_seconds: 0,
+                    birth_nanoseconds: 0,
+                },
+            },
+            cgroup: None,
+            private_netns: false,
+            prewarm_shell_id: None,
+            restore: Some(intent.clone()),
+        };
+        let intent_path = claim.join(prepare_intent::PREPARE_INTENT_FILE);
+        crate::linux::write_new_record(&intent_path, &prepare).unwrap();
         let loaded = LoadedRecord {
             intent_sha256: intent.digest().unwrap(),
             process: RuntimeProcessIdentity {
@@ -1284,11 +1455,11 @@ mod tests {
         let loaded_path = claim.join("restore-loaded.json");
         crate::linux::write_new_record(&loaded_path, &loaded).unwrap();
 
-        let parsed_intent: RestoreIntent =
+        let parsed_prepare: prepare_intent::PrepareIntent =
             serde_json::from_slice(&std::fs::read(&intent_path).unwrap()).unwrap();
         let parsed_loaded: LoadedRecord =
             serde_json::from_slice(&std::fs::read(&loaded_path).unwrap()).unwrap();
-        assert_eq!(parsed_intent, intent);
+        assert_eq!(parsed_prepare, prepare);
         assert_eq!(parsed_loaded, loaded);
     }
 
@@ -1602,13 +1773,36 @@ mod tests {
             UnloadedRestoreCleanup::ReadyToLoad
         );
 
-        // W2: valid restore-intent.json without record.json is cleaned and returns ReadyToLoad.
+        let make_prepare = |id: &str, m: [u8; 32], w: [u8; 32]| prepare_intent::PrepareIntent {
+            version: prepare_intent::PREPARE_INTENT_VERSION,
+            resource_id: id.into(),
+            host_slot: None,
+            jail: jail::JailIntent {
+                version: 1,
+                resource_id: id.into(),
+                vm_uid: owner,
+                vm_gid: rustix::process::getegid().as_raw(),
+                host_slot: None,
+                parent: jail::DirectoryIdentity {
+                    device: 1,
+                    inode: 1,
+                    birth_seconds: 0,
+                    birth_nanoseconds: 0,
+                },
+            },
+            cgroup: None,
+            private_netns: false,
+            prewarm_shell_id: None,
+            restore: Some(make_intent(id, m, w)),
+        };
+
+        // W2: valid prepare-intent.json without record.json is cleaned and returns ReadyToLoad.
         let w2 = claims.join("vm-w2");
         std::fs::create_dir(&w2).unwrap();
         std::fs::set_permissions(&w2, std::fs::Permissions::from_mode(0o700)).unwrap();
         write_json(
-            &w2.join("restore-intent.json"),
-            &serde_json::to_value(make_intent("vm-w2", manifest, work)).unwrap(),
+            &w2.join(prepare_intent::PREPARE_INTENT_FILE),
+            &serde_json::to_value(make_prepare("vm-w2", manifest, work)).unwrap(),
         );
         assert_eq!(
             runtime
@@ -1642,8 +1836,8 @@ mod tests {
         std::fs::create_dir(&bad_dig).unwrap();
         std::fs::set_permissions(&bad_dig, std::fs::Permissions::from_mode(0o700)).unwrap();
         write_json(
-            &bad_dig.join("restore-intent.json"),
-            &serde_json::to_value(make_intent("vm-bad-dig", [0x99; 32], work)).unwrap(),
+            &bad_dig.join(prepare_intent::PREPARE_INTENT_FILE),
+            &serde_json::to_value(make_prepare("vm-bad-dig", [0x99; 32], work)).unwrap(),
         );
         assert!(
             runtime
@@ -1652,7 +1846,7 @@ mod tests {
         );
         assert!(bad_dig.exists());
 
-        // record.json without restore-intent.json must refuse.
+        // record.json without prepare-intent.json must refuse.
         let no_intent = claims.join("vm-no-intent");
         std::fs::create_dir(&no_intent).unwrap();
         std::fs::set_permissions(&no_intent, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1669,8 +1863,8 @@ mod tests {
         std::fs::create_dir(&foreign).unwrap();
         std::fs::set_permissions(&foreign, std::fs::Permissions::from_mode(0o700)).unwrap();
         write_json(
-            &foreign.join("restore-intent.json"),
-            &serde_json::to_value(make_intent("vm-foreign", manifest, work)).unwrap(),
+            &foreign.join(prepare_intent::PREPARE_INTENT_FILE),
+            &serde_json::to_value(make_prepare("vm-foreign", manifest, work)).unwrap(),
         );
         write_json(&foreign.join("mystery.tmp"), &serde_json::json!({}));
         assert!(
@@ -1684,20 +1878,23 @@ mod tests {
     #[test]
     fn claim_file_deletion_phases_delete_records_first_and_intents_last() {
         let names = vec![
-            "restore-intent.json".to_owned(),
-            "network.json".to_owned(),
-            ".staging-restore-intent.json".to_owned(),
+            "prepare-intent.json".to_owned(),
+            "aborted.json".to_owned(),
+            ".staging-prepare-intent.json".to_owned(),
             ".staging-record.json".to_owned(),
-            "jail.json".to_owned(),
+            "uplink-intent.json".to_owned(),
             "record.json".to_owned(),
             "console.log".to_owned(),
         ];
         let [records, other, intents] = plan_claim_file_deletion_phases(&names);
         assert_eq!(records, vec![".staging-record.json", "record.json"]);
-        assert_eq!(other, vec!["network.json", "jail.json", "console.log"]);
+        assert_eq!(
+            other,
+            vec!["aborted.json", "uplink-intent.json", "console.log"]
+        );
         assert_eq!(
             intents,
-            vec!["restore-intent.json", ".staging-restore-intent.json"]
+            vec!["prepare-intent.json", ".staging-prepare-intent.json"]
         );
 
         let dir = tempfile::tempdir().unwrap();

@@ -2,8 +2,10 @@
 //! before deleting anything, and serializes all access to the physical slot.
 
 use super::{
-    NetworkRecord, ProcessRecord, ResourceMarker, Runtime, RuntimeConfig, RuntimeError,
-    check_trusted_path, errno_to_io, path_present, read_trusted_record, verified_process,
+    AbortedRecord, NetworkRecord, ProcessRecord, Runtime, RuntimeConfig, RuntimeError,
+    check_trusted_path, errno_to_io, path_present,
+    prepare_intent::{PREPARE_INTENT_FILE, PREPARE_INTENT_VERSION, PrepareIntent},
+    read_trusted_record, verified_process,
 };
 use rustix::fs::{AtFlags, Dir, Mode, OFlags, open, openat, statat, unlinkat};
 use serde::{Deserialize, Serialize};
@@ -18,6 +20,18 @@ use std::{
 };
 
 use super::staging::{MAX_CLAIM_RECORD_BYTES, claim_file_names, known_claim_file};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum NetworkRetirementEvidence {
+    None,
+    InRecord,
+    InAborted,
+}
+
+const fn default_network_evidence() -> NetworkRetirementEvidence {
+    NetworkRetirementEvidence::None
+}
 
 /// A bounded exact-delete capability, durable outside the claim it retires.
 /// Fields are deliberately private; consumers may persist/round-trip it but
@@ -34,6 +48,10 @@ pub struct RetirementManifest {
     uplink_intent: bool,
     namespace: Option<NamespaceIdentity>,
     unlaunched_network_absence: bool,
+    #[serde(default)]
+    prepare_intent_private_netns: bool,
+    #[serde(default = "default_network_evidence")]
+    network_evidence: NetworkRetirementEvidence,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     save_backing: Option<[u8; 32]>,
 }
@@ -631,6 +649,49 @@ impl RetirementManifest {
                 start_time_ticks: u64::MAX,
                 boot_id: "ffffffff-ffff-ffff-ffff-ffffffffffff".into(),
                 launch_cpu_domain: vec![u32::MAX; 256],
+                jail: Some(super::jail::JailRecord {
+                    version: u32::MAX,
+                    resource_id: resource_id.to_owned(),
+                    vm_uid: u32::MAX,
+                    vm_gid: u32::MAX,
+                    host_slot: Some([u64::MAX; 3]),
+                    parent: super::jail::DirectoryIdentity {
+                        device: u64::MAX,
+                        inode: u64::MAX,
+                        birth_seconds: i64::MIN,
+                        birth_nanoseconds: u32::MAX,
+                    },
+                    jail: super::jail::DirectoryIdentity {
+                        device: u64::MAX,
+                        inode: u64::MAX,
+                        birth_seconds: i64::MIN,
+                        birth_nanoseconds: u32::MAX,
+                    },
+                    root: super::jail::DirectoryIdentity {
+                        device: u64::MAX,
+                        inode: u64::MAX,
+                        birth_seconds: i64::MIN,
+                        birth_nanoseconds: u32::MAX,
+                    },
+                }),
+                cgroup: Some(super::cgroup::Record {
+                    intent: super::cgroup::Intent {
+                        resource_id: resource_id.to_owned(),
+                        parent: config.chroot_base.clone(),
+                        parent_device: u64::MAX,
+                        parent_inode: u64::MAX,
+                        boot_id: "ffffffff-ffff-ffff-ffff-ffffffffffff".into(),
+                        cpu_quota_us: u64::MAX,
+                        memory_max_bytes: u64::MAX,
+                    },
+                    device: u64::MAX,
+                    inode: u64::MAX,
+                }),
+                network: Some(NetworkRecord {
+                    resource_id: resource_id.to_owned(),
+                    namespace_inode: u64::MAX,
+                    namespace_device: Some(u64::MAX),
+                }),
             }),
             uplink_intent: false,
             namespace: Some(NamespaceIdentity {
@@ -638,6 +699,8 @@ impl RetirementManifest {
                 inode: u64::MAX,
             }),
             unlaunched_network_absence: false,
+            prepare_intent_private_netns: false,
+            network_evidence: NetworkRetirementEvidence::InRecord,
             save_backing: Some([u8::MAX; 32]),
         };
         checked_u64_from_usize(serde_json::to_vec(&value)?.len()).ok_or(
@@ -707,6 +770,7 @@ impl Runtime {
         self.retirement_manifest_locked(id)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn retirement_manifest_locked(&self, id: &str) -> Result<RetirementManifest, RuntimeError> {
         self.validate_network_id(id)?;
         let claim_path = self.config.chroot_base.join(".claims").join(id);
@@ -720,6 +784,8 @@ impl Runtime {
             uplink_intent: false,
             namespace: None,
             unlaunched_network_absence: false,
+            prepare_intent_private_netns: false,
+            network_evidence: NetworkRetirementEvidence::None,
             save_backing: None,
         };
         if path_present(&claim_path)? {
@@ -740,50 +806,86 @@ impl Runtime {
             }
             manifest.claim = Some(FileIdentity::from_metadata(&metadata));
             manifest.files = capture_claim_files(&claim_dir)?;
+            if manifest.files.contains_key(PREPARE_INTENT_FILE) {
+                let intent: PrepareIntent =
+                    read_trusted_record(&claim_path.join(PREPARE_INTENT_FILE))?;
+                if intent.version != PREPARE_INTENT_VERSION
+                    || intent.resource_id != id
+                    || intent.host_slot != self.jail_slot()
+                    || intent.private_netns != self.config.private_netns.is_some()
+                {
+                    return Err(RuntimeError::IdentityMismatch(
+                        "retirement prepare intent context",
+                    ));
+                }
+                manifest.prepare_intent_private_netns = intent.private_netns;
+            }
             if manifest.files.contains_key("record.json") {
                 let process = self.read_record(id)?;
+                if let Some(record) = &process.network {
+                    if record.resource_id != id || record.namespace_inode == 0 {
+                        return Err(RuntimeError::IdentityMismatch(
+                            "retirement namespace record",
+                        ));
+                    }
+                    manifest.namespace = Some(NamespaceIdentity {
+                        inode: record.namespace_inode,
+                        device: record
+                            .namespace_device
+                            .ok_or(RuntimeError::IdentityMismatch(
+                                "retirement namespace device missing",
+                            ))?,
+                    });
+                    manifest.network_evidence = NetworkRetirementEvidence::InRecord;
+                }
                 manifest.save_backing = self.retired_save_backing(id, &process)?;
                 manifest.process = Some(process);
-            } else if !self.was_reclaimed_unlaunched(id)? {
+            } else if self.was_reclaimed_unlaunched(id)? {
+                let aborted: AbortedRecord = read_trusted_record(&claim_path.join("aborted.json"))?;
+                if aborted.resource_id != id {
+                    return Err(RuntimeError::IdentityMismatch("abort marker resource ID"));
+                }
+                if let Some(record) = &aborted.network {
+                    if record.resource_id != id || record.namespace_inode == 0 {
+                        return Err(RuntimeError::IdentityMismatch(
+                            "retirement namespace record",
+                        ));
+                    }
+                    manifest.namespace = Some(NamespaceIdentity {
+                        inode: record.namespace_inode,
+                        device: record
+                            .namespace_device
+                            .ok_or(RuntimeError::IdentityMismatch(
+                                "retirement namespace device missing",
+                            ))?,
+                    });
+                    manifest.network_evidence = NetworkRetirementEvidence::InAborted;
+                } else if manifest.prepare_intent_private_netns {
+                    if !permits_unlaunched_namespace_absence(&manifest) {
+                        return Err(RuntimeError::IdentityMismatch(
+                            "retirement namespace identity was not preserved",
+                        ));
+                    }
+                    // The exact helper/route gate is already drained. Canonical
+                    // network evidence in `record.json` precedes every VMM and
+                    // guest/relay entrant; the validated abort marker plus
+                    // absent physical resources below proves the never-entered
+                    // branch without inventing an inode.
+                    manifest.unlaunched_network_absence = true;
+                }
+            } else {
                 return Err(RuntimeError::MissingRecord);
-            }
-            if manifest.files.contains_key("network.json") {
-                let record: NetworkRecord = read_trusted_record(&claim_path.join("network.json"))?;
-                if record.resource_id != id || record.namespace_inode == 0 {
-                    return Err(RuntimeError::IdentityMismatch(
-                        "retirement namespace record",
-                    ));
-                }
-                manifest.namespace = Some(NamespaceIdentity {
-                    inode: record.namespace_inode,
-                    device: record
-                        .namespace_device
-                        .ok_or(RuntimeError::IdentityMismatch(
-                            "retirement namespace device missing",
-                        ))?,
-                });
-            } else if manifest.files.contains_key("network-intent.json") {
-                let intent: ResourceMarker =
-                    read_trusted_record(&claim_path.join("network-intent.json"))?;
-                if intent.resource_id != id || !permits_unlaunched_namespace_absence(&manifest) {
-                    return Err(RuntimeError::IdentityMismatch(
-                        "retirement namespace identity was not preserved",
-                    ));
-                }
-                // The exact helper/route gate is already drained. Canonical
-                // network.json precedes every VMM and guest/relay entrant; the
-                // validated abort marker plus absent physical resources below
-                // proves the never-entered branch without inventing an inode.
-                manifest.unlaunched_network_absence = true;
             }
             manifest.uplink_intent = self.validate_retirement_uplink_intent(id)?;
         }
         self.require_cgroup_absent(id)?;
         if self.config.private_netns.is_none()
-            && manifest.files.keys().any(|name| {
-                let stem = name.strip_prefix(".staging-").unwrap_or(name);
-                stem.starts_with("network") || stem.starts_with("uplink")
-            })
+            && (manifest.prepare_intent_private_netns
+                || manifest.network_evidence != NetworkRetirementEvidence::None
+                || manifest.files.keys().any(|name| {
+                    let stem = name.strip_prefix(".staging-").unwrap_or(name);
+                    stem.starts_with("uplink")
+                }))
         {
             return Err(RuntimeError::IdentityMismatch(
                 "recorded private network cannot be disabled for retirement",
@@ -870,7 +972,6 @@ impl Runtime {
             self.require_retired_conntrack_absent(id)?;
         }
         retire_claim(&claim, manifest)?;
-        self.evict_in_process_cgroup_drained_witness(id);
         Ok(mode)
     }
 
@@ -1004,6 +1105,31 @@ impl Runtime {
         manifest: &RetirementManifest,
     ) -> Result<bool, RuntimeError> {
         self.validate_network_id(id)?;
+        let network_evidence_consistent = match manifest.network_evidence {
+            NetworkRetirementEvidence::None => {
+                manifest.namespace.is_none()
+                    && manifest
+                        .process
+                        .as_ref()
+                        .is_none_or(|process| process.network.is_none())
+            }
+            NetworkRetirementEvidence::InRecord => {
+                manifest.files.contains_key("record.json")
+                    && manifest
+                        .process
+                        .as_ref()
+                        .is_some_and(|process| process.network.is_some())
+                    && manifest.namespace.is_some()
+            }
+            NetworkRetirementEvidence::InAborted => {
+                manifest.files.contains_key("aborted.json")
+                    && !manifest.files.contains_key("record.json")
+                    && manifest.namespace.is_some()
+            }
+        };
+        if !network_evidence_consistent {
+            return Ok(false);
+        }
         let facts = RetirementManifestFacts {
             version: manifest.version,
             resource_id_matches: manifest.resource_id == id,
@@ -1025,8 +1151,13 @@ impl Runtime {
             files_empty: manifest.files.is_empty(),
             has_record_file: manifest.files.contains_key("record.json"),
             has_aborted_file: manifest.files.contains_key("aborted.json"),
-            has_network_file: manifest.files.contains_key("network.json"),
-            has_network_intent_file: manifest.files.contains_key("network-intent.json"),
+            has_network_file: match manifest.network_evidence {
+                NetworkRetirementEvidence::None => false,
+                NetworkRetirementEvidence::InRecord => manifest.files.contains_key("record.json"),
+                NetworkRetirementEvidence::InAborted => manifest.files.contains_key("aborted.json"),
+            },
+            has_network_intent_file: manifest.prepare_intent_private_netns
+                && manifest.files.contains_key(PREPARE_INTENT_FILE),
             has_uplink_intent_file: manifest.files.contains_key("uplink-intent.json"),
             has_save_backing_registered: manifest
                 .files
@@ -1055,10 +1186,12 @@ impl Runtime {
             unlaunched_network_absence: manifest.unlaunched_network_absence,
             uplink_intent: manifest.uplink_intent,
             has_private_netns: self.config.private_netns.is_some(),
-            has_network_or_uplink_file: manifest.files.keys().any(|name| {
-                let stem = name.strip_prefix(".staging-").unwrap_or(name);
-                stem.starts_with("network") || stem.starts_with("uplink")
-            }),
+            has_network_or_uplink_file: manifest.prepare_intent_private_netns
+                || manifest.network_evidence != NetworkRetirementEvidence::None
+                || manifest.files.keys().any(|name| {
+                    let stem = name.strip_prefix(".staging-").unwrap_or(name);
+                    stem.starts_with("uplink")
+                }),
             has_uplink_prepared_file: manifest.files.contains_key("uplink-prepared.json")
                 || manifest.files.contains_key(".staging-uplink-prepared.json"),
             has_save_backing: manifest.save_backing.is_some(),
@@ -1304,13 +1437,11 @@ impl Runtime {
 }
 
 fn manifest_has_launch_or_uplink_marker(manifest: &RetirementManifest) -> bool {
-    manifest.files.keys().any(|name| {
-        let name = name.strip_prefix(".staging-").unwrap_or(name);
-        name == "record.json"
-            || name == "failed-prepare.json"
-            || name == "network.json"
-            || name.starts_with("uplink-")
-    })
+    manifest.network_evidence == NetworkRetirementEvidence::InRecord
+        || manifest.files.keys().any(|name| {
+            let name = name.strip_prefix(".staging-").unwrap_or(name);
+            name == "record.json" || name == "failed-prepare.json" || name.starts_with("uplink-")
+        })
 }
 
 fn permits_unlaunched_namespace_absence(manifest: &RetirementManifest) -> bool {
@@ -1318,7 +1449,7 @@ fn permits_unlaunched_namespace_absence(manifest: &RetirementManifest) -> bool {
         manifest.process.is_some(),
         manifest.namespace.is_some(),
         manifest.files.contains_key("aborted.json"),
-        manifest.files.contains_key("network-intent.json"),
+        manifest.prepare_intent_private_netns && manifest.files.contains_key(PREPARE_INTENT_FILE),
         manifest_has_launch_or_uplink_marker(manifest),
     )
 }
@@ -1584,7 +1715,7 @@ mod tests {
         for (name, bytes) in [
             ("record.json", "{\"resource_id\":\"old\"}"),
             ("console.log", "stopped"),
-            ("network.json", "{}"),
+            ("prepare-intent.json", "{}"),
             (".staging-record.json", "{\"resource_id\":"),
         ] {
             fs::OpenOptions::new()
@@ -1612,6 +1743,8 @@ mod tests {
             uplink_intent: false,
             namespace: None,
             unlaunched_network_absence: false,
+            prepare_intent_private_netns: false,
+            network_evidence: NetworkRetirementEvidence::None,
             save_backing: None,
         };
         (temp, manifest)
@@ -1641,6 +1774,9 @@ mod tests {
             start_time_ticks: u64::MAX,
             boot_id: "ffffffff-ffff-ffff-ffff-ffffffffffff".into(),
             launch_cpu_domain: (7936..=8191).collect(),
+            jail: None,
+            cgroup: None,
+            network: None,
         });
         manifest.namespace = Some(NamespaceIdentity {
             device: u64::MAX,
@@ -1659,20 +1795,22 @@ mod tests {
     #[test]
     fn never_launched_network_failure_requires_abort_and_no_later_launch_evidence() {
         let (_temp, mut manifest) = fixture();
-        let entry = manifest.files["network.json"].clone();
+        let entry = manifest.files["prepare-intent.json"].clone();
         manifest.files.clear();
+        manifest.prepare_intent_private_netns = true;
         manifest
             .files
-            .insert("network-intent.json".into(), entry.clone());
+            .insert(PREPARE_INTENT_FILE.into(), entry.clone());
         assert!(!permits_unlaunched_namespace_absence(&manifest));
         manifest.files.insert("aborted.json".into(), entry.clone());
         assert!(permits_unlaunched_namespace_absence(&manifest));
+        manifest.prepare_intent_private_netns = false;
+        assert!(!permits_unlaunched_namespace_absence(&manifest));
+        manifest.prepare_intent_private_netns = true;
         for name in [
             "record.json",
             ".staging-record.json",
             "failed-prepare.json",
-            "network.json",
-            ".staging-network.json",
             "uplink-intent.json",
             ".staging-uplink-prepared.json",
         ] {
@@ -1680,6 +1818,9 @@ mod tests {
             assert!(!permits_unlaunched_namespace_absence(&manifest));
             manifest.files.remove(name);
         }
+        manifest.network_evidence = NetworkRetirementEvidence::InRecord;
+        assert!(!permits_unlaunched_namespace_absence(&manifest));
+        manifest.network_evidence = NetworkRetirementEvidence::None;
         manifest.namespace = Some(NamespaceIdentity {
             device: 1,
             inode: 1,
@@ -1786,6 +1927,8 @@ mod tests {
             .mode(0o700)
             .create(&claim)
             .unwrap();
+        // Synthetic stopped identity: no VM or namespace is created by this
+        // component fixture. Real host inventory must establish absence.
         runtime
             .write_new_record(
                 &claim.join("record.json"),
@@ -1795,18 +1938,13 @@ mod tests {
                     start_time_ticks: 1,
                     boot_id: "01234567-89ab-cdef-0123-456789abcdef".into(),
                     launch_cpu_domain: vec![0],
-                },
-            )
-            .unwrap();
-        // Synthetic stopped identity: no VM or namespace is created by this
-        // component fixture. Real host inventory must establish absence.
-        runtime
-            .write_new_record(
-                &claim.join("network.json"),
-                &NetworkRecord {
-                    resource_id: ID.into(),
-                    namespace_inode: u64::MAX,
-                    namespace_device: Some(u64::MAX),
+                    jail: None,
+                    cgroup: None,
+                    network: Some(NetworkRecord {
+                        resource_id: ID.into(),
+                        namespace_inode: u64::MAX,
+                        namespace_device: Some(u64::MAX),
+                    }),
                 },
             )
             .unwrap();
@@ -1949,26 +2087,30 @@ mod tests {
     fn replaced_file_is_not_deleted_and_other_files_remain() {
         let (temp, manifest) = fixture();
         let claim = temp.path().join(".claims").join(ID);
-        fs::rename(claim.join("network.json"), temp.path().join("old-network")).unwrap();
+        fs::rename(
+            claim.join("prepare-intent.json"),
+            temp.path().join("old-intent"),
+        )
+        .unwrap();
         fs::OpenOptions::new()
             .create_new(true)
             .write(true)
             .mode(0o600)
-            .open(claim.join("network.json"))
+            .open(claim.join("prepare-intent.json"))
             .unwrap()
             .write_all(b"{}")
             .unwrap();
         assert!(retire_claim(&claim, &manifest).is_err());
         assert!(claim.join("record.json").exists());
         assert!(claim.join("console.log").exists());
-        assert!(claim.join("network.json").exists());
+        assert!(claim.join("prepare-intent.json").exists());
     }
 
     #[test]
     fn changed_record_or_unrecognized_entry_blocks_all_deletion() {
         let (temp, manifest) = fixture();
         let claim = temp.path().join(".claims").join(ID);
-        fs::write(claim.join("network.json"), b"[]").unwrap();
+        fs::write(claim.join("prepare-intent.json"), b"[]").unwrap();
         assert!(retire_claim(&claim, &manifest).is_err());
         assert!(claim.join("record.json").exists());
         let (temp, manifest) = fixture();
@@ -2052,23 +2194,29 @@ mod tests {
     #[test]
     fn validate_retirement_manifest_enforces_private_netns_uplink_and_process_identity() {
         let (temp, base) = fixture();
-        let entry = base.files["network.json"].clone();
+        let entry = base.files["prepare-intent.json"].clone();
         let runtime = Runtime {
             config: config(temp.path()),
         };
 
-        // 1. private_netns: None must reject network* / uplink* claim files.
+        // 1. private_netns: None must reject network evidence / prepare_intent_private_netns / uplink* claim files.
         let mut net_manifest = base.clone();
         net_manifest.claim = None;
         net_manifest.files.clear();
-        net_manifest
-            .files
-            .insert(".staging-network.json".into(), entry.clone());
+        net_manifest.prepare_intent_private_netns = true;
         assert!(
             runtime
                 .validate_retirement_manifest(ID, &net_manifest)
                 .is_err(),
-            "private_netns: None must reject .staging-network.json"
+            "private_netns: None must reject prepare_intent_private_netns: true"
+        );
+        net_manifest.prepare_intent_private_netns = false;
+        net_manifest.network_evidence = NetworkRetirementEvidence::InRecord;
+        assert!(
+            runtime
+                .validate_retirement_manifest(ID, &net_manifest)
+                .is_err(),
+            "private_netns: None must reject network_evidence != None"
         );
 
         // 2. uplink_intent: false must reject uplink-prepared.json.
@@ -2089,6 +2237,7 @@ mod tests {
         // 3. process.pid > i32::MAX and invalid boot_id must be rejected.
         let mut proc_manifest = base;
         proc_manifest.config.private_netns = Some(PathBuf::from(format!("/run/netns/{ID}")));
+        proc_manifest.network_evidence = NetworkRetirementEvidence::InRecord;
         proc_manifest.namespace = Some(NamespaceIdentity {
             device: 1,
             inode: 2,
@@ -2099,6 +2248,9 @@ mod tests {
             start_time_ticks: 10,
             boot_id: "01234567-89ab-cdef-0123-456789abcdef".into(),
             launch_cpu_domain: vec![0],
+            jail: None,
+            cgroup: None,
+            network: None,
         });
         assert!(
             runtime
@@ -2123,9 +2275,9 @@ mod tests {
         let claim = temp.path().join(".claims").join(ID);
         let link = temp.path().join("symlink-target");
         fs::write(&link, b"target").unwrap();
-        fs::remove_file(claim.join("network.json")).unwrap();
-        std::os::unix::fs::symlink(&link, claim.join("network.json")).unwrap();
-        assert!(RetiredFile::capture(&claim.join("network.json"), false).is_err());
+        fs::remove_file(claim.join("prepare-intent.json")).unwrap();
+        std::os::unix::fs::symlink(&link, claim.join("prepare-intent.json")).unwrap();
+        assert!(RetiredFile::capture(&claim.join("prepare-intent.json"), false).is_err());
         assert!(retire_claim(&claim, &manifest).is_err());
         assert!(link.exists());
     }

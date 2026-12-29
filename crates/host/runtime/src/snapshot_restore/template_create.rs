@@ -1176,7 +1176,7 @@ fn execute_template_restore_flow(
 ) -> Result<LoadedSnapshotObservation, RuntimeError> {
     let mut phase = TemplateRestorePhase::Init;
 
-    // Persist restore-intent.json BEFORE VM launch so crash recovery always sees
+    // Persist prepare-intent.json BEFORE VM launch so crash recovery always sees
     // the exact template binding and track_dirty_pages configuration.
     (hooks.persist_intent)(intent)?;
     phase = step_template_restore(
@@ -1345,7 +1345,7 @@ impl Runtime {
 
     /// Fast-create a sandbox from an already-opened, already-verified
     /// [`VerifiedTemplateBundle`], claiming a prewarmed network shell lazily
-    /// only after claim, jail, cgroup, and `network-intent.json` are durable.
+    /// only after claim, `prepare-intent.json`, jail, and cgroup are durable.
     ///
     /// # Errors
     /// Returns [`RuntimeError`] if validation, bundle inspection checks,
@@ -1424,6 +1424,7 @@ impl Runtime {
         &self,
         id: &str,
         claim: &Path,
+        prepare_intent: &super::super::prepare_intent::PrepareIntent,
         bundle: &VerifiedTemplateBundle,
         layout: Option<&SnapshotLayout>,
         spec: &TemplateSnapshotSpec,
@@ -1431,11 +1432,19 @@ impl Runtime {
         claim_prewarm: impl FnOnce() -> Option<PrewarmedNetworkHandoff>,
         prepare_uffd: impl FnOnce(&Path, &Path) -> Result<(), RuntimeError>,
     ) -> Result<(Option<crate::RuntimeHelperGuard>, StagedLaunchOutcome), RuntimeError> {
-        self.reserve_jail(id, 0)?;
-        self.prepare_cgroup(id)?;
-        self.prepare_network_with_lazy_handoff(id, claim, claim_prewarm)?;
+        let jail = self.reserve_jail(id, 0, &prepare_intent.jail)?;
+        let cgroup = self.prepare_cgroup(id, prepare_intent.cgroup.as_ref())?;
+        let network = self.prepare_network_with_lazy_handoff(id, claim, claim_prewarm)?;
         let gate = self.acquire_helper_gate()?;
-        let record = self.spawn_jailer(id, claim)?;
+        let record = self.spawn_jailer(
+            id,
+            claim,
+            super::super::PreparedResources {
+                jail,
+                cgroup,
+                network,
+            },
+        )?;
         self.wait_api_socket(id, record.pid)?;
         self.require_launch_jail(id, 0)?;
 
@@ -1632,6 +1641,7 @@ impl Runtime {
         };
 
         let mut _gate = None;
+        let prepare_intent = self.build_prepare_intent(id, 0, None, Some(intent.clone()))?;
         let mut prepare_uffd = Some(prepare_uffd);
         let mut claim_prewarm = Some(claim_prewarm);
 
@@ -1641,8 +1651,11 @@ impl Runtime {
             &intent,
             self.config.access_token_hash.is_some(),
             TemplateRestoreHooks {
-                persist_intent: &mut |intent| {
-                    self.write_new_record(&claim.join("restore-intent.json"), intent)
+                persist_intent: &mut |_| {
+                    self.write_new_record(
+                        &claim.join(super::super::prepare_intent::PREPARE_INTENT_FILE),
+                        &prepare_intent,
+                    )
                 },
                 launch_and_stage: &mut || {
                     let cb = prepare_uffd
@@ -1652,7 +1665,15 @@ impl Runtime {
                         .take()
                         .ok_or(invalid("duplicate prewarm claim setup"))?;
                     let (gate, outcome) = self.launch_and_stage_template_vm(
-                        id, &claim, bundle, layout, spec, start, claim_cb, cb,
+                        id,
+                        &claim,
+                        &prepare_intent,
+                        bundle,
+                        layout,
+                        spec,
+                        start,
+                        claim_cb,
+                        cb,
                     )?;
                     _gate = gate;
                     Ok(outcome)
@@ -2183,8 +2204,13 @@ pub(in crate::linux) fn read_restore_intent_parent_key(
     let path = chroot_base
         .join(".claims")
         .join(id)
-        .join("restore-intent.json");
-    let intent: super::RestoreIntent = super::super::read_trusted_record(&path).ok()?;
+        .join(super::super::prepare_intent::PREPARE_INTENT_FILE);
+    let prepare: super::super::prepare_intent::PrepareIntent =
+        super::super::read_trusted_record(&path).ok()?;
+    if prepare.version != 1 || prepare.resource_id != id {
+        return None;
+    }
+    let intent = prepare.restore?;
     if intent.version != 1 || intent.resource_id != id {
         return None;
     }
@@ -2356,14 +2382,41 @@ mod tests {
             true,
             TemplateRestoreHooks {
                 persist_intent: &mut |intent| {
-                    crate::linux::write_new_record(&claim.join("restore-intent.json"), intent)?;
+                    let prepare = crate::linux::prepare_intent::PrepareIntent {
+                        version: crate::linux::prepare_intent::PREPARE_INTENT_VERSION,
+                        resource_id: intent.resource_id.clone(),
+                        host_slot: None,
+                        jail: crate::linux::jail::JailIntent {
+                            version: 1,
+                            resource_id: intent.resource_id.clone(),
+                            vm_uid: 10001,
+                            vm_gid: 10001,
+                            host_slot: None,
+                            parent: crate::linux::jail::DirectoryIdentity {
+                                device: 1,
+                                inode: 1,
+                                birth_seconds: 0,
+                                birth_nanoseconds: 0,
+                            },
+                        },
+                        cgroup: None,
+                        private_netns: false,
+                        prewarm_shell_id: None,
+                        restore: Some(intent.clone()),
+                    };
+                    crate::linux::write_new_record(
+                        &claim.join(crate::linux::prepare_intent::PREPARE_INTENT_FILE),
+                        &prepare,
+                    )?;
                     events.borrow_mut().push("persist_intent".into());
                     Ok(())
                 },
                 launch_and_stage: &mut || {
                     assert!(
-                        claim.join("restore-intent.json").exists(),
-                        "restore-intent.json must exist BEFORE VM launch"
+                        claim
+                            .join(crate::linux::prepare_intent::PREPARE_INTENT_FILE)
+                            .exists(),
+                        "prepare-intent.json must exist BEFORE VM launch"
                     );
                     events.borrow_mut().push("launch_and_stage".into());
                     Ok(StagedLaunchOutcome::WithStamp(diff_stamp.clone()))
@@ -2380,8 +2433,10 @@ mod tests {
                     }
                     if (method, path) == ("PUT", "/snapshot/load") {
                         assert!(
-                            claim.join("restore-intent.json").exists(),
-                            "restore-intent.json must exist before PUT /snapshot/load"
+                            claim
+                                .join(crate::linux::prepare_intent::PREPARE_INTENT_FILE)
+                                .exists(),
+                            "prepare-intent.json must exist before PUT /snapshot/load"
                         );
                         assert!(
                             !claim.join("restore-loaded.json").exists(),
@@ -2399,8 +2454,10 @@ mod tests {
                     }
                     if (method, path) == ("PATCH", "/vm") {
                         assert!(
-                            claim.join("restore-intent.json").exists(),
-                            "restore-intent.json must exist before PATCH /vm Resumed"
+                            claim
+                                .join(crate::linux::prepare_intent::PREPARE_INTENT_FILE)
+                                .exists(),
+                            "prepare-intent.json must exist before PATCH /vm Resumed"
                         );
                         assert!(
                             claim.join("restore-loaded.json").exists(),

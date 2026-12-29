@@ -2221,8 +2221,15 @@ mod tests {
             .unwrap()
             .ino();
         write_new_record(
-            &claim.join("network.json"),
-            &serde_json::json!({"resource_id": id, "namespace_inode": inode}),
+            &claim.join("record.json"),
+            &serde_json::json!({
+                "resource_id": id,
+                "pid": i32::MAX as u32,
+                "start_time_ticks": 1,
+                "boot_id": "01234567-89ab-cdef-0123-456789abcdef",
+                "launch_cpu_domain": [0],
+                "network": {"resource_id": id, "namespace_inode": inode}
+            }),
         )
         .unwrap();
         let guard = EgressPolicy::DenyAll.guest_guard_script(&[]).unwrap();
@@ -2584,8 +2591,15 @@ mod tests {
             .unwrap()
             .ino();
         write_new_record(
-            &partial_claim.join("network.json"),
-            &serde_json::json!({"resource_id": partial_id, "namespace_inode": partial_inode}),
+            &partial_claim.join("record.json"),
+            &serde_json::json!({
+                "resource_id": partial_id,
+                "pid": i32::MAX as u32,
+                "start_time_ticks": 1,
+                "boot_id": "01234567-89ab-cdef-0123-456789abcdef",
+                "launch_cpu_domain": [0],
+                "network": {"resource_id": partial_id, "namespace_inode": partial_inode}
+            }),
         )
         .unwrap();
         run_nft_in_namespace(

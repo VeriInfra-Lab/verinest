@@ -13,20 +13,14 @@ use std::{
 pub const MAX_CLAIM_RECORD_BYTES: u64 = 1_048_576;
 const STAGING_PREFIX: &str = ".staging-";
 pub const CLAIM_RECORD_NAMES: &[&str] = &[
+    "prepare-intent.json",
     "record.json",
-    "restore-intent.json",
     "restore-loaded.json",
     super::snapshot::diff::USED_RECORD,
-    "jail-intent.json",
-    "jail.json",
     super::save_backing::REGISTERED,
     super::save_backing::REMOVED,
     "aborted.json",
     "failed-prepare.json",
-    "network-intent.json",
-    "network.json",
-    "cgroup-intent.json",
-    "cgroup.json",
     "uplink-intent.json",
     "uplink-prepared.json",
     "uplink-aborted.json",
@@ -189,7 +183,7 @@ mod tests {
     #[test]
     fn changed_intent_foreign_links_and_unknown_targets_are_never_overwritten() {
         let temp = tempfile::tempdir().unwrap();
-        let target = temp.path().join("network.json");
+        let target = temp.path().join("prepare-intent.json");
         let stage = stage_path(&target).unwrap();
         File::options()
             .create_new(true)
@@ -220,6 +214,7 @@ mod tests {
 
     #[test]
     fn retirement_staging_names_are_finite_and_cannot_escape_the_claim() {
+        assert_eq!(CLAIM_RECORD_NAMES.len(), 11);
         for name in CLAIM_RECORD_NAMES {
             assert!(known_claim_file(name));
             assert!(known_claim_file(&format!("{STAGING_PREFIX}{name}")));
@@ -229,6 +224,13 @@ mod tests {
             ".staging-console.log",
             ".staging-../record.json",
             ".staging-unknown.json",
+            "restore-intent.json",
+            "jail-intent.json",
+            "jail.json",
+            "cgroup-intent.json",
+            "cgroup.json",
+            "network-intent.json",
+            "network.json",
         ] {
             assert!(!known_claim_file(name));
         }

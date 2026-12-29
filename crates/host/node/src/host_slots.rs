@@ -1218,25 +1218,21 @@ impl LinuxWorker {
                     .map(|(path, expected)| (path.as_path(), expected.as_ref())),
             )
         };
-        if let Some((source, backing)) = retired.manifest.released_save_backing() {
-            return runtime.with_slot_retirement(
-                &id,
-                &retired.manifest,
-                || self.require_release_position(&row, retired),
-                remove_files,
-                || {
-                    self.require_release_position(&row, retired)?;
-                    released_node_files_absent(retired)?;
-                    self.publish_free(&row)?;
-                    Ok(Some(save_backing(context, source, backing)))
-                },
-            );
-        }
-        runtime.retire(&id, &retired.manifest)?;
-        remove_files()?;
-        runtime.observe_retired(&id, &retired.manifest)?;
-        self.publish_free(&row)?;
-        Ok(None)
+        runtime.with_slot_retirement(
+            &id,
+            &retired.manifest,
+            || self.require_release_position(&row, retired),
+            remove_files,
+            || {
+                self.require_release_position(&row, retired)?;
+                released_node_files_absent(retired)?;
+                self.publish_free(&row)?;
+                Ok(retired
+                    .manifest
+                    .released_save_backing()
+                    .map(|(source, backing)| save_backing(context, source, backing)))
+            },
+        )
     }
 
     fn finish_fresh_unload(

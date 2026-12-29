@@ -71,14 +71,30 @@ impl Fixture {
         file.write_all(bytes).unwrap();
     }
     fn install_source(&self) {
+        let claim = self.layout.runtime_root().join(".claims/vm-test-1");
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(self.layout.runtime_root().join(".claims/vm-test-1"))
+            .create(&claim)
             .unwrap();
-        self.runtime
+        let jail_record = self
+            .runtime
             .reserve_jail_for_fixture("vm-test-1", self.owner)
             .unwrap();
+        crate::linux::write_new_record(
+            &claim.join("record.json"),
+            &crate::linux::ProcessRecord {
+                resource_id: "vm-test-1".into(),
+                pid: i32::MAX as u32,
+                start_time_ticks: 1,
+                boot_id: "01234567-89ab-cdef-0123-456789abcdef".into(),
+                launch_cpu_domain: vec![0],
+                jail: Some(jail_record),
+                cgroup: None,
+                network: None,
+            },
+        )
+        .unwrap();
         Self::write(&self.vm_root().join("rootfs.ext4"), b"live original disk");
         fs::DirBuilder::new()
             .mode(0o700)
@@ -157,7 +173,7 @@ fn source_change_refuses_before_any_store_unlink() {
                 fixture
                     .layout
                     .runtime_root()
-                    .join(".claims/vm-test-1/jail.json"),
+                    .join(".claims/vm-test-1/record.json"),
             )
             .unwrap(),
             _ => unreachable!(),
@@ -233,13 +249,27 @@ fn saved_material_plan_preserves_a_distinct_vm_reusing_the_same_slot_uid_and_gat
         .mode(0o700)
         .create(&successor_claim)
         .unwrap();
-    successor
+    let jail_record = successor
         .reserve_jail_for_fixture("vm-test-2", fixture.owner)
         .unwrap();
+    crate::linux::write_new_record(
+        &successor_claim.join("record.json"),
+        &crate::linux::ProcessRecord {
+            resource_id: "vm-test-2".into(),
+            pid: i32::MAX as u32,
+            start_time_ticks: 1,
+            boot_id: "01234567-89ab-cdef-0123-456789abcdef".into(),
+            launch_cpu_domain: vec![0],
+            jail: Some(jail_record),
+            cgroup: None,
+            network: None,
+        },
+    )
+    .unwrap();
     let successor_root = successor.jail_path("vm-test-2").join("root");
     Fixture::write(&successor_root.join("rootfs.ext4"), b"new VM private disk");
     Fixture::write(&successor_root.join("memory.bin"), b"new VM private RAM");
-    let witness = successor_claim.join("jail.json");
+    let witness = successor_claim.join("record.json");
     let original_witness = fs::read(&witness).unwrap();
     let original_inode = fs::metadata(&successor_root).unwrap().ino();
     assert_eq!(successor.config.vm_uid, fixture.runtime.config.vm_uid);
@@ -279,7 +309,7 @@ fn recreated_original_vm_name_cannot_be_adopted_by_a_saved_material_plan() {
     let claims = fixture.layout.runtime_root().join(".claims");
     fs::rename(claims.join("vm-test-1"), claims.join("original-claim")).unwrap();
     fixture.install_source();
-    let replacement_witness = fs::read(claims.join("vm-test-1/jail.json")).unwrap();
+    let replacement_witness = fs::read(claims.join("vm-test-1/record.json")).unwrap();
     let replacement_root = fs::metadata(fixture.vm_root()).unwrap().ino();
 
     assert!(fixture.layout.retire_full_material(&plan).is_err());
@@ -292,7 +322,7 @@ fn recreated_original_vm_name_cannot_be_adopted_by_a_saved_material_plan() {
         replacement_root
     );
     assert_eq!(
-        fs::read(claims.join("vm-test-1/jail.json")).unwrap(),
+        fs::read(claims.join("vm-test-1/record.json")).unwrap(),
         replacement_witness
     );
     assert_eq!(

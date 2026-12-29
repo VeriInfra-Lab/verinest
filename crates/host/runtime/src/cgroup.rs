@@ -3,12 +3,14 @@
 //! This module never enables controllers in shared ancestors or kills a group.
 
 use super::{
-    Runtime, RuntimeError, check_trusted_path, path_present, read_trusted_record, validate_id,
+    AbortedRecord, ProcessRecord, Runtime, RuntimeError, check_trusted_path, path_present,
+    prepare_intent::{PREPARE_INTENT_FILE, PrepareIntent},
+    read_trusted_record, validate_id,
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{Mode, OFlags, open};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -34,11 +36,15 @@ impl CgroupDrainedWitness {
     }
 }
 
-type DrainedCgroupKey = (PathBuf, String, PathBuf);
-static IN_PROCESS_DRAINED_CGROUPS: OnceLock<Mutex<BTreeSet<DrainedCgroupKey>>> = OnceLock::new();
+/// Keyed by `(chroot_base, cgroup_parent, vm_uid) -> last_drained_id` so memory
+/// is strictly O(slots) and the witness survives `retire_claim_locked` until a
+/// new VM is prepared/spawned in the same slot.
+type DrainedCgroupSlotKey = (PathBuf, PathBuf, u32);
+static IN_PROCESS_DRAINED_CGROUPS: OnceLock<Mutex<BTreeMap<DrainedCgroupSlotKey, String>>> =
+    OnceLock::new();
 
-fn drained_cgroups_registry() -> &'static Mutex<BTreeSet<DrainedCgroupKey>> {
-    IN_PROCESS_DRAINED_CGROUPS.get_or_init(|| Mutex::new(BTreeSet::new()))
+fn drained_cgroups_registry() -> &'static Mutex<BTreeMap<DrainedCgroupSlotKey, String>> {
+    IN_PROCESS_DRAINED_CGROUPS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
@@ -161,22 +167,22 @@ impl HostResources {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Intent {
-    resource_id: String,
-    parent: PathBuf,
-    parent_device: u64,
-    parent_inode: u64,
-    boot_id: String,
-    cpu_quota_us: u64,
-    memory_max_bytes: u64,
+pub(super) struct Intent {
+    pub(super) resource_id: String,
+    pub(super) parent: PathBuf,
+    pub(super) parent_device: u64,
+    pub(super) parent_inode: u64,
+    pub(super) boot_id: String,
+    pub(super) cpu_quota_us: u64,
+    pub(super) memory_max_bytes: u64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Record {
-    intent: Intent,
-    device: u64,
-    inode: u64,
+pub(super) struct Record {
+    pub(super) intent: Intent,
+    pub(super) device: u64,
+    pub(super) inode: u64,
 }
 
 impl Runtime {
@@ -184,23 +190,53 @@ impl Runtime {
         self.config.chroot_base.join(".claims").join(id)
     }
 
+    fn read_cgroup_intent(&self, id: &str) -> Result<Option<Intent>, RuntimeError> {
+        let path = self.cgroup_claim(id).join(PREPARE_INTENT_FILE);
+        if !path_present(&path)? {
+            return Ok(None);
+        }
+        let prepare: PrepareIntent = read_trusted_record(&path)?;
+        if prepare.version != 1 || prepare.resource_id != id {
+            return Err(RuntimeError::IdentityMismatch("prepare intent context"));
+        }
+        Ok(prepare.cgroup)
+    }
+
+    fn read_cgroup_record(&self, id: &str) -> Result<(Option<Record>, bool), RuntimeError> {
+        let claim = self.cgroup_claim(id);
+        let record_path = claim.join("record.json");
+        if path_present(&record_path)? {
+            let process: ProcessRecord = read_trusted_record(&record_path)?;
+            if process.resource_id != id {
+                return Err(RuntimeError::IdentityMismatch("process record context"));
+            }
+            return Ok((process.cgroup, true));
+        }
+        let aborted_path = claim.join("aborted.json");
+        if path_present(&aborted_path)? {
+            let aborted: AbortedRecord = read_trusted_record(&aborted_path)?;
+            if aborted.resource_id != id {
+                return Err(RuntimeError::IdentityMismatch("abort record context"));
+            }
+            return Ok((aborted.cgroup, true));
+        }
+        Ok((None, false))
+    }
+
     fn cgroup_settings(&self, id: &str) -> Result<Option<&HostResources>, RuntimeError> {
         validate_id(id)?;
+        let intent = self.read_cgroup_intent(id)?;
+        let (record, _) = self.read_cgroup_record(id)?;
         if let Some(settings) = &self.config.host_resources {
-            let claim = self.cgroup_claim(id);
-            if path_present(&claim.join("cgroup-intent.json"))? {
-                let intent: Intent = read_trusted_record(&claim.join("cgroup-intent.json"))?;
-                validate_intent_settings(&intent, id, settings, self.config.vcpu_count)?;
-            } else if path_present(&claim.join("cgroup.json"))? {
+            if let Some(intent) = &intent {
+                validate_intent_settings(intent, id, settings, self.config.vcpu_count)?;
+            } else if record.is_some() {
                 return Err(RuntimeError::IdentityMismatch(
                     "cgroup record lost its durable intent",
                 ));
             }
         }
-        if self.config.host_resources.is_none()
-            && (path_present(&self.cgroup_claim(id).join("cgroup-intent.json"))?
-                || path_present(&self.cgroup_claim(id).join("cgroup.json"))?)
-        {
+        if self.config.host_resources.is_none() && (intent.is_some() || record.is_some()) {
             return Err(RuntimeError::IdentityMismatch(
                 "recorded host limits cannot be disabled during recovery",
             ));
@@ -208,7 +244,11 @@ impl Runtime {
         Ok(self.config.host_resources.as_ref())
     }
 
-    fn cgroup_intent(&self, id: &str, settings: &HostResources) -> Result<Intent, RuntimeError> {
+    pub(super) fn cgroup_intent(
+        &self,
+        id: &str,
+        settings: &HostResources,
+    ) -> Result<Intent, RuntimeError> {
         let parent = fs::symlink_metadata(&settings.cgroup_parent)?;
         Ok(Intent {
             resource_id: id.to_owned(),
@@ -223,31 +263,55 @@ impl Runtime {
         })
     }
 
-    pub(super) fn prepare_cgroup(&self, id: &str) -> Result<(), RuntimeError> {
+    pub(super) fn clear_in_process_cgroup_drained_witness_for_slot(&self) {
+        if let Some(settings) = &self.config.host_resources {
+            drained_cgroups_registry()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&(
+                    self.config.chroot_base.clone(),
+                    settings.cgroup_parent.clone(),
+                    self.config.vm_uid,
+                ));
+        }
+    }
+
+    pub(super) fn prepare_cgroup(
+        &self,
+        id: &str,
+        intent: Option<&Intent>,
+    ) -> Result<Option<Record>, RuntimeError> {
         let Some(settings) = self.cgroup_settings(id)? else {
-            return Ok(());
+            return Ok(None);
         };
+        let intent = intent.ok_or(RuntimeError::IdentityMismatch(
+            "cgroup intent missing from prepare-intent.json",
+        ))?;
+        validate_intent_settings(intent, id, settings, self.config.vcpu_count)?;
         settings.validate(self.config.memory_mib)?;
+        if *intent != self.cgroup_intent(id, settings)? {
+            return Err(RuntimeError::IdentityMismatch(
+                "cgroup intent, parent, boot or limits",
+            ));
+        }
         let path = settings.cgroup_parent.join(id);
-        // Check before publishing intent: a pre-existing group is not ours.
+        // Check before creating: a pre-existing group is not ours.
         if path_present(&path)? {
             return Err(RuntimeError::AlreadyClaimed);
         }
-        let intent = self.cgroup_intent(id, settings)?;
-        self.write_new_record(&self.cgroup_claim(id).join("cgroup-intent.json"), &intent)?;
+        self.clear_in_process_cgroup_drained_witness_for_slot();
         fs::DirBuilder::new().mode(0o700).create(&path)?;
         let metadata = fs::symlink_metadata(&path)?;
         let record = Record {
-            intent,
+            intent: intent.clone(),
             device: metadata.dev(),
             inode: metadata.ino(),
         };
-        self.write_new_record(&self.cgroup_claim(id).join("cgroup.json"), &record)?;
         for (name, value) in limits(&record.intent) {
             fs::write(path.join(name), value)?;
         }
-        self.verify_cgroup(id, None)?;
-        Ok(())
+        self.verify_cgroup_with_record(id, settings, &record, None)?;
+        Ok(Some(record))
     }
 
     pub(super) fn jailer_cgroup(&self, id: &str) -> Result<Option<PathBuf>, RuntimeError> {
@@ -274,12 +338,12 @@ impl Runtime {
             return Ok(None);
         }
         let claim = self.cgroup_claim(id);
-        if !path_present(&claim.join("cgroup.json"))?
-            && !path_present(&claim.join("record.json"))?
+        let (record, has_terminal_record) = self.read_cgroup_record(id)?;
+        if record.is_none()
+            && !has_terminal_record
             && !path_present(&claim.join(".staging-record.json"))?
-            && path_present(&claim.join("cgroup-intent.json"))?
+            && let Some(intent) = self.read_cgroup_intent(id)?
         {
-            let intent: Intent = read_trusted_record(&claim.join("cgroup-intent.json"))?;
             if intent != self.cgroup_intent(id, settings)? {
                 return Err(RuntimeError::IdentityMismatch("unlaunched cgroup intent"));
             }
@@ -292,15 +356,14 @@ impl Runtime {
         Ok(Some(record.inode))
     }
 
-    fn checked_cgroup_record(
+    fn verify_cgroup_record_against_fs(
         &self,
         id: &str,
         settings: &HostResources,
-    ) -> Result<Record, RuntimeError> {
-        let record: Record = read_trusted_record(&self.cgroup_claim(id).join("cgroup.json"))?;
-        let intent: Intent =
-            read_trusted_record(&self.cgroup_claim(id).join("cgroup-intent.json"))?;
-        if intent != record.intent || record.intent != self.cgroup_intent(id, settings)? {
+        intent: &Intent,
+        record: &Record,
+    ) -> Result<(), RuntimeError> {
+        if *intent != record.intent || record.intent != self.cgroup_intent(id, settings)? {
             return Err(RuntimeError::IdentityMismatch(
                 "cgroup intent, parent, boot or limits",
             ));
@@ -317,14 +380,35 @@ impl Runtime {
                 "cgroup inode or permissions",
             ));
         }
+        Ok(())
+    }
+
+    fn checked_cgroup_record(
+        &self,
+        id: &str,
+        settings: &HostResources,
+    ) -> Result<Record, RuntimeError> {
+        let (record, _) = self.read_cgroup_record(id)?;
+        let record = record.ok_or(RuntimeError::IdentityMismatch(
+            "cgroup record missing from record.json/aborted.json",
+        ))?;
+        let intent = self
+            .read_cgroup_intent(id)?
+            .ok_or(RuntimeError::IdentityMismatch(
+                "cgroup intent missing from prepare-intent.json",
+            ))?;
+        self.verify_cgroup_record_against_fs(id, settings, &intent, &record)?;
         Ok(record)
     }
 
-    pub(super) fn verify_cgroup(&self, id: &str, pid: Option<u32>) -> Result<(), RuntimeError> {
-        let Some(settings) = self.cgroup_settings(id)? else {
-            return Ok(());
-        };
-        let record = self.checked_cgroup_record(id, settings)?;
+    fn verify_cgroup_with_record(
+        &self,
+        id: &str,
+        settings: &HostResources,
+        record: &Record,
+        pid: Option<u32>,
+    ) -> Result<(), RuntimeError> {
+        self.verify_cgroup_record_against_fs(id, settings, &record.intent, record)?;
         let path = settings.cgroup_parent.join(id);
         for (name, expected) in limits(&record.intent) {
             if fs::read_to_string(path.join(name))?.trim() != expected {
@@ -343,6 +427,14 @@ impl Runtime {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn verify_cgroup(&self, id: &str, pid: Option<u32>) -> Result<(), RuntimeError> {
+        let Some(settings) = self.cgroup_settings(id)? else {
+            return Ok(());
+        };
+        let record = self.checked_cgroup_record(id, settings)?;
+        self.verify_cgroup_with_record(id, settings, &record, pid)
     }
 
     /// Refuse cleanup success while a configured cgroup still exists.
@@ -395,8 +487,10 @@ impl Runtime {
         drained_cgroups_registry()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|(base, resource_id, _)| {
-                !(base == &self.config.chroot_base && resource_id == id)
+            .retain(|(base, _, uid), drained_id| {
+                !(base == &self.config.chroot_base
+                    && *uid == self.config.vm_uid
+                    && drained_id == id)
             });
     }
 
@@ -426,11 +520,12 @@ impl Runtime {
             && drained_cgroups_registry()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains(&(
+                .get(&(
                     self.config.chroot_base.clone(),
-                    id.to_owned(),
                     settings.cgroup_parent.clone(),
-                ));
+                    self.config.vm_uid,
+                ))
+                .is_some_and(|drained_id| drained_id == id);
         if !witness_matches && !registry_has {
             return Ok(false);
         }
@@ -439,6 +534,62 @@ impl Runtime {
             Err(RuntimeError::IdentityMismatch(_)) => Ok(false),
             Err(error) => Err(error),
         }
+    }
+
+    /// Validate an unlaunched cgroup directory against `prepare-intent.json`
+    /// and return its captured `Record` witness so `reclaim_unlaunched` can
+    /// embed it in `aborted.json` before deletion.
+    pub(super) fn capture_unlaunched_cgroup(
+        &self,
+        id: &str,
+    ) -> Result<Option<Record>, RuntimeError> {
+        let Some(settings) = self.cgroup_settings(id)? else {
+            return Ok(None);
+        };
+        let path = settings.cgroup_parent.join(id);
+        if !path_present(&path)? {
+            return Ok(None);
+        }
+        let claim = self.cgroup_claim(id);
+        let (record, has_terminal_record) = self.read_cgroup_record(id)?;
+        if let Some(record) = record {
+            let intent = self
+                .read_cgroup_intent(id)?
+                .ok_or(RuntimeError::IdentityMismatch(
+                    "cgroup intent missing from prepare-intent.json",
+                ))?;
+            self.verify_cgroup_record_against_fs(id, settings, &intent, &record)?;
+            if !fs::read_to_string(path.join("cgroup.procs"))?
+                .trim()
+                .is_empty()
+                || !cgroup_events_populated_zero(&fs::read_to_string(path.join("cgroup.events"))?)
+            {
+                return Err(RuntimeError::IdentityMismatch(
+                    "cgroup still contains tasks",
+                ));
+            }
+            return Ok(Some(record));
+        }
+        if has_terminal_record || path_present(&claim.join(".staging-record.json"))? {
+            return Err(RuntimeError::IdentityMismatch(
+                "cgroup has no identity record",
+            ));
+        }
+        let intent = self
+            .read_cgroup_intent(id)?
+            .ok_or(RuntimeError::IdentityMismatch(
+                "cgroup intent missing from prepare-intent.json",
+            ))?;
+        if intent != self.cgroup_intent(id, settings)? {
+            return Err(RuntimeError::IdentityMismatch("unlaunched cgroup intent"));
+        }
+        let inode = validate_unlaunched_cgroup_dir(&path, check_trusted_path)?;
+        let metadata = fs::symlink_metadata(&path)?;
+        Ok(Some(Record {
+            intent,
+            device: metadata.dev(),
+            inode,
+        }))
     }
 
     pub(super) fn cleanup_cgroup(
@@ -454,17 +605,26 @@ impl Runtime {
             return Ok(None);
         }
         let claim = self.cgroup_claim(id);
-        let recorded = path_present(&claim.join("cgroup.json"))?;
-        if recorded {
-            self.checked_cgroup_record(id, settings)?;
+        let (record, has_terminal_record) = self.read_cgroup_record(id)?;
+        if let Some(record) = record {
+            let intent = self
+                .read_cgroup_intent(id)?
+                .ok_or(RuntimeError::IdentityMismatch(
+                    "cgroup intent missing from prepare-intent.json",
+                ))?;
+            self.verify_cgroup_record_against_fs(id, settings, &intent, &record)?;
         } else if unlaunched
-            && !path_present(&claim.join("record.json"))?
+            && !has_terminal_record
             && !path_present(&claim.join(".staging-record.json"))?
         {
             // A private parent has one allocator, and resource IDs are never
             // reused. Reclaim only an empty intent-bound creation interrupted
             // before recording its inode, with no launch gate ever released.
-            let intent: Intent = read_trusted_record(&claim.join("cgroup-intent.json"))?;
+            let intent = self
+                .read_cgroup_intent(id)?
+                .ok_or(RuntimeError::IdentityMismatch(
+                    "cgroup intent missing from prepare-intent.json",
+                ))?;
             if intent != self.cgroup_intent(id, settings)? {
                 return Err(RuntimeError::IdentityMismatch("unlaunched cgroup intent"));
             }
@@ -489,30 +649,19 @@ impl Runtime {
                 "cgroup still contains tasks",
             ));
         }
-        if !recorded {
-            // Persist the identity before removing an interrupted creation.
-            // A repeated cleanup can then reject a replacement inode even if
-            // the outer abort marker was not committed before a crash.
-            let metadata = fs::symlink_metadata(&path)?;
-            self.write_new_record(
-                &claim.join("cgroup.json"),
-                &Record {
-                    intent: self.cgroup_intent(id, settings)?,
-                    device: metadata.dev(),
-                    inode: metadata.ino(),
-                },
-            )?;
-        }
         // rmdir also refuses child groups; never recursively remove a subtree.
         fs::remove_dir(path)?;
         drained_cgroups_registry()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert((
-                self.config.chroot_base.clone(),
+            .insert(
+                (
+                    self.config.chroot_base.clone(),
+                    settings.cgroup_parent.clone(),
+                    self.config.vm_uid,
+                ),
                 id.to_owned(),
-                settings.cgroup_parent.clone(),
-            ));
+            );
         Ok(Some(CgroupDrainedWitness {
             chroot_base: self.config.chroot_base.clone(),
             resource_id: id.to_owned(),
@@ -829,6 +978,36 @@ mod tests {
             .expect("required kernel counter")
     }
 
+    fn write_prepare_intent_with_cgroup(runtime: &Runtime, id: &str, cgroup: Intent) {
+        let claim = runtime.cgroup_claim(id);
+        write_new_record(
+            &claim.join(PREPARE_INTENT_FILE),
+            &PrepareIntent {
+                version: 1,
+                resource_id: id.to_owned(),
+                host_slot: runtime.jail_slot(),
+                jail: super::super::jail::JailIntent {
+                    version: 1,
+                    resource_id: id.to_owned(),
+                    vm_uid: runtime.config.vm_uid,
+                    vm_gid: runtime.config.vm_gid,
+                    host_slot: runtime.jail_slot(),
+                    parent: super::super::jail::DirectoryIdentity {
+                        device: 1,
+                        inode: 1,
+                        birth_seconds: 0,
+                        birth_nanoseconds: 0,
+                    },
+                },
+                cgroup: Some(cgroup),
+                private_netns: runtime.config.private_netns.is_some(),
+                prewarm_shell_id: None,
+                restore: None,
+            },
+        )
+        .unwrap();
+    }
+
     #[test]
     #[ignore = "requires root, at least two available CPUs and a dedicated cgroup v2 parent"]
     fn real_cgroup_throttles_cpu_and_contains_memory_oom() {
@@ -839,7 +1018,11 @@ mod tests {
             "CPU enforcement probe requires at least two available host CPUs"
         );
         let (runtime, work, id) = fixture();
-        runtime.prepare_cgroup(&id).unwrap();
+        let cg_intent = runtime
+            .cgroup_intent(&id, runtime.config.host_resources.as_ref().unwrap())
+            .unwrap();
+        write_prepare_intent_with_cgroup(&runtime, &id, cg_intent.clone());
+        runtime.prepare_cgroup(&id, Some(&cg_intent)).unwrap();
         let path = runtime
             .config
             .host_resources
@@ -887,7 +1070,28 @@ mod tests {
     #[ignore = "requires root and an exclusively delegated cgroup v2 parent"]
     fn real_cgroup_rejects_tampering_live_tasks_and_replacement() {
         let (runtime, work, id) = fixture();
-        runtime.prepare_cgroup(&id).unwrap();
+        let cg_intent = runtime
+            .cgroup_intent(&id, runtime.config.host_resources.as_ref().unwrap())
+            .unwrap();
+        write_prepare_intent_with_cgroup(&runtime, &id, cg_intent.clone());
+        let cg_record = runtime
+            .prepare_cgroup(&id, Some(&cg_intent))
+            .unwrap()
+            .unwrap();
+        write_new_record(
+            &runtime.cgroup_claim(&id).join("record.json"),
+            &ProcessRecord {
+                resource_id: id.clone(),
+                pid: i32::MAX as u32,
+                start_time_ticks: 1,
+                boot_id: "01234567-89ab-cdef-0123-456789abcdef".into(),
+                launch_cpu_domain: vec![0],
+                jail: None,
+                cgroup: Some(cg_record),
+                network: None,
+            },
+        )
+        .unwrap();
         let config = runtime.config.host_resources.as_ref().unwrap();
         let path = config.cgroup_parent.join(&id);
         let inode = runtime.cgroup_inode(&id).unwrap().unwrap();
@@ -931,13 +1135,9 @@ mod tests {
         let (runtime, work, id) = fixture();
         let config = runtime.config.host_resources.as_ref().unwrap();
         config.validate(runtime.config.memory_mib).unwrap();
-        let claim = runtime.cgroup_claim(&id);
         let path = config.cgroup_parent.join(&id);
-        write_new_record(
-            &claim.join("cgroup-intent.json"),
-            &runtime.cgroup_intent(&id, config).unwrap(),
-        )
-        .unwrap();
+        let cg_intent = runtime.cgroup_intent(&id, config).unwrap();
+        write_prepare_intent_with_cgroup(&runtime, &id, cg_intent);
         fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
         runtime.reclaim_unlaunched(&id).unwrap();
         assert!(runtime.was_reclaimed_unlaunched(&id).unwrap());
@@ -1091,18 +1291,27 @@ mod tests {
         );
 
         // Cold restart (no witness, not in in-process registry) -> Ok(false), even with
-        // cgroup-intent.json and cgroup.json persisted on disk.
+        // prepare-intent.json and record.json persisted on disk.
         let claim = rt.cgroup_claim(id);
         let intent = rt
             .cgroup_intent(id, rt.config.host_resources.as_ref().unwrap())
             .unwrap();
-        write_new_record(&claim.join("cgroup-intent.json"), &intent).unwrap();
+        write_prepare_intent_with_cgroup(&rt, id, intent.clone());
         write_new_record(
-            &claim.join("cgroup.json"),
-            &Record {
-                intent,
-                device: 1,
-                inode: 2,
+            &claim.join("record.json"),
+            &ProcessRecord {
+                resource_id: id.to_owned(),
+                pid: i32::MAX as u32,
+                start_time_ticks: 1,
+                boot_id: "01234567-89ab-cdef-0123-456789abcdef".into(),
+                launch_cpu_domain: vec![0],
+                jail: None,
+                cgroup: Some(Record {
+                    intent,
+                    device: 1,
+                    inode: 2,
+                }),
+                network: None,
             },
         )
         .unwrap();
@@ -1135,16 +1344,16 @@ mod tests {
                     .unwrap()
             );
 
-            // In-process registry entry permits witness=None until evicted.
+            // In-process registry entry permits witness=None until cleared by slot reuse.
             drained_cgroups_registry()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert((chroot_base, id.to_owned(), parent));
+                .insert((chroot_base, parent, rt.config.vm_uid), id.to_owned());
             assert!(
                 rt.cgroup_leaf_proven_empty_and_removed_with(id, None, |_| true)
                     .unwrap()
             );
-            rt.evict_in_process_cgroup_drained_witness(id);
+            rt.clear_in_process_cgroup_drained_witness_for_slot();
             assert!(
                 !rt.cgroup_leaf_proven_empty_and_removed_with(id, None, |_| true)
                     .unwrap()
@@ -1195,7 +1404,7 @@ mod tests {
         let intent = rt
             .cgroup_intent(id, rt.config.host_resources.as_ref().unwrap())
             .unwrap();
-        write_new_record(&claim.join("cgroup-intent.json"), &intent).unwrap();
+        write_prepare_intent_with_cgroup(&rt, id, intent);
         fs::write(claim.join(".staging-record.json"), b"{}").unwrap();
         assert!(rt.cleanup_cgroup(id, true).is_err());
         assert!(rt.cgroup_inode(id).is_err());
@@ -1312,7 +1521,28 @@ mod tests {
             cgroup_v2_kill_supported(parent),
             "delegated cgroup v2 parent must support cgroup.kill"
         );
-        runtime.prepare_cgroup(&id).unwrap();
+        let cg_intent = runtime
+            .cgroup_intent(&id, runtime.config.host_resources.as_ref().unwrap())
+            .unwrap();
+        write_prepare_intent_with_cgroup(&runtime, &id, cg_intent.clone());
+        let cg_record = runtime
+            .prepare_cgroup(&id, Some(&cg_intent))
+            .unwrap()
+            .unwrap();
+        write_new_record(
+            &runtime.cgroup_claim(&id).join("record.json"),
+            &ProcessRecord {
+                resource_id: id.clone(),
+                pid: i32::MAX as u32,
+                start_time_ticks: 1,
+                boot_id: "01234567-89ab-cdef-0123-456789abcdef".into(),
+                launch_cpu_domain: vec![0],
+                jail: None,
+                cgroup: Some(cg_record),
+                network: None,
+            },
+        )
+        .unwrap();
         let path = parent.join(&id);
         {
             let child = ChildGuard(Command::new("/usr/bin/sleep").arg("60").spawn().unwrap());

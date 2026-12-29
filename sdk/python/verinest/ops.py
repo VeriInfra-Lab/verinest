@@ -1405,7 +1405,7 @@ def compute_host_metadata_envelope(
         raise ValueError(f"max_live_sandboxes must be positive, got {max_live_sandboxes!r}")
     live = min(positions, live_cap)
     incarnation_targets = 5  # host_slots::retirement_paths().len()
-    claim_record_names = 17  # sandbox_runtime::CLAIM_RECORD_NAMES.len()
+    claim_record_names = 11  # sandbox_runtime::CLAIM_RECORD_NAMES.len()
     stage_files = 2  # node_staging::STAGE_FILES.len()
     max_node_payload = 16 * MIB  # node_staging::MAX_PAYLOAD
     max_claim_record_bytes = 1 * MIB  # sandbox_runtime::MAX_CLAIM_RECORD_BYTES

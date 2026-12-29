@@ -1,7 +1,12 @@
 //! A jail is reserved and durably identified before the launch gate opens.
 //! Its immutable witness survives physical deletion until claim retirement.
 
-use super::{Runtime, RuntimeError, path_present, staging::MAX_CLAIM_RECORD_BYTES, validate_id};
+use super::{
+    AbortedRecord, ProcessRecord, Runtime, RuntimeError, path_present,
+    prepare_intent::{PREPARE_INTENT_FILE, PrepareIntent},
+    staging::MAX_CLAIM_RECORD_BYTES,
+    validate_id,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
@@ -13,7 +18,7 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JailObservation {
     Absent,
-    /// Interrupted creation backed by a durable `jail-intent.json`, with no
+    /// Interrupted creation backed by a durable `prepare-intent.json`, with no
     /// `record.json` and only empty `jail` / optional empty `root` directories.
     /// Never grants launch or launched-cleanup authority.
     UnlaunchedIntent {
@@ -38,10 +43,10 @@ impl JailObservation {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct DirectoryIdentity {
-    device: u64,
-    inode: u64,
-    birth_seconds: i64,
-    birth_nanoseconds: u32,
+    pub(super) device: u64,
+    pub(super) inode: u64,
+    pub(super) birth_seconds: i64,
+    pub(super) birth_nanoseconds: u32,
 }
 
 impl DirectoryIdentity {
@@ -102,31 +107,39 @@ pub fn accepts_jail_witness_record(
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct JailIntent {
-    version: u32,
-    resource_id: String,
-    vm_uid: u32,
-    vm_gid: u32,
-    host_slot: Option<[u64; 3]>,
-    parent: DirectoryIdentity,
+pub(super) struct JailIntent {
+    pub(super) version: u32,
+    pub(super) resource_id: String,
+    pub(super) vm_uid: u32,
+    pub(super) vm_gid: u32,
+    pub(super) host_slot: Option<[u64; 3]>,
+    pub(super) parent: DirectoryIdentity,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct JailRecord {
-    version: u32,
-    resource_id: String,
-    vm_uid: u32,
-    vm_gid: u32,
-    host_slot: Option<[u64; 3]>,
-    parent: DirectoryIdentity,
-    jail: DirectoryIdentity,
-    root: DirectoryIdentity,
+pub(super) struct UnlaunchedJailRecord {
+    pub(super) parent: DirectoryIdentity,
+    pub(super) jail: DirectoryIdentity,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct JailRecord {
+    pub(super) version: u32,
+    pub(super) resource_id: String,
+    pub(super) vm_uid: u32,
+    pub(super) vm_gid: u32,
+    pub(super) host_slot: Option<[u64; 3]>,
+    pub(super) parent: DirectoryIdentity,
+    pub(super) jail: DirectoryIdentity,
+    pub(super) root: DirectoryIdentity,
 }
 
 /// Read only the registered original jail root for finite Full-material
 /// retirement. No live slot, credential, current boot, or KVM is required.
 /// The caller already holds the protected layout's original runtime FD.
+#[allow(clippy::too_many_lines)]
 pub(super) fn capture_root_for_retirement(
     runtime: &File,
     executable: &str,
@@ -170,7 +183,7 @@ pub(super) fn capture_root_for_retirement(
     let file = File::from(
         rustix::fs::openat(
             &claim,
-            "jail.json",
+            "record.json",
             rustix::fs::OFlags::RDONLY
                 | rustix::fs::OFlags::NOFOLLOW
                 | rustix::fs::OFlags::NONBLOCK
@@ -202,8 +215,16 @@ pub(super) fn capture_root_for_retirement(
             "capture jail witness changed",
         ));
     }
-    crate::snapshot_store::matches_entry(&claim, std::ffi::OsStr::new("jail.json"), &file)?;
-    let record: JailRecord = serde_json::from_slice(&bytes)?;
+    crate::snapshot_store::matches_entry(&claim, std::ffi::OsStr::new("record.json"), &file)?;
+    let process: ProcessRecord = serde_json::from_slice(&bytes)?;
+    if process.resource_id != id {
+        return Err(RuntimeError::IdentityMismatch(
+            "capture jail process record resource id",
+        ));
+    }
+    let record = process.jail.ok_or(RuntimeError::IdentityMismatch(
+        "capture original jail witness missing from record.json",
+    ))?;
     let jail_meta = jail.metadata()?;
     if !accepts_jail_witness_record(
         record.version,
@@ -408,23 +429,11 @@ impl Runtime {
             .join(id)
     }
 
-    fn jail_record_path(&self, id: &str) -> PathBuf {
-        self.config
-            .chroot_base
-            .join(".claims")
-            .join(id)
-            .join("jail.json")
+    fn jail_claim_dir(&self, id: &str) -> PathBuf {
+        self.config.chroot_base.join(".claims").join(id)
     }
 
-    fn jail_intent_path(&self, id: &str) -> PathBuf {
-        self.config
-            .chroot_base
-            .join(".claims")
-            .join(id)
-            .join("jail-intent.json")
-    }
-
-    fn jail_slot(&self) -> Option<[u64; 3]> {
+    pub(super) fn jail_slot(&self) -> Option<[u64; 3]> {
         self.config
             .host_slot
             .as_ref()
@@ -472,16 +481,7 @@ impl Runtime {
         Ok(Some(serde_json::from_slice(&bytes)?))
     }
 
-    fn read_jail_intent(&self, id: &str, owner: u32) -> Result<Option<JailIntent>, RuntimeError> {
-        let Some(intent): Option<JailIntent> = self.read_claim_json(
-            &self.jail_intent_path(id),
-            owner,
-            "jail intent identity",
-            "jail intent exceeds bound",
-        )?
-        else {
-            return Ok(None);
-        };
+    fn validate_jail_intent(&self, id: &str, intent: &JailIntent) -> Result<(), RuntimeError> {
         if intent.version != 1
             || intent.resource_id != id
             || intent.vm_uid != self.config.vm_uid
@@ -492,19 +492,10 @@ impl Runtime {
         {
             return Err(RuntimeError::IdentityMismatch("jail intent context"));
         }
-        Ok(Some(intent))
+        Ok(())
     }
 
-    fn read_jail_record(&self, id: &str, owner: u32) -> Result<Option<JailRecord>, RuntimeError> {
-        let Some(record): Option<JailRecord> = self.read_claim_json(
-            &self.jail_record_path(id),
-            owner,
-            "jail witness identity",
-            "jail witness exceeds bound",
-        )?
-        else {
-            return Ok(None);
-        };
+    fn validate_jail_record(&self, id: &str, record: &JailRecord) -> Result<(), RuntimeError> {
         if record.version != 1
             || record.resource_id != id
             || record.vm_uid != self.config.vm_uid
@@ -516,107 +507,221 @@ impl Runtime {
         {
             return Err(RuntimeError::IdentityMismatch("jail witness context"));
         }
-        Ok(Some(record))
+        Ok(())
     }
 
-    fn write_jail_record<T: Serialize>(
-        &self,
-        path: &Path,
-        value: &T,
-        staged: bool,
-    ) -> Result<(), RuntimeError> {
-        if staged {
-            self.write_new_record(path, value)
-        } else {
-            super::write_new_record(path, value)
+    fn read_jail_intent(&self, id: &str, owner: u32) -> Result<Option<JailIntent>, RuntimeError> {
+        let Some(prepare): Option<PrepareIntent> = self.read_claim_json(
+            &self.jail_claim_dir(id).join(PREPARE_INTENT_FILE),
+            owner,
+            "jail intent identity",
+            "jail intent exceeds bound",
+        )?
+        else {
+            return Ok(None);
+        };
+        if prepare.version != 1
+            || prepare.resource_id != id
+            || prepare.host_slot != self.jail_slot()
+        {
+            return Err(RuntimeError::IdentityMismatch("prepare intent context"));
         }
+        self.validate_jail_intent(id, &prepare.jail)?;
+        Ok(Some(prepare.jail))
     }
 
-    /// Root production callers pass zero; tests use their isolated fixture owner.
-    pub(super) fn reserve_jail(&self, id: &str, owner: u32) -> Result<(), RuntimeError> {
-        self.reserve_jail_inner(id, owner, true)
-    }
-
-    // Controlled current-account fixture only. The real producer below still
-    // captures the original open directory/birth identities and full slot;
-    // root-owned bounded staging is independently exercised by the existing
-    // privileged registration test, never disabled in production.
-    #[cfg(test)]
-    pub(super) fn reserve_jail_for_fixture(
+    fn read_jail_record(
         &self,
         id: &str,
         owner: u32,
-    ) -> Result<(), RuntimeError> {
-        self.reserve_jail_inner(id, owner, false)
+    ) -> Result<(Option<JailRecord>, Option<UnlaunchedJailRecord>, bool), RuntimeError> {
+        let claim = self.jail_claim_dir(id);
+        if let Some(process) = self.read_claim_json::<ProcessRecord>(
+            &claim.join("record.json"),
+            owner,
+            "jail witness identity",
+            "jail witness exceeds bound",
+        )? {
+            if process.resource_id != id {
+                return Err(RuntimeError::IdentityMismatch("process record context"));
+            }
+            if let Some(record) = process.jail {
+                self.validate_jail_record(id, &record)?;
+                return Ok((Some(record), None, true));
+            }
+            return Ok((None, None, true));
+        }
+        if let Some(aborted) = self.read_claim_json::<AbortedRecord>(
+            &claim.join("aborted.json"),
+            owner,
+            "jail abort witness identity",
+            "jail abort witness exceeds bound",
+        )? {
+            if aborted.resource_id != id {
+                return Err(RuntimeError::IdentityMismatch("abort record context"));
+            }
+            if let Some(record) = aborted.jail {
+                self.validate_jail_record(id, &record)?;
+                return Ok((Some(record), None, true));
+            }
+            if let Some(unlaunched) = aborted.unlaunched_jail {
+                if unlaunched.parent.inode == 0
+                    || unlaunched.parent.birth_nanoseconds >= 1_000_000_000
+                    || unlaunched.jail.inode == 0
+                    || unlaunched.jail.birth_nanoseconds >= 1_000_000_000
+                {
+                    return Err(RuntimeError::IdentityMismatch("unlaunched jail witness"));
+                }
+                return Ok((None, Some(unlaunched), true));
+            }
+            return Ok((None, None, true));
+        }
+        Ok((None, None, false))
     }
 
-    fn reserve_jail_inner(&self, id: &str, owner: u32, staged: bool) -> Result<(), RuntimeError> {
+    /// Build the `JailIntent` before writing `prepare-intent.json`.
+    /// Creates `firecracker/` parent dir if missing and always syncs
+    /// `chroot_base` so a prior interrupted `mkdir` cannot leave an unsynced
+    /// parent entry across power loss.
+    pub(super) fn build_jail_intent(
+        &self,
+        id: &str,
+        owner: u32,
+    ) -> Result<JailIntent, RuntimeError> {
         validate_id(id)?;
-        let record_path = self.jail_record_path(id);
-        let intent_path = self.jail_intent_path(id);
-        if path_present(&record_path)?
-            || path_present(&record_path.with_file_name(".staging-jail.json"))?
-            || path_present(&intent_path)?
-            || path_present(&intent_path.with_file_name(".staging-jail-intent.json"))?
+        let claim = self.jail_claim_dir(id);
+        if path_present(&claim.join("record.json"))?
+            || path_present(&claim.join(".staging-record.json"))?
+            || path_present(&claim.join("aborted.json"))?
+            || path_present(&claim.join(".staging-aborted.json"))?
+            || path_present(&claim.join(PREPARE_INTENT_FILE))?
+            || path_present(&claim.join(format!(".staging-{PREPARE_INTENT_FILE}")))?
         {
             return Err(RuntimeError::AlreadyClaimed);
         }
         owned_directory(&self.config.chroot_base, owner, false)?;
         owned_directory(&self.config.chroot_base.join(".claims"), owner, true)?;
-        owned_directory(
-            record_path.parent().ok_or(RuntimeError::InvalidId)?,
-            owner,
-            true,
-        )?;
+        owned_directory(&claim, owner, true)?;
         let jail = self.jail_path(id);
         let parent = jail.parent().ok_or(RuntimeError::InvalidId)?;
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(parent)
-            .or_else(|error| {
-                if error.kind() == io::ErrorKind::AlreadyExists {
-                    Ok(())
-                } else {
-                    Err(error)
-                }
-            })?;
+        match fs::DirBuilder::new().mode(0o700).create(parent) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
         let parent_identity = owned_directory(parent, owner, false)?;
         File::open(&self.config.chroot_base)?.sync_all()?;
         // Never adopt or attach an intent to a pre-existing resource.
         if path_present(&jail)? {
             return Err(RuntimeError::AlreadyClaimed);
         }
-        let parent_dir_id = DirectoryIdentity::capture(&parent_identity)?;
-        let intent = JailIntent {
+        Ok(JailIntent {
             version: 1,
             resource_id: id.to_owned(),
             vm_uid: self.config.vm_uid,
             vm_gid: self.config.vm_gid,
             host_slot: self.jail_slot(),
-            parent: parent_dir_id.clone(),
+            parent: DirectoryIdentity::capture(&parent_identity)?,
+        })
+    }
+
+    /// Root production callers pass zero; tests use their isolated fixture owner.
+    pub(super) fn reserve_jail(
+        &self,
+        id: &str,
+        owner: u32,
+        intent: &JailIntent,
+    ) -> Result<JailRecord, RuntimeError> {
+        self.reserve_jail_inner(id, owner, intent)
+    }
+
+    // Controlled current-account fixture only. Persists `prepare-intent.json`
+    // and reserves the jail directory, returning the immutable `JailRecord`
+    // for callers to embed into `record.json`.
+    #[cfg(test)]
+    pub(super) fn reserve_jail_for_fixture(
+        &self,
+        id: &str,
+        owner: u32,
+    ) -> Result<JailRecord, RuntimeError> {
+        let intent = self.build_jail_intent(id, owner)?;
+        let prepare = PrepareIntent {
+            version: 1,
+            resource_id: id.to_owned(),
+            host_slot: self.jail_slot(),
+            jail: intent.clone(),
+            cgroup: None,
+            private_netns: self.config.private_netns.is_some(),
+            prewarm_shell_id: None,
+            restore: None,
         };
-        self.write_jail_record(&intent_path, &intent, staged)?;
+        super::write_new_record(&self.jail_claim_dir(id).join(PREPARE_INTENT_FILE), &prepare)?;
+        self.reserve_jail_inner(id, owner, &intent)
+    }
+
+    fn reserve_jail_inner(
+        &self,
+        id: &str,
+        owner: u32,
+        intent: &JailIntent,
+    ) -> Result<JailRecord, RuntimeError> {
+        validate_id(id)?;
+        self.validate_jail_intent(id, intent)?;
+        let claim = self.jail_claim_dir(id);
+        if path_present(&claim.join("record.json"))?
+            || path_present(&claim.join(".staging-record.json"))?
+            || path_present(&claim.join("aborted.json"))?
+            || path_present(&claim.join(".staging-aborted.json"))?
+        {
+            return Err(RuntimeError::AlreadyClaimed);
+        }
+        owned_directory(&self.config.chroot_base, owner, false)?;
+        owned_directory(&self.config.chroot_base.join(".claims"), owner, true)?;
+        owned_directory(&claim, owner, true)?;
+        let jail = self.jail_path(id);
+        let parent = jail.parent().ok_or(RuntimeError::InvalidId)?;
+        let parent_identity = owned_directory(parent, owner, false)?;
+        if !intent.parent.matches(&parent_identity)? {
+            return Err(RuntimeError::IdentityMismatch(
+                "jail intent parent identity changed",
+            ));
+        }
+        // Never adopt or attach to a pre-existing resource.
+        if path_present(&jail)? {
+            return Err(RuntimeError::AlreadyClaimed);
+        }
         fs::DirBuilder::new().mode(0o700).create(&jail)?;
         let root = jail.join("root");
         fs::DirBuilder::new().mode(0o700).create(&root)?;
+        let jail_dir = owned_directory(&jail, owner, true)?;
+        let root_dir = owned_directory(&root, owner, true)?;
         let record = JailRecord {
             version: 1,
             resource_id: id.to_owned(),
             vm_uid: self.config.vm_uid,
             vm_gid: self.config.vm_gid,
             host_slot: self.jail_slot(),
-            parent: parent_dir_id,
-            jail: DirectoryIdentity::capture(&owned_directory(&jail, owner, true)?)?,
-            root: DirectoryIdentity::capture(&owned_directory(&root, owner, true)?)?,
+            parent: intent.parent.clone(),
+            jail: DirectoryIdentity::capture(&jail_dir)?,
+            root: DirectoryIdentity::capture(&root_dir)?,
         };
         File::open(&root)?.sync_all()?;
         File::open(&jail)?.sync_all()?;
         File::open(parent)?.sync_all()?;
-        // If publication fails or the controller dies before it, the durable
-        // jail-intent.json lets startup inventory and unlaunched cleanup verify
-        // and remove only an empty directory. No child can have passed the gate.
-        self.write_jail_record(&record_path, &record, staged)?;
-        self.require_launch_jail(id, owner)
+        let jail_meta = jail_dir.metadata()?;
+        if !accepts_jail_witness_record(
+            record.version,
+            record.resource_id == id,
+            record.vm_uid,
+            record.vm_gid,
+            record.parent.matches(&parent_identity)?,
+            record.jail.matches(&jail_dir)?,
+            jail_meta.uid() == owner,
+            jail_meta.mode(),
+        ) {
+            return Err(RuntimeError::IdentityMismatch("reserved jail witness"));
+        }
+        Ok(record)
     }
 
     /// Read-only identity evidence; never adopts an unregistered directory.
@@ -635,13 +740,46 @@ impl Runtime {
             .map(|(observation, _)| observation)
     }
 
+    fn inspect_rootless_unlaunched_jail(
+        jail: &Path,
+        owner: u32,
+        current: &fs::Metadata,
+        witness: &UnlaunchedJailRecord,
+    ) -> Result<(JailObservation, Option<File>), RuntimeError> {
+        let parent = owned_directory(jail.parent().ok_or(RuntimeError::InvalidId)?, owner, false)?;
+        if !witness.parent.matches(&parent)? {
+            return Err(RuntimeError::IdentityMismatch(
+                "unlaunched jail parent identity changed",
+            ));
+        }
+        let directory = open_private_jail_dir(jail, owner, current)?;
+        if !witness.jail.matches(&directory)? {
+            return Err(RuntimeError::IdentityMismatch(
+                "unlaunched jail directory identity changed",
+            ));
+        }
+        if verify_empty_unlaunched_intent_jail(&directory, owner)?.is_some() {
+            return Err(RuntimeError::IdentityMismatch(
+                "rootless unlaunched jail unexpectedly contains root",
+            ));
+        }
+        let dir_meta = directory.metadata()?;
+        Ok((
+            JailObservation::UnlaunchedIntent {
+                device: dir_meta.dev(),
+                inode: dir_meta.ino(),
+            },
+            None,
+        ))
+    }
+
     fn inspect_jail(
         &self,
         id: &str,
         owner: u32,
     ) -> Result<(JailObservation, Option<File>), RuntimeError> {
         validate_id(id)?;
-        let record = self.read_jail_record(id, owner)?;
+        let (record, unlaunched_jail, has_terminal_record) = self.read_jail_record(id, owner)?;
         let jail = self.jail_path(id);
         if let Some(record) = &record {
             let parent =
@@ -656,12 +794,18 @@ impl Runtime {
             return Ok((JailObservation::Absent, None));
         };
         let Some(record) = record else {
+            if let Some(witness) = unlaunched_jail {
+                return Self::inspect_rootless_unlaunched_jail(&jail, owner, &current, &witness);
+            }
+            if has_terminal_record {
+                return Ok((JailObservation::Unregistered, None));
+            }
             let Some(intent) = self.read_jail_intent(id, owner)? else {
                 return Ok((JailObservation::Unregistered, None));
             };
-            let record_path = self.jail_record_path(id);
-            if path_present(&record_path.with_file_name("record.json"))?
-                || path_present(&record_path.with_file_name(".staging-record.json"))?
+            let claim = self.jail_claim_dir(id);
+            if path_present(&claim.join("record.json"))?
+                || path_present(&claim.join(".staging-record.json"))?
             {
                 return Err(RuntimeError::IdentityMismatch(
                     "unlaunched jail has a process record",
@@ -767,28 +911,111 @@ impl Runtime {
         }
     }
 
+    /// Validate an unlaunched jail directory against `prepare-intent.json`
+    /// and return either its full `JailRecord` (if `root` exists) or its
+    /// rootless `UnlaunchedJailRecord` (if only `firecracker/<id>` exists) so
+    /// `reclaim_unlaunched` can embed it in `aborted.json` before deletion.
+    pub(super) fn capture_unlaunched_jail(
+        &self,
+        id: &str,
+        owner: u32,
+    ) -> Result<(Option<JailRecord>, Option<UnlaunchedJailRecord>), RuntimeError> {
+        validate_id(id)?;
+        let claim = self.jail_claim_dir(id);
+        if path_present(&claim.join("record.json"))?
+            || path_present(&claim.join(".staging-record.json"))?
+        {
+            return Err(RuntimeError::IdentityMismatch(
+                "unlaunched jail has a process record",
+            ));
+        }
+        match self.observe_jail_for_owner(id, owner)? {
+            JailObservation::Absent => Ok((None, None)),
+            JailObservation::Unregistered => Err(RuntimeError::IdentityMismatch(
+                "unregistered jail directory",
+            )),
+            JailObservation::Registered { .. } => {
+                let (record, unlaunched, _) = self.read_jail_record(id, owner)?;
+                Ok((record, unlaunched))
+            }
+            JailObservation::UnlaunchedIntent { .. } => {
+                let intent =
+                    self.read_jail_intent(id, owner)?
+                        .ok_or(RuntimeError::IdentityMismatch(
+                            "unregistered jail directory",
+                        ))?;
+                let jail = self.jail_path(id);
+                let parent =
+                    owned_directory(jail.parent().ok_or(RuntimeError::InvalidId)?, owner, false)?;
+                if !intent.parent.matches(&parent)? {
+                    return Err(RuntimeError::IdentityMismatch(
+                        "jail intent parent identity changed",
+                    ));
+                }
+                let name = std::ffi::CString::new(id).map_err(|_| RuntimeError::InvalidId)?;
+                let directory = directory_at(&parent, &name)?
+                    .ok_or(RuntimeError::IdentityMismatch("jail vanished"))?;
+                let dir_meta = directory.metadata()?;
+                if dir_meta.uid() != owner || dir_meta.mode() & 0o077 != 0 {
+                    return Err(RuntimeError::IdentityMismatch(
+                        "unlaunched jail directory permissions",
+                    ));
+                }
+                let root = verify_empty_unlaunched_intent_jail(&directory, owner)?;
+                let jail_id = DirectoryIdentity::capture(&directory)?;
+                let Some(root) = root else {
+                    return Ok((
+                        None,
+                        Some(UnlaunchedJailRecord {
+                            parent: intent.parent,
+                            jail: jail_id,
+                        }),
+                    ));
+                };
+                Ok((
+                    Some(JailRecord {
+                        version: 1,
+                        resource_id: id.to_owned(),
+                        vm_uid: self.config.vm_uid,
+                        vm_gid: self.config.vm_gid,
+                        host_slot: self.jail_slot(),
+                        parent: intent.parent,
+                        jail: jail_id,
+                        root: DirectoryIdentity::capture(&root)?,
+                    }),
+                    None,
+                ))
+            }
+        }
+    }
+
     fn cleanup_unlaunched_intent_jail(
         &self,
         id: &str,
         owner: u32,
         before_delete: impl FnOnce(),
     ) -> Result<(), RuntimeError> {
-        let record_path = self.jail_record_path(id);
-        if path_present(&record_path.with_file_name("record.json"))?
-            || path_present(&record_path.with_file_name(".staging-record.json"))?
+        let claim = self.jail_claim_dir(id);
+        if path_present(&claim.join("record.json"))?
+            || path_present(&claim.join(".staging-record.json"))?
         {
             return Err(RuntimeError::IdentityMismatch(
                 "unlaunched jail has a process record",
             ));
         }
-        let intent = self
-            .read_jail_intent(id, owner)?
-            .ok_or(RuntimeError::IdentityMismatch(
-                "unregistered jail directory",
-            ))?;
+        let (_, aborted_unlaunched, _) = self.read_jail_record(id, owner)?;
+        let expected_parent = if let Some(ref witness) = aborted_unlaunched {
+            witness.parent.clone()
+        } else {
+            self.read_jail_intent(id, owner)?
+                .ok_or(RuntimeError::IdentityMismatch(
+                    "unregistered jail directory",
+                ))?
+                .parent
+        };
         let jail = self.jail_path(id);
         let parent = owned_directory(jail.parent().ok_or(RuntimeError::InvalidId)?, owner, false)?;
-        if !intent.parent.matches(&parent)? {
+        if !expected_parent.matches(&parent)? {
             return Err(RuntimeError::IdentityMismatch(
                 "jail intent parent identity changed",
             ));
@@ -804,28 +1031,22 @@ impl Runtime {
         }
         let root = verify_empty_unlaunched_intent_jail(&directory, owner)?;
         let jail_id = DirectoryIdentity::capture(&directory)?;
+        if let Some(witness) = aborted_unlaunched {
+            if root.is_some() || !witness.jail.matches(&directory)? {
+                return Err(RuntimeError::IdentityMismatch(
+                    "rootless unlaunched jail changed before cleanup",
+                ));
+            }
+            before_delete();
+            unlink_directory(&parent, &name, &jail_id, true)?;
+            return Ok(());
+        }
         if let Some(root) = root {
             let root_id = DirectoryIdentity::capture(&root)?;
-            let record = JailRecord {
-                version: 1,
-                resource_id: id.to_owned(),
-                vm_uid: self.config.vm_uid,
-                vm_gid: self.config.vm_gid,
-                host_slot: self.jail_slot(),
-                parent: intent.parent,
-                jail: jail_id.clone(),
-                root: root_id.clone(),
-            };
-            self.write_new_record(&record_path, &record)?;
             before_delete();
             unlink_directory(&directory, c"root", &root_id, false)?;
             unlink_directory(&parent, &name, &jail_id, true)?;
         } else {
-            if path_present(&record_path.with_file_name(".staging-jail.json"))? {
-                return Err(RuntimeError::IdentityMismatch(
-                    "staged jail witness exists without root directory",
-                ));
-            }
             before_delete();
             unlink_directory(&parent, &name, &jail_id, true)?;
         }
@@ -839,13 +1060,7 @@ impl Runtime {
         unlaunched: bool,
         before_delete: impl FnOnce(),
     ) -> Result<(), RuntimeError> {
-        let claim = owned_directory(
-            self.jail_record_path(id)
-                .parent()
-                .ok_or(RuntimeError::InvalidId)?,
-            owner,
-            true,
-        )?;
+        let claim = owned_directory(&self.jail_claim_dir(id), owner, true)?;
         rustix::fs::flock(&claim, rustix::fs::FlockOperation::LockExclusive)
             .map_err(io::Error::from)?;
         match self.observe_jail_for_owner(id, owner)? {
@@ -866,9 +1081,8 @@ impl Runtime {
             JailObservation::Registered { .. } => {}
         }
         let jail = self.jail_path(id);
-        let record = self
-            .read_jail_record(id, owner)?
-            .ok_or(RuntimeError::MissingRecord)?;
+        let (record, _, _) = self.read_jail_record(id, owner)?;
+        let record = record.ok_or(RuntimeError::MissingRecord)?;
         let parent = owned_directory(jail.parent().ok_or(RuntimeError::InvalidId)?, owner, false)?;
         let name = std::ffi::CString::new(id).map_err(|_| RuntimeError::InvalidId)?;
         let directory =
@@ -896,9 +1110,9 @@ impl Runtime {
             ));
         }
         if unlaunched {
-            let record_path = self.jail_record_path(id);
-            if path_present(&record_path.with_file_name("record.json"))?
-                || path_present(&record_path.with_file_name(".staging-record.json"))?
+            let claim_path = self.jail_claim_dir(id);
+            if path_present(&claim_path.join("record.json"))?
+                || path_present(&claim_path.join(".staging-record.json"))?
             {
                 return Err(RuntimeError::IdentityMismatch(
                     "unlaunched jail has a process record",
@@ -925,7 +1139,7 @@ impl Runtime {
             unlink_directory(&directory, c"root", &record.root, false)?;
         }
         unlink_directory(&parent, &name, &record.jail, true)?;
-        // Keep jail.json unchanged: a cleanup retry must reject a replacement.
+        // Keep witness inside record.json / aborted.json unchanged: cleanup retry rejects replacement.
         Ok(())
     }
 }
@@ -982,20 +1196,73 @@ mod tests {
         (temp, runtime, rustix::process::geteuid().as_raw())
     }
 
+    fn write_prepare_intent_fixture(runtime: &Runtime, id: &str, owner: u32) -> JailIntent {
+        let intent = runtime.build_jail_intent(id, owner).unwrap();
+        let prepare = PrepareIntent {
+            version: 1,
+            resource_id: id.to_owned(),
+            host_slot: runtime.jail_slot(),
+            jail: intent.clone(),
+            cgroup: None,
+            private_netns: runtime.config.private_netns.is_some(),
+            prewarm_shell_id: None,
+            restore: None,
+        };
+        super::super::write_new_record(
+            &runtime.jail_claim_dir(id).join(PREPARE_INTENT_FILE),
+            &prepare,
+        )
+        .unwrap();
+        intent
+    }
+
+    fn write_process_record_fixture(runtime: &Runtime, id: &str, jail: Option<JailRecord>) {
+        super::super::write_new_record(
+            &runtime.jail_claim_dir(id).join("record.json"),
+            &super::super::ProcessRecord {
+                resource_id: id.to_owned(),
+                pid: i32::MAX as u32,
+                start_time_ticks: 1,
+                boot_id: "01234567-89ab-cdef-0123-456789abcdef".into(),
+                launch_cpu_domain: vec![0],
+                jail,
+                cgroup: None,
+                network: None,
+            },
+        )
+        .unwrap();
+    }
+
+    fn write_aborted_record_fixture(runtime: &Runtime, id: &str, jail: Option<JailRecord>) {
+        super::super::write_new_record(
+            &runtime.jail_claim_dir(id).join("aborted.json"),
+            &super::super::AbortedRecord {
+                resource_id: id.to_owned(),
+                jail,
+                unlaunched_jail: None,
+                cgroup: None,
+                network: None,
+            },
+        )
+        .unwrap();
+    }
+
     #[test]
     fn reservation_precedes_launch_and_empty_unlaunched_abort_retains_its_witness() {
         let (_temp, runtime, owner) = fixture();
         assert!(runtime.require_launch_jail(ID, owner).is_err());
-        runtime.reserve_jail(ID, owner).unwrap();
-        runtime.require_launch_jail(ID, owner).unwrap();
+        let intent = write_prepare_intent_fixture(&runtime, ID, owner);
+        let jail_record = runtime.reserve_jail(ID, owner, &intent).unwrap();
+        assert!(runtime.require_launch_jail(ID, owner).is_err());
+        write_aborted_record_fixture(&runtime, ID, Some(jail_record));
         runtime.cleanup_jail(ID, owner, true).unwrap();
         assert_eq!(
             runtime.observe_jail_for_owner(ID, owner).unwrap(),
             JailObservation::Absent
         );
-        assert!(runtime.jail_record_path(ID).exists());
+        assert!(runtime.jail_claim_dir(ID).join("aborted.json").exists());
         runtime.cleanup_jail(ID, owner, true).unwrap();
-        assert!(runtime.reserve_jail(ID, owner).is_err());
+        assert!(runtime.reserve_jail(ID, owner, &intent).is_err());
         assert!(!runtime.jail_path(ID).exists());
     }
 
@@ -1003,7 +1270,9 @@ mod tests {
     fn first_cleanup_preserves_replaced_jail_and_root_directories() {
         for replace_root in [false, true] {
             let (temp, runtime, owner) = fixture();
-            runtime.reserve_jail(ID, owner).unwrap();
+            let intent = write_prepare_intent_fixture(&runtime, ID, owner);
+            let jail_record = runtime.reserve_jail(ID, owner, &intent).unwrap();
+            write_process_record_fixture(&runtime, ID, Some(jail_record));
             let target = if replace_root {
                 runtime.jail_path(ID).join("root")
             } else {
@@ -1032,12 +1301,15 @@ mod tests {
     #[test]
     fn repeated_cleanup_preserves_a_replacement_directory_and_the_original_witness() {
         let (_temp, runtime, owner) = fixture();
-        runtime.reserve_jail(ID, owner).unwrap();
+        let intent = write_prepare_intent_fixture(&runtime, ID, owner);
+        let jail_record = runtime.reserve_jail(ID, owner, &intent).unwrap();
+        write_process_record_fixture(&runtime, ID, Some(jail_record));
         let jail = runtime.jail_path(ID);
         let original = File::open(&jail).unwrap();
         let original_identity = original.metadata().unwrap();
         fs::write(jail.join("root/private-disk"), b"original").unwrap();
-        let witness = fs::read(runtime.jail_record_path(ID)).unwrap();
+        let witness_path = runtime.jail_claim_dir(ID).join("record.json");
+        let witness = fs::read(&witness_path).unwrap();
         runtime.cleanup_jail(ID, owner, false).unwrap();
         fs::DirBuilder::new().mode(0o700).create(&jail).unwrap();
         let replacement = fs::symlink_metadata(&jail).unwrap();
@@ -1049,11 +1321,11 @@ mod tests {
         fs::write(&canary, b"must remain").unwrap();
         assert!(runtime.cleanup_jail(ID, owner, false).is_err());
         assert_eq!(fs::read(canary).unwrap(), b"must remain");
-        assert_eq!(fs::read(runtime.jail_record_path(ID)).unwrap(), witness);
+        assert_eq!(fs::read(&witness_path).unwrap(), witness);
     }
 
     #[test]
-    fn preexisting_jail_is_rejected_without_writing_jail_intent() {
+    fn preexisting_jail_is_rejected_without_writing_prepare_intent() {
         let (_temp, runtime, owner) = fixture();
         let jail = runtime.jail_path(ID);
         fs::DirBuilder::new()
@@ -1062,15 +1334,20 @@ mod tests {
             .create(&jail)
             .unwrap();
         assert!(matches!(
-            runtime.reserve_jail(ID, owner),
+            runtime.build_jail_intent(ID, owner),
             Err(RuntimeError::AlreadyClaimed)
         ));
-        assert!(!runtime.jail_intent_path(ID).exists());
+        assert!(
+            !runtime
+                .jail_claim_dir(ID)
+                .join(PREPARE_INTENT_FILE)
+                .exists()
+        );
     }
 
     #[test]
     fn interrupted_reservation_with_intent_observes_and_cleans_empty_unlaunched_jail() {
-        // Interrupted creation with valid intent (no root, empty root, partial .staging-jail.json).
+        // Interrupted creation with valid prepare-intent.json (no root, empty root, partial .staging-record.json).
         for (root_created, staged) in [(false, false), (true, false), (true, true)] {
             let (_temp, runtime, owner) = fixture();
             let jail = runtime.jail_path(ID);
@@ -1091,7 +1368,21 @@ mod tests {
                 host_slot: runtime.jail_slot(),
                 parent: parent_id,
             };
-            super::super::write_new_record(&runtime.jail_intent_path(ID), &intent).unwrap();
+            let prepare = PrepareIntent {
+                version: 1,
+                resource_id: ID.to_owned(),
+                host_slot: runtime.jail_slot(),
+                jail: intent.clone(),
+                cgroup: None,
+                private_netns: false,
+                prewarm_shell_id: None,
+                restore: None,
+            };
+            super::super::write_new_record(
+                &runtime.jail_claim_dir(ID).join(PREPARE_INTENT_FILE),
+                &prepare,
+            )
+            .unwrap();
             fs::DirBuilder::new().mode(0o700).create(&jail).unwrap();
             if root_created {
                 fs::DirBuilder::new()
@@ -1100,32 +1391,16 @@ mod tests {
                     .unwrap();
             }
             if staged {
-                let record = JailRecord {
-                    version: 1,
-                    resource_id: ID.to_owned(),
-                    vm_uid: runtime.config.vm_uid,
-                    vm_gid: runtime.config.vm_gid,
-                    host_slot: runtime.jail_slot(),
-                    parent: intent.parent.clone(),
-                    jail: DirectoryIdentity::capture(&owned_directory(&jail, owner, true).unwrap())
-                        .unwrap(),
-                    root: DirectoryIdentity::capture(
-                        &owned_directory(&jail.join("root"), owner, true).unwrap(),
-                    )
-                    .unwrap(),
-                };
-                let bytes = serde_json::to_vec(&record).unwrap();
                 let mut f = File::options()
                     .create_new(true)
                     .write(true)
                     .mode(0o600)
-                    .open(
-                        runtime
-                            .jail_record_path(ID)
-                            .with_file_name(".staging-jail.json"),
-                    )
+                    .open(runtime.jail_claim_dir(ID).join(".staging-record.json"))
                     .unwrap();
-                std::io::Write::write_all(&mut f, &bytes[..bytes.len() / 2]).unwrap();
+                std::io::Write::write_all(&mut f, b"{\"resource_id\":").unwrap();
+                assert!(runtime.observe_jail_for_owner(ID, owner).is_err());
+                assert!(runtime.cleanup_jail(ID, owner, true).is_err());
+                fs::remove_file(runtime.jail_claim_dir(ID).join(".staging-record.json")).unwrap();
             }
 
             assert!(matches!(
@@ -1136,7 +1411,7 @@ mod tests {
             assert!(runtime.cleanup_jail(ID, owner, false).is_err());
 
             // Presence of record.json must fail closed.
-            let rec_path = runtime.jail_record_path(ID).with_file_name("record.json");
+            let rec_path = runtime.jail_claim_dir(ID).join("record.json");
             fs::write(&rec_path, b"{}").unwrap();
             assert!(runtime.observe_jail_for_owner(ID, owner).is_err());
             assert!(runtime.cleanup_jail(ID, owner, true).is_err());
@@ -1153,18 +1428,17 @@ mod tests {
             assert!(runtime.cleanup_jail(ID, owner, true).is_err());
             fs::remove_file(&foreign).unwrap();
 
-            // Valid empty unlaunched cleanup succeeds and leaves Absent.
+            // Capture witness (full when root exists, rootless otherwise), then cleanup succeeds and leaves Absent.
+            let (full_captured, rootless_captured) =
+                runtime.capture_unlaunched_jail(ID, owner).unwrap();
+            assert_eq!(full_captured.is_some(), root_created);
+            assert_eq!(rootless_captured.is_some(), !root_created);
             runtime.cleanup_jail(ID, owner, true).unwrap();
             assert_eq!(
                 runtime.observe_jail_for_owner(ID, owner).unwrap(),
                 JailObservation::Absent
             );
             assert!(!jail.exists());
-            if root_created {
-                assert!(runtime.jail_record_path(ID).exists());
-            } else {
-                assert!(!runtime.jail_record_path(ID).exists());
-            }
         }
     }
 
@@ -1186,9 +1460,7 @@ mod tests {
             }
             if staged {
                 fs::write(
-                    runtime
-                        .jail_record_path(ID)
-                        .with_file_name(".staging-jail.json"),
+                    runtime.jail_claim_dir(ID).join(".staging-record.json"),
                     b"{\"version\":",
                 )
                 .unwrap();
@@ -1207,7 +1479,6 @@ mod tests {
     fn markerless_legacy_absence_can_finish_but_presence_is_never_adopted() {
         let (_temp, runtime, owner) = fixture();
         runtime.cleanup_jail(ID, owner, true).unwrap();
-        assert!(!runtime.jail_record_path(ID).exists());
         let jail = runtime.jail_path(ID);
         fs::DirBuilder::new()
             .recursive(true)
@@ -1217,7 +1488,7 @@ mod tests {
         fs::write(jail.join("foreign"), b"keep").unwrap();
         assert!(runtime.cleanup_jail(ID, owner, true).is_err());
         assert!(runtime.cleanup_jail(ID, owner, false).is_err());
-        assert!(runtime.reserve_jail(ID, owner).is_err());
+        assert!(runtime.build_jail_intent(ID, owner).is_err());
         assert_eq!(fs::read(jail.join("foreign")).unwrap(), b"keep");
     }
 
@@ -1225,23 +1496,30 @@ mod tests {
     fn unlaunched_abort_refuses_unknown_contents_and_a_committed_process_record() {
         for has_process in [false, true] {
             let (_temp, runtime, owner) = fixture();
-            runtime.reserve_jail(ID, owner).unwrap();
+            let intent = write_prepare_intent_fixture(&runtime, ID, owner);
+            let jail_record = runtime.reserve_jail(ID, owner, &intent).unwrap();
             let foreign = if has_process {
-                runtime.jail_record_path(ID).with_file_name("record.json")
+                write_process_record_fixture(&runtime, ID, Some(jail_record));
+                runtime.jail_claim_dir(ID).join("record.json")
             } else {
-                runtime.jail_path(ID).join("root/foreign")
+                let p = runtime.jail_path(ID).join("root/foreign");
+                fs::write(&p, b"keep").unwrap();
+                p
             };
-            fs::write(&foreign, b"keep").unwrap();
             assert!(runtime.cleanup_jail(ID, owner, true).is_err());
             assert!(runtime.jail_path(ID).join("root").exists());
-            assert_eq!(fs::read(foreign).unwrap(), b"keep");
+            if !has_process {
+                assert_eq!(fs::read(foreign).unwrap(), b"keep");
+            }
         }
     }
 
     #[test]
     fn changed_parent_and_configuration_cannot_turn_registered_resources_into_absence() {
         let (temp, mut runtime, owner) = fixture();
-        runtime.reserve_jail(ID, owner).unwrap();
+        let intent = write_prepare_intent_fixture(&runtime, ID, owner);
+        let jail_record = runtime.reserve_jail(ID, owner, &intent).unwrap();
+        write_process_record_fixture(&runtime, ID, Some(jail_record));
         runtime.config.vm_uid += 1;
         assert!(runtime.cleanup_jail(ID, owner, false).is_err());
         runtime.config.vm_uid -= 1;
@@ -1255,57 +1533,42 @@ mod tests {
     #[test]
     fn partial_physical_deletion_keeps_the_witness_and_cannot_release_a_missing_root_gate() {
         let (_temp, runtime, owner) = fixture();
-        runtime.reserve_jail(ID, owner).unwrap();
+        let intent = write_prepare_intent_fixture(&runtime, ID, owner);
+        let jail_record = runtime.reserve_jail(ID, owner, &intent).unwrap();
+        write_process_record_fixture(&runtime, ID, Some(jail_record));
         fs::remove_dir(runtime.jail_path(ID).join("root")).unwrap();
         assert!(runtime.require_launch_jail(ID, owner).is_err());
         runtime.cleanup_jail(ID, owner, false).unwrap();
-        assert!(runtime.jail_record_path(ID).exists());
+        assert!(runtime.jail_claim_dir(ID).join("record.json").exists());
     }
 
     #[test]
     fn production_cleanup_retry_preserves_replacement_after_lost_receipt() {
         let (_temp, runtime, owner) = fixture();
-        runtime.reserve_jail(ID, owner).unwrap();
-        super::super::write_new_record(
-            &runtime.jail_record_path(ID).with_file_name("record.json"),
-            &super::super::ProcessRecord {
-                resource_id: ID.to_owned(),
-                pid: i32::MAX as u32,
-                start_time_ticks: 1,
-                boot_id: "01234567-89ab-cdef-0123-456789abcdef".into(),
-                launch_cpu_domain: vec![0],
-            },
-        )
-        .unwrap();
+        let intent = write_prepare_intent_fixture(&runtime, ID, owner);
+        let jail_record = runtime.reserve_jail(ID, owner, &intent).unwrap();
+        write_process_record_fixture(&runtime, ID, Some(jail_record));
         let jail = runtime.jail_path(ID);
         let original = File::open(&jail).unwrap();
         runtime.cleanup_for_owner(ID, owner).unwrap();
-        let witness = fs::read(runtime.jail_record_path(ID)).unwrap();
+        let witness_path = runtime.jail_claim_dir(ID).join("record.json");
+        let witness = fs::read(&witness_path).unwrap();
         fs::DirBuilder::new().mode(0o700).create(&jail).unwrap();
         fs::write(jail.join("foreign-canary"), b"keep").unwrap();
         assert!(runtime.cleanup_for_owner(ID, owner).is_err());
         assert_eq!(fs::read(jail.join("foreign-canary")).unwrap(), b"keep");
-        assert_eq!(fs::read(runtime.jail_record_path(ID)).unwrap(), witness);
+        assert_eq!(fs::read(&witness_path).unwrap(), witness);
         drop(original);
     }
 
     #[test]
     fn refused_cgroup_cleanup_preserves_the_registered_private_disk() {
         let (temp, mut runtime, owner) = fixture();
-        runtime.reserve_jail(ID, owner).unwrap();
+        let intent = write_prepare_intent_fixture(&runtime, ID, owner);
+        let jail_record = runtime.reserve_jail(ID, owner, &intent).unwrap();
         let disk = runtime.jail_path(ID).join("root/private-disk");
         fs::write(&disk, b"keep until every host task is ruled out").unwrap();
-        super::super::write_new_record(
-            &runtime.jail_record_path(ID).with_file_name("record.json"),
-            &super::super::ProcessRecord {
-                resource_id: ID.into(),
-                pid: i32::MAX as u32,
-                start_time_ticks: 1,
-                boot_id: "01234567-89ab-cdef-0123-456789abcdef".into(),
-                launch_cpu_domain: vec![0],
-            },
-        )
-        .unwrap();
+        write_process_record_fixture(&runtime, ID, Some(jail_record));
         let parent = temp.path().join("groups");
         fs::create_dir_all(parent.join(ID)).unwrap();
         runtime.config.host_resources = Some(super::super::HostResources {
@@ -1328,7 +1591,9 @@ mod tests {
     #[test]
     fn opened_directory_cleanup_never_walks_a_substituted_jail_path() {
         let (temp, runtime, owner) = fixture();
-        runtime.reserve_jail(ID, owner).unwrap();
+        let intent = write_prepare_intent_fixture(&runtime, ID, owner);
+        let jail_record = runtime.reserve_jail(ID, owner, &intent).unwrap();
+        write_process_record_fixture(&runtime, ID, Some(jail_record));
         let jail = runtime.jail_path(ID);
         fs::write(jail.join("root/private-disk"), b"old disk").unwrap();
         let saved = temp.path().join("saved-original");
@@ -1386,11 +1651,10 @@ mod tests {
     #[test]
     fn changed_birth_identity_is_rejected_even_when_device_and_inode_match() {
         let (_temp, runtime, owner) = fixture();
-        runtime.reserve_jail(ID, owner).unwrap();
-        let path = runtime.jail_record_path(ID);
-        let mut record: JailRecord = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        record.jail.birth_seconds = record.jail.birth_seconds.wrapping_sub(1);
-        fs::write(path, serde_json::to_vec(&record).unwrap()).unwrap();
+        let intent = write_prepare_intent_fixture(&runtime, ID, owner);
+        let mut jail_record = runtime.reserve_jail(ID, owner, &intent).unwrap();
+        jail_record.jail.birth_seconds = jail_record.jail.birth_seconds.wrapping_sub(1);
+        write_process_record_fixture(&runtime, ID, Some(jail_record));
         assert!(runtime.cleanup_jail(ID, owner, false).is_err());
         assert!(runtime.jail_path(ID).exists());
     }
@@ -1398,10 +1662,9 @@ mod tests {
     #[test]
     fn staging_record_blocks_unlaunched_jail_inspection_and_cleanup() {
         let (_temp, runtime, owner) = fixture();
-        runtime.reserve_jail(ID, owner).unwrap();
-        let staging_record = runtime
-            .jail_record_path(ID)
-            .with_file_name(".staging-record.json");
+        let intent = write_prepare_intent_fixture(&runtime, ID, owner);
+        let _jail_record = runtime.reserve_jail(ID, owner, &intent).unwrap();
+        let staging_record = runtime.jail_claim_dir(ID).join(".staging-record.json");
         fs::write(&staging_record, b"{}").unwrap();
         assert!(matches!(
             runtime.cleanup_jail(ID, owner, true),
@@ -1410,9 +1673,6 @@ mod tests {
             ))
         ));
         assert!(runtime.jail_path(ID).exists());
-
-        // Also reject unlaunched intent jail when .staging-record.json exists.
-        fs::remove_file(runtime.jail_record_path(ID)).unwrap();
         assert!(matches!(
             runtime.inspect_jail(ID, owner),
             Err(RuntimeError::IdentityMismatch(
@@ -1452,20 +1712,43 @@ mod tests {
                 max_data_routes_per_slot: 2,
             },
         });
-        runtime.reserve_jail(BOUNDED_ID, owner).unwrap();
-        let witness = runtime.jail_record_path(BOUNDED_ID);
-        assert!(!witness.with_file_name(".staging-jail.json").exists());
-        let record: JailRecord = serde_json::from_slice(&fs::read(&witness).unwrap()).unwrap();
-        assert_eq!(record.host_slot, Some([0, 9_000_000, 900_001]));
+        let intent = runtime.build_jail_intent(BOUNDED_ID, owner).unwrap();
+        let prepare = PrepareIntent {
+            version: 1,
+            resource_id: BOUNDED_ID.to_owned(),
+            host_slot: runtime.jail_slot(),
+            jail: intent.clone(),
+            cgroup: None,
+            private_netns: false,
+            prewarm_shell_id: None,
+            restore: None,
+        };
         runtime
             .write_new_record(
-                &witness.with_file_name("record.json"),
+                &runtime.jail_claim_dir(BOUNDED_ID).join(PREPARE_INTENT_FILE),
+                &prepare,
+            )
+            .unwrap();
+        let jail_record = runtime.reserve_jail(BOUNDED_ID, owner, &intent).unwrap();
+        let witness = runtime.jail_claim_dir(BOUNDED_ID).join("record.json");
+        assert!(
+            !witness
+                .with_file_name(format!(".staging-{PREPARE_INTENT_FILE}"))
+                .exists()
+        );
+        assert_eq!(jail_record.host_slot, Some([0, 9_000_000, 900_001]));
+        runtime
+            .write_new_record(
+                &witness,
                 &super::super::ProcessRecord {
                     resource_id: BOUNDED_ID.into(),
                     pid: i32::MAX as u32,
                     start_time_ticks: 1,
                     boot_id: "01234567-89ab-cdef-0123-456789abcdef".into(),
                     launch_cpu_domain: vec![0],
+                    jail: Some(jail_record),
+                    cgroup: None,
+                    network: None,
                 },
             )
             .unwrap();
@@ -1477,7 +1760,7 @@ mod tests {
         assert!(
             String::from_utf8(bytes.clone())
                 .unwrap()
-                .contains("jail.json")
+                .contains("record.json")
         );
         let restored = serde_json::from_slice(&bytes).unwrap();
         runtime.retire(BOUNDED_ID, &restored).unwrap();

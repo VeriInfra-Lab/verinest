@@ -271,7 +271,7 @@ fn partial_prepare_network_intent_is_reclaimed_by_exact_identity() {
     let claim = config.chroot_base.join(".claims").join(&name);
     fs::create_dir_all(&claim).unwrap();
     fs::set_permissions(&claim, fs::Permissions::from_mode(0o700)).unwrap();
-    let intent = claim.join("network-intent.json");
+    let intent = claim.join("prepare-intent.json");
     fs::write(
         &intent,
         serde_json::json!({"resource_id": name}).to_string(),

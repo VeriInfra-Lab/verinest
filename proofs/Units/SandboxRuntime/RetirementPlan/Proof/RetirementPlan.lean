@@ -7,6 +7,7 @@ namespace Proofs.Units.SandboxRuntime.RetirementPlan
 open Aeneas Aeneas.Std Result
 open Extracted.SandboxRuntime
 open Extracted.SandboxRuntime.linux.retirement
+open Extracted.SandboxRuntime.linux.prepare_intent
 
 @[qedup.proof of := ClaimDirIdentityMatchesIff]
 theorem claim_dir_identity_matches_iff_ok : ClaimDirIdentityMatchesIff := by
@@ -551,5 +552,176 @@ theorem decide_pre_delete_netns_probe_mode_legacy_iff_ok :
     cases all_tracked_helpers_reaped <;>
     cases exclusive_helper_gate_held <;>
     simp
+
+private theorem classify_absent_no_intent_eval
+    (intent_valid has_record has_restore_loaded
+     has_terminal_marker has_unknown_file any_physical_resource_present : Bool) :
+    classify_prepare_crash_cleanup
+      false false intent_valid has_record
+      has_restore_loaded has_terminal_marker has_unknown_file
+      any_physical_resource_present =
+    ok (if has_record || has_restore_loaded ||
+           has_terminal_marker || has_unknown_file || any_physical_resource_present
+        then PrepareCrashCleanupAction.RejectInvalidOrLoaded
+        else PrepareCrashCleanupAction.CleanAbsentClaim) := by
+  unfold classify_prepare_crash_cleanup
+  cases intent_valid <;>
+    cases has_record <;>
+    cases has_restore_loaded <;>
+    cases has_terminal_marker <;>
+    cases has_unknown_file <;>
+    cases any_physical_resource_present <;>
+    simp
+
+private theorem classify_absent_with_intent_eval
+    (intent_valid has_record has_restore_loaded
+     has_terminal_marker has_unknown_file any_physical_resource_present : Bool) :
+    classify_prepare_crash_cleanup
+      false true intent_valid has_record
+      has_restore_loaded has_terminal_marker has_unknown_file
+      any_physical_resource_present =
+    ok PrepareCrashCleanupAction.RejectInvalidOrLoaded := by
+  unfold classify_prepare_crash_cleanup
+  cases intent_valid <;>
+    cases has_record <;>
+    cases has_restore_loaded <;>
+    cases has_terminal_marker <;>
+    cases has_unknown_file <;>
+    cases any_physical_resource_present <;>
+    simp
+
+private theorem classify_present_no_intent_eval
+    (intent_valid has_record has_restore_loaded
+     has_terminal_marker has_unknown_file any_physical_resource_present : Bool) :
+    classify_prepare_crash_cleanup
+      true false intent_valid has_record
+      has_restore_loaded has_terminal_marker has_unknown_file
+      any_physical_resource_present =
+    ok (if has_unknown_file || has_terminal_marker || has_restore_loaded ||
+           has_record || any_physical_resource_present
+        then PrepareCrashCleanupAction.RejectInvalidOrLoaded
+        else PrepareCrashCleanupAction.CleanUnlaunchedClaimOnly) := by
+  unfold classify_prepare_crash_cleanup
+  cases intent_valid <;>
+    cases has_record <;>
+    cases has_restore_loaded <;>
+    cases has_terminal_marker <;>
+    cases has_unknown_file <;>
+    cases any_physical_resource_present <;>
+    simp
+
+private theorem classify_present_with_intent_eval
+    (intent_valid has_record has_restore_loaded
+     has_terminal_marker has_unknown_file any_physical_resource_present : Bool) :
+    classify_prepare_crash_cleanup
+      true true intent_valid has_record
+      has_restore_loaded has_terminal_marker has_unknown_file
+      any_physical_resource_present =
+    ok (if has_unknown_file || has_terminal_marker || has_restore_loaded || !intent_valid
+        then PrepareCrashCleanupAction.RejectInvalidOrLoaded
+        else if has_record
+        then PrepareCrashCleanupAction.ReconcileLaunchedProcess
+        else PrepareCrashCleanupAction.CleanUnlaunchedPreparedResources) := by
+  unfold classify_prepare_crash_cleanup
+  cases intent_valid <;>
+    cases has_record <;>
+    cases has_restore_loaded <;>
+    cases has_terminal_marker <;>
+    cases has_unknown_file <;>
+    cases any_physical_resource_present <;>
+    simp
+
+private theorem classify_prepare_crash_cleanup_eval
+    (has_claim_dir has_prepare_intent intent_valid has_record
+     has_restore_loaded has_terminal_marker has_unknown_file
+     any_physical_resource_present : Bool) :
+    classify_prepare_crash_cleanup
+      has_claim_dir has_prepare_intent intent_valid has_record
+      has_restore_loaded has_terminal_marker has_unknown_file
+      any_physical_resource_present =
+    ok (if !has_claim_dir then
+          if has_prepare_intent || has_record ||
+             has_restore_loaded || has_terminal_marker ||
+             has_unknown_file || any_physical_resource_present
+          then PrepareCrashCleanupAction.RejectInvalidOrLoaded
+          else PrepareCrashCleanupAction.CleanAbsentClaim
+        else if has_unknown_file || has_terminal_marker || has_restore_loaded then
+          PrepareCrashCleanupAction.RejectInvalidOrLoaded
+        else if !has_prepare_intent then
+          if has_record || any_physical_resource_present
+          then PrepareCrashCleanupAction.RejectInvalidOrLoaded
+          else PrepareCrashCleanupAction.CleanUnlaunchedClaimOnly
+        else if !intent_valid then
+          PrepareCrashCleanupAction.RejectInvalidOrLoaded
+        else if has_record then
+          PrepareCrashCleanupAction.ReconcileLaunchedProcess
+        else
+          PrepareCrashCleanupAction.CleanUnlaunchedPreparedResources) := by
+  cases has_claim_dir <;> cases has_prepare_intent
+  · simpa using classify_absent_no_intent_eval intent_valid has_record
+      has_restore_loaded has_terminal_marker has_unknown_file any_physical_resource_present
+  · simpa using classify_absent_with_intent_eval intent_valid has_record
+      has_restore_loaded has_terminal_marker has_unknown_file any_physical_resource_present
+  · rw [classify_present_no_intent_eval]
+    cases has_unknown_file <;> cases has_terminal_marker <;> cases has_restore_loaded <;>
+      cases has_record <;> cases any_physical_resource_present <;> simp
+  · rw [classify_present_with_intent_eval]
+    cases has_unknown_file <;> cases has_terminal_marker <;> cases has_restore_loaded <;>
+      cases intent_valid <;> cases has_record <;> simp
+
+@[qedup.proof of := ClassifyPrepareCrashCleanupExhaustive]
+theorem classify_prepare_crash_cleanup_exhaustive_ok :
+    ClassifyPrepareCrashCleanupExhaustive := by
+  intro has_claim_dir has_prepare_intent intent_valid has_record
+    has_restore_loaded has_terminal_marker has_unknown_file
+    any_physical_resource_present
+  rw [classify_prepare_crash_cleanup_eval]
+  cases has_claim_dir <;>
+    cases has_prepare_intent <;>
+    cases intent_valid <;>
+    cases has_record <;>
+    cases has_restore_loaded <;>
+    cases has_terminal_marker <;>
+    cases has_unknown_file <;>
+    cases any_physical_resource_present <;>
+    simp
+
+@[qedup.proof of := PrepareCrashCleanupNeverOrphansPhysical]
+theorem prepare_crash_cleanup_never_orphans_physical_ok :
+    PrepareCrashCleanupNeverOrphansPhysical := by
+  intro has_claim_dir has_prepare_intent intent_valid has_record
+    has_restore_loaded has_terminal_marker has_unknown_file
+    any_physical_resource_present hphys
+  subst hphys
+  rw [classify_prepare_crash_cleanup_eval]
+  cases has_claim_dir <;>
+    cases has_prepare_intent <;>
+    cases intent_valid <;>
+    cases has_record <;>
+    cases has_restore_loaded <;>
+    cases has_terminal_marker <;>
+    cases has_unknown_file <;>
+    simp
+
+@[qedup.proof of := PrepareCrashCleanupForbidsResetAfterLoaded]
+theorem prepare_crash_cleanup_forbids_reset_after_loaded_ok :
+    PrepareCrashCleanupForbidsResetAfterLoaded := by
+  intro has_claim_dir has_prepare_intent intent_valid has_record
+    has_restore_loaded has_terminal_marker has_unknown_file
+    any_physical_resource_present hblocked
+  rw [classify_prepare_crash_cleanup_eval]
+  rcases hblocked with rfl | rfl | rfl <;>
+    (cases has_claim_dir <;>
+     cases has_prepare_intent <;>
+     cases intent_valid <;>
+     cases has_record <;>
+     simp)
+
+@[qedup.proof of := DecideClaimFileDeletionPhaseExhaustive]
+theorem decide_claim_file_deletion_phase_exhaustive_ok :
+    DecideClaimFileDeletionPhaseExhaustive := by
+  intro is_record is_prepare_intent
+  unfold decide_claim_file_deletion_phase
+  cases is_record <;> cases is_prepare_intent <;> simp
 
 end Proofs.Units.SandboxRuntime.RetirementPlan

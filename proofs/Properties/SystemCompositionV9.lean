@@ -5,6 +5,7 @@ import Proofs.Properties.ResumeLineageSafety
 import Proofs.Properties.MaterialRetentionSafety
 import Proofs.Properties.FastCommitLazyReclaim.FastCommitLazyReclaim
 import Proofs.Properties.StutteringCoalescing.StutteringCoalescing
+import Proofs.Properties.ConsolidatedPrepareIntent.ConsolidatedPrepareIntent
 import Proofs.Properties.CrossServiceLiveness.CrossServiceLiveness
 import Proofs.Properties.HostRuntimeSafety
 import Proofs.Properties.Mode2BranchdIsolationSafety
@@ -77,6 +78,7 @@ open Proofs.Properties.ResumeLineageSafety
 open Proofs.Properties.MaterialRetentionSafety
 open Proofs.Properties.FastCommitLazyReclaim
 open Proofs.Properties.StutteringCoalescing
+open Proofs.Properties.ConsolidatedPrepareIntent
 open Proofs.Properties.CrossServiceLiveness
 open Proofs.Properties.HostRuntimeSafety
 open Proofs.Properties.Mode2BranchdIsolationSafety
@@ -1303,22 +1305,26 @@ theorem v9_fast_commit_lazy_reclaim_bundle_ok : V9FastCommitLazyReclaimBundle :=
   ⟨fast_commit_lazy_reclaim_master_ok,
    cross_service_fast_commit_unload_convergence_ok⟩
 
-/-- PR-6 + PR-7 Phase-2 decouplings bundle uniting `V9FastCommitLazyReclaimBundle` and
-`StutteringCoalescingMaster` (`L3:KernelProved`, 0 external axioms). -/
+/-- PR-6 + PR-7 + PR-8 Phase-2 decouplings bundle uniting `V9FastCommitLazyReclaimBundle`,
+`StutteringCoalescingMaster`, and `ConsolidatedPrepareIntentCleanupCompleteness`
+(`L3:KernelProved`, 0 external axioms). -/
 @[qedup.property id := "v9_phase2_decouplings_bundle",
   uses := [
     "prop:system_composition_v9#v9_fast_commit_lazy_reclaim_bundle",
-    "prop:stuttering_coalescing::stuttering_coalescing#stuttering_coalescing_master"
+    "prop:stuttering_coalescing::stuttering_coalescing#stuttering_coalescing_master",
+    "prop:consolidated_prepare_intent::consolidated_prepare_intent#consolidated_prepare_intent_cleanup_completeness"
   ],
   stack := "pure_lean"]
 def V9Phase2DecouplingsBundle : Prop :=
   V9FastCommitLazyReclaimBundle ∧
-  StutteringCoalescingMaster
+  StutteringCoalescingMaster ∧
+  ConsolidatedPrepareIntentCleanupCompleteness
 
 @[qedup.proof of := V9Phase2DecouplingsBundle]
 theorem v9_phase2_decouplings_bundle_ok : V9Phase2DecouplingsBundle :=
   ⟨v9_fast_commit_lazy_reclaim_bundle_ok,
-   stuttering_coalescing_master_ok⟩
+   stuttering_coalescing_master_ok,
+   consolidated_prepare_intent_cleanup_completeness_ok⟩
 
 /-- Safety Class 1: Crash-Safe Lifecycle Persistence (`L3:KernelProved`, 0 external axioms).
 Assembles `LifecycleKernel` (`LC-G1..G4`, bounded transition-state liveness & convergence),

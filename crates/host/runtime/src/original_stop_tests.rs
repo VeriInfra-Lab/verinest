@@ -38,6 +38,9 @@ fn record(source: &RuntimeProcessIdentity) -> ProcessRecord {
         start_time_ticks: source.start_time_ticks,
         boot_id: source.boot_id.clone(),
         launch_cpu_domain: vec![0],
+        jail: None,
+        cgroup: None,
+        network: None,
     }
 }
 
@@ -297,6 +300,9 @@ fn stop_verified_pidfd_handles_esrch_on_sigterm_when_already_exited() {
         start_time_ticks: 99,
         boot_id: "00000000-0000-0000-0000-000000000001".into(),
         launch_cpu_domain: vec![0],
+        jail: None,
+        cgroup: None,
+        network: None,
     };
     let obs = stop_verified_pidfd(
         &rec,

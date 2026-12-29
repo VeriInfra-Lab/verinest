@@ -1595,7 +1595,7 @@ mod tests {
             },
         };
         let owner = rustix::process::geteuid().as_raw();
-        runtime.reserve_jail_for_fixture(&id, owner).unwrap();
+        let jail_record = runtime.reserve_jail_for_fixture(&id, owner).unwrap();
         super::super::write_new_record(
             &root.join(".claims").join(&id).join("record.json"),
             &super::super::ProcessRecord {
@@ -1604,6 +1604,9 @@ mod tests {
                 start_time_ticks: 1,
                 boot_id: boot_id().unwrap(),
                 launch_cpu_domain: vec![0],
+                jail: Some(jail_record),
+                cgroup: None,
+                network: None,
             },
         )
         .unwrap();

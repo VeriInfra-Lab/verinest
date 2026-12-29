@@ -1,6 +1,7 @@
 import Qedup
 import Proofs.Units.SandboxRuntime.BundleIntegrity.Proof.BundleIntegrity
 import Proofs.Units.SandboxRuntime.RestoreLineage.Proof.RestoreLineage
+import Proofs.Units.SandboxRuntime.RetirementPlan.Proof.RetirementPlan
 import Proofs.Units.SandboxRuntime.StopIdentity.Proof.StopIdentity
 
 /-!
@@ -18,12 +19,17 @@ with zero custom axioms:
 3. **Anti-PID-reuse exact stop identity gate** (`StopIdentity`, 6 theorems):
    rejects invalid `(pid, start_time_ticks, boot_id)`, host reboot, reused PID, zombie/dead
    tasks, or `--id` command-line mismatch before signaling.
+4. **Consolidated atomic `prepare-intent.json` crash cleanup & claim deletion ordering**
+   (`RetirementPlan` / `prepare_intent`, 4 theorems): exhaustive 5-way crash cleanup
+   classification, no orphaned physical resources, fail-closed post-load/terminal/unknown
+   rejection, and strict `record.json` first / `prepare-intent.json` last deletion order.
 -/
 
 namespace Proofs.Properties.HostRuntimeSafety
 
 open Proofs.Units.SandboxRuntime.BundleIntegrity
 open Proofs.Units.SandboxRuntime.RestoreLineage
+open Proofs.Units.SandboxRuntime.RetirementPlan
 open Proofs.Units.SandboxRuntime.StopIdentity
 
 @[qedup.property id := "v9_host_runtime_safety",
@@ -55,7 +61,11 @@ open Proofs.Units.SandboxRuntime.StopIdentity
     "unit:sandbox_runtime::stop_identity#valid_boot_id_bytes_iff",
     "unit:sandbox_runtime::stop_identity#accepts_stop_source_identity_iff",
     "unit:sandbox_runtime::stop_identity#classify_verified_process_no_pid_reuse_kill",
-    "unit:sandbox_runtime::stop_identity#classify_verified_process_signal_iff"
+    "unit:sandbox_runtime::stop_identity#classify_verified_process_signal_iff",
+    "unit:sandbox_runtime::retirement_plan#classify_prepare_crash_cleanup_exhaustive",
+    "unit:sandbox_runtime::retirement_plan#prepare_crash_cleanup_never_orphans_physical",
+    "unit:sandbox_runtime::retirement_plan#prepare_crash_cleanup_forbids_reset_after_loaded",
+    "unit:sandbox_runtime::retirement_plan#decide_claim_file_deletion_phase_exhaustive"
   ],
   stack := "pure_lean"]
 def V9HostRuntimeSafety : Prop :=
@@ -89,7 +99,12 @@ def V9HostRuntimeSafety : Prop :=
    ValidBootIdBytesIff ∧
    AcceptsStopSourceIdentityIff ∧
    ClassifyVerifiedProcessNoPidReuseKill ∧
-   ClassifyVerifiedProcessSignalIff)
+   ClassifyVerifiedProcessSignalIff) ∧
+  -- V6-d: Consolidated atomic prepare-intent.json crash cleanup & claim deletion ordering
+  (ClassifyPrepareCrashCleanupExhaustive ∧
+   PrepareCrashCleanupNeverOrphansPhysical ∧
+   PrepareCrashCleanupForbidsResetAfterLoaded ∧
+   DecideClaimFileDeletionPhaseExhaustive)
 
 @[qedup.proof of := V9HostRuntimeSafety]
 theorem v9_host_runtime_safety_ok : V9HostRuntimeSafety :=
@@ -120,6 +135,10 @@ theorem v9_host_runtime_safety_ok : V9HostRuntimeSafety :=
     valid_boot_id_bytes_iff_ok,
     accepts_stop_source_identity_iff_ok,
     classify_verified_process_no_pid_reuse_kill_ok,
-    classify_verified_process_signal_iff_ok⟩⟩
+    classify_verified_process_signal_iff_ok⟩,
+   ⟨classify_prepare_crash_cleanup_exhaustive_ok,
+    prepare_crash_cleanup_never_orphans_physical_ok,
+    prepare_crash_cleanup_forbids_reset_after_loaded_ok,
+    decide_claim_file_deletion_phase_exhaustive_ok⟩⟩
 
 end Proofs.Properties.HostRuntimeSafety
