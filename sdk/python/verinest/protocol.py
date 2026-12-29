@@ -1354,6 +1354,7 @@ def poll_until(
     timeout_s: float,
     interval_s: float = 0.1,
     max_interval_s: float = 1.0,
+    long_poll: bool = False,
     description: str = "operation",
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
@@ -1361,17 +1362,25 @@ def poll_until(
     """Poll ``step()`` until ``(True, value)`` or ``timeout_s`` elapses."""
     if timeout_s <= 0:
         raise ValueError("timeout_s must be positive")
+    base_delay = max(0.001, interval_s)
     deadline = clock() + timeout_s
-    delay = max(0.001, interval_s)
+    delay = base_delay
     while True:
+        step_start = clock() if long_poll else 0.0
+        errored = False
         try:
             done, value = step()
         except (VeriNestUnavailableError, VeriNestAdmissionLimitError):
             done, value = False, None
+            errored = True
         if done:
             return value  # type: ignore[return-value]
-        remaining = deadline - clock()
+        now = clock()
+        remaining = deadline - now
         if remaining <= 0:
             raise VeriNestTimeoutError(f"timed out waiting for {description} after {timeout_s}s")
+        if long_poll and not errored and (now - step_start) >= 0.005:
+            delay = base_delay
+            continue
         sleep(min(delay, remaining))
         delay = min(max_interval_s, delay * 1.5)

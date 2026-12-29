@@ -716,6 +716,12 @@ impl<H: HostPort, T: TemplateProvider> LifecyclePort for CenterPort<SharedBusine
             self.application().lifecycle_state_notify(),
         ))
     }
+    fn lifecycle_session_notify(
+        &self,
+        session: &SessionId,
+    ) -> Option<std::sync::Arc<tokio::sync::Notify>> {
+        Some(self.application().lifecycle_session_notify(session))
+    }
     fn resume_lifecycle(
         &self,
         owner: &str,

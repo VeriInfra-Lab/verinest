@@ -204,9 +204,88 @@ fn require_snapshot_version(response: &[u8]) -> Result<(), RuntimeError> {
     Ok(())
 }
 
-pub(super) fn sync_restore_staging(root: &File, backing: &File) -> Result<(), RuntimeError> {
+pub(super) fn sync_restore_staging(
+    root: &File,
+    backing: &File,
+    rootfs: &File,
+    tracked_memory: Option<&File>,
+) -> Result<(), RuntimeError> {
+    rootfs.sync_all()?;
+    if let Some(memory) = tracked_memory {
+        memory.sync_all()?;
+    }
     backing.sync_all()?;
     root.sync_all()?;
+    Ok(())
+}
+
+fn plan_claim_file_deletion_phases(names: &[String]) -> [Vec<String>; 3] {
+    let mut phase_records = Vec::new();
+    let mut phase_other = Vec::new();
+    let mut phase_intents = Vec::new();
+    for name in names {
+        match name.as_str() {
+            "record.json" | ".staging-record.json" => phase_records.push(name.clone()),
+            ".staging-restore-intent.json" | "restore-intent.json" => {
+                phase_intents.push(name.clone());
+            }
+            _ => phase_other.push(name.clone()),
+        }
+    }
+    [phase_records, phase_other, phase_intents]
+}
+
+fn open_and_validate_claim_entries(claim: &Path) -> Result<(File, Vec<String>), RuntimeError> {
+    let claim_dir = File::from(
+        fs::open(
+            claim,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(std::io::Error::from)?,
+    );
+    let mut names = Vec::new();
+    for entry in fs::Dir::read_from(&claim_dir).map_err(std::io::Error::from)? {
+        let entry = entry.map_err(std::io::Error::from)?;
+        let raw = entry.file_name().to_bytes();
+        if raw == b"." || raw == b".." {
+            continue;
+        }
+        let name_str = std::str::from_utf8(raw)
+            .map_err(|_| invalid("restore claim contains non-UTF-8 entry"))?;
+        let st = fs::statat(&claim_dir, name_str, fs::AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(std::io::Error::from)?;
+        if fs::FileType::from_raw_mode(st.st_mode) != fs::FileType::RegularFile
+            || !super::staging::known_claim_file(name_str)
+        {
+            return Err(invalid("restore claim contains unexpected entry"));
+        }
+        names.push(name_str.to_owned());
+    }
+    Ok((claim_dir, names))
+}
+
+fn remove_claim_files_in_crash_safe_order(claim: &Path) -> Result<(), RuntimeError> {
+    let (claim_dir, names) = open_and_validate_claim_entries(claim)?;
+    let [phase_records, phase_other, phase_intents] = plan_claim_file_deletion_phases(&names);
+    for name in &phase_records {
+        fs::unlinkat(&claim_dir, name.as_str(), fs::AtFlags::empty())
+            .map_err(std::io::Error::from)?;
+    }
+    if !phase_records.is_empty() {
+        claim_dir.sync_all()?;
+    }
+    for name in &phase_other {
+        fs::unlinkat(&claim_dir, name.as_str(), fs::AtFlags::empty())
+            .map_err(std::io::Error::from)?;
+    }
+    if !phase_other.is_empty() {
+        claim_dir.sync_all()?;
+    }
+    for name in &phase_intents {
+        fs::unlinkat(&claim_dir, name.as_str(), fs::AtFlags::empty())
+            .map_err(std::io::Error::from)?;
+    }
     Ok(())
 }
 
@@ -600,13 +679,18 @@ impl Runtime {
         let backing = self.stage_restore_backing(&root, layout, bundle)?;
         let diff_parent =
             self.prepare_restore_memory_backing(&backing, track_dirty_pages, mem_backend)?;
-        bundle.clone_for_restore(
+        let rootfs_file = bundle.clone_for_restore(
             &root,
             SnapshotArtifact::Disk(0),
             self.config.vm_uid,
             self.config.vm_gid,
         )?;
-        sync_restore_staging(&root, &backing)?;
+        sync_restore_staging(
+            &root,
+            &backing,
+            &rootfs_file,
+            diff_parent.as_ref().map(|(memory, _)| memory),
+        )?;
         let jail_root_path = self.root_path(id);
         prepare_uffd(
             &jail_root_path,
@@ -712,6 +796,9 @@ impl Runtime {
                 ));
             }
         }
+        // Validate every entry in `.claims/<id>` BEFORE any destructive cleanup
+        // of jail, network namespace, or cgroup resources.
+        let _ = open_and_validate_claim_entries(&claim)?;
         let has_intent = super::path_present(&claim.join("restore-intent.json"))?;
         if has_intent {
             let intent_path = claim.join("restore-intent.json");
@@ -745,24 +832,10 @@ impl Runtime {
             self.reclaim_unlaunched_network(id, &claim)?;
             self.cleanup_cgroup(id, true)?;
         }
-        let mut to_remove = Vec::new();
-        for entry in std::fs::read_dir(&claim)? {
-            let entry = entry?;
-            let file_type = entry.file_type()?;
-            let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
-                return Err(invalid("restore claim contains non-UTF-8 entry"));
-            };
-            if !file_type.is_file() || !super::staging::known_claim_file(name_str) {
-                return Err(invalid("restore claim contains unexpected entry"));
-            }
-            to_remove.push(entry.path());
-        }
-        for path in to_remove {
-            std::fs::remove_file(path)?;
-        }
+        remove_claim_files_in_crash_safe_order(&claim)?;
         std::fs::remove_dir(&claim)?;
         File::open(&claims_dir)?.sync_all()?;
+        self.evict_in_process_cgroup_drained_witness(id);
         if super::path_present(&claim)? || super::path_present(&jail)? {
             return Err(invalid("restore staging still present after cleanup"));
         }
@@ -1121,9 +1194,32 @@ mod tests {
         std::fs::write(dir.path().join("rootfs.ext4"), b"disk").unwrap();
         let root_fd = File::open(dir.path()).unwrap();
         let backing_fd = File::open(&sub).unwrap();
-        sync_restore_staging(&root_fd, &backing_fd).unwrap();
+        let rootfs_fd = File::open(dir.path().join("rootfs.ext4")).unwrap();
+        let memory_fd = File::open(sub.join("restore-memory.bin")).unwrap();
+        sync_restore_staging(&root_fd, &backing_fd, &rootfs_fd, None).unwrap();
+        sync_restore_staging(&root_fd, &backing_fd, &rootfs_fd, Some(&memory_fd)).unwrap();
 
-        // Both backing and root descriptors must be synced (O_PATH fails fsync with EBADF).
+        // rootfs, optional tracked_memory, backing, and root descriptors must all be synced.
+        let opath_rootfs = File::from(
+            fs::open(
+                dir.path().join("rootfs.ext4"),
+                OFlags::PATH | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .unwrap(),
+        );
+        assert!(sync_restore_staging(&root_fd, &backing_fd, &opath_rootfs, None).is_err());
+        let opath_memory = File::from(
+            fs::open(
+                sub.join("restore-memory.bin"),
+                OFlags::PATH | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .unwrap(),
+        );
+        assert!(
+            sync_restore_staging(&root_fd, &backing_fd, &rootfs_fd, Some(&opath_memory)).is_err()
+        );
         let opath_backing = File::from(
             fs::open(
                 &sub,
@@ -1132,7 +1228,7 @@ mod tests {
             )
             .unwrap(),
         );
-        assert!(sync_restore_staging(&root_fd, &opath_backing).is_err());
+        assert!(sync_restore_staging(&root_fd, &opath_backing, &rootfs_fd, None).is_err());
         let opath_root = File::from(
             fs::open(
                 dir.path(),
@@ -1141,7 +1237,7 @@ mod tests {
             )
             .unwrap(),
         );
-        assert!(sync_restore_staging(&opath_root, &backing_fd).is_err());
+        assert!(sync_restore_staging(&opath_root, &backing_fd, &rootfs_fd, None).is_err());
 
         // Targeted fsync via write_new_record remains intact for restore-intent.json and restore-loaded.json.
         let claim = dir.path().join("claim");
@@ -1583,5 +1679,34 @@ mod tests {
                 .is_err()
         );
         assert!(foreign.exists());
+    }
+
+    #[test]
+    fn claim_file_deletion_phases_delete_records_first_and_intents_last() {
+        let names = vec![
+            "restore-intent.json".to_owned(),
+            "network.json".to_owned(),
+            ".staging-restore-intent.json".to_owned(),
+            ".staging-record.json".to_owned(),
+            "jail.json".to_owned(),
+            "record.json".to_owned(),
+            "console.log".to_owned(),
+        ];
+        let [records, other, intents] = plan_claim_file_deletion_phases(&names);
+        assert_eq!(records, vec![".staging-record.json", "record.json"]);
+        assert_eq!(other, vec!["network.json", "jail.json", "console.log"]);
+        assert_eq!(
+            intents,
+            vec!["restore-intent.json", ".staging-restore-intent.json"]
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let claim = dir.path().join("vm-order");
+        std::fs::create_dir(&claim).unwrap();
+        for name in &names {
+            std::fs::write(claim.join(name), b"{}").unwrap();
+        }
+        remove_claim_files_in_crash_safe_order(&claim).unwrap();
+        assert_eq!(std::fs::read_dir(&claim).unwrap().count(), 0);
     }
 }

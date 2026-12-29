@@ -1091,11 +1091,11 @@ impl Runtime {
         // A foreign jail must not authorize other cleanup, and the original
         // group must be verified empty before deleting any backing disk.
         self.observe_cleanup_jail(id, owner)?;
-        self.kill_and_cleanup_cgroup(id, STOP_TIMEOUT)?;
+        let cgroup_witness = self.kill_and_cleanup_cgroup(id, STOP_TIMEOUT)?;
         let backing = self.open_tracked_save_backing(id, owner);
         self.cleanup_jail(id, owner, false)?;
         if self.config.private_netns.is_some() {
-            self.cleanup_private_network_with_gate(id, gate)?;
+            self.cleanup_private_network_with_gate(id, gate, cgroup_witness.as_ref())?;
         }
         if let Some(backing) = backing {
             self.record_save_backing_removed(id, backing)?;
@@ -1243,18 +1243,21 @@ impl Runtime {
         // Remove the .prewarm/<shell_id> marker immediately once the source
         // netns handle is unmounted/unlinked, BEFORE persisting network.json,
         // minimizing the Claimed marker window across crashes.
-        let prewarm_dir = self
-            .config
-            .chroot_base
-            .join(".prewarm")
-            .join(&handoff.source_netns);
+        let prewarm_root = self.config.chroot_base.join(".prewarm");
+        let prewarm_dir = prewarm_root.join(&handoff.source_netns);
         if let Ok(meta) = fs::symlink_metadata(&prewarm_dir)
             && meta.is_dir()
             && !meta.file_type().is_symlink()
             && meta.uid() == expected_uid
             && meta.mode().trailing_zeros() >= 6
         {
-            let _ = fs::remove_dir_all(&prewarm_dir);
+            match fs::remove_dir_all(&prewarm_dir) {
+                Ok(()) => {
+                    File::open(&prewarm_root)?.sync_all()?;
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
         }
 
         let final_meta = verify_netns_handle(
@@ -1427,6 +1430,7 @@ impl Runtime {
         &self,
         id: &str,
         gate: Option<&RuntimeHelperGuard>,
+        cgroup_witness: Option<&cgroup::CgroupDrainedWitness>,
     ) -> Result<(), RuntimeError> {
         let namespace =
             self.config
@@ -1461,7 +1465,7 @@ impl Runtime {
         {
             return Err(RuntimeError::IdentityMismatch("network namespace handle"));
         }
-        self.require_netns_empty(id, &metadata, gate)?;
+        self.require_netns_empty(id, &metadata, gate, cgroup_witness)?;
         if let Some(held) = gate {
             helper_gate::helper_output(
                 Some(held),
@@ -1481,41 +1485,46 @@ impl Runtime {
         &self,
         id: &str,
         gate: Option<&RuntimeHelperGuard>,
+        cgroup_witness: Option<&cgroup::CgroupDrainedWitness>,
     ) -> Result<bool, RuntimeError> {
-        let Some(_held) = gate else {
-            return Ok(false);
-        };
-        let Some(slot) = self.config.host_slot.as_ref() else {
-            return Ok(false);
-        };
+        let has_exclusive_vm_uid = self.config.host_slot.is_some();
+        let exclusive_helper_gate_held = matches!(
+            (gate, self.config.host_slot.as_ref()),
+            (Some(held), Some(slot)) if held.require_exclusive_context(slot).is_ok()
+        );
         let cgroup_parent = self
             .config
             .host_resources
             .as_ref()
             .map(|settings| settings.cgroup_parent.as_path());
-        let has_exclusive_vm_uid = true;
         let has_cgroup_v2_leaf = uid_retirement::supports_o1_uid_retirement_probe(
             cgroup_parent,
             has_exclusive_vm_uid,
             self.config.vm_uid,
         );
-        if !has_cgroup_v2_leaf {
-            return Ok(false);
-        }
-        let cgroup_empty_and_removed = self.cgroup_leaf_proven_empty_and_removed(id, false)?;
-        let helper_status = slot.helper_gate.tracked_children_reaped_and_closed(slot)?;
-        let mode = retirement::decide_retirement_probe_mode(
+        let cgroup_drained_witness = if has_cgroup_v2_leaf {
+            self.cgroup_leaf_proven_empty_and_removed(id, cgroup_witness)?
+        } else {
+            false
+        };
+        let all_tracked_helpers_reaped = match self.config.host_slot.as_ref() {
+            Some(slot) if exclusive_helper_gate_held => {
+                slot.helper_gate
+                    .tracked_children_reaped_and_closed(slot)?
+                    .all_tracked_reaped_and_closed
+            }
+            _ => false,
+        };
+        match retirement::decide_pre_delete_netns_probe_mode(
             has_cgroup_v2_leaf,
-            cgroup_empty_and_removed,
+            cgroup_drained_witness,
             has_exclusive_vm_uid,
-            helper_status.all_tracked_reaped_and_closed,
-            false,
-            false,
-        );
-        Ok(matches!(
-            mode,
-            retirement::RetirementProbeMode::FastCgroupAndTrackedHelpers
-        ))
+            all_tracked_helpers_reaped,
+            exclusive_helper_gate_held,
+        ) {
+            retirement::RetirementProbeMode::FastCgroupAndTrackedHelpers => Ok(true),
+            retirement::RetirementProbeMode::LegacyProcScan => Ok(false),
+        }
     }
 
     fn require_netns_empty(
@@ -1523,8 +1532,9 @@ impl Runtime {
         id: &str,
         namespace_metadata: &fs::Metadata,
         gate: Option<&RuntimeHelperGuard>,
+        cgroup_witness: Option<&cgroup::CgroupDrainedWitness>,
     ) -> Result<(), RuntimeError> {
-        if self.netns_empty_via_o1_cgroup_guard(id, gate)? {
+        if self.netns_empty_via_o1_cgroup_guard(id, gate, cgroup_witness)? {
             return Ok(());
         }
         if let Some(has_processes) =
@@ -1758,7 +1768,7 @@ impl Runtime {
                 },
             )?;
         }
-        self.require_netns_empty(id, &metadata, None)?;
+        self.require_netns_empty(id, &metadata, None, None)?;
         self.run_ip("delete aborted namespace", &["netns", "delete", id])?;
         self.cleanup_uplink_after_namespace(id)
     }
@@ -3226,7 +3236,7 @@ mod tests {
             Err(RuntimeError::IdentityMismatch("guest guard rules"))
         ));
         runtime
-            .cleanup_private_network_with_gate(&id, None)
+            .cleanup_private_network_with_gate(&id, None, None)
             .unwrap();
     }
 
@@ -4254,7 +4264,7 @@ mod p3_cleanup_tests {
         };
         assert!(
             !runtime
-                .netns_empty_via_o1_cgroup_guard("vm-test-1", None)
+                .netns_empty_via_o1_cgroup_guard("vm-test-1", None, None)
                 .unwrap()
         );
     }

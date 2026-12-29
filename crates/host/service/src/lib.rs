@@ -66,6 +66,63 @@ fn create_observation_failure(category: &'static str) {
 
 const LONG_POLL_RECHECK_SLICE: std::time::Duration = std::time::Duration::from_millis(80);
 
+struct SessionNotifier {
+    global: Arc<Notify>,
+    sessions: std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<Notify>>>,
+}
+
+impl SessionNotifier {
+    fn new() -> Self {
+        Self {
+            global: Arc::new(Notify::new()),
+            sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    fn session_notify(&self, session: &str) -> Arc<Notify> {
+        let mut map = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = map.get(session).and_then(std::sync::Weak::upgrade) {
+            return existing;
+        }
+        let notify = Arc::new(Notify::new());
+        map.insert(session.to_owned(), Arc::downgrade(&notify));
+        notify
+    }
+
+    fn notify_session(&self, session: &str) {
+        let target = {
+            let mut map = self
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.retain(|_, weak| weak.strong_count() > 0);
+            map.get(session).and_then(std::sync::Weak::upgrade)
+        };
+        if let Some(notify) = target {
+            notify.notify_waiters();
+        }
+    }
+
+    fn notify_all(&self) {
+        self.global.notify_waiters();
+        let targets: Vec<Arc<Notify>> = {
+            let mut map = self
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.retain(|_, weak| weak.strong_count() > 0);
+            map.values().filter_map(std::sync::Weak::upgrade).collect()
+        };
+        for notify in targets {
+            notify.notify_waiters();
+        }
+    }
+}
+
 /// Separate bounded budgets for control, observation, normal work and cleanup.
 /// A canceled caller retains its permit until actual blocking work has exited.
 pub struct HostLifecycle<H: ControllerHost> {
@@ -79,7 +136,7 @@ pub struct HostLifecycle<H: ControllerHost> {
     max_work: usize,
     scan_cursor: Arc<AtomicUsize>,
     wakeup: Arc<Notify>,
-    state_changed: Arc<Notify>,
+    session_notifier: Arc<SessionNotifier>,
     mode2_winner_cleaner: Arc<dyn Mode2WinnerCleaner>,
 }
 impl<H: ControllerHost> Clone for HostLifecycle<H> {
@@ -95,7 +152,7 @@ impl<H: ControllerHost> Clone for HostLifecycle<H> {
             max_work: self.max_work,
             scan_cursor: Arc::clone(&self.scan_cursor),
             wakeup: Arc::clone(&self.wakeup),
-            state_changed: Arc::clone(&self.state_changed),
+            session_notifier: Arc::clone(&self.session_notifier),
             mode2_winner_cleaner: Arc::clone(&self.mode2_winner_cleaner),
         }
     }
@@ -242,7 +299,7 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
             max_work: 4,
             scan_cursor: Arc::new(AtomicUsize::new(0)),
             wakeup: Arc::new(Notify::new()),
-            state_changed: Arc::new(Notify::new()),
+            session_notifier: Arc::new(SessionNotifier::new()),
             mode2_winner_cleaner: Arc::new(UnconfiguredMode2WinnerCleaner),
         }
     }
@@ -258,8 +315,20 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         self.wakeup.notify_one();
     }
 
+    pub(crate) fn session_notify(&self, session: &str) -> Arc<Notify> {
+        self.session_notifier.session_notify(session)
+    }
+
+    pub fn notify_session_changed(&self, session: &str) {
+        self.session_notifier.notify_session(session);
+    }
+
+    pub fn notify_all_sessions_changed(&self) {
+        self.session_notifier.notify_all();
+    }
+
     pub fn notify_state_changed(&self) {
-        self.state_changed.notify_waiters();
+        self.notify_all_sessions_changed();
     }
 
     #[must_use]
@@ -282,6 +351,13 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         template: Option<InternalTemplate>,
         compute: ComputeLimits,
     ) -> Result<sandproof_controller_service::LifecycleWorkState, ApplicationError> {
+        let session = request
+            .request
+            .binding
+            .session
+            .as_protocol_id()
+            .as_str()
+            .to_owned();
         let permit = self.work_permit(false)?;
         let result = self
             .execute_blocking(permit, move |app| {
@@ -294,7 +370,7 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
                 )
             })
             .await?;
-        self.notify_state_changed();
+        self.notify_session_changed(&session);
         self.wake_driver();
         Ok(result)
     }
@@ -480,11 +556,16 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
         if wait_ms == 0 {
             return self.observe_unload(intent, context).await;
         }
+        let session_notify =
+            self.session_notify(intent.request.binding.session.as_protocol_id().as_str());
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
         loop {
-            let notified = self.state_changed.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
+            let session_notified = session_notify.notified();
+            let global_notified = self.session_notifier.global.notified();
+            tokio::pin!(session_notified);
+            tokio::pin!(global_notified);
+            session_notified.as_mut().enable();
+            global_notified.as_mut().enable();
             let observation = self.observe_unload(intent.clone(), context.clone()).await?;
             if !matches!(
                 observation.outcome,
@@ -497,9 +578,13 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
                 return Ok(observation);
             }
             let slice = (deadline - now).min(LONG_POLL_RECHECK_SLICE);
-            if tokio::time::timeout(slice, notified).await.is_ok() {
-                return self.observe_unload(intent, context).await;
-            }
+            let _ = tokio::time::timeout(slice, async {
+                tokio::select! {
+                    () = session_notified => {},
+                    () = global_notified => {},
+                }
+            })
+            .await;
         }
     }
 
@@ -508,6 +593,14 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
         result: sandproof_protocol::lifecycle::RenewalConfirmation,
         context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
     ) -> Result<sandproof_protocol::lifecycle::ConfirmedRenewal, ReceiveError> {
+        let session = result
+            .request
+            .request
+            .binding
+            .session
+            .as_protocol_id()
+            .as_str()
+            .to_owned();
         let permit = Arc::clone(&self.control)
             .try_acquire_owned()
             .map_err(|_| ReceiveError::Capacity)?;
@@ -523,7 +616,7 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
         })
         .await
         .map_err(|_| ReceiveError::Unavailable)??;
-        self.notify_state_changed();
+        self.notify_session_changed(&session);
         self.wake_driver();
         Ok(confirmed)
     }
@@ -533,6 +626,14 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
         result: sandproof_protocol::lifecycle::TerminalLifecycleObservation,
         context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
     ) -> Result<sandproof_protocol::lifecycle::ConfirmedLifecycleResult, ReceiveError> {
+        let session = result
+            .request
+            .request
+            .binding
+            .session
+            .as_protocol_id()
+            .as_str()
+            .to_owned();
         let permit = Arc::clone(&self.control)
             .try_acquire_owned()
             .map_err(|_| ReceiveError::Capacity)?;
@@ -548,7 +649,7 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
         })
         .await
         .map_err(|_| ReceiveError::Unavailable)??;
-        self.notify_state_changed();
+        self.notify_session_changed(&session);
         self.wake_driver();
         Ok(confirmed)
     }
@@ -558,6 +659,15 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
         request: sandproof_protocol::lifecycle::LifecycleWindowClose,
         context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
     ) -> Result<sandproof_protocol::lifecycle::ClosedLifecycleWindow, ReceiveError> {
+        let session = request
+            .terminal
+            .request
+            .request
+            .binding
+            .session
+            .as_protocol_id()
+            .as_str()
+            .to_owned();
         let permit = Arc::clone(&self.control)
             .try_acquire_owned()
             .map_err(|_| ReceiveError::Capacity)?;
@@ -573,7 +683,7 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
         })
         .await
         .map_err(|_| ReceiveError::Unavailable)??;
-        self.notify_state_changed();
+        self.notify_session_changed(&session);
         self.wake_driver();
         Ok(closed)
     }
@@ -625,11 +735,16 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
         if wait_ms == 0 {
             return self.observe_terminal(intent, context).await;
         }
+        let session_notify =
+            self.session_notify(intent.request.binding.session.as_protocol_id().as_str());
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
         loop {
-            let notified = self.state_changed.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
+            let session_notified = session_notify.notified();
+            let global_notified = self.session_notifier.global.notified();
+            tokio::pin!(session_notified);
+            tokio::pin!(global_notified);
+            session_notified.as_mut().enable();
+            global_notified.as_mut().enable();
             let observation = self
                 .observe_terminal(intent.clone(), context.clone())
                 .await?;
@@ -641,9 +756,13 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
                 return Ok(observation);
             }
             let slice = (deadline - now).min(LONG_POLL_RECHECK_SLICE);
-            if tokio::time::timeout(slice, notified).await.is_ok() {
-                return self.observe_terminal(intent, context).await;
-            }
+            let _ = tokio::time::timeout(slice, async {
+                tokio::select! {
+                    () = session_notified => {},
+                    () = global_notified => {},
+                }
+            })
+            .await;
         }
     }
 
@@ -665,11 +784,16 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
         if wait_ms == 0 {
             return self.observe_create(intent, context).await;
         }
+        let session_notify =
+            self.session_notify(intent.request.binding.session.as_protocol_id().as_str());
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
         loop {
-            let notified = self.state_changed.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
+            let session_notified = session_notify.notified();
+            let global_notified = self.session_notifier.global.notified();
+            tokio::pin!(session_notified);
+            tokio::pin!(global_notified);
+            session_notified.as_mut().enable();
+            global_notified.as_mut().enable();
             let observation = self.observe_create(intent.clone(), context.clone()).await?;
             if !matches!(
                 observation.readiness,
@@ -682,9 +806,13 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
                 return Ok(observation);
             }
             let slice = (deadline - now).min(LONG_POLL_RECHECK_SLICE);
-            if tokio::time::timeout(slice, notified).await.is_ok() {
-                return self.observe_create(intent, context).await;
-            }
+            let _ = tokio::time::timeout(slice, async {
+                tokio::select! {
+                    () = session_notified => {},
+                    () = global_notified => {},
+                }
+            })
+            .await;
         }
     }
 
@@ -734,11 +862,16 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
         if wait_ms == 0 {
             return self.observe_resume(intent, context).await;
         }
+        let session_notify =
+            self.session_notify(intent.request.binding.session.as_protocol_id().as_str());
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
         loop {
-            let notified = self.state_changed.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
+            let session_notified = session_notify.notified();
+            let global_notified = self.session_notifier.global.notified();
+            tokio::pin!(session_notified);
+            tokio::pin!(global_notified);
+            session_notified.as_mut().enable();
+            global_notified.as_mut().enable();
             let observation = self.observe_resume(intent.clone(), context.clone()).await?;
             if !matches!(
                 observation.readiness,
@@ -751,9 +884,13 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
                 return Ok(observation);
             }
             let slice = (deadline - now).min(LONG_POLL_RECHECK_SLICE);
-            if tokio::time::timeout(slice, notified).await.is_ok() {
-                return self.observe_resume(intent, context).await;
-            }
+            let _ = tokio::time::timeout(slice, async {
+                tokio::select! {
+                    () = session_notified => {},
+                    () = global_notified => {},
+                }
+            })
+            .await;
         }
     }
     async fn record_lifecycle(
@@ -761,12 +898,22 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
         intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
         context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
     ) -> Result<sandproof_protocol::lifecycle::RecordedLifecycleIntent, ReceiveError> {
+        let session = intent
+            .request
+            .binding
+            .session
+            .as_protocol_id()
+            .as_str()
+            .to_owned();
         let permit = Arc::clone(&self.control)
             .try_acquire_owned()
             .map_err(|_| ReceiveError::Capacity)?;
         let app = Arc::clone(&self.application);
-        let recorded = tokio::task::spawn_blocking(move || {
+        let (recorded, changed) = tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            let prior = app
+                .lifecycle_work_state_for_recorded(&intent, &intent.request.binding.node)
+                .ok();
             let state =
                 app.record_lifecycle_intent(&intent, &context)
                     .map_err(|error| match error {
@@ -774,6 +921,7 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
                         JournalError::MaintenanceCapacity => ReceiveError::Capacity,
                         _ => ReceiveError::Unavailable,
                     })?;
+            let mut renew_applied = false;
             if state.current
                 && !state.terminal
                 && matches!(
@@ -789,18 +937,25 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
                         ApplicationError::Busy => ReceiveError::Capacity,
                         _ => ReceiveError::Unavailable,
                     })?;
+                renew_applied = true;
             }
-            Ok(sandproof_protocol::lifecycle::RecordedLifecycleIntent {
-                intent: state.intent,
-                current_session_version: state.current_session_version,
-                current: state.current,
-                terminal: state.terminal,
-            })
+            let changed = prior.as_ref() != Some(&state) || renew_applied;
+            Ok((
+                sandproof_protocol::lifecycle::RecordedLifecycleIntent {
+                    intent: state.intent,
+                    current_session_version: state.current_session_version,
+                    current: state.current,
+                    terminal: state.terminal,
+                },
+                changed,
+            ))
         })
         .await
         .map_err(|_| ReceiveError::Unavailable)??;
-        self.notify_state_changed();
-        self.wake_driver();
+        if changed {
+            self.notify_session_changed(&session);
+            self.wake_driver();
+        }
         Ok(recorded)
     }
 }
@@ -1155,17 +1310,24 @@ mod long_poll_tests {
             .await
             .unwrap();
 
+        // Spurious global/cross-sandbox wakeup while still Pending MUST NOT return early;
+        // the wait loop continues until the deadline expires.
         let h_notify = host.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(20)).await;
+            h_notify.notify_session_changed("other-session");
             h_notify.notify_state_changed();
         });
         let started = Instant::now();
         let obs = host
-            .observe_unload_wait(unload, ctx.clone(), 2000)
+            .observe_unload_wait(unload, ctx.clone(), 180)
             .await
             .unwrap();
-        assert!(started.elapsed() < Duration::from_millis(150));
+        assert!(
+            started.elapsed() >= Duration::from_millis(160),
+            "spurious wakeup returned early after {:?}",
+            started.elapsed()
+        );
         assert!(matches!(obs.outcome, UnloadOutcome::Pending));
 
         let (_dir2, _app2, resume_host, resume_create) = setup_host_with_lose_activation(true);
@@ -1211,15 +1373,59 @@ mod long_poll_tests {
         let h_notify = resume_host.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(20)).await;
+            h_notify.notify_session_changed("other-session");
             h_notify.notify_state_changed();
         });
         let started = Instant::now();
         let obs = resume_host
-            .observe_resume_wait(resume, ctx, 2000)
+            .observe_resume_wait(resume, ctx, 180)
             .await
             .unwrap();
-        assert!(started.elapsed() < Duration::from_millis(150));
+        assert!(
+            started.elapsed() >= Duration::from_millis(160),
+            "spurious wakeup returned early after {:?}",
+            started.elapsed()
+        );
         assert!(matches!(obs.readiness, CurrentResumeReadiness::Pending));
+    }
+
+    #[tokio::test]
+    async fn cross_sandbox_wakeup_does_not_return_pending_early_and_maintenance_keeps_none() {
+        let (_dir, _app, host, create) = setup_host();
+        let ctx = local::context();
+        host.record_lifecycle(create.clone(), ctx.clone())
+            .await
+            .unwrap();
+
+        let h_other = host.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            h_other.notify_session_changed("unrelated-sandbox");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            h_other.notify_session_changed("unrelated-sandbox-2");
+        });
+        let started = Instant::now();
+        let obs = host
+            .observe_create_wait(create.clone(), ctx.clone(), 160)
+            .await
+            .unwrap();
+        assert!(
+            started.elapsed() >= Duration::from_millis(145),
+            "cross-sandbox wakeup caused early Pending return after {:?}",
+            started.elapsed()
+        );
+        assert!(matches!(obs.readiness, CurrentCreateReadiness::Pending));
+
+        let notify = host.session_notify(create.request.binding.session.as_protocol_id().as_str());
+        assert!(Arc::ptr_eq(
+            &notify,
+            &host.session_notify(create.request.binding.session.as_protocol_id().as_str())
+        ));
+        drop(notify);
+        assert_eq!(host.session_notifier.sessions.lock().unwrap().len(), 1);
+        // Pruning dead weak entries happens on next access/notify.
+        host.notify_session_changed("unrelated-sandbox");
+        assert!(host.session_notifier.sessions.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

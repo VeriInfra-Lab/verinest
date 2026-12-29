@@ -748,7 +748,7 @@ fn sync_stage_before_publish(
     copied: &[CopiedFile],
 ) -> Result<(), RuntimeError> {
     for entry in copied {
-        entry.file.sync_data()?;
+        entry.file.sync_all()?;
     }
     manifest.sync_all()?;
     directory.sync_all()?;
@@ -1092,7 +1092,7 @@ impl SnapshotStage {
                 t0.elapsed().as_secs_f64() * 1_000.0
             );
         }
-        self.persist_published_merkle_leaves()?;
+        self.persist_published_merkle_leaves();
         let pub_t0 = timing_on.then(std::time::Instant::now);
         matches_entry(&self.parent, OsStr::new(&self.stage_name), &self.directory)?;
         let final_name = key_name("capture-", &self.directory_key);
@@ -1137,26 +1137,30 @@ impl SnapshotStage {
         })
     }
 
-    fn persist_published_merkle_leaves(&self) -> Result<(), RuntimeError> {
+    fn persist_published_merkle_leaves(&self) {
         if self.digest_scheme != DigestScheme::Merkle4M {
-            return Ok(());
+            return;
         }
         for entry in &self.copied {
             if matches!(
                 entry.measurement.artifact,
                 SnapshotArtifact::Memory | SnapshotArtifact::Disk(0)
             ) && let Some(leaves) = &entry.leaves
-            {
-                save_merkle_leaves(
+                && let Err(err) = save_merkle_leaves(
                     &self.parent,
                     self.owner,
                     entry.measurement.sha256,
                     entry.measurement.length,
                     leaves,
-                )?;
+                )
+            {
+                eprintln!(
+                    "[sandproof-warn] stage=save_merkle_leaves artifact={} key={} error={err}",
+                    entry.measurement.artifact.relative_path(),
+                    hex_32(&self.directory_key)
+                );
             }
         }
-        Ok(())
     }
 }
 
@@ -1206,8 +1210,43 @@ fn open_merkle_leaves_dir_if_exists(store_dir: &File, owner: u32) -> Option<File
     Some(dir)
 }
 
+fn existing_sealed_file_matches(
+    dir: &File,
+    final_name: &str,
+    owner: u32,
+    bytes: &[u8],
+) -> Result<bool, RuntimeError> {
+    let file = match openat(
+        dir,
+        final_name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => File::from(fd),
+        Err(rustix::io::Errno::NOENT) => return Ok(false),
+        Err(_) => return Err(invalid("existing sealed file open failed")),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.uid() != owner {
+        return Err(invalid("existing sealed file type or owner"));
+    }
+    if (meta.mode() & 0o7777) != 0o400 || meta.nlink() != 1 || meta.len() != bytes.len() as u64 {
+        return Ok(false);
+    }
+    let before = FileStamp::from_metadata(&meta);
+    let mut existing = Vec::new();
+    existing
+        .try_reserve_exact(bytes.len())
+        .map_err(|_| RuntimeError::Io(io::Error::other("sealed file compare allocation failed")))?;
+    Read::by_ref(&mut (&file))
+        .take(bytes.len() as u64 + 1)
+        .read_to_end(&mut existing)?;
+    Ok(existing == bytes && FileStamp::from_metadata(&file.metadata()?) == before)
+}
+
 fn write_atomic_sealed_file(
     dir: &File,
+    owner: u32,
     final_name: &str,
     bytes: &[u8],
 ) -> Result<(), RuntimeError> {
@@ -1224,8 +1263,8 @@ fn write_atomic_sealed_file(
     );
     let write_res = (|| -> Result<(), RuntimeError> {
         file.write_all(bytes)?;
-        file.sync_data()?;
         file.set_permissions(Permissions::from_mode(0o400))?;
+        file.sync_all()?;
         matches_entry(dir, OsStr::new(&tmp_name), &file)?;
         Ok(())
     })();
@@ -1245,8 +1284,30 @@ fn write_atomic_sealed_file(
             Ok(())
         }
         Err(rustix::io::Errno::EXIST) => {
-            let _ = rustix::fs::unlinkat(dir, tmp_name.as_str(), AtFlags::empty());
-            Ok(())
+            match existing_sealed_file_matches(dir, final_name, owner, bytes) {
+                Ok(true) => {
+                    let _ = rustix::fs::unlinkat(dir, tmp_name.as_str(), AtFlags::empty());
+                    Ok(())
+                }
+                Ok(false) => {
+                    if let Err(err) = renameat_with(
+                        dir,
+                        tmp_name.as_str(),
+                        dir,
+                        final_name,
+                        RenameFlags::empty(),
+                    ) {
+                        let _ = rustix::fs::unlinkat(dir, tmp_name.as_str(), AtFlags::empty());
+                        return Err(os_error(err));
+                    }
+                    dir.sync_all()?;
+                    Ok(())
+                }
+                Err(err) => {
+                    let _ = rustix::fs::unlinkat(dir, tmp_name.as_str(), AtFlags::empty());
+                    Err(err)
+                }
+            }
         }
         Err(err) => {
             let _ = rustix::fs::unlinkat(dir, tmp_name.as_str(), AtFlags::empty());
@@ -1257,6 +1318,7 @@ fn write_atomic_sealed_file(
 
 fn save_merkle_leaves_in_dir(
     leaves_dir: &File,
+    owner: u32,
     root_digest: [u8; 32],
     file_len: u64,
     leaves: &[[u8; 32]],
@@ -1282,7 +1344,7 @@ fn save_merkle_leaves_in_dir(
         payload.extend_from_slice(leaf);
     }
     let final_name = format!("{}.leaves", hex_32(&root_digest));
-    write_atomic_sealed_file(leaves_dir, &final_name, &payload)
+    write_atomic_sealed_file(leaves_dir, owner, &final_name, &payload)
 }
 
 fn save_merkle_leaves(
@@ -1293,7 +1355,7 @@ fn save_merkle_leaves(
     leaves: &[[u8; 32]],
 ) -> Result<(), RuntimeError> {
     let leaves_dir = open_or_create_merkle_leaves_dir(store_dir, owner)?;
-    save_merkle_leaves_in_dir(&leaves_dir, root_digest, file_len, leaves)
+    save_merkle_leaves_in_dir(&leaves_dir, owner, root_digest, file_len, leaves)
 }
 
 fn load_merkle_leaves_from_dir(
@@ -1691,11 +1753,18 @@ impl SnapshotStore {
 
         save_merkle_leaves_in_dir(
             &leaves_dir,
+            self.owner,
             memory_root,
             memory_stamp.length,
             &memory_leaves,
         )?;
-        save_merkle_leaves_in_dir(&leaves_dir, disk_root, disk_stamp.length, &disk_leaves)?;
+        save_merkle_leaves_in_dir(
+            &leaves_dir,
+            self.owner,
+            disk_root,
+            disk_stamp.length,
+            &disk_leaves,
+        )?;
 
         let record = TemplateMerkleRecord {
             memory_path: memory_path.to_path_buf(),
@@ -1706,7 +1775,7 @@ impl SnapshotStore {
             disk_root,
         };
         let encoded = serde_json::to_vec(&record)?;
-        write_atomic_sealed_file(&leaves_dir, &record_name, &encoded)
+        write_atomic_sealed_file(&leaves_dir, self.owner, &record_name, &encoded)
     }
 
     /// Load and self-verify parent `Merkle4M` artifacts + leaves for incremental
@@ -1983,5 +2052,57 @@ mod incremental_tests {
             )
             .unwrap();
         assert_eq!(child_measured, measured);
+    }
+
+    #[test]
+    fn write_atomic_sealed_file_replaces_corrupt_and_rejects_symlink_or_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(tmp.path(), Permissions::from_mode(0o700)).unwrap();
+        let dir = File::open(tmp.path()).unwrap();
+        let owner = rustix::process::geteuid().as_raw();
+        let target_name = "sealed.bin";
+        let target_path = tmp.path().join(target_name);
+        let good = b"good-sealed-bytes";
+
+        // Fresh creation writes mode 0o400 with exact bytes.
+        write_atomic_sealed_file(&dir, owner, target_name, good).unwrap();
+        assert_eq!(std::fs::read(&target_path).unwrap(), good);
+        assert_eq!(target_path.metadata().unwrap().mode() & 0o7777, 0o400);
+
+        // Matching 0o400 file returns Ok and leaves no .tmp-* files.
+        write_atomic_sealed_file(&dir, owner, target_name, good).unwrap();
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+
+        // Corrupt bytes / wrong mode owned by same owner is atomically replaced.
+        std::fs::set_permissions(&target_path, Permissions::from_mode(0o644)).unwrap();
+        std::fs::write(&target_path, b"bad").unwrap();
+        write_atomic_sealed_file(&dir, owner, target_name, good).unwrap();
+        assert_eq!(std::fs::read(&target_path).unwrap(), good);
+        assert_eq!(target_path.metadata().unwrap().mode() & 0o7777, 0o400);
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+
+        // Existing wrong-owner expectation fails closed and cleans up tmp.
+        std::fs::remove_file(&target_path).unwrap();
+        std::fs::write(&target_path, b"other").unwrap();
+        assert!(write_atomic_sealed_file(&dir, owner.wrapping_add(1), target_name, good).is_err());
+        assert_eq!(std::fs::read(&target_path).unwrap(), b"other");
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+
+        // Existing symlink fails closed without modifying symlink target and cleans tmp.
+        std::fs::remove_file(&target_path).unwrap();
+        let sentinel = tmp.path().join("sentinel");
+        std::fs::write(&sentinel, b"keep").unwrap();
+        std::os::unix::fs::symlink(&sentinel, &target_path).unwrap();
+        assert!(write_atomic_sealed_file(&dir, owner, target_name, good).is_err());
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"keep");
+        assert!(target_path.is_symlink());
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 2);
+
+        // Existing directory fails closed and cleans tmp.
+        std::fs::remove_file(&target_path).unwrap();
+        std::fs::create_dir(&target_path).unwrap();
+        assert!(write_atomic_sealed_file(&dir, owner, target_name, good).is_err());
+        assert!(target_path.is_dir());
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 2);
     }
 }

@@ -17,6 +17,7 @@ const HEALTH_DEADLINE: Duration = Duration::from_secs(30);
 const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
 const MAX_HEADERS_BYTES: usize = 64 * 1024;
 const MAX_RESPONSE_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_INFORMATIONAL_RESPONSES: u8 = 4;
 
 /// Safe, `'static`, zero-`unsafe` per-slot binary mutex backed by `Condvar`.
 #[derive(Default)]
@@ -150,6 +151,7 @@ struct HttpRequest<'a> {
     extra_headers: &'a [(&'a str, &'a str)],
     body: Option<&'a [u8]>,
     keep_alive: bool,
+    idempotent: bool,
 }
 
 struct KeepAliveConn {
@@ -157,17 +159,25 @@ struct KeepAliveConn {
 }
 
 impl KeepAliveConn {
-    fn connect(addr: SocketAddr, connect_timeout: Duration) -> Result<Self, HttpReadError> {
+    fn connect(
+        addr: SocketAddr,
+        connect_timeout: Duration,
+        io_timeout: Duration,
+    ) -> Result<Self, HttpReadError> {
         let stream = TcpStream::connect_timeout(&addr, connect_timeout)?;
-        stream.set_read_timeout(Some(HTTP_IO_TIMEOUT))?;
-        stream.set_write_timeout(Some(HTTP_IO_TIMEOUT))?;
+        stream.set_read_timeout(Some(io_timeout))?;
+        stream.set_write_timeout(Some(io_timeout))?;
         stream.set_nodelay(true)?;
         Ok(Self {
             reader: BufReader::new(stream),
         })
     }
 
-    fn send_request(&mut self, request: &HttpRequest<'_>) -> Result<HttpResponse, HttpReadError> {
+    fn send_request(
+        &mut self,
+        request: &HttpRequest<'_>,
+        io_timeout: Duration,
+    ) -> Result<HttpResponse, HttpReadError> {
         let connection_value = if request.keep_alive {
             "keep-alive"
         } else {
@@ -196,6 +206,8 @@ impl KeepAliveConn {
 
         {
             let stream = self.reader.get_mut();
+            stream.set_read_timeout(Some(io_timeout))?;
+            stream.set_write_timeout(Some(io_timeout))?;
             stream.write_all(head.as_bytes())?;
             if let Some(body_bytes) = request.body
                 && !body_bytes.is_empty()
@@ -372,11 +384,94 @@ fn drain_chunked_body<R: BufRead>(reader: &mut R) -> Result<(), HttpReadError> {
     }
 }
 
+struct ResponseHeaders {
+    content_length: Option<usize>,
+    is_chunked: bool,
+    connection_close: bool,
+    connection_keep_alive: bool,
+}
+
+fn read_response_headers<R: BufRead>(
+    reader: &mut R,
+    line: &mut String,
+) -> Result<ResponseHeaders, HttpReadError> {
+    let mut header_bytes = 0_usize;
+    let mut content_length: Option<usize> = None;
+    let mut has_transfer_encoding = false;
+    let mut is_chunked = false;
+    let mut connection_close = false;
+    let mut connection_keep_alive = false;
+
+    loop {
+        line.clear();
+        let n = read_crlf_line(reader, line, MAX_HEADER_LINE_BYTES)?;
+        header_bytes = header_bytes.saturating_add(n);
+        if header_bytes > MAX_HEADERS_BYTES {
+            return Err(HttpReadError::Malformed("HTTP headers exceed limit"));
+        }
+        if line.is_empty() {
+            break;
+        }
+        let Some((name, raw_value)) = line.split_once(':') else {
+            return Err(HttpReadError::Malformed("HTTP header missing colon"));
+        };
+        let value = raw_value.trim();
+        if name.eq_ignore_ascii_case("connection") {
+            for token in value.split(',') {
+                let token = token.trim();
+                if token.eq_ignore_ascii_case("close") {
+                    connection_close = true;
+                } else if token.eq_ignore_ascii_case("keep-alive") {
+                    connection_keep_alive = true;
+                }
+            }
+        } else if name.eq_ignore_ascii_case("content-length") {
+            let parsed = value
+                .parse::<usize>()
+                .map_err(|_| HttpReadError::Malformed("invalid Content-Length"))?;
+            if let Some(prev) = content_length
+                && prev != parsed
+            {
+                return Err(HttpReadError::Malformed(
+                    "conflicting Content-Length headers",
+                ));
+            }
+            content_length = Some(parsed);
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            has_transfer_encoding = true;
+            if value.is_empty() {
+                return Err(HttpReadError::Malformed("unsupported Transfer-Encoding"));
+            }
+            for encoding in value.split(',') {
+                let encoding = encoding.trim();
+                if !encoding.eq_ignore_ascii_case("chunked") || is_chunked {
+                    return Err(HttpReadError::Malformed("unsupported Transfer-Encoding"));
+                }
+                is_chunked = true;
+            }
+        }
+    }
+
+    if has_transfer_encoding && content_length.is_some() {
+        return Err(HttpReadError::Malformed(
+            "conflicting Transfer-Encoding and Content-Length",
+        ));
+    }
+
+    Ok(ResponseHeaders {
+        content_length,
+        is_chunked,
+        connection_close,
+        connection_keep_alive,
+    })
+}
+
 fn read_http_response<R: BufRead>(
     reader: &mut R,
     is_head: bool,
 ) -> Result<HttpResponse, HttpReadError> {
     let mut line = String::new();
+    let mut informational_count: u8 = 0;
     loop {
         line.clear();
         let first_read = read_crlf_line(reader, &mut line, MAX_HEADER_LINE_BYTES);
@@ -388,65 +483,22 @@ fn read_http_response<R: BufRead>(
         }
         first_read?;
         let (status_code, version_is_1_0) = parse_status_line(&line)?;
-
-        let mut header_bytes = 0_usize;
-        let mut content_length: Option<usize> = None;
-        let mut is_chunked = false;
-        let mut connection_close = false;
-        let mut connection_keep_alive = false;
-
-        loop {
-            line.clear();
-            let n = read_crlf_line(reader, &mut line, MAX_HEADER_LINE_BYTES)?;
-            header_bytes = header_bytes.saturating_add(n);
-            if header_bytes > MAX_HEADERS_BYTES {
-                return Err(HttpReadError::Malformed("HTTP headers exceed limit"));
-            }
-            if line.is_empty() {
-                break;
-            }
-            let Some((name, raw_value)) = line.split_once(':') else {
-                return Err(HttpReadError::Malformed("HTTP header missing colon"));
-            };
-            let value = raw_value.trim();
-            if name.eq_ignore_ascii_case("connection") {
-                for token in value.split(',') {
-                    let token = token.trim();
-                    if token.eq_ignore_ascii_case("close") {
-                        connection_close = true;
-                    } else if token.eq_ignore_ascii_case("keep-alive") {
-                        connection_keep_alive = true;
-                    }
-                }
-            } else if name.eq_ignore_ascii_case("content-length") {
-                let parsed = value
-                    .parse::<usize>()
-                    .map_err(|_| HttpReadError::Malformed("invalid Content-Length"))?;
-                if let Some(prev) = content_length
-                    && prev != parsed
-                {
-                    return Err(HttpReadError::Malformed(
-                        "conflicting Content-Length headers",
-                    ));
-                }
-                content_length = Some(parsed);
-            } else if name.eq_ignore_ascii_case("transfer-encoding") {
-                for encoding in value.split(',') {
-                    if encoding.trim().eq_ignore_ascii_case("chunked") {
-                        is_chunked = true;
-                    }
-                }
-            }
-        }
+        let headers = read_response_headers(reader, &mut line)?;
 
         if (100..=199).contains(&status_code) && status_code != 101 {
+            informational_count = informational_count.saturating_add(1);
+            if informational_count > MAX_INFORMATIONAL_RESPONSES {
+                return Err(HttpReadError::Malformed(
+                    "too many informational HTTP responses",
+                ));
+            }
             continue;
         }
 
-        let mut keep_alive = if connection_close {
+        let mut keep_alive = if status_code == 101 || headers.connection_close {
             false
         } else if version_is_1_0 {
-            connection_keep_alive
+            headers.connection_keep_alive
         } else {
             true
         };
@@ -456,9 +508,9 @@ fn read_http_response<R: BufRead>(
             || status_code == 204
             || status_code == 304;
         if !no_body {
-            if is_chunked {
+            if headers.is_chunked {
                 drain_chunked_body(reader)?;
-            } else if let Some(len) = content_length {
+            } else if let Some(len) = headers.content_length {
                 drain_exact(reader, len)?;
             } else {
                 drain_until_eof(reader)?;
@@ -473,21 +525,68 @@ fn read_http_response<R: BufRead>(
     }
 }
 
+fn remaining_io_timeout(deadline: Instant) -> Duration {
+    deadline
+        .saturating_duration_since(Instant::now())
+        .min(HTTP_IO_TIMEOUT)
+        .max(Duration::from_millis(1))
+}
+
+fn activation_backoff_ms(poll_index: u32) -> u64 {
+    if poll_index < 40 {
+        2
+    } else if poll_index < 80 {
+        25
+    } else {
+        100
+    }
+}
+
+fn generate_activation_nonce() -> Result<String, String> {
+    let mut bytes = [0_u8; 16];
+    let mut urandom =
+        File::open("/dev/urandom").map_err(|err| format!("open /dev/urandom failed: {err}"))?;
+    urandom
+        .read_exact(&mut bytes)
+        .map_err(|err| format!("read /dev/urandom failed: {err}"))?;
+    let mut out = String::with_capacity(32);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    Ok(out)
+}
+
+fn build_activate_body(init_body: &[u8], nonce: &str) -> Result<Vec<u8>, String> {
+    let mut value: serde_json::Value = serde_json::from_slice(init_body)
+        .map_err(|err| format!("invalid init JSON body: {err}"))?;
+    let Some(obj) = value.as_object_mut() else {
+        return Err("init JSON body must be an object".to_owned());
+    };
+    obj.insert(
+        "activationNonce".to_owned(),
+        serde_json::Value::String(nonce.to_owned()),
+    );
+    serde_json::to_vec(&value)
+        .map_err(|err| format!("failed to serialize activate JSON body: {err}"))
+}
+
 fn send_on_keepalive_or_reconnect(
     conn: &mut Option<KeepAliveConn>,
     addr: SocketAddr,
     connect_timeout: Duration,
+    io_timeout: Duration,
     request: &HttpRequest<'_>,
 ) -> Result<HttpResponse, HttpReadError> {
     if let Some(existing) = conn.as_mut() {
-        match existing.send_request(request) {
+        match existing.send_request(request, io_timeout) {
             Ok(resp) => {
                 if !resp.keep_alive {
                     *conn = None;
                 }
                 return Ok(resp);
             }
-            Err(err) if err.is_retryable_on_reused() => {
+            Err(err) if request.idempotent && err.is_retryable_on_reused() => {
                 *conn = None;
             }
             Err(err) => {
@@ -497,8 +596,8 @@ fn send_on_keepalive_or_reconnect(
         }
     }
 
-    let mut fresh = KeepAliveConn::connect(addr, connect_timeout)?;
-    let resp = fresh.send_request(request)?;
+    let mut fresh = KeepAliveConn::connect(addr, connect_timeout, io_timeout)?;
+    let resp = fresh.send_request(request, io_timeout)?;
     if resp.keep_alive {
         *conn = Some(fresh);
     }
@@ -520,13 +619,13 @@ fn poll_guest_health(
         extra_headers: &[],
         body: None,
         keep_alive: true,
+        idempotent: true,
     };
 
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let connect_timeout = remaining.min(HTTP_IO_TIMEOUT).max(Duration::from_millis(1));
+        let timeout = remaining_io_timeout(deadline);
         if let Ok(resp) =
-            send_on_keepalive_or_reconnect(conn, addr, connect_timeout, &health_request)
+            send_on_keepalive_or_reconnect(conn, addr, timeout, timeout, &health_request)
         {
             last_status = format!("{:03}", resp.status_code);
             if resp.status_code == 204 {
@@ -543,13 +642,7 @@ fn poll_guest_health(
                 status: last_status,
             });
         }
-        let backoff_ms = if poll_index < 40 {
-            5
-        } else if poll_index < 80 {
-            25
-        } else {
-            100
-        };
+        let backoff_ms = activation_backoff_ms(poll_index);
         poll_index = poll_index.saturating_add(1);
         let sleep_for = Duration::from_millis(backoff_ms)
             .min(deadline.saturating_duration_since(Instant::now()));
@@ -559,33 +652,166 @@ fn poll_guest_health(
     }
 }
 
-fn run_guest_activation_exchange(
+fn wait_for_initial_connect(
+    addr: SocketAddr,
+    deadline: Instant,
+) -> Result<(KeepAliveConn, u32), ActivateGuestFailure> {
+    let mut poll_index: u32 = 0;
+    loop {
+        let timeout = remaining_io_timeout(deadline);
+        if let Ok(conn) = KeepAliveConn::connect(addr, timeout, timeout) {
+            return Ok((conn, poll_index));
+        }
+        if Instant::now() >= deadline {
+            return Err(ActivateGuestFailure::HttpStatus {
+                stage: ActivateStage::Health,
+                status: String::new(),
+            });
+        }
+        let sleep_for = Duration::from_millis(activation_backoff_ms(poll_index))
+            .min(deadline.saturating_duration_since(Instant::now()));
+        poll_index = poll_index.saturating_add(1);
+        if !sleep_for.is_zero() {
+            thread::sleep(sleep_for);
+        }
+    }
+}
+
+enum ActivateFastResult {
+    Activated(u32),
+    Fallback { polls: u32, health_already_ok: bool },
+}
+
+fn try_activate_fast_path(
+    conn: &mut Option<KeepAliveConn>,
+    addr: SocketAddr,
+    host_header: &str,
+    activate_body: &[u8],
+    deadline: Instant,
+    mut poll_index: u32,
+) -> Result<ActivateFastResult, ActivateGuestFailure> {
+    let activate_request = HttpRequest {
+        method: "POST",
+        path: "/activate",
+        host_header,
+        extra_headers: &[("Content-Type", "application/json")],
+        body: Some(activate_body),
+        keep_alive: true,
+        idempotent: true,
+    };
+    let health_probe = HttpRequest {
+        method: "GET",
+        path: "/health",
+        host_header,
+        extra_headers: &[],
+        body: None,
+        keep_alive: true,
+        idempotent: true,
+    };
+    loop {
+        let timeout = remaining_io_timeout(deadline);
+        match send_on_keepalive_or_reconnect(conn, addr, timeout, timeout, &activate_request) {
+            Ok(resp) if resp.status_code == 200 => {
+                return Ok(ActivateFastResult::Activated(poll_index));
+            }
+            Ok(resp) if matches!(resp.status_code, 404 | 401 | 405) => {
+                // Legacy Go `envd` returns 404 on uninitialized unknown routes and
+                // 401 after Gen-1 init (auth middleware intercepts unknown paths).
+                // Legacy `POST /init` + `GET /files` still enforces full MMDS auth.
+                if resp.status_code != 404 || !resp.keep_alive {
+                    *conn = None;
+                }
+                return Ok(ActivateFastResult::Fallback {
+                    polls: poll_index,
+                    health_already_ok: false,
+                });
+            }
+            Ok(resp) => {
+                return Err(ActivateGuestFailure::HttpStatus {
+                    stage: ActivateStage::Init,
+                    status: format!("{:03}", resp.status_code),
+                });
+            }
+            Err(err) if matches!(err, HttpReadError::Malformed(_)) => {
+                return Err(ActivateGuestFailure::Transport {
+                    stage: ActivateStage::Init,
+                    message: err.describe(),
+                });
+            }
+            Err(err) => {
+                *conn = None;
+                // Legacy Rust `sandproof-guest-service` closes TCP with 0 bytes on
+                // unknown routes (`_ => Err(Failure::Route)`). Probe `/health` once:
+                // if the guest answers 204, fall back immediately instead of waiting.
+                if err.is_retryable_on_reused() {
+                    let probe_timeout = remaining_io_timeout(deadline);
+                    if let Ok(resp) = send_on_keepalive_or_reconnect(
+                        conn,
+                        addr,
+                        probe_timeout,
+                        probe_timeout,
+                        &health_probe,
+                    ) && resp.status_code == 204
+                    {
+                        return Ok(ActivateFastResult::Fallback {
+                            polls: poll_index,
+                            health_already_ok: true,
+                        });
+                    }
+                    *conn = None;
+                }
+                if Instant::now() >= deadline {
+                    return Err(ActivateGuestFailure::Transport {
+                        stage: ActivateStage::Init,
+                        message: err.describe(),
+                    });
+                }
+                let sleep_for = Duration::from_millis(activation_backoff_ms(poll_index))
+                    .min(deadline.saturating_duration_since(Instant::now()));
+                poll_index = poll_index.saturating_add(1);
+                if !sleep_for.is_zero() {
+                    thread::sleep(sleep_for);
+                }
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "legacy fallback threads the already-open Keep-Alive connection, deadline and timing baseline"
+)]
+fn run_legacy_activation_fallback(
+    conn: &mut Option<KeepAliveConn>,
     addr: SocketAddr,
     host_header: &str,
     token: &str,
+    init_body: &[u8],
+    deadline: Instant,
     total_started: Instant,
-    build_init_body: impl FnOnce() -> Result<Vec<u8>, String>,
+    base_polls: u32,
+    health_already_ok: bool,
     on_after_init: impl FnOnce(),
 ) -> Result<ActivateGuestTimings, ActivateGuestFailure> {
-    let deadline = total_started + HEALTH_DEADLINE;
-    let mut conn: Option<KeepAliveConn> = None;
-    let health_polls = poll_guest_health(&mut conn, addr, host_header, deadline)?;
+    let health_polls = if health_already_ok {
+        base_polls
+    } else {
+        base_polls.saturating_add(poll_guest_health(conn, addr, host_header, deadline)?)
+    };
     let health_elapsed = total_started.elapsed();
 
     let init_started = Instant::now();
-    let init_body = build_init_body().map_err(|message| ActivateGuestFailure::Transport {
-        stage: ActivateStage::Init,
-        message,
-    })?;
     let init_request = HttpRequest {
         method: "POST",
         path: "/init",
         host_header,
         extra_headers: &[("Content-Type", "application/json")],
-        body: Some(&init_body),
+        body: Some(init_body),
         keep_alive: true,
+        idempotent: false,
     };
-    let init_resp = send_on_keepalive_or_reconnect(&mut conn, addr, HTTP_IO_TIMEOUT, &init_request)
+    let timeout = remaining_io_timeout(deadline);
+    let init_resp = send_on_keepalive_or_reconnect(conn, addr, timeout, timeout, &init_request)
         .map_err(|err| ActivateGuestFailure::Transport {
             stage: ActivateStage::Init,
             message: err.describe(),
@@ -609,8 +835,10 @@ fn run_guest_activation_exchange(
         extra_headers: &file_headers,
         body: None,
         keep_alive: false,
+        idempotent: true,
     };
-    let file_resp = send_on_keepalive_or_reconnect(&mut conn, addr, HTTP_IO_TIMEOUT, &file_request)
+    let timeout = remaining_io_timeout(deadline);
+    let file_resp = send_on_keepalive_or_reconnect(conn, addr, timeout, timeout, &file_request)
         .map_err(|err| ActivateGuestFailure::Transport {
             stage: ActivateStage::FileAccess,
             message: err.describe(),
@@ -631,6 +859,71 @@ fn run_guest_activation_exchange(
     })
 }
 
+fn run_guest_activation_exchange(
+    addr: SocketAddr,
+    host_header: &str,
+    token: &str,
+    total_started: Instant,
+    build_init_body: impl FnOnce() -> Result<Vec<u8>, String>,
+    on_after_init: impl FnOnce(),
+) -> Result<ActivateGuestTimings, ActivateGuestFailure> {
+    let deadline = total_started + HEALTH_DEADLINE;
+    let (first_conn, initial_polls) = wait_for_initial_connect(addr, deadline)?;
+    let connect_elapsed = total_started.elapsed();
+    let mut conn = Some(first_conn);
+
+    let init_started = Instant::now();
+    let init_body = build_init_body().map_err(|message| ActivateGuestFailure::Transport {
+        stage: ActivateStage::Init,
+        message,
+    })?;
+    let nonce = generate_activation_nonce().map_err(|message| ActivateGuestFailure::Transport {
+        stage: ActivateStage::Init,
+        message,
+    })?;
+    let activate_body = build_activate_body(&init_body, &nonce).map_err(|message| {
+        ActivateGuestFailure::Transport {
+            stage: ActivateStage::Init,
+            message,
+        }
+    })?;
+
+    match try_activate_fast_path(
+        &mut conn,
+        addr,
+        host_header,
+        &activate_body,
+        deadline,
+        initial_polls,
+    )? {
+        ActivateFastResult::Activated(polls) => {
+            let init_elapsed = init_started.elapsed();
+            on_after_init();
+            Ok(ActivateGuestTimings {
+                health_polls: polls,
+                health_elapsed: connect_elapsed,
+                init_elapsed,
+                file_elapsed: Duration::ZERO,
+            })
+        }
+        ActivateFastResult::Fallback {
+            polls,
+            health_already_ok,
+        } => run_legacy_activation_fallback(
+            &mut conn,
+            addr,
+            host_header,
+            token,
+            &init_body,
+            deadline,
+            total_started,
+            polls,
+            health_already_ok,
+            on_after_init,
+        ),
+    }
+}
+
 fn run_single_http_request(
     addr: SocketAddr,
     host_header: &str,
@@ -639,15 +932,19 @@ fn run_single_http_request(
     extra_headers: &[(&str, &str)],
     body: Option<&[u8]>,
 ) -> Result<u16, HttpReadError> {
-    let mut conn = KeepAliveConn::connect(addr, HTTP_IO_TIMEOUT)?;
-    let resp = conn.send_request(&HttpRequest {
-        method,
-        path,
-        host_header,
-        extra_headers,
-        body,
-        keep_alive: false,
-    })?;
+    let mut conn = KeepAliveConn::connect(addr, HTTP_IO_TIMEOUT, HTTP_IO_TIMEOUT)?;
+    let resp = conn.send_request(
+        &HttpRequest {
+            method,
+            path,
+            host_header,
+            extra_headers,
+            body,
+            keep_alive: false,
+            idempotent: method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD"),
+        },
+        HTTP_IO_TIMEOUT,
+    )?;
     Ok(resp.status_code)
 }
 
@@ -1078,6 +1375,14 @@ mod tests {
             let mut reader = BufReader::new(stream);
             let mut writer = writer_stream;
 
+            // 0. Probe POST /activate -> 404 to trigger seamless legacy fallback.
+            let (line, _, _) = read_http_request_head(&mut reader);
+            assert_eq!(line, "POST /activate HTTP/1.1");
+            writer
+                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+            writer.flush().unwrap();
+
             // 1. First /health poll returns 503 with Content-Length body.
             let (line, _, _) = read_http_request_head(&mut reader);
             assert_eq!(line, "GET /health HTTP/1.1");
@@ -1155,6 +1460,14 @@ mod tests {
             accept_count_srv.fetch_add(1, Ordering::SeqCst);
             let mut writer1 = stream1.try_clone().unwrap();
             let mut reader1 = BufReader::new(stream1);
+
+            // 0. Probe POST /activate -> 404 to trigger seamless legacy fallback.
+            let (line, _, _) = read_http_request_head(&mut reader1);
+            assert_eq!(line, "POST /activate HTTP/1.1");
+            writer1
+                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+            writer1.flush().unwrap();
 
             let (line, _, _) = read_http_request_head(&mut reader1);
             assert_eq!(line, "GET /health HTTP/1.1");
@@ -1273,6 +1586,14 @@ mod tests {
             accept_count_srv.fetch_add(1, Ordering::SeqCst);
             let mut writer1 = stream1.try_clone().unwrap();
             let mut reader1 = BufReader::new(stream1);
+            // 0. Probe POST /activate -> 404 to trigger seamless legacy fallback.
+            let (line, _, _) = read_http_request_head(&mut reader1);
+            assert_eq!(line, "POST /activate HTTP/1.1");
+            writer1
+                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+            writer1.flush().unwrap();
+
             let (line, _, _) = read_http_request_head(&mut reader1);
             assert_eq!(line, "GET /health HTTP/1.1");
             writer1
@@ -1323,5 +1644,383 @@ mod tests {
                 ref status,
             } if status == "401"
         ));
+    }
+
+    #[test]
+    fn localhost_activate_200_completes_in_single_rtt_with_nonce() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host_header = addr.to_string();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let accept_count_srv = Arc::clone(&accept_count);
+
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            accept_count_srv.fetch_add(1, Ordering::SeqCst);
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let (line, headers, body) = read_http_request_head(&mut reader);
+            assert_eq!(line, "POST /activate HTTP/1.1");
+            assert!(headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("content-type") && v == "application/json"
+            }));
+            let payload: serde_json::Value =
+                serde_json::from_slice(body.as_deref().unwrap()).unwrap();
+            assert_eq!(payload["accessToken"], "secret-token-123");
+            let nonce = payload["activationNonce"].as_str().unwrap();
+            assert_eq!(nonce.len(), 32);
+            assert!(
+                nonce
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            );
+            let resp_body = format!(r#"{{"status":"activated","activationNonce":"{nonce}"}}"#);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            writer.write_all(resp.as_bytes()).unwrap();
+            writer.flush().unwrap();
+        });
+
+        let hook_ran = Arc::new(AtomicUsize::new(0));
+        let hook_ran_clone = Arc::clone(&hook_ran);
+        let timings = run_guest_activation_exchange(
+            addr,
+            &host_header,
+            "secret-token-123",
+            Instant::now(),
+            || Ok(br#"{"accessToken":"secret-token-123"}"#.to_vec()),
+            move || {
+                hook_ran_clone.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .unwrap();
+
+        server.join().unwrap();
+        assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+        assert_eq!(hook_ran.load(Ordering::SeqCst), 1);
+        assert_eq!(timings.file_elapsed, Duration::ZERO);
+    }
+
+    #[test]
+    fn http_response_rejects_more_than_four_informational_responses() {
+        let mut ok_raw = String::new();
+        for _ in 0..4 {
+            ok_raw.push_str("HTTP/1.1 100 Continue\r\n\r\n");
+        }
+        ok_raw.push_str("HTTP/1.1 204 No Content\r\n\r\n");
+        let mut cursor = BufReader::new(Cursor::new(ok_raw.as_bytes()));
+        assert_eq!(
+            read_http_response(&mut cursor, false).unwrap().status_code,
+            204
+        );
+
+        let mut too_many = String::new();
+        for _ in 0..5 {
+            too_many.push_str("HTTP/1.1 100 Continue\r\n\r\n");
+        }
+        too_many.push_str("HTTP/1.1 204 No Content\r\n\r\n");
+        let mut cursor = BufReader::new(Cursor::new(too_many.as_bytes()));
+        let err = read_http_response(&mut cursor, false).unwrap_err();
+        assert!(matches!(
+            err,
+            HttpReadError::Malformed("too many informational HTTP responses")
+        ));
+    }
+
+    #[test]
+    fn non_idempotent_post_is_never_replayed_on_reused_socket_drop() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host_header = addr.to_string();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let post_count = Arc::new(AtomicUsize::new(0));
+        let accept_srv = Arc::clone(&accept_count);
+        let post_srv = Arc::clone(&post_count);
+
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            accept_srv.fetch_add(1, Ordering::SeqCst);
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+
+            let (line, _, _) = read_http_request_head(&mut reader);
+            assert_eq!(line, "GET /health HTTP/1.1");
+            writer
+                .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .unwrap();
+            writer.flush().unwrap();
+
+            let (line, _, _) = read_http_request_head(&mut reader);
+            assert_eq!(line, "POST /init HTTP/1.1");
+            post_srv.fetch_add(1, Ordering::SeqCst);
+            drop(writer);
+            drop(reader);
+        });
+
+        let mut conn: Option<KeepAliveConn> = None;
+        let get_req = HttpRequest {
+            method: "GET",
+            path: "/health",
+            host_header: &host_header,
+            extra_headers: &[],
+            body: None,
+            keep_alive: true,
+            idempotent: true,
+        };
+        assert_eq!(
+            send_on_keepalive_or_reconnect(
+                &mut conn,
+                addr,
+                HTTP_IO_TIMEOUT,
+                HTTP_IO_TIMEOUT,
+                &get_req
+            )
+            .unwrap()
+            .status_code,
+            204
+        );
+        assert!(conn.is_some());
+
+        let post_req = HttpRequest {
+            method: "POST",
+            path: "/init",
+            host_header: &host_header,
+            extra_headers: &[("Content-Type", "application/json")],
+            body: Some(b"{}"),
+            keep_alive: true,
+            idempotent: false,
+        };
+        let err = send_on_keepalive_or_reconnect(
+            &mut conn,
+            addr,
+            HTTP_IO_TIMEOUT,
+            HTTP_IO_TIMEOUT,
+            &post_req,
+        )
+        .unwrap_err();
+        assert!(err.is_retryable_on_reused());
+        assert!(conn.is_none());
+
+        server.join().unwrap();
+        assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+        assert_eq!(post_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn http_response_enforces_rfc9112_framing_and_101_closes_keepalive() {
+        for (raw, expected) in [
+            (
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n".as_slice(),
+                "conflicting Transfer-Encoding and Content-Length",
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+                "conflicting Transfer-Encoding and Content-Length",
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n",
+                "unsupported Transfer-Encoding",
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n",
+                "unsupported Transfer-Encoding",
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: \r\n\r\n",
+                "unsupported Transfer-Encoding",
+            ),
+        ] {
+            let mut cursor = BufReader::new(Cursor::new(raw));
+            let err = read_http_response(&mut cursor, false).unwrap_err();
+            assert!(matches!(err, HttpReadError::Malformed(msg) if msg == expected));
+        }
+
+        let mut cursor = BufReader::new(Cursor::new(
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\r\n".as_slice(),
+        ));
+        assert_eq!(
+            read_http_response(&mut cursor, false).unwrap(),
+            HttpResponse {
+                status_code: 101,
+                keep_alive: false,
+            }
+        );
+    }
+
+    #[test]
+    fn io_timeout_is_capped_by_remaining_deadline() {
+        let short_deadline = Instant::now() + Duration::from_millis(60);
+        let capped = remaining_io_timeout(short_deadline);
+        assert!(capped <= Duration::from_millis(60));
+        assert!(capped >= Duration::from_millis(1));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host_header = addr.to_string();
+        let server = thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            thread::sleep(Duration::from_millis(400));
+        });
+
+        let started = Instant::now();
+        let mut conn: Option<KeepAliveConn> = None;
+        let timeout = remaining_io_timeout(Instant::now() + Duration::from_millis(80));
+        let req = HttpRequest {
+            method: "GET",
+            path: "/health",
+            host_header: &host_header,
+            extra_headers: &[],
+            body: None,
+            keep_alive: true,
+            idempotent: true,
+        };
+        let err =
+            send_on_keepalive_or_reconnect(&mut conn, addr, timeout, timeout, &req).unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(1), "elapsed={elapsed:?}");
+        assert!(matches!(err, HttpReadError::Io(_)));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn activate_401_from_initialized_legacy_guest_falls_back_to_init_and_files() {
+        for reject_init in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let host_header = addr.to_string();
+            let server = thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let mut writer = stream.try_clone().unwrap();
+                let mut reader = BufReader::new(stream);
+                let (line, _, _) = read_http_request_head(&mut reader);
+                assert_eq!(line, "POST /activate HTTP/1.1");
+                writer
+                    .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                    .unwrap();
+                writer.flush().unwrap();
+                drop(writer);
+                drop(reader);
+
+                let (stream, _) = listener.accept().unwrap();
+                let mut writer = stream.try_clone().unwrap();
+                let mut reader = BufReader::new(stream);
+                let (line, _, _) = read_http_request_head(&mut reader);
+                assert_eq!(line, "GET /health HTTP/1.1");
+                writer
+                    .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                    .unwrap();
+                writer.flush().unwrap();
+
+                let (line, _, _) = read_http_request_head(&mut reader);
+                assert_eq!(line, "POST /init HTTP/1.1");
+                if reject_init {
+                    writer
+                        .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                        .unwrap();
+                    writer.flush().unwrap();
+                    return;
+                }
+                writer
+                    .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                    .unwrap();
+                writer.flush().unwrap();
+
+                let (line, _, _) = read_http_request_head(&mut reader);
+                assert_eq!(line, "GET /files?path=%2Fetc%2Fpasswd HTTP/1.1");
+                writer
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .unwrap();
+                writer.flush().unwrap();
+            });
+
+            let hook_calls = Arc::new(AtomicUsize::new(0));
+            let hook_ref = Arc::clone(&hook_calls);
+            let res = run_guest_activation_exchange(
+                addr,
+                &host_header,
+                "tok",
+                Instant::now(),
+                || Ok(br#"{"accessToken":"tok"}"#.to_vec()),
+                move || {
+                    hook_ref.fetch_add(1, Ordering::SeqCst);
+                },
+            );
+            server.join().unwrap();
+            if reject_init {
+                assert!(matches!(
+                    res,
+                    Err(ActivateGuestFailure::HttpStatus {
+                        stage: ActivateStage::Init,
+                        ref status
+                    }) if status == "401"
+                ));
+                assert_eq!(hook_calls.load(Ordering::SeqCst), 0);
+            } else {
+                res.unwrap();
+                assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn activate_tcp_close_from_legacy_rust_guest_probes_health_and_falls_back() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host_header = addr.to_string();
+        let server = thread::spawn(move || {
+            // `send_on_keepalive_or_reconnect` retries idempotent POST /activate once
+            // on a fresh connection when closed without response.
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream);
+                let (line, _, _) = read_http_request_head(&mut reader);
+                assert_eq!(line, "POST /activate HTTP/1.1");
+                drop(reader);
+            }
+            // Health probe succeeds and is reused directly for POST /init + GET /files.
+            let (stream, _) = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let (line, _, _) = read_http_request_head(&mut reader);
+            assert_eq!(line, "GET /health HTTP/1.1");
+            writer
+                .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .unwrap();
+            writer.flush().unwrap();
+
+            let (line, _, _) = read_http_request_head(&mut reader);
+            assert_eq!(line, "POST /init HTTP/1.1");
+            writer
+                .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .unwrap();
+            writer.flush().unwrap();
+
+            let (line, _, _) = read_http_request_head(&mut reader);
+            assert_eq!(line, "GET /files?path=%2Fetc%2Fpasswd HTTP/1.1");
+            writer
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .unwrap();
+            writer.flush().unwrap();
+        });
+
+        let hook_calls = Arc::new(AtomicUsize::new(0));
+        let hook_ref = Arc::clone(&hook_calls);
+        let started = Instant::now();
+        run_guest_activation_exchange(
+            addr,
+            &host_header,
+            "tok",
+            started,
+            || Ok(br#"{"accessToken":"tok"}"#.to_vec()),
+            move || {
+                hook_ref.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
+        server.join().unwrap();
     }
 }

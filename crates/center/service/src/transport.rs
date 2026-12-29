@@ -177,12 +177,20 @@ impl HostPort for RegisteredHosts {
         intent: &sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
         deadline: Duration,
     ) -> Result<sandproof_protocol::lifecycle::UnloadObservation, PortError> {
+        self.observe_lifecycle_unload_with_wait(intent, deadline, 0)
+    }
+    fn observe_lifecycle_unload_with_wait(
+        &self,
+        intent: &sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        deadline: Duration,
+        wait_ms: u64,
+    ) -> Result<sandproof_protocol::lifecycle::UnloadObservation, PortError> {
         let client = self.client(&intent.request.binding.node)?;
-        let wait_ms = long_poll_wait_ms(deadline);
+        let effective_wait_ms = wait_ms.min(long_poll_wait_ms(deadline));
         self.runtime.block_on(async {
             tokio::time::timeout(
                 deadline,
-                client.observe_lifecycle_unload_wait(intent, wait_ms),
+                client.observe_lifecycle_unload_wait(intent, effective_wait_ms),
             )
             .await
             .map_err(|_| PortError::OutcomeUnknown)?
@@ -194,12 +202,20 @@ impl HostPort for RegisteredHosts {
         intent: &sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
         deadline: Duration,
     ) -> Result<sandproof_protocol::lifecycle::TerminalLifecycleObservation, PortError> {
+        self.observe_lifecycle_terminal_with_wait(intent, deadline, 0)
+    }
+    fn observe_lifecycle_terminal_with_wait(
+        &self,
+        intent: &sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        deadline: Duration,
+        wait_ms: u64,
+    ) -> Result<sandproof_protocol::lifecycle::TerminalLifecycleObservation, PortError> {
         let client = self.client(&intent.request.binding.node)?;
-        let wait_ms = long_poll_wait_ms(deadline);
+        let effective_wait_ms = wait_ms.min(long_poll_wait_ms(deadline));
         self.runtime.block_on(async {
             tokio::time::timeout(
                 deadline,
-                client.observe_lifecycle_terminal_wait(intent, wait_ms),
+                client.observe_lifecycle_terminal_wait(intent, effective_wait_ms),
             )
             .await
             .map_err(|_| PortError::OutcomeUnknown)?

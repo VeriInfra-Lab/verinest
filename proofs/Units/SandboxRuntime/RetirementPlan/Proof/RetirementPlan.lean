@@ -526,4 +526,30 @@ theorem decide_retirement_probe_mode_private_netns_requires_removed_iff_ok :
     cases named_netns_removed <;>
     simp
 
+@[qedup.proof of := DecidePreDeleteNetnsProbeModeFastIff]
+theorem decide_pre_delete_netns_probe_mode_fast_iff_ok :
+    DecidePreDeleteNetnsProbeModeFastIff := by
+  intro has_cgroup_v2_leaf cgroup_drained_witness has_exclusive_vm_uid
+    all_tracked_helpers_reaped exclusive_helper_gate_held
+  unfold decide_pre_delete_netns_probe_mode
+  cases has_cgroup_v2_leaf <;>
+    cases cgroup_drained_witness <;>
+    cases has_exclusive_vm_uid <;>
+    cases all_tracked_helpers_reaped <;>
+    cases exclusive_helper_gate_held <;>
+    simp
+
+@[qedup.proof of := DecidePreDeleteNetnsProbeModeLegacyIff]
+theorem decide_pre_delete_netns_probe_mode_legacy_iff_ok :
+    DecidePreDeleteNetnsProbeModeLegacyIff := by
+  intro has_cgroup_v2_leaf cgroup_drained_witness has_exclusive_vm_uid
+    all_tracked_helpers_reaped exclusive_helper_gate_held
+  unfold decide_pre_delete_netns_probe_mode
+  cases has_cgroup_v2_leaf <;>
+    cases cgroup_drained_witness <;>
+    cases has_exclusive_vm_uid <;>
+    cases all_tracked_helpers_reaped <;>
+    cases exclusive_helper_gate_held <;>
+    simp
+
 end Proofs.Units.SandboxRuntime.RetirementPlan

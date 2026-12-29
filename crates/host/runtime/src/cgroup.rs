@@ -8,12 +8,38 @@ use super::{
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{Mode, OFlags, open};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Unforgeable in-process witness proving that a cgroup v2 leaf was observed
+/// empty (`cgroup.procs` empty and `cgroup.events` `populated 0`) and removed
+/// via `rmdir` within this process lifetime. Vanishes on host restart.
+pub(crate) struct CgroupDrainedWitness {
+    chroot_base: PathBuf,
+    resource_id: String,
+    cgroup_parent: PathBuf,
+}
+
+impl CgroupDrainedWitness {
+    fn matches(&self, chroot_base: &Path, resource_id: &str, cgroup_parent: &Path) -> bool {
+        self.chroot_base == chroot_base
+            && self.resource_id == resource_id
+            && self.cgroup_parent == cgroup_parent
+    }
+}
+
+type DrainedCgroupKey = (PathBuf, String, PathBuf);
+static IN_PROCESS_DRAINED_CGROUPS: OnceLock<Mutex<BTreeSet<DrainedCgroupKey>>> = OnceLock::new();
+
+fn drained_cgroups_registry() -> &'static Mutex<BTreeSet<DrainedCgroupKey>> {
+    IN_PROCESS_DRAINED_CGROUPS.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
 
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 const CPU_PERIOD_US: u64 = 100_000;
@@ -250,6 +276,7 @@ impl Runtime {
         let claim = self.cgroup_claim(id);
         if !path_present(&claim.join("cgroup.json"))?
             && !path_present(&claim.join("record.json"))?
+            && !path_present(&claim.join(".staging-record.json"))?
             && path_present(&claim.join("cgroup-intent.json"))?
         {
             let intent: Intent = read_trusted_record(&claim.join("cgroup-intent.json"))?;
@@ -350,13 +377,13 @@ impl Runtime {
         &self,
         id: &str,
         timeout: Duration,
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<Option<CgroupDrainedWitness>, RuntimeError> {
         let Some(settings) = self.cgroup_settings(id)? else {
-            return Ok(());
+            return Ok(None);
         };
         let path = settings.cgroup_parent.join(id);
         if !path_present(&path)? {
-            return Ok(());
+            return Ok(None);
         }
         if path_present(&path.join("cgroup.kill"))? {
             self.kill_cgroup_and_wait_empty(id, timeout)?;
@@ -364,22 +391,27 @@ impl Runtime {
         self.cleanup_cgroup(id, false)
     }
 
+    pub(super) fn evict_in_process_cgroup_drained_witness(&self, id: &str) {
+        drained_cgroups_registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(base, resource_id, _)| {
+                !(base == &self.config.chroot_base && resource_id == id)
+            });
+    }
+
     pub(super) fn cgroup_leaf_proven_empty_and_removed(
         &self,
         id: &str,
-        manifest_has_cgroup: bool,
+        witness: Option<&CgroupDrainedWitness>,
     ) -> Result<bool, RuntimeError> {
-        self.cgroup_leaf_proven_empty_and_removed_with(
-            id,
-            manifest_has_cgroup,
-            cgroup_v2_kill_supported,
-        )
+        self.cgroup_leaf_proven_empty_and_removed_with(id, witness, cgroup_v2_kill_supported)
     }
 
     fn cgroup_leaf_proven_empty_and_removed_with(
         &self,
         id: &str,
-        manifest_has_cgroup: bool,
+        witness: Option<&CgroupDrainedWitness>,
         kill_supported: impl FnOnce(&Path) -> bool,
     ) -> Result<bool, RuntimeError> {
         let Some(settings) = self.cgroup_settings(id)? else {
@@ -388,11 +420,18 @@ impl Runtime {
         if !kill_supported(&settings.cgroup_parent) {
             return Ok(false);
         }
-        let claim = self.cgroup_claim(id);
-        let has_cgroup_record = manifest_has_cgroup
-            || path_present(&claim.join("cgroup.json"))?
-            || path_present(&claim.join("cgroup-intent.json"))?;
-        if !has_cgroup_record {
+        let witness_matches = witness
+            .is_some_and(|w| w.matches(&self.config.chroot_base, id, &settings.cgroup_parent));
+        let registry_has = !witness_matches
+            && drained_cgroups_registry()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&(
+                    self.config.chroot_base.clone(),
+                    id.to_owned(),
+                    settings.cgroup_parent.clone(),
+                ));
+        if !witness_matches && !registry_has {
             return Ok(false);
         }
         match self.require_cgroup_absent(id) {
@@ -402,19 +441,26 @@ impl Runtime {
         }
     }
 
-    pub(super) fn cleanup_cgroup(&self, id: &str, unlaunched: bool) -> Result<(), RuntimeError> {
+    pub(super) fn cleanup_cgroup(
+        &self,
+        id: &str,
+        unlaunched: bool,
+    ) -> Result<Option<CgroupDrainedWitness>, RuntimeError> {
         let Some(settings) = self.cgroup_settings(id)? else {
-            return Ok(());
+            return Ok(None);
         };
         let path = settings.cgroup_parent.join(id);
         if !path_present(&path)? {
-            return Ok(());
+            return Ok(None);
         }
         let claim = self.cgroup_claim(id);
         let recorded = path_present(&claim.join("cgroup.json"))?;
         if recorded {
             self.checked_cgroup_record(id, settings)?;
-        } else if unlaunched && !path_present(&claim.join("record.json"))? {
+        } else if unlaunched
+            && !path_present(&claim.join("record.json"))?
+            && !path_present(&claim.join(".staging-record.json"))?
+        {
             // A private parent has one allocator, and resource IDs are never
             // reused. Reclaim only an empty intent-bound creation interrupted
             // before recording its inode, with no launch gate ever released.
@@ -459,7 +505,19 @@ impl Runtime {
         }
         // rmdir also refuses child groups; never recursively remove a subtree.
         fs::remove_dir(path)?;
-        Ok(())
+        drained_cgroups_registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert((
+                self.config.chroot_base.clone(),
+                id.to_owned(),
+                settings.cgroup_parent.clone(),
+            ));
+        Ok(Some(CgroupDrainedWitness {
+            chroot_base: self.config.chroot_base.clone(),
+            resource_id: id.to_owned(),
+            cgroup_parent: settings.cgroup_parent.clone(),
+        }))
     }
 }
 
@@ -970,7 +1028,8 @@ mod tests {
     }
 
     #[test]
-    fn cgroup_leaf_proven_empty_and_removed_checks_manifest_claim_and_absence() {
+    #[allow(clippy::too_many_lines)]
+    fn cgroup_leaf_proven_empty_and_removed_requires_in_process_witness() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
@@ -995,15 +1054,25 @@ mod tests {
         fs::write(parent.join("cgroup.events"), b"populated 0\n").unwrap();
 
         let id = "vm-leaf-proof-1";
+        let witness = CgroupDrainedWitness {
+            chroot_base: chroot_base.clone(),
+            resource_id: id.to_owned(),
+            cgroup_parent: parent.clone(),
+        };
+        let wrong_witness = CgroupDrainedWitness {
+            chroot_base: chroot_base.clone(),
+            resource_id: "vm-other".to_owned(),
+            cgroup_parent: parent.clone(),
+        };
         let no_res = test_runtime(chroot_base.clone(), None);
         assert!(
             !no_res
-                .cgroup_leaf_proven_empty_and_removed_with(id, true, |_| true)
+                .cgroup_leaf_proven_empty_and_removed_with(id, Some(&witness), |_| true)
                 .unwrap()
         );
 
         let rt = test_runtime(
-            chroot_base,
+            chroot_base.clone(),
             Some(HostResources {
                 cgroup_parent: parent.clone(),
                 memory_max_bytes: 256 * 1024 * 1024,
@@ -1016,31 +1085,13 @@ mod tests {
             .unwrap();
 
         // Real cgroup_v2_kill_supported returns false on non-cgroup2 fs -> Ok(false).
-        assert!(!rt.cgroup_leaf_proven_empty_and_removed(id, true).unwrap());
-
-        // Without manifest_has_cgroup or claim cgroup record -> Ok(false).
         assert!(
-            !rt.cgroup_leaf_proven_empty_and_removed_with(id, false, |_| true)
+            !rt.cgroup_leaf_proven_empty_and_removed(id, Some(&witness))
                 .unwrap()
         );
 
-        // Leaf still present -> Ok(false).
-        let leaf = parent.join(id);
-        fs::DirBuilder::new().mode(0o700).create(&leaf).unwrap();
-        assert!(
-            !rt.cgroup_leaf_proven_empty_and_removed_with(id, true, |_| true)
-                .unwrap()
-        );
-
-        // Leaf removed + manifest_has_cgroup -> Ok(true).
-        fs::remove_dir(&leaf).unwrap();
-        assert!(
-            rt.cgroup_leaf_proven_empty_and_removed_with(id, true, |_| true)
-                .unwrap()
-        );
-
-        // Leaf removed + cgroup-intent.json + cgroup.json on disk -> Ok(true) when
-        // root-owned, or fail-closed Err when claim records are non-root owned.
+        // Cold restart (no witness, not in in-process registry) -> Ok(false), even with
+        // cgroup-intent.json and cgroup.json persisted on disk.
         let claim = rt.cgroup_claim(id);
         let intent = rt
             .cgroup_intent(id, rt.config.host_resources.as_ref().unwrap())
@@ -1057,15 +1108,98 @@ mod tests {
         .unwrap();
         if rustix::process::geteuid().as_raw() == 0 {
             assert!(
-                rt.cgroup_leaf_proven_empty_and_removed_with(id, false, |_| true)
+                !rt.cgroup_leaf_proven_empty_and_removed_with(id, None, |_| true)
+                    .unwrap()
+            );
+            assert!(
+                !rt.cgroup_leaf_proven_empty_and_removed_with(id, Some(&wrong_witness), |_| true)
+                    .unwrap()
+            );
+        }
+
+        // Leaf still present -> Ok(false) even with matching witness.
+        let leaf = parent.join(id);
+        fs::DirBuilder::new().mode(0o700).create(&leaf).unwrap();
+        if rustix::process::geteuid().as_raw() == 0 {
+            assert!(
+                !rt.cgroup_leaf_proven_empty_and_removed_with(id, Some(&witness), |_| true)
+                    .unwrap()
+            );
+        }
+
+        // Leaf removed + matching witness -> Ok(true).
+        fs::remove_dir(&leaf).unwrap();
+        if rustix::process::geteuid().as_raw() == 0 {
+            assert!(
+                rt.cgroup_leaf_proven_empty_and_removed_with(id, Some(&witness), |_| true)
+                    .unwrap()
+            );
+
+            // In-process registry entry permits witness=None until evicted.
+            drained_cgroups_registry()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert((chroot_base, id.to_owned(), parent));
+            assert!(
+                rt.cgroup_leaf_proven_empty_and_removed_with(id, None, |_| true)
+                    .unwrap()
+            );
+            rt.evict_in_process_cgroup_drained_witness(id);
+            assert!(
+                !rt.cgroup_leaf_proven_empty_and_removed_with(id, None, |_| true)
                     .unwrap()
             );
         } else {
+            // Non-root fails closed on root-only record validation.
             assert!(
-                rt.cgroup_leaf_proven_empty_and_removed_with(id, false, |_| true)
+                rt.cgroup_leaf_proven_empty_and_removed_with(id, Some(&witness), |_| true)
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn staging_record_blocks_unlaunched_cgroup_cleanup_and_inode_inspection() {
+        let dir = tempfile::tempdir().unwrap();
+        let chroot_base = dir.path().join("chroot");
+        let parent = dir.path().join("cgroup_parent");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&chroot_base)
+            .unwrap();
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&parent)
+            .unwrap();
+        let id = "vm-cg-staging-rec";
+        let rt = test_runtime(
+            chroot_base,
+            Some(HostResources {
+                cgroup_parent: parent.clone(),
+                memory_max_bytes: 256 * 1024 * 1024,
+            }),
+        );
+        let claim = rt.cgroup_claim(id);
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&claim)
+            .unwrap();
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent.join(id))
+            .unwrap();
+        let intent = rt
+            .cgroup_intent(id, rt.config.host_resources.as_ref().unwrap())
+            .unwrap();
+        write_new_record(&claim.join("cgroup-intent.json"), &intent).unwrap();
+        fs::write(claim.join(".staging-record.json"), b"{}").unwrap();
+        assert!(rt.cleanup_cgroup(id, true).is_err());
+        assert!(rt.cgroup_inode(id).is_err());
+        assert!(parent.join(id).exists());
     }
 
     #[test]
@@ -1187,19 +1321,20 @@ mod tests {
             assert!(runtime.cleanup_cgroup(&id, false).is_err());
             assert!(
                 !runtime
-                    .cgroup_leaf_proven_empty_and_removed(&id, true)
+                    .cgroup_leaf_proven_empty_and_removed(&id, None)
                     .unwrap()
             );
-            runtime
+            let witness = runtime
                 .kill_and_cleanup_cgroup(&id, Duration::from_secs(5))
                 .unwrap();
+            assert!(witness.is_some());
+            runtime.require_cgroup_absent(&id).unwrap();
+            assert!(
+                runtime
+                    .cgroup_leaf_proven_empty_and_removed(&id, witness.as_ref())
+                    .unwrap()
+            );
         }
-        runtime.require_cgroup_absent(&id).unwrap();
-        assert!(
-            runtime
-                .cgroup_leaf_proven_empty_and_removed(&id, true)
-                .unwrap()
-        );
         fs::remove_dir_all(work).unwrap();
     }
 }

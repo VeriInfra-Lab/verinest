@@ -371,7 +371,9 @@ impl SnapshotStore {
             }
         }
         self.directory.sync_all()?;
-        self.verify_capture_absence(plan)
+        self.verify_capture_absence(plan)?;
+        gc_merkle_leaves_best_effort(&self.directory, self.owner);
+        Ok(())
     }
     fn verify_capture_absence(&self, plan: &CaptureStoreRetirement) -> Result<(), RuntimeError> {
         for prefix in [
@@ -399,3 +401,316 @@ impl SnapshotStore {
 #[cfg(test)]
 #[path = "snapshot_material_retirement_tests.rs"]
 mod tests;
+
+fn stale_tmp_pid_dead(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(".tmp-") else {
+        return false;
+    };
+    let Some((pid_str, _)) = rest.split_once('-') else {
+        return false;
+    };
+    let Ok(pid) = pid_str.parse::<u32>() else {
+        return false;
+    };
+    if pid == std::process::id() {
+        return false;
+    }
+    matches!(
+        std::fs::symlink_metadata(format!("/proc/{pid}")),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
+fn leaves_sidecar_hex(name: &str) -> Option<&str> {
+    let hex = name.strip_suffix(".leaves")?;
+    (hex.len() == 64
+        && hex
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()))
+    .then_some(hex)
+}
+
+fn unlink_regular_owned_file_best_effort(dir: &File, name: &str, owner: u32) -> bool {
+    let Ok(st) = fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) else {
+        return false;
+    };
+    if fs::FileType::from_raw_mode(st.st_mode) != fs::FileType::RegularFile || st.st_uid != owner {
+        return false;
+    }
+    fs::unlinkat(dir, name, AtFlags::empty()).is_ok()
+}
+
+fn collect_live_merkle_hexes(
+    store_dir: &File,
+    leaves_dir: &File,
+    template_records: &[String],
+    owner: u32,
+) -> Option<std::collections::BTreeSet<String>> {
+    let mut live = std::collections::BTreeSet::new();
+    for entry in fs::Dir::read_from(store_dir).ok()? {
+        let entry = entry.ok()?;
+        let raw = entry.file_name().to_bytes();
+        if raw == b"." || raw == b".." {
+            continue;
+        }
+        let Ok(name) = std::str::from_utf8(raw) else {
+            return None;
+        };
+        if !name.starts_with("capture-") && !name.starts_with("staging-") {
+            continue;
+        }
+        let subdir = match directory_at(store_dir, name) {
+            Ok(Some(dir)) => dir,
+            Ok(None) => continue,
+            Err(_) => return None,
+        };
+        match fs::statat(&subdir, "manifest.json", AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => {}
+            Err(rustix::io::Errno::NOENT) => continue,
+            Err(_) => return None,
+        }
+        let bytes = super::read_sealed_bounded_bytes(
+            &subdir,
+            "manifest.json",
+            owner,
+            super::MAX_MANIFEST_BYTES as u64,
+        )?;
+        let manifest: sandproof_protocol::lifecycle::SnapshotManifest =
+            serde_json::from_slice(&bytes).ok()?;
+        for file in manifest.files {
+            live.insert(super::hex_32(&file.digest.into_bytes()));
+        }
+    }
+    for record_name in template_records {
+        let bytes = super::read_sealed_bounded_bytes(
+            leaves_dir,
+            record_name,
+            owner,
+            super::MAX_MANIFEST_BYTES as u64,
+        )?;
+        let record: super::TemplateMerkleRecord = serde_json::from_slice(&bytes).ok()?;
+        live.insert(super::hex_32(&record.memory_root));
+        live.insert(super::hex_32(&record.disk_root));
+    }
+    Some(live)
+}
+
+fn gc_merkle_leaves_best_effort(store_dir: &File, owner: u32) {
+    let Some(leaves_dir) = super::open_merkle_leaves_dir_if_exists(store_dir, owner) else {
+        return;
+    };
+    let mut unlinked = false;
+    let mut leaf_candidates: Vec<(String, String)> = Vec::new();
+    let mut template_records: Vec<String> = Vec::new();
+    let Ok(iter) = fs::Dir::read_from(&leaves_dir) else {
+        return;
+    };
+    for entry in iter {
+        let Ok(entry) = entry else {
+            return;
+        };
+        let raw = entry.file_name().to_bytes();
+        if raw == b"." || raw == b".." {
+            continue;
+        }
+        let Ok(name) = std::str::from_utf8(raw) else {
+            return;
+        };
+        if stale_tmp_pid_dead(name) {
+            if unlink_regular_owned_file_best_effort(&leaves_dir, name, owner) {
+                unlinked = true;
+            }
+            continue;
+        }
+        if let Some(hex) = leaves_sidecar_hex(name) {
+            leaf_candidates.push((name.to_owned(), hex.to_owned()));
+        } else if name.starts_with("template-")
+            && std::path::Path::new(name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        {
+            template_records.push(name.to_owned());
+        }
+    }
+    if let Some(live) = collect_live_merkle_hexes(store_dir, &leaves_dir, &template_records, owner)
+    {
+        for (file_name, hex) in leaf_candidates {
+            if !live.contains(&hex)
+                && unlink_regular_owned_file_best_effort(&leaves_dir, &file_name, owner)
+            {
+                unlinked = true;
+            }
+        }
+    }
+    if unlinked {
+        let _ = leaves_dir.sync_all();
+    }
+}
+
+#[cfg(test)]
+mod gc_tests {
+    use super::*;
+    use sandproof_protocol::internal::{NodeIdentity, PositiveCounter};
+    use sandproof_protocol::lifecycle::{
+        CaptureBinding, CaptureId, ContentDigest, ExpectedSession, IncarnationId,
+        MANIFEST_FORMAT_VERSION, OperationBinding, OperationKey, PROTOCOL_VERSION, RequestSequence,
+        RequestWindowId, SessionId, SnapshotFile, SnapshotFileKind, SnapshotManifest,
+        VmCompatibility, WritableDrive,
+    };
+    use sandproof_protocol::{DeploymentId, NodeId, ResourceId, TenantId};
+
+    fn write_sealed(path: &std::path::Path, bytes: &[u8]) {
+        std::fs::write(path, bytes).unwrap();
+        std::fs::set_permissions(path, Permissions::from_mode(0o400)).unwrap();
+    }
+
+    fn make_manifest(mem_digest: [u8; 32], disk_digest: [u8; 32]) -> Vec<u8> {
+        let d = ContentDigest::from_sha256([0x10; 32]);
+        let drive_id = ResourceId::try_from("rootfs").unwrap();
+        let node = NodeIdentity {
+            deployment_id: DeploymentId::try_from("deployment").unwrap(),
+            node_id: NodeId::try_from("host").unwrap(),
+            node_generation: PositiveCounter::try_from(1).unwrap(),
+        };
+        serde_json::to_vec(&SnapshotManifest {
+            format_version: MANIFEST_FORMAT_VERSION,
+            binding: CaptureBinding {
+                operation: OperationBinding {
+                    protocol_version: PROTOCOL_VERSION,
+                    key: OperationKey {
+                        deployment: node.deployment_id.clone(),
+                        owner: TenantId::try_from("owner").unwrap(),
+                        window: RequestWindowId::try_from(1).unwrap(),
+                        sequence: RequestSequence::try_from(1).unwrap(),
+                    },
+                    node,
+                    session: SessionId::try_from("session-1").unwrap(),
+                    expected: ExpectedSession::Version(1),
+                },
+                source_incarnation: IncarnationId::try_from(1).unwrap(),
+                capture: CaptureId::try_from(1).unwrap(),
+            },
+            compatibility: VmCompatibility {
+                snapshot_format: 1,
+                tool: d,
+                cpu: d,
+                devices: d,
+                image_configuration: d,
+                writable_drives: vec![WritableDrive {
+                    drive_id: drive_id.clone(),
+                    jail_relative_path: "rootfs.ext4".into(),
+                }],
+            },
+            files: vec![
+                SnapshotFile {
+                    kind: SnapshotFileKind::Memory {},
+                    relative_path: "memory.bin".into(),
+                    length: 4096,
+                    digest: ContentDigest::from_sha256(mem_digest),
+                },
+                SnapshotFile {
+                    kind: SnapshotFileKind::Disk { drive_id },
+                    relative_path: "disk-0.img".into(),
+                    length: 4096,
+                    digest: ContentDigest::from_sha256(disk_digest),
+                },
+            ],
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn gc_merkle_leaves_removes_dead_tmp_and_unreferenced_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store_path = tmp.path();
+        std::fs::set_permissions(store_path, Permissions::from_mode(0o700)).unwrap();
+        let leaves_path = store_path.join(super::super::MERKLE_LEAVES_DIR);
+        std::fs::create_dir(&leaves_path).unwrap();
+        std::fs::set_permissions(&leaves_path, Permissions::from_mode(0o700)).unwrap();
+        let owner = rustix::process::geteuid().as_raw();
+        let store_fd = File::open(store_path).unwrap();
+
+        let dead_tmp = leaves_path.join(format!(".tmp-{}-0-dead.leaves", u32::MAX));
+        let live_tmp = leaves_path.join(format!(".tmp-{}-0-live.leaves", std::process::id()));
+        write_sealed(&dead_tmp, b"stale");
+        write_sealed(&live_tmp, b"active");
+
+        let cap_mem = [0x11; 32];
+        let cap_disk = [0x12; 32];
+        let stg_mem = [0x21; 32];
+        let stg_disk = [0x22; 32];
+        let tmpl_mem = [0x31; 32];
+        let tmpl_disk = [0x32; 32];
+        let orphan = [0x99; 32];
+
+        for d in [
+            cap_mem, cap_disk, stg_mem, stg_disk, tmpl_mem, tmpl_disk, orphan,
+        ] {
+            write_sealed(
+                &leaves_path.join(format!("{}.leaves", super::super::hex_32(&d))),
+                b"leaf",
+            );
+        }
+
+        let cap_dir = store_path.join(key_name("capture-", &[0xAA; 32]));
+        std::fs::create_dir(&cap_dir).unwrap();
+        write_sealed(
+            &cap_dir.join("manifest.json"),
+            &make_manifest(cap_mem, cap_disk),
+        );
+        std::fs::set_permissions(&cap_dir, Permissions::from_mode(0o500)).unwrap();
+
+        let stg_dir = store_path.join(key_name("staging-", &[0xBB; 32]));
+        std::fs::create_dir(&stg_dir).unwrap();
+        std::fs::set_permissions(&stg_dir, Permissions::from_mode(0o700)).unwrap();
+        write_sealed(
+            &stg_dir.join("manifest.json"),
+            &make_manifest(stg_mem, stg_disk),
+        );
+
+        let dummy_stamp = FileStamp::from_metadata(&std::fs::metadata(&live_tmp).unwrap());
+        let tmpl_record = super::super::TemplateMerkleRecord {
+            memory_path: store_path.join("base-mem.bin"),
+            memory_stamp: dummy_stamp.clone(),
+            memory_root: tmpl_mem,
+            disk_path: store_path.join("base-rootfs.ext4"),
+            disk_stamp: dummy_stamp,
+            disk_root: tmpl_disk,
+        };
+        write_sealed(
+            &leaves_path.join(format!(
+                "template-{}.json",
+                super::super::hex_32(&[0xCC; 32])
+            )),
+            &serde_json::to_vec(&tmpl_record).unwrap(),
+        );
+
+        gc_merkle_leaves_best_effort(&store_fd, owner);
+        assert!(!dead_tmp.exists());
+        assert!(live_tmp.exists());
+        assert!(
+            !leaves_path
+                .join(format!("{}.leaves", super::super::hex_32(&orphan)))
+                .exists()
+        );
+        for d in [cap_mem, cap_disk, stg_mem, stg_disk, tmpl_mem, tmpl_disk] {
+            assert!(
+                leaves_path
+                    .join(format!("{}.leaves", super::super::hex_32(&d)))
+                    .exists()
+            );
+        }
+
+        // Corrupt manifest fails safe and deletes zero remaining .leaves files.
+        let orphan2 = [0x88; 32];
+        let orphan2_path = leaves_path.join(format!("{}.leaves", super::super::hex_32(&orphan2)));
+        write_sealed(&orphan2_path, b"leaf");
+        let bad_stg = store_path.join(key_name("staging-", &[0xDD; 32]));
+        std::fs::create_dir(&bad_stg).unwrap();
+        std::fs::set_permissions(&bad_stg, Permissions::from_mode(0o700)).unwrap();
+        write_sealed(&bad_stg.join("manifest.json"), b"{not-json");
+
+        gc_merkle_leaves_best_effort(&store_fd, owner);
+        assert!(orphan2_path.exists());
+    }
+}

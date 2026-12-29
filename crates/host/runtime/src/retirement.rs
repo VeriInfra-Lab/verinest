@@ -380,6 +380,33 @@ pub(crate) fn decide_retirement_probe_mode(
     }
 }
 
+/// Pure pre-delete netns probe-mode decision: selects O(1) cgroup+helper-gate
+/// verification before `ip netns delete` iff the VM ran inside an isolated
+/// cgroup v2 leaf, an in-process drained-cgroup witness proves the leaf reached
+/// `populated 0` and was removed in this process, `vm_uid` is exclusive to a
+/// `host_slot`, all tracked helper children in `helper_gate` were reaped and
+/// closed, and the caller holds the exclusive helper gate. Otherwise fails
+/// closed to `LegacyProcScan`.
+#[allow(clippy::fn_params_excessive_bools)]
+pub(crate) fn decide_pre_delete_netns_probe_mode(
+    has_cgroup_v2_leaf: bool,
+    cgroup_drained_witness: bool,
+    has_exclusive_vm_uid: bool,
+    all_tracked_helpers_reaped: bool,
+    exclusive_helper_gate_held: bool,
+) -> RetirementProbeMode {
+    if has_cgroup_v2_leaf
+        && cgroup_drained_witness
+        && has_exclusive_vm_uid
+        && all_tracked_helpers_reaped
+        && exclusive_helper_gate_held
+    {
+        RetirementProbeMode::FastCgroupAndTrackedHelpers
+    } else {
+        RetirementProbeMode::LegacyProcScan
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileIdentity {
@@ -843,6 +870,7 @@ impl Runtime {
             self.require_retired_conntrack_absent(id)?;
         }
         retire_claim(&claim, manifest)?;
+        self.evict_in_process_cgroup_drained_witness(id);
         Ok(mode)
     }
 
@@ -909,15 +937,22 @@ impl Runtime {
         already_verified_mode: Option<RetirementProbeMode>,
     ) -> Result<(), RuntimeError> {
         let manifest_valid = self.retirement_manifest_facts_valid(id, manifest)?;
-        let (physical_clear, claim_present, conntrack_absent) = if already_verified_mode.is_some() {
-            // Called only by `retire()` and `with_slot_retirement()` under the
-            // same exclusive helper gate immediately after `retire_claim_locked`
-            // already verified `uid_unheld`, `namespace_unheld`, and
-            // `conntrack_absent`. Re-verify all physical paths after node file
-            // removal and confirm `.claims/<id>` remains absent.
+        let (physical_clear, claim_present, conntrack_absent) = if matches!(
+            already_verified_mode,
+            Some(RetirementProbeMode::FastCgroupAndTrackedHelpers)
+        ) {
+            // Only the O(1) constructive fast path may skip full `/proc`
+            // UID/namespace re-scanning under the same exclusive helper gate.
+            // Still re-verify physical paths, claim absence, and conntrack absence
+            // after `remove_node_files()`.
             let (paths_ok, _) = self.observe_retirement_paths(id, manifest)?;
             let claim_present = path_present(&self.config.chroot_base.join(".claims").join(id))?;
-            (paths_ok, claim_present, true)
+            let conntrack_absent = match self.require_retired_conntrack_absent(id) {
+                Ok(()) => true,
+                Err(RuntimeError::IdentityMismatch(_)) => false,
+                Err(error) => return Err(error),
+            };
+            (paths_ok, claim_present, conntrack_absent)
         } else {
             let physical_clear = self.observe_retirement_physical(id, manifest)?;
             let (_, claim_present, conntrack_absent) = self.observe_retired_claim_and_flows(id)?;
@@ -1071,10 +1106,8 @@ impl Runtime {
             has_exclusive_vm_uid,
             self.config.vm_uid,
         );
-        let manifest_has_cgroup = manifest.files.contains_key("cgroup.json")
-            || manifest.files.contains_key("cgroup-intent.json");
         let cgroup_populated_zero_and_removed = if has_cgroup_v2_leaf {
-            self.cgroup_leaf_proven_empty_and_removed(id, manifest_has_cgroup)?
+            self.cgroup_leaf_proven_empty_and_removed(id, None)?
         } else {
             false
         };
@@ -2131,6 +2164,33 @@ mod tests {
                 decide_retirement_probe_mode(args.0, args.1, args.2, args.3, args.4, args.5),
                 RetirementProbeMode::LegacyProcScan,
                 "expected LegacyProcScan for {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn decide_pre_delete_netns_probe_mode_requires_all_five_flags() {
+        for mask in 0_u8..32_u8 {
+            let has_cgroup = (mask & 1) != 0;
+            let drained = (mask & 2) != 0;
+            let exclusive_uid = (mask & 4) != 0;
+            let helpers_reaped = (mask & 8) != 0;
+            let gate_held = (mask & 16) != 0;
+            let expected = if mask == 31 {
+                RetirementProbeMode::FastCgroupAndTrackedHelpers
+            } else {
+                RetirementProbeMode::LegacyProcScan
+            };
+            assert_eq!(
+                decide_pre_delete_netns_probe_mode(
+                    has_cgroup,
+                    drained,
+                    exclusive_uid,
+                    helpers_reaped,
+                    gate_held,
+                ),
+                expected,
+                "unexpected mode for mask {mask:05b}"
             );
         }
     }

@@ -766,7 +766,7 @@ impl SnapshotBundle {
         artifact: SnapshotArtifact,
         uid: u32,
         gid: u32,
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<File, RuntimeError> {
         self.verify_unchanged()?;
         let original = self
             .files
@@ -816,7 +816,7 @@ impl SnapshotBundle {
         };
         destination.set_permissions(std::fs::Permissions::from_mode(mode))?;
         matches_entry(destination_root, OsStr::new(name), &destination)?;
-        Ok(())
+        Ok(destination)
     }
 
     /// Check the same original entries after node binding validation. Immutable

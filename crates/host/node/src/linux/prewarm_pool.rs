@@ -166,6 +166,37 @@ pub struct ClaimedPrewarmShell {
     pub shell_dir: PathBuf,
 }
 
+/// RAII guard that retires a claimed prewarmed shell on drop (including `?` or panic).
+pub(crate) struct ClaimedPrewarmShellGuard<'a> {
+    pool: &'a PrewarmPool,
+    shell: Option<ClaimedPrewarmShell>,
+}
+
+impl<'a> ClaimedPrewarmShellGuard<'a> {
+    pub(crate) const fn new(pool: &'a PrewarmPool) -> Self {
+        Self { pool, shell: None }
+    }
+
+    pub(crate) fn set(&mut self, shell: Option<ClaimedPrewarmShell>) {
+        if let Some(prev) = std::mem::replace(&mut self.shell, shell) {
+            self.pool.retire_claimed_shell(&prev);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn as_ref(&self) -> Option<&ClaimedPrewarmShell> {
+        self.shell.as_ref()
+    }
+}
+
+impl Drop for ClaimedPrewarmShellGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(shell) = self.shell.take() {
+            self.pool.retire_claimed_shell(&shell);
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PrewarmShellMeta {
@@ -437,7 +468,23 @@ impl PrewarmPool {
         {
             return;
         }
-        let _ = fs::remove_dir_all(&shell.shell_dir);
+        match fs::remove_dir_all(&shell.shell_dir) {
+            Ok(()) => {
+                if let Err(err) = File::open(self.prewarm_root()).and_then(|dir| dir.sync_all()) {
+                    eprintln!(
+                        "[sandproof-warn] stage=retire_claimed_shell_fsync shell={} error={err}",
+                        shell.shell_id
+                    );
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                eprintln!(
+                    "[sandproof-warn] stage=retire_claimed_shell_remove shell={} error={err}",
+                    shell.shell_id
+                );
+            }
+        }
     }
 
     /// Trim one excess ready shell, returning `Ok(true)` if one was removed.
@@ -1832,5 +1879,46 @@ mod tests {
         pool.write_meta(&d1, &stale_epoch, true).unwrap();
         assert!(pool.reclaim_idle_ready_shells_on_shutdown().is_err());
         assert!(netns.join(&id1).exists());
+    }
+
+    #[test]
+    fn claimed_prewarm_shell_guard_retires_shell_on_drop_and_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let chroot = dir.path().join("chroot");
+        let netns = dir.path().join("netns");
+        fs::create_dir(&chroot).unwrap();
+        fs::create_dir(&netns).unwrap();
+        let pool = test_pool(chroot, netns.clone(), 2, 103, "boot-guard");
+
+        for (seq, should_panic) in [(0_u64, false), (1_u64, true)] {
+            let id = format!("{PREWARM_PREFIX}0123456789abcdef-{seq}");
+            let netns_file = netns.join(&id);
+            fs::write(&netns_file, b"").unwrap();
+            let meta_dir = insert_fake_ready(
+                &pool,
+                seq,
+                PrewarmShellMeta {
+                    shell_id: id.clone(),
+                    netns_name: id.clone(),
+                    netns_inode: fs::symlink_metadata(&netns_file).unwrap().ino(),
+                    netns_device: fs::symlink_metadata(&netns_file).unwrap().dev(),
+                    pool_epoch: 103,
+                    host_boot_id: "boot-guard".into(),
+                    ever_bound_to_tenant: false,
+                    state: PrewarmSlotState::ReadyFresh,
+                },
+            );
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut guard = ClaimedPrewarmShellGuard::new(&pool);
+                let shell = pool.claim_prewarm_shell();
+                assert!(shell.is_some());
+                guard.set(shell);
+                assert!(guard.as_ref().is_some());
+                assert!(!should_panic, "simulated unwind");
+            }));
+            assert_eq!(res.is_err(), should_panic);
+            assert!(!meta_dir.exists(), "shell dir leaked for seq={seq}");
+            assert!(!netns_file.exists(), "netns leaked for seq={seq}");
+        }
     }
 }

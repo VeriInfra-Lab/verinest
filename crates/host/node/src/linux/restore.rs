@@ -362,7 +362,8 @@ fn load_restore_with_prewarm<T>(
         &dyn Fn() -> Option<sandbox_runtime::PrewarmedNetworkHandoff>,
     ) -> Result<T, sandbox_runtime::RuntimeError>,
 ) -> NodeResult<(T, bool)> {
-    let claimed_shell = std::cell::RefCell::new(None);
+    let claimed_guard =
+        std::cell::RefCell::new(super::prewarm_pool::ClaimedPrewarmShellGuard::new(pool));
     let prewarmed = std::cell::Cell::new(false);
     let claim = || {
         let shell = pool.claim_prewarm_shell();
@@ -370,13 +371,11 @@ fn load_restore_with_prewarm<T>(
         if handoff.is_some() {
             prewarmed.set(true);
         }
-        *claimed_shell.borrow_mut() = shell;
+        claimed_guard.borrow_mut().set(shell);
         handoff
     };
     let result = load(&claim);
-    if let Some(shell) = claimed_shell.borrow().as_ref() {
-        pool.retire_claimed_shell(shell);
-    }
+    drop(claimed_guard);
     Ok((result?, prewarmed.get()))
 }
 

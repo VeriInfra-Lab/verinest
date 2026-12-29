@@ -62,6 +62,15 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         intent: &AcceptedLifecycleIntent,
         deadline: Instant,
     ) -> Result<ResumeObservation, CurrentObservationError> {
+        self.current_resume_observation_before_with_wait(intent, deadline, true)
+    }
+
+    pub(crate) fn current_resume_observation_before_with_wait(
+        &self,
+        intent: &AcceptedLifecycleIntent,
+        deadline: Instant,
+        wait_on_host: bool,
+    ) -> Result<ResumeObservation, CurrentObservationError> {
         let policy = self
             .lifecycle_observation_policy
             .ok_or(CurrentObservationError::Shared(PortError::Busy))?;
@@ -85,13 +94,14 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         }
         let before = self.now().map_err(CurrentObservationError::Shared)?;
         let budget = time_left(deadline).map_err(|_| observation_deadline())?;
+        let wait_ms = if wait_on_host {
+            policy.safe_long_poll_wait_ms(budget)
+        } else {
+            0
+        };
         let view = self
             .hosts
-            .observe_lifecycle_resume_with_wait(
-                origin,
-                budget,
-                policy.safe_long_poll_wait_ms(budget),
-            )
+            .observe_lifecycle_resume_with_wait(origin, budget, wait_ms)
             .map_err(CurrentObservationError::Host)?;
         let after = self.now().map_err(CurrentObservationError::Shared)?;
         if after < before {
@@ -154,11 +164,23 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         &self,
         intent: &AcceptedLifecycleIntent,
         deadline: Instant,
+        wait_on_host: bool,
     ) -> Result<bool, PortError> {
-        let observation = match self.current_resume_observation_before(intent, deadline) {
+        let observation = match self.current_resume_observation_before_with_wait(
+            intent,
+            deadline,
+            wait_on_host,
+        ) {
             Ok(value) => value,
-            Err(CurrentObservationError::Shared(error)) => return Err(error),
-            Err(_) => return Ok(false),
+            Err(CurrentObservationError::Pending) => return Ok(false),
+            Err(CurrentObservationError::Shared(error)) => {
+                self.evict_recorded_lifecycle_intent(intent);
+                return Err(error);
+            }
+            Err(_) => {
+                self.evict_recorded_lifecycle_intent(intent);
+                return Ok(false);
+            }
         };
         let result = self
             .authority
@@ -167,7 +189,8 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             .accept_lifecycle_resume_observation(&observation);
         match result {
             Ok(()) => {
-                self.notify_lifecycle_state_changed();
+                self.evict_recorded_lifecycle_intent(intent);
+                self.notify_session_state_changed(&intent.request.binding.session);
                 match self.confirm_pending_sdk_renewal_before(
                     &intent.request.binding.key.owner,
                     &intent.request.binding.session,
@@ -182,8 +205,14 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                 | DecisionError::Conflict
                 | DecisionError::Unavailable
                 | DecisionError::NotFound,
-            )) => Ok(false),
-            Err(error) => Err(authority_error(error)),
+            )) => {
+                self.evict_recorded_lifecycle_intent(intent);
+                Ok(false)
+            }
+            Err(error) => {
+                self.evict_recorded_lifecycle_intent(intent);
+                Err(authority_error(error))
+            }
         }
     }
 }

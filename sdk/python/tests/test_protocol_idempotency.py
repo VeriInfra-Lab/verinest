@@ -1114,6 +1114,73 @@ class ProtocolAndClientTests(unittest.TestCase):
         draining_status = type(status).from_dict(draining_dict)
         self.assertFalse(draining_status.has_templates(["base-r1"]))
 
+    def test_poll_until_long_poll_skips_sleep_after_wait_and_backs_off_on_instant_or_error(self):
+        from verinest.protocol import poll_until
+
+        # 1. Server-side wait (>= 5ms) skips redundant sleep and resets backoff delay.
+        now = [0.0]
+        sleeps: list[float] = []
+        calls = [0]
+
+        def fake_clock() -> float:
+            return now[0]
+
+        def fake_sleep(dt: float) -> None:
+            sleeps.append(round(dt, 4))
+            now[0] += dt
+
+        def step_long_then_instant() -> tuple[bool, str | None]:
+            calls[0] += 1
+            if calls[0] == 1:
+                now[0] += 0.001  # instant pending -> sleep base delay (0.05) and back off to 0.075
+                return False, None
+            if calls[0] == 2:
+                now[0] += 0.020  # waited >= 5ms -> skip sleep AND reset delay to 0.05
+                return False, None
+            if calls[0] == 3:
+                now[0] += 0.002  # instant pending -> sleeps reset base delay (0.05), NOT 0.075
+                return False, None
+            return True, "ok"
+
+        res = poll_until(
+            step_long_then_instant,
+            timeout_s=5.0,
+            interval_s=0.05,
+            max_interval_s=1.0,
+            long_poll=True,
+            clock=fake_clock,
+            sleep=fake_sleep,
+        )
+        self.assertEqual(res, "ok")
+        self.assertEqual(sleeps, [0.05, 0.05])
+
+        # 2. Transient errors ALWAYS sleep & back off even if elapsed >= 5ms.
+        now[0] = 0.0
+        sleeps.clear()
+        calls[0] = 0
+
+        def step_error_after_wait() -> tuple[bool, str | None]:
+            calls[0] += 1
+            if calls[0] == 1:
+                now[0] += 0.050
+                raise VeriNestUnavailableError("transient 503", status_code=503)
+            if calls[0] == 2:
+                now[0] += 0.050
+                raise VeriNestAdmissionLimitError("admission 429", status_code=429)
+            return True, "recovered"
+
+        res = poll_until(
+            step_error_after_wait,
+            timeout_s=5.0,
+            interval_s=0.05,
+            max_interval_s=1.0,
+            long_poll=True,
+            clock=fake_clock,
+            sleep=fake_sleep,
+        )
+        self.assertEqual(res, "recovered")
+        self.assertEqual(sleeps, [0.05, 0.075])
+
 
 if __name__ == "__main__":
     unittest.main()

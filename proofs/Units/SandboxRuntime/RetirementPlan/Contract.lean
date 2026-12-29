@@ -280,4 +280,39 @@ def DecideRetirementProbeModePrivateNetnsRequiresRemovedIff : Prop :=
        tracked_helpers_reaped_and_closed = true ∧
        named_netns_removed = true)
 
+/-- Pre-delete netns O(1) probe mode (`FastCgroupAndTrackedHelpers`) is selected
+iff the VM ran inside an isolated cgroup v2 leaf, an in-process drained-cgroup
+witness proves the leaf was emptied and removed, `vm_uid` is exclusive to a
+`host_slot`, all tracked helper children are reaped and closed, and the caller
+holds the exclusive helper gate. -/
+@[qedup.spec id := "decide_pre_delete_netns_probe_mode_fast_iff", root := "sandbox_runtime::linux::retirement::decide_pre_delete_netns_probe_mode"]
+def DecidePreDeleteNetnsProbeModeFastIff : Prop :=
+  ∀ (has_cgroup_v2_leaf cgroup_drained_witness has_exclusive_vm_uid
+     all_tracked_helpers_reaped exclusive_helper_gate_held : Bool),
+    decide_pre_delete_netns_probe_mode
+        has_cgroup_v2_leaf cgroup_drained_witness has_exclusive_vm_uid
+        all_tracked_helpers_reaped exclusive_helper_gate_held =
+        ok RetirementProbeMode.FastCgroupAndTrackedHelpers ↔
+      (has_cgroup_v2_leaf = true ∧
+       cgroup_drained_witness = true ∧
+       has_exclusive_vm_uid = true ∧
+       all_tracked_helpers_reaped = true ∧
+       exclusive_helper_gate_held = true)
+
+/-- Pre-delete netns fallback probe mode (`LegacyProcScan`) is selected iff any
+of the five O(1) preconditions fails. -/
+@[qedup.spec id := "decide_pre_delete_netns_probe_mode_legacy_iff", root := "sandbox_runtime::linux::retirement::decide_pre_delete_netns_probe_mode"]
+def DecidePreDeleteNetnsProbeModeLegacyIff : Prop :=
+  ∀ (has_cgroup_v2_leaf cgroup_drained_witness has_exclusive_vm_uid
+     all_tracked_helpers_reaped exclusive_helper_gate_held : Bool),
+    decide_pre_delete_netns_probe_mode
+        has_cgroup_v2_leaf cgroup_drained_witness has_exclusive_vm_uid
+        all_tracked_helpers_reaped exclusive_helper_gate_held =
+        ok RetirementProbeMode.LegacyProcScan ↔
+      ¬(has_cgroup_v2_leaf = true ∧
+        cgroup_drained_witness = true ∧
+        has_exclusive_vm_uid = true ∧
+        all_tracked_helpers_reaped = true ∧
+        exclusive_helper_gate_held = true)
+
 end Proofs.Units.SandboxRuntime.RetirementPlan

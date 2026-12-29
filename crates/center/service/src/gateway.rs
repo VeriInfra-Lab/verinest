@@ -72,6 +72,10 @@ pub trait DataRouteAuthorizer: Send + Sync + 'static {
     fn wait_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
         None
     }
+
+    fn wait_session_notify(&self, _session: &SessionId) -> Option<Arc<tokio::sync::Notify>> {
+        self.wait_notify()
+    }
 }
 struct PublicRoutes<A: AuthorityPort, T: TemplateProvider>(
     Arc<CenterApplication<A, RegisteredHosts, T>>,
@@ -110,6 +114,10 @@ impl<A: AuthorityPort, T: TemplateProvider> DataRouteAuthorizer for PublicRoutes
 
     fn wait_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
         Some(Arc::clone(self.0.lifecycle_state_notify()))
+    }
+
+    fn wait_session_notify(&self, session: &SessionId) -> Option<Arc<tokio::sync::Notify>> {
+        Some(self.0.lifecycle_session_notify(session))
     }
 }
 struct BuildRoutes<T: TemplateProvider> {
@@ -166,6 +174,10 @@ impl<T: TemplateProvider> DataRouteAuthorizer for BuildRoutes<T> {
 
     fn wait_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
         Some(Arc::clone(self.app.lifecycle_state_notify()))
+    }
+
+    fn wait_session_notify(&self, session: &SessionId) -> Option<Arc<tokio::sync::Notify>> {
+        Some(self.app.lifecycle_session_notify(session))
     }
 }
 struct Gateway {
@@ -390,6 +402,17 @@ impl Gateway {
         })
     }
 
+    fn arm_wait_session_notify(
+        &self,
+        session: &SessionId,
+    ) -> Option<std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>> {
+        self.routes.wait_session_notify(session).map(|notify| {
+            let mut fut = Box::pin(notify.notified_owned());
+            fut.as_mut().enable();
+            fut
+        })
+    }
+
     async fn resolve_authorized(
         &self,
         headers: &HeaderMap,
@@ -516,7 +539,7 @@ impl Gateway {
         };
 
         loop {
-            let notified = self.arm_wait_notify();
+            let notified = self.arm_wait_session_notify(session);
             match resolve_step(
                 Arc::clone(&self.routes),
                 self.hosts.clone(),

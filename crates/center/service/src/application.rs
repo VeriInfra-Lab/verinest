@@ -11,9 +11,44 @@ use sandproof_controller_service::{CreateNetworking, CreateOptions};
 use sandproof_protocol::internal::NodeIdentity;
 use sandproof_protocol::{SandboxId, TenantId};
 use std::{
-    sync::{Arc, Mutex},
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex, Weak},
     time::Instant,
 };
+
+const MAX_RECORDED_LIFECYCLE_INTENTS: usize = 512;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct RecordedIntentKey {
+    deployment_id: String,
+    node_id: String,
+    node_generation: u64,
+    session: String,
+    accepted_version: u64,
+    key_deployment: String,
+    key_owner: String,
+    key_window: u64,
+    key_sequence: u64,
+}
+
+impl RecordedIntentKey {
+    pub(crate) fn from_intent(
+        intent: &sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+    ) -> Self {
+        let binding = &intent.request.binding;
+        Self {
+            deployment_id: binding.node.deployment_id.as_str().to_owned(),
+            node_id: binding.node.node_id.as_str().to_owned(),
+            node_generation: binding.node.node_generation.get(),
+            session: binding.session.as_protocol_id().as_str().to_owned(),
+            accepted_version: intent.accepted_version,
+            key_deployment: binding.key.deployment.as_str().to_owned(),
+            key_owner: binding.key.owner.as_str().to_owned(),
+            key_window: binding.key.window.get(),
+            key_sequence: binding.key.sequence.get(),
+        }
+    }
+}
 
 pub(crate) mod diagnostics;
 use diagnostics::{Failure as DiagnosticFailure, Stage as DiagnosticStage};
@@ -33,6 +68,8 @@ pub struct CenterApplication<A: AuthorityPort, H: HostPort, T: TemplateProvider>
     lifecycle_wakeup: Arc<tokio::sync::Notify>,
     lifecycle_state_changed: Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
     lifecycle_state_notify: Arc<tokio::sync::Notify>,
+    lifecycle_session_notifiers: Arc<Mutex<HashMap<String, Weak<tokio::sync::Notify>>>>,
+    recorded_lifecycle_intents: Mutex<HashSet<RecordedIntentKey>>,
     branch_wakeup: Arc<tokio::sync::Notify>,
     checkpoint_wakeup: Arc<tokio::sync::Notify>,
     material_wakeup: Arc<tokio::sync::Notify>,
@@ -64,6 +101,8 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             lifecycle_wakeup: Arc::new(tokio::sync::Notify::new()),
             lifecycle_state_changed: Arc::new((Mutex::new(0), std::sync::Condvar::new())),
             lifecycle_state_notify: Arc::new(tokio::sync::Notify::new()),
+            lifecycle_session_notifiers: Arc::new(Mutex::new(HashMap::new())),
+            recorded_lifecycle_intents: Mutex::new(HashSet::new()),
             branch_wakeup: Arc::new(tokio::sync::Notify::new()),
             checkpoint_wakeup: Arc::new(tokio::sync::Notify::new()),
             material_wakeup: Arc::new(tokio::sync::Notify::new()),
@@ -95,12 +134,102 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         &self.lifecycle_state_notify
     }
 
+    #[must_use]
+    pub fn lifecycle_session_notify(
+        &self,
+        session: &sandproof_protocol::lifecycle::SessionId,
+    ) -> Arc<tokio::sync::Notify> {
+        let key = session.as_protocol_id().as_str();
+        let mut map = self
+            .lifecycle_session_notifiers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = map.get(key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let notify = Arc::new(tokio::sync::Notify::new());
+        map.insert(key.to_owned(), Arc::downgrade(&notify));
+        notify
+    }
+
+    pub fn notify_session_state_changed(&self, session: &sandproof_protocol::lifecycle::SessionId) {
+        if let Ok(mut seq) = self.lifecycle_state_changed.0.lock() {
+            *seq = seq.wrapping_add(1);
+            self.lifecycle_state_changed.1.notify_all();
+        }
+        let key = session.as_protocol_id().as_str();
+        let target = {
+            let mut map = self
+                .lifecycle_session_notifiers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.retain(|_, weak| weak.strong_count() > 0);
+            map.get(key).and_then(Weak::upgrade)
+        };
+        if let Some(notify) = target {
+            notify.notify_waiters();
+        }
+    }
+
     pub fn notify_lifecycle_state_changed(&self) {
         if let Ok(mut seq) = self.lifecycle_state_changed.0.lock() {
             *seq = seq.wrapping_add(1);
             self.lifecycle_state_changed.1.notify_all();
         }
         self.lifecycle_state_notify.notify_waiters();
+        let targets: Vec<Arc<tokio::sync::Notify>> = {
+            let mut map = self
+                .lifecycle_session_notifiers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.retain(|_, weak| weak.strong_count() > 0);
+            map.values().filter_map(Weak::upgrade).collect()
+        };
+        for notify in targets {
+            notify.notify_waiters();
+        }
+    }
+
+    pub(crate) fn is_lifecycle_intent_recorded(
+        &self,
+        intent: &sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+    ) -> bool {
+        let key = RecordedIntentKey::from_intent(intent);
+        self.recorded_lifecycle_intents
+            .lock()
+            .is_ok_and(|set| set.contains(&key))
+    }
+
+    pub(crate) fn mark_lifecycle_intent_recorded(
+        &self,
+        intent: &sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+    ) {
+        let key = RecordedIntentKey::from_intent(intent);
+        if let Ok(mut set) = self.recorded_lifecycle_intents.lock() {
+            if set.len() >= MAX_RECORDED_LIFECYCLE_INTENTS {
+                set.clear();
+            }
+            set.insert(key);
+        }
+    }
+
+    pub(crate) fn evict_recorded_lifecycle_intent(
+        &self,
+        intent: &sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+    ) {
+        let key = RecordedIntentKey::from_intent(intent);
+        if let Ok(mut set) = self.recorded_lifecycle_intents.lock() {
+            set.remove(&key);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lifecycle_session_notifiers_len(&self) -> usize {
+        self.lifecycle_session_notifiers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
     }
 
     pub fn wake_lifecycle(&self) {

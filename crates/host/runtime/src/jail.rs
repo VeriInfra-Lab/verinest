@@ -659,9 +659,12 @@ impl Runtime {
             let Some(intent) = self.read_jail_intent(id, owner)? else {
                 return Ok((JailObservation::Unregistered, None));
             };
-            if path_present(&self.jail_record_path(id).with_file_name("record.json"))? {
+            let record_path = self.jail_record_path(id);
+            if path_present(&record_path.with_file_name("record.json"))?
+                || path_present(&record_path.with_file_name(".staging-record.json"))?
+            {
                 return Err(RuntimeError::IdentityMismatch(
-                    "unregistered jail intent has a process record",
+                    "unlaunched jail has a process record",
                 ));
             }
             let parent =
@@ -771,7 +774,9 @@ impl Runtime {
         before_delete: impl FnOnce(),
     ) -> Result<(), RuntimeError> {
         let record_path = self.jail_record_path(id);
-        if path_present(&record_path.with_file_name("record.json"))? {
+        if path_present(&record_path.with_file_name("record.json"))?
+            || path_present(&record_path.with_file_name(".staging-record.json"))?
+        {
             return Err(RuntimeError::IdentityMismatch(
                 "unlaunched jail has a process record",
             ));
@@ -891,7 +896,10 @@ impl Runtime {
             ));
         }
         if unlaunched {
-            if path_present(&self.jail_record_path(id).with_file_name("record.json"))? {
+            let record_path = self.jail_record_path(id);
+            if path_present(&record_path.with_file_name("record.json"))?
+                || path_present(&record_path.with_file_name(".staging-record.json"))?
+            {
                 return Err(RuntimeError::IdentityMismatch(
                     "unlaunched jail has a process record",
                 ));
@@ -1385,6 +1393,38 @@ mod tests {
         fs::write(path, serde_json::to_vec(&record).unwrap()).unwrap();
         assert!(runtime.cleanup_jail(ID, owner, false).is_err());
         assert!(runtime.jail_path(ID).exists());
+    }
+
+    #[test]
+    fn staging_record_blocks_unlaunched_jail_inspection_and_cleanup() {
+        let (_temp, runtime, owner) = fixture();
+        runtime.reserve_jail(ID, owner).unwrap();
+        let staging_record = runtime
+            .jail_record_path(ID)
+            .with_file_name(".staging-record.json");
+        fs::write(&staging_record, b"{}").unwrap();
+        assert!(matches!(
+            runtime.cleanup_jail(ID, owner, true),
+            Err(RuntimeError::IdentityMismatch(
+                "unlaunched jail has a process record"
+            ))
+        ));
+        assert!(runtime.jail_path(ID).exists());
+
+        // Also reject unlaunched intent jail when .staging-record.json exists.
+        fs::remove_file(runtime.jail_record_path(ID)).unwrap();
+        assert!(matches!(
+            runtime.inspect_jail(ID, owner),
+            Err(RuntimeError::IdentityMismatch(
+                "unlaunched jail has a process record"
+            ))
+        ));
+        assert!(matches!(
+            runtime.cleanup_unlaunched_intent_jail(ID, owner, || {}),
+            Err(RuntimeError::IdentityMismatch(
+                "unlaunched jail has a process record"
+            ))
+        ));
     }
 
     #[test]

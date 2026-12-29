@@ -919,6 +919,7 @@ fn stage_verified_template_files(
     target_user: u32,
     target_group: u32,
     use_file_backend: bool,
+    track_dirty_pages: bool,
     start: Instant,
 ) -> Result<StagedTemplateFiles, RuntimeError> {
     matches_entry(&bundle.dir, OsStr::new(BASE_STATE_FILE), &bundle.base_state)?;
@@ -979,10 +980,13 @@ fn stage_verified_template_files(
     )
     .map_err(std::io::Error::from)?;
     backing_dir.set_permissions(std::fs::Permissions::from_mode(0o500))?;
-    // Sync the staged directory metadata once; the ephemeral sandbox jail is
-    // discardable on crash before `/snapshot/load` completes.
+    super::sync_restore_staging(
+        jail_root,
+        &backing_dir,
+        &disk_file,
+        track_dirty_pages.then_some(&memory_file),
+    )?;
     drop((state_file, memory_file, disk_file));
-    super::sync_restore_staging(jail_root, &backing_dir)?;
 
     if FileStamp::from_metadata(&bundle.base_state.metadata()?) != bundle.base_state_stamp
         || FileStamp::from_metadata(&bundle.base_mem.metadata()?) != bundle.base_mem_stamp
@@ -1048,6 +1052,7 @@ pub(crate) fn stage_template_snapshot_files(
         target_user,
         target_group,
         use_file_backend,
+        false,
         start,
     )
 }
@@ -1451,6 +1456,7 @@ impl Runtime {
             self.config.vm_uid,
             self.config.vm_gid,
             matches!(spec.mem_backend, MemBackend::File { .. }),
+            spec.track_dirty_pages,
             start,
         )?;
         if let Some(t0) = staging_start {
@@ -1608,8 +1614,10 @@ impl Runtime {
 
         let start = Instant::now();
         let work_sha256 = template_binding_digest(bundle)?;
-        if let Some(layout) = layout {
-            self.ensure_template_merkle_leaves(bundle, layout)?;
+        if let Some(layout) = layout
+            && let Err(err) = self.ensure_template_merkle_leaves(bundle, layout)
+        {
+            eprintln!("[sandproof-warn] stage=ensure_template_merkle_leaves vm={id} error={err}");
         }
         let claim = self.claim_resource(id)?;
         let intent = RestoreIntent {

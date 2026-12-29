@@ -69,6 +69,10 @@ pub trait LifecyclePort: Send + Sync + 'static {
     fn lifecycle_state_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
         None
     }
+    /// Optional per-session state-change notifier used by `GET /sandproof/lifecycle/sessions/{session}` long-poll.
+    fn lifecycle_session_notify(&self, _session: &SessionId) -> Option<Arc<tokio::sync::Notify>> {
+        self.lifecycle_state_notify()
+    }
     /// # Errors
     /// Promotes a Mode 2 winner into a live Mode 1 session and settles durably.
     fn promote_lifecycle(
@@ -225,24 +229,31 @@ async fn query<P: LifecyclePort>(
     let wait_ms = wait.wait_ms.unwrap_or(0).min(MAX_SESSION_WAIT_MS);
     if wait_ms > 0
         && let Some(expected_phase) = wait.while_phase
-        && let Some(notify) = state.port.lifecycle_state_notify()
+        && let Some(notify) = state.port.lifecycle_session_notify(&session)
     {
-        let notified = notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        let port = Arc::clone(&state.port);
-        let owner_first = owner.clone();
-        let session_first = session.clone();
-        let view = blocking(
-            Arc::clone(&state.admission),
-            RequestClass::Ordinary,
-            move || port.query_lifecycle(&owner_first, session_first),
-        )
-        .await?;
-        if phase_str(view.phase) != expected_phase {
-            return Ok(Json(view));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+        loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let port = Arc::clone(&state.port);
+            let owner_q = owner.clone();
+            let session_q = session.clone();
+            let view = blocking(
+                Arc::clone(&state.admission),
+                RequestClass::Ordinary,
+                move || port.query_lifecycle(&owner_q, session_q),
+            )
+            .await?;
+            if phase_str(view.phase) != expected_phase {
+                return Ok(Json(view));
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Ok(Json(view));
+            }
+            let _ = tokio::time::timeout(deadline - now, notified).await;
         }
-        let _ = tokio::time::timeout(std::time::Duration::from_millis(wait_ms), notified).await;
     }
     blocking(state.admission, RequestClass::Ordinary, move || {
         state.port.query_lifecycle(&owner, session)
@@ -529,9 +540,85 @@ mod long_poll_tests {
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
         let resp = router
+            .clone()
             .oneshot(get_session_req("wait_ms=abc&while_phase=unloading"))
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn session_long_poll_loops_past_spurious_notifies() {
+        let port = Arc::new(LongPollPort::new(PublicSessionPhase::Unloading));
+        let admission = RequestAdmission::new(RequestAdmissionLimits {
+            max_pending_requests: 2,
+            control_reserve: 1,
+        })
+        .unwrap();
+        let router = router_with_admission(
+            Arc::clone(&port),
+            vec![ApiCredential {
+                tenant: "8".into(),
+                secret: SECRET.into(),
+            }],
+            Arc::clone(&admission),
+        )
+        .unwrap();
+
+        // Spurious notify does NOT return early while phase stays unchanged;
+        // loop continues until phase changes (or deadline expires).
+        let port_spurious = Arc::clone(&port);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            // Spurious wakeup: phase is still Unloading.
+            port_spurious.notify.notify_waiters();
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            // Real transition: phase becomes Unloaded.
+            *port_spurious.phase.lock().unwrap() = PublicSessionPhase::Unloaded;
+            port_spurious.notify.notify_waiters();
+        });
+        let started = Instant::now();
+        let resp = router
+            .clone()
+            .oneshot(get_session_req("wait_ms=2000&while_phase=unloading"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(40),
+            "returned early after {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "waited too long: {elapsed:?}"
+        );
+        let body = axum::body::to_bytes(resp.into_body(), MAX_JSON_BYTES)
+            .await
+            .unwrap();
+        let view: PublicSessionView = serde_json::from_slice(&body).unwrap();
+        assert_eq!(view.phase, PublicSessionPhase::Unloaded);
+
+        // Repeated spurious notifies without transition wait until deadline.
+        *port.phase.lock().unwrap() = PublicSessionPhase::Resuming;
+        let port_spurious2 = Arc::clone(&port);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            port_spurious2.notify.notify_waiters();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            port_spurious2.notify.notify_waiters();
+        });
+        let started = Instant::now();
+        let resp = router
+            .oneshot(get_session_req("wait_ms=80&while_phase=resuming"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(started.elapsed() >= Duration::from_millis(70));
+        let body = axum::body::to_bytes(resp.into_body(), MAX_JSON_BYTES)
+            .await
+            .unwrap();
+        let view: PublicSessionView = serde_json::from_slice(&body).unwrap();
+        assert_eq!(view.phase, PublicSessionPhase::Resuming);
     }
 }

@@ -95,6 +95,14 @@ struct Initialized {
     instance: String,
     template: String,
     defaults: Defaults,
+    last_activation_nonce: Option<String>,
+}
+
+/// Verified outcome of an idempotent single-request guest activation.
+pub struct ActivateOutcome {
+    pub access_token: Zeroizing<String>,
+    pub activation_nonce: String,
+    pub probe_path: String,
 }
 
 struct Shared {
@@ -191,13 +199,47 @@ impl<M: MetadataSource> Session<M> {
     /// overlapping init or deadline expiration leaves no new authorization.
     /// A lost response after commit remains unknown to the host, not undone.
     pub async fn initialize(&self, body: &[u8]) -> Result<(), ServiceError> {
-        let request = self.parse(body)?;
+        let request = self.parse_json::<InitRequest>(body)?;
         tokio::time::timeout(self.limits.timeout, self.apply(request))
             .await
             .map_err(|_| ServiceError::DeadlineExceeded)?
     }
 
-    fn parse(&self, body: &[u8]) -> Result<InitRequest, ServiceError> {
+    /// Perform an idempotent single-request guest activation keyed by
+    /// `activationNonce`. On replay with the matching nonce, token identity is
+    /// still verified in constant time and defaults/entropy/clock updates are
+    /// skipped.
+    /// # Errors
+    /// Malformed/over-budget input, invalid nonce/probe path/token/metadata,
+    /// unavailable MMDS, overlapping init or deadline expiration.
+    pub async fn activate(&self, body: &[u8]) -> Result<ActivateOutcome, ServiceError> {
+        let request = self.parse_json::<ActivateRequest>(body)?;
+        validate_activation_nonce(&request.activation_nonce)?;
+        let probe_path = validate_probe_path(request.probe_path)?;
+        let activation_nonce = request.activation_nonce;
+        let init_request = InitRequest {
+            access_token: request.access_token,
+            default_user: request.default_user,
+            default_workdir: request.default_workdir,
+            env_vars: request.env_vars,
+            timestamp_unix_ms: request.timestamp_unix_ms,
+            entropy_seed_hex: request.entropy_seed_hex,
+        };
+        let access_token = tokio::time::timeout(
+            self.limits.timeout,
+            self.apply_inner(init_request, Some(&activation_nonce)),
+        )
+        .await
+        .map_err(|_| ServiceError::DeadlineExceeded)??
+        .ok_or(ServiceError::Unavailable)?;
+        Ok(ActivateOutcome {
+            access_token,
+            activation_nonce,
+            probe_path,
+        })
+    }
+
+    fn parse_json<T: serde::de::DeserializeOwned>(&self, body: &[u8]) -> Result<T, ServiceError> {
         if body.len() > self.limits.body_bytes {
             return Err(ServiceError::PayloadTooLarge);
         }
@@ -207,7 +249,47 @@ impl<M: MetadataSource> Session<M> {
         serde_json::from_slice(body).map_err(|_| ServiceError::InvalidArgument)
     }
 
-    async fn apply(&self, mut request: InitRequest) -> Result<(), ServiceError> {
+    async fn apply(&self, request: InitRequest) -> Result<(), ServiceError> {
+        let _ = self.apply_inner(request, None).await?;
+        Ok(())
+    }
+
+    async fn verify_or_reuse_identity(
+        &self,
+        current_hash: Option<[u8; 64]>,
+        identity: Option<(String, String)>,
+        digest: [u8; 64],
+    ) -> Result<(String, String), ServiceError> {
+        if current_hash.is_some_and(|hash| bool::from(hash.ct_eq(&digest))) {
+            return identity.ok_or(ServiceError::Unavailable);
+        }
+        let metadata = self.metadata.fetch().await?;
+        if metadata.instance_id.is_empty()
+            || metadata.template_id.is_empty()
+            || metadata.instance_id.contains('\0')
+            || metadata.template_id.contains('\0')
+            || metadata.instance_id.len() > self.limits.state_bytes
+            || metadata.template_id.len() > self.limits.state_bytes
+            || metadata.instance_id == crate::startup::TEMPLATE_SEAL_INSTANCE_ID
+            || bool::from(metadata.access_token_sha512.ct_eq(&[0_u8; 64]))
+            || identity
+                .as_ref()
+                .is_some_and(|(original_instance, original_template)| {
+                    original_instance != &metadata.instance_id
+                        || original_template != &metadata.template_id
+                })
+            || !bool::from(metadata.access_token_sha512.ct_eq(&digest))
+        {
+            return Err(ServiceError::Unauthenticated);
+        }
+        Ok((metadata.instance_id, metadata.template_id))
+    }
+
+    async fn apply_inner(
+        &self,
+        mut request: InitRequest,
+        activation_nonce: Option<&str>,
+    ) -> Result<Option<Zeroizing<String>>, ServiceError> {
         let token = request
             .access_token
             .take()
@@ -218,40 +300,27 @@ impl<M: MetadataSource> Session<M> {
             .init
             .try_lock()
             .map_err(|_| ServiceError::ResourceExhausted)?;
-        let (current_hash, identity) = {
+        let (current_hash, identity, nonce_matches) = {
             let state = self.shared.current.read().await;
-            state.as_ref().map_or((None, None), |state| {
+            state.as_ref().map_or((None, None, false), |state| {
                 (
                     Some(state.hash),
                     Some((state.instance.clone(), state.template.clone())),
+                    activation_nonce.is_some()
+                        && state.last_activation_nonce.as_deref() == activation_nonce,
                 )
             })
         };
-        let (instance, template) =
-            if current_hash.is_some_and(|hash| bool::from(hash.ct_eq(&digest))) {
-                identity.ok_or(ServiceError::Unavailable)?
+        if nonce_matches {
+            return if current_hash.is_some_and(|hash| bool::from(hash.ct_eq(&digest))) {
+                Ok(Some(token.0.clone()))
             } else {
-                let metadata = self.metadata.fetch().await?;
-                if metadata.instance_id.is_empty()
-                    || metadata.template_id.is_empty()
-                    || metadata.instance_id.contains('\0')
-                    || metadata.template_id.contains('\0')
-                    || metadata.instance_id.len() > self.limits.state_bytes
-                    || metadata.template_id.len() > self.limits.state_bytes
-                    || metadata.instance_id == crate::startup::TEMPLATE_SEAL_INSTANCE_ID
-                    || bool::from(metadata.access_token_sha512.ct_eq(&[0_u8; 64]))
-                    || identity
-                        .as_ref()
-                        .is_some_and(|(original_instance, original_template)| {
-                            original_instance != &metadata.instance_id
-                                || original_template != &metadata.template_id
-                        })
-                    || !bool::from(metadata.access_token_sha512.ct_eq(&digest))
-                {
-                    return Err(ServiceError::Unauthenticated);
-                }
-                (metadata.instance_id, metadata.template_id)
+                Err(ServiceError::Unauthenticated)
             };
+        }
+        let (instance, template) = self
+            .verify_or_reuse_identity(current_hash, identity, digest)
+            .await?;
         let timestamp_unix_ms = request.timestamp_unix_ms.take();
         let entropy_seed_hex = request.entropy_seed_hex.take();
         if timestamp_unix_ms == Some(0) {
@@ -272,14 +341,17 @@ impl<M: MetadataSource> Session<M> {
         if let Some(ms) = timestamp_unix_ms {
             sync_wall_clock(ms).await?;
         }
+        let outcome_token = activation_nonce.map(|_| token.0.clone());
+        let last_activation_nonce = activation_nonce.map(str::to_owned);
         *current = Some(Initialized {
             hash: digest,
             token,
             instance,
             template,
             defaults,
+            last_activation_nonce,
         });
-        Ok(())
+        Ok(outcome_token)
     }
 }
 
@@ -302,6 +374,44 @@ struct InitRequest {
     env_vars: Option<BTreeMap<String, String>>,
     timestamp_unix_ms: Option<u64>,
     entropy_seed_hex: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ActivateRequest {
+    activation_nonce: String,
+    probe_path: Option<String>,
+    access_token: Option<Secret>,
+    default_user: Option<String>,
+    default_workdir: Option<String>,
+    env_vars: Option<BTreeMap<String, String>>,
+    timestamp_unix_ms: Option<u64>,
+    entropy_seed_hex: Option<String>,
+}
+
+fn validate_activation_nonce(nonce: &str) -> Result<(), ServiceError> {
+    if nonce.is_empty()
+        || nonce.len() > 128
+        || !nonce
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return Err(ServiceError::InvalidArgument);
+    }
+    Ok(())
+}
+
+fn validate_probe_path(probe_path: Option<String>) -> Result<String, ServiceError> {
+    let path = probe_path.unwrap_or_else(|| "/etc/passwd".to_owned());
+    if path.is_empty()
+        || path.len() > 4096
+        || path
+            .bytes()
+            .any(|byte| byte == b'\0' || byte == b'\r' || byte == b'\n')
+    {
+        return Err(ServiceError::InvalidArgument);
+    }
+    Ok(path)
 }
 
 const fn hex_nibble(byte: u8) -> Option<u8> {

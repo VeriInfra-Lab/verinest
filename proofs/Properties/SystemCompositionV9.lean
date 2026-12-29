@@ -416,7 +416,9 @@ O(1) vs `/proc` probe-mode selection, and observation completeness invariants
     "unit:sandbox_runtime::retirement_plan#decide_retirement_probe_mode_fast_iff",
     "unit:sandbox_runtime::retirement_plan#decide_retirement_probe_mode_legacy_iff",
     "unit:sandbox_runtime::retirement_plan#decide_retirement_probe_mode_no_private_netns_iff",
-    "unit:sandbox_runtime::retirement_plan#decide_retirement_probe_mode_private_netns_requires_removed_iff"
+    "unit:sandbox_runtime::retirement_plan#decide_retirement_probe_mode_private_netns_requires_removed_iff",
+    "unit:sandbox_runtime::retirement_plan#decide_pre_delete_netns_probe_mode_fast_iff",
+    "unit:sandbox_runtime::retirement_plan#decide_pre_delete_netns_probe_mode_legacy_iff"
   ],
   stack := "pure_lean"]
 def V9RuntimeRetirementSafety : Prop :=
@@ -436,7 +438,9 @@ def V9RuntimeRetirementSafety : Prop :=
   DecideRetirementProbeModeFastIff ∧
   DecideRetirementProbeModeLegacyIff ∧
   DecideRetirementProbeModeNoPrivateNetnsIff ∧
-  DecideRetirementProbeModePrivateNetnsRequiresRemovedIff
+  DecideRetirementProbeModePrivateNetnsRequiresRemovedIff ∧
+  DecidePreDeleteNetnsProbeModeFastIff ∧
+  DecidePreDeleteNetnsProbeModeLegacyIff
 
 @[qedup.proof of := V9RuntimeRetirementSafety]
 theorem v9_runtime_retirement_safety_ok : V9RuntimeRetirementSafety :=
@@ -456,7 +460,9 @@ theorem v9_runtime_retirement_safety_ok : V9RuntimeRetirementSafety :=
    decide_retirement_probe_mode_fast_iff_ok,
    decide_retirement_probe_mode_legacy_iff_ok,
    decide_retirement_probe_mode_no_private_netns_iff_ok,
-   decide_retirement_probe_mode_private_netns_requires_removed_iff_ok⟩
+   decide_retirement_probe_mode_private_netns_requires_removed_iff_ok,
+   decide_pre_delete_netns_probe_mode_fast_iff_ok,
+   decide_pre_delete_netns_probe_mode_legacy_iff_ok⟩
 
 /-- Cross-layer Mode 2 -> Mode 1 `Promote` pure state-machine safety, deletion-order
 enforcement, exhaustive crash recovery, and zero-loss inductive invariant (`L3:KernelProved`,

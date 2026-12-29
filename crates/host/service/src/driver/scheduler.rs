@@ -253,6 +253,53 @@ fn recorded_candidates<H: ControllerHost>(
 }
 
 impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
+    fn execute_candidate<T: TemplateSource>(
+        app: &ControllerApplication<H>,
+        candidate: Candidate,
+        config: &DriverConfig,
+        templates: &T,
+    ) -> Result<bool, ApplicationError> {
+        match candidate {
+            Candidate::Create(intent) => {
+                let LifecycleOperation::Create { create, .. } = &intent.request.operation else {
+                    return Err(ApplicationError::Invalid);
+                };
+                let template = templates.bound(create).ok();
+                let verification = template
+                    .as_ref()
+                    .and_then(|_| templates.verification(create));
+                app.advance_recorded_lifecycle_create_with_verification(
+                    &intent,
+                    &config.node,
+                    template,
+                    config.compute,
+                    verification.as_deref(),
+                )
+                .map(|_| true)
+            }
+            Candidate::Unload(intent) => {
+                let result = app.advance_recorded_lifecycle_unload(&intent, &config.node);
+                #[cfg(all(target_os = "linux", debug_assertions))]
+                if matches!(result, Err(ApplicationError::Busy)) {
+                    crate::data_gateway::test_unload_busy(&intent, app);
+                }
+                result
+            }
+            Candidate::Resume(intent) => {
+                app.advance_recorded_lifecycle_resume(&intent, &config.node, config.compute)
+            }
+            Candidate::Native(sandbox, _) => app.advance_current_workflow(sandbox),
+            Candidate::Renew(intent) => app
+                .apply_recorded_lifecycle_renew(&intent, &config.node)
+                .map(|_| true),
+            Candidate::Maintenance => app.maintain().map(|report| {
+                report.retired_sandboxes > 0
+                    || report.expired_results > 0
+                    || report.pruned_inputs > 0
+            }),
+        }
+    }
+
     fn dispatch_candidates<T: TemplateSource>(
         &self,
         candidates: Vec<Candidate>,
@@ -286,50 +333,27 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
             let host = self.clone();
             let templates = Arc::clone(templates);
             let config = config.clone();
+            let target_session = match &candidate {
+                Candidate::Create(intent)
+                | Candidate::Renew(intent)
+                | Candidate::Unload(intent)
+                | Candidate::Resume(intent) => Some(
+                    intent
+                        .request
+                        .binding
+                        .session
+                        .as_protocol_id()
+                        .as_str()
+                        .to_owned(),
+                ),
+                Candidate::Native(_, _) | Candidate::Maintenance => None,
+            };
             workers.spawn(async move {
                 let node = config.node.clone();
                 let outcome = host
                     .execute_blocking(permit, move |app| {
-                        let result = match candidate {
-                            Candidate::Create(intent) => {
-                                let LifecycleOperation::Create { create, .. } =
-                                    &intent.request.operation
-                                else {
-                                    return Err(ApplicationError::Invalid);
-                                };
-                                let template = templates.bound(create).ok();
-                                let verification = template
-                                    .as_ref()
-                                    .and_then(|_| templates.verification(create));
-                                app.advance_recorded_lifecycle_create_with_verification(
-                                    &intent,
-                                    &config.node,
-                                    template,
-                                    config.compute,
-                                    verification.as_deref(),
-                                )
-                                .map(|_| true)
-                            }
-                            Candidate::Unload(intent) => {
-                                let result =
-                                    app.advance_recorded_lifecycle_unload(&intent, &config.node);
-                                #[cfg(all(target_os = "linux", debug_assertions))]
-                                if matches!(result, Err(ApplicationError::Busy)) {
-                                    crate::data_gateway::test_unload_busy(&intent, app);
-                                }
-                                result
-                            }
-                            Candidate::Resume(intent) => app.advance_recorded_lifecycle_resume(
-                                &intent,
-                                &config.node,
-                                config.compute,
-                            ),
-                            Candidate::Native(sandbox, _) => app.advance_current_workflow(sandbox),
-                            Candidate::Renew(intent) => app
-                                .apply_recorded_lifecycle_renew(&intent, &config.node)
-                                .map(|_| true),
-                            Candidate::Maintenance => app.maintain().map(|_| false),
-                        };
+                        let result =
+                            Self::execute_candidate(app, candidate, &config, templates.as_ref());
                         let advanced = if let Ok(value) = result {
                             value
                         } else {
@@ -342,13 +366,22 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
                         };
                         // Preserve business progress counters; a maintenance pass
                         // is neither a public operation nor a missing observation.
-                        Ok(emits_progress.then_some(advanced))
+                        Ok((emits_progress.then_some(advanced), advanced))
                     })
                     .await;
-                if matches!(outcome, Ok(Some(true))) {
-                    host.notify_state_changed();
+                match outcome {
+                    Ok((worker_outcome, advanced)) => {
+                        if advanced {
+                            if let Some(session) = target_session.as_deref() {
+                                host.notify_session_changed(session);
+                            } else {
+                                host.notify_all_sessions_changed();
+                            }
+                        }
+                        Ok(worker_outcome)
+                    }
+                    Err(error) => Err(error),
                 }
-                outcome
             });
         }
     }
@@ -1356,5 +1389,21 @@ mod tests {
         while let Some(res) = workers.join_next().await {
             let _ = res.unwrap();
         }
+    }
+
+    #[test]
+    fn maintenance_candidate_remains_background_and_never_self_wakes() {
+        assert_eq!(
+            classify_candidate(CandidateKind::Maintenance),
+            CandidateWorkClass::BackgroundMaintenance
+        );
+        assert_eq!(
+            decide_worker_wake(None, true, false),
+            WorkerWakeDecision::KeepQuiescent
+        );
+        assert_eq!(
+            decide_worker_wake(None, true, true),
+            WorkerWakeDecision::KeepQuiescent
+        );
     }
 }

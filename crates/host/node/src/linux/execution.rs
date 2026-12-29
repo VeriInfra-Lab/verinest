@@ -352,10 +352,16 @@ impl LinuxWorker {
                         let bundle = verified_bundle
                             .ok_or("missing verified template bundle for fast create")?;
                         let started = Instant::now();
-                        if let Some(layout) = self.snapshot_layout() {
-                            runtime.ensure_template_merkle_leaves(&bundle, &layout)?;
+                        if let Some(layout) = self.snapshot_layout()
+                            && let Err(err) =
+                                runtime.ensure_template_merkle_leaves(&bundle, &layout)
+                        {
+                            eprintln!(
+                                "[sandproof-warn] stage=ensure_template_merkle_leaves vm={name} error={err}"
+                            );
                         }
-                        let claimed_shell = std::cell::RefCell::new(None);
+                        let mut claimed_guard =
+                            super::prewarm_pool::ClaimedPrewarmShellGuard::new(&self.prewarm_pool);
                         let prewarmed = std::cell::Cell::new(false);
                         let result = runtime
                             .create_from_verified_template_snapshot_with_lazy_handoff(
@@ -377,13 +383,11 @@ impl LinuxWorker {
                                     if handoff.is_some() {
                                         prewarmed.set(true);
                                     }
-                                    *claimed_shell.borrow_mut() = shell;
+                                    claimed_guard.set(shell);
                                     handoff
                                 },
                             );
-                        if let Some(shell) = claimed_shell.borrow().as_ref() {
-                            self.prewarm_pool.retire_claimed_shell(shell);
-                        }
+                        drop(claimed_guard);
                         match result {
                             Ok(loaded) => {
                                 if sandbox_runtime::timing_log_enabled() {

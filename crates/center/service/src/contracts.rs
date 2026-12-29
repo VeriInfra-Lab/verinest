@@ -306,6 +306,17 @@ pub trait HostPort: Send + Sync + 'static {
     ) -> Result<sandproof_protocol::lifecycle::UnloadObservation, PortError> {
         Err(PortError::Busy)
     }
+    /// Long-poll variant of [`Self::observe_lifecycle_unload`]; default delegates immediately.
+    /// # Errors
+    /// Same as [`Self::observe_lifecycle_unload`].
+    fn observe_lifecycle_unload_with_wait(
+        &self,
+        intent: &sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        deadline: Duration,
+        _wait_ms: u64,
+    ) -> Result<sandproof_protocol::lifecycle::UnloadObservation, PortError> {
+        self.observe_lifecycle_unload(intent, deadline)
+    }
 
     /// # Errors
     /// A full exact persisted result is required; unsupported ports stay unknown.
@@ -342,6 +353,17 @@ pub trait HostPort: Send + Sync + 'static {
         _deadline: Duration,
     ) -> Result<sandproof_protocol::lifecycle::TerminalLifecycleObservation, PortError> {
         Err(PortError::Busy)
+    }
+    /// Long-poll variant of [`Self::observe_lifecycle_terminal`]; default delegates immediately.
+    /// # Errors
+    /// Same as [`Self::observe_lifecycle_terminal`].
+    fn observe_lifecycle_terminal_with_wait(
+        &self,
+        intent: &sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        deadline: Duration,
+        _wait_ms: u64,
+    ) -> Result<sandproof_protocol::lifecycle::TerminalLifecycleObservation, PortError> {
+        self.observe_lifecycle_terminal(intent, deadline)
     }
     /// # Errors
     /// A missing/currently unavailable observation does not prove VM absence.
