@@ -5,6 +5,23 @@ use super::{
 };
 
 impl LinuxWorker {
+    /// Read-only check used by `observe_lifecycle_restore_action` after
+    /// `reclaim_incomplete_prepare` tombstones an unlaunched restore candidate.
+    pub(crate) fn is_restore_prepare_reclaimed_unlaunched(
+        &self,
+        sandbox: core::SandboxId,
+        generation: core::Generation,
+        vm: core::VmId,
+        slot: core::NetSlotId,
+    ) -> bool {
+        self.require_slot(sandbox, generation, vm, slot).is_ok()
+            && self
+                .runtime(sandbox, vm)
+                .ok()
+                .and_then(|rt| rt.was_reclaimed_unlaunched(&self.vm_name(vm)).ok())
+                .unwrap_or(false)
+    }
+
     /// Finish only an unlaunched `PrepareVm` whose slot binding has already
     /// been checked against the durable operation plan by the caller. This
     /// does not retry `PrepareVm` or infer that a live/unknown VM has stopped.
@@ -67,6 +84,7 @@ impl LinuxWorker {
             generation,
             vm,
             slot,
+            source,
             ..
         } = action.command.command()
         else {
@@ -74,7 +92,35 @@ impl LinuxWorker {
         };
         self.ensure_prepare_slot(&action.identity.owner, *sandbox, *generation, *vm, *slot)?;
         let name = self.vm_name(*vm);
-        match self.runtime(*sandbox, *vm)?.observe(&name) {
+        let runtime = self.runtime(*sandbox, *vm)?;
+        if source.is_some() {
+            if let Some((manifest_sha256, work_sha256)) =
+                runtime.tracked_restore_intent_digests(&name)?
+            {
+                return match runtime.reset_unloaded_restore_staging(
+                    &name,
+                    manifest_sha256,
+                    work_sha256,
+                )? {
+                    sandbox_runtime::UnloadedRestoreCleanup::AlreadyLoaded => Ok(()),
+                    sandbox_runtime::UnloadedRestoreCleanup::ReadyToLoad => {
+                        self.reclaim_aborted_prepare(*sandbox, *generation, *vm, *slot)
+                    }
+                };
+            }
+            return match runtime.observe(&name) {
+                Err(RuntimeError::MissingRecord) => {
+                    self.reclaim_aborted_prepare(*sandbox, *generation, *vm, *slot)
+                }
+                Ok(Observation {
+                    state: VmState::Stopped,
+                    ..
+                }) => self.reclaim_stopped_prepare(*sandbox, *generation, *vm, *slot),
+                Ok(_) => Ok(()),
+                Err(error) => Err(error.into()),
+            };
+        }
+        match runtime.observe(&name) {
             Err(RuntimeError::MissingRecord) => {
                 self.reclaim_aborted_prepare(*sandbox, *generation, *vm, *slot)
             }

@@ -218,10 +218,9 @@ fn recorded_candidates<H: ControllerHost>(
         }
     }
     let pending = app.pending_workflows()?;
-    let cleanup_sandboxes: BTreeSet<_> = pending
-        .iter()
-        .filter_map(|(sandbox, is_cleanup)| is_cleanup.then_some(*sandbox))
-        .collect();
+    // H-4: include sandboxes currently executing background reclaim inside
+    // active_sandboxes so concurrent Resume defers cleanly instead of spinning.
+    let cleanup_sandboxes = app.cleanup_sandboxes()?;
     for intent in app
         .lifecycle_pending_unloads(node)
         .map_err(|_| ApplicationError::OutcomeUnknown)?
@@ -457,18 +456,32 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
                 self.dispatch_candidates(maintenance, config, &templates, workers, &mut report);
             }
             SchedulerTickDecision::DrainReleasingSlot => {
-                let (mut cleanup, mut foreground): (Vec<_>, Vec<_>) =
-                    candidates.into_iter().partition(|c| {
-                        matches!(
-                            classify_candidate(c.kind()),
-                            CandidateWorkClass::TerminalCleanup
-                                | CandidateWorkClass::BackgroundMaintenance
-                        )
-                    });
-                if !cleanup.is_empty() {
-                    let offset = start % cleanup.len();
-                    cleanup.rotate_left(offset);
-                    self.dispatch_candidates(cleanup, config, &templates, workers, &mut report);
+                // H-3: strictly partition and dispatch TerminalCleanup BEFORE
+                // BackgroundMaintenance so odd ticks never rotate Maintenance
+                // ahead of TerminalCleanup and starve it for 1,000 ms.
+                let mut terminal_cleanup = Vec::new();
+                let mut maintenance = Vec::new();
+                let mut foreground = Vec::new();
+                for candidate in candidates {
+                    match classify_candidate(candidate.kind()) {
+                        CandidateWorkClass::TerminalCleanup => terminal_cleanup.push(candidate),
+                        CandidateWorkClass::BackgroundMaintenance => maintenance.push(candidate),
+                        CandidateWorkClass::ForegroundWork => foreground.push(candidate),
+                    }
+                }
+                if !terminal_cleanup.is_empty() {
+                    let offset = start % terminal_cleanup.len();
+                    terminal_cleanup.rotate_left(offset);
+                    self.dispatch_candidates(
+                        terminal_cleanup,
+                        config,
+                        &templates,
+                        workers,
+                        &mut report,
+                    );
+                }
+                if !maintenance.is_empty() {
+                    self.dispatch_candidates(maintenance, config, &templates, workers, &mut report);
                 }
                 if !foreground.is_empty() {
                     let offset = start % foreground.len();
@@ -561,8 +574,8 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
                     retry_at = None;
                     match self.schedule(&config, Arc::clone(&templates), &mut workers).await {
                         Ok(report) => {
-                            if report.scanned == 0 {
-                                retry_at = None;
+                            if report.unavailable > 0 && short_retry < config.interval {
+                                retry_at = Some(tokio::time::Instant::now() + short_retry);
                             }
                         }
                         Err(ApplicationError::Busy) => {},
@@ -572,14 +585,24 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
                 () = retry_sleep, if retry_at.is_some() => {
                     retry_at = None;
                     match self.schedule(&config, Arc::clone(&templates), &mut workers).await {
-                        Ok(_) | Err(ApplicationError::Busy) => {},
+                        Ok(report) => {
+                            if report.unavailable > 0 && short_retry < config.interval {
+                                retry_at = Some(tokio::time::Instant::now() + short_retry);
+                            }
+                        }
+                        Err(ApplicationError::Busy) => {},
                         Err(error) => return Err(error),
                     }
                 }
                 _ = ticks.tick() => {
                     retry_at = None;
                     match self.schedule(&config, Arc::clone(&templates), &mut workers).await {
-                        Ok(_) | Err(ApplicationError::Busy) => {},
+                        Ok(report) => {
+                            if report.unavailable > 0 && short_retry < config.interval {
+                                retry_at = Some(tokio::time::Instant::now() + short_retry);
+                            }
+                        }
+                        Err(ApplicationError::Busy) => {},
                         Err(error) => return Err(error),
                     }
                 }

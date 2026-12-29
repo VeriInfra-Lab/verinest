@@ -25,7 +25,7 @@ impl<S: AuthorityState> CenterAuthority<S> {
         &mut self,
         response: &ConfirmedLifecycleResult,
     ) -> Result<(), AuthorityError> {
-        self.snapshot()?;
+        self.confirm_observed()?;
         let next = self.state()?.confirm_terminal(response)?;
         self.commit_center(next)
     }

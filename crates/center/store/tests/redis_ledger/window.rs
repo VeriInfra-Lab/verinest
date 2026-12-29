@@ -112,15 +112,15 @@ fn lost_close_and_retirement_commits_recover_original_frontier() {
     let cleaned = terminal(&mut center, 1);
     confirm(&mut center, &cleaned);
     let before_close = fixture.durable_block();
-    // Reaffirm precedes this pure decision. Lose the NEXT actual close CAS,
-    // not the prerequisite read/confirmation, to exercise durable unknown.
-    proxy.lose_after(1);
+    // READ_CONFIRM precedes this pure decision without incrementing revision.
+    // Lose the single actual close CAS to exercise durable unknown.
+    proxy.lose_after(0);
     assert_eq!(
         center.begin_close(&cleaned, 200),
         Err(AuthorityError::Store(StoreError::OutcomeUnknown))
     );
     let close_saved = fixture.durable_block();
-    assert_eq!(close_saved.0, before_close.0 + 2);
+    assert_eq!(close_saved.0, before_close.0 + 1);
     assert_ne!(close_saved.1, before_close.1);
     assert!(matches!(
         center.close_batch(200),
@@ -139,13 +139,13 @@ fn lost_close_and_retirement_commits_recover_original_frontier() {
     };
     let before_retirement = fixture.durable_block();
     assert_eq!(before_retirement.1, close_saved.1);
-    proxy.lose_after(1);
+    proxy.lose_after(0);
     assert_eq!(
         center.apply_close_ack(&ack, 200),
         Err(AuthorityError::Store(StoreError::OutcomeUnknown))
     );
     let retirement_saved = fixture.durable_block();
-    assert_eq!(retirement_saved.0, before_retirement.0 + 2);
+    assert_eq!(retirement_saved.0, before_retirement.0 + 1);
     assert_ne!(retirement_saved.1, before_retirement.1);
     assert!(center.state().is_err());
     center.recover().unwrap();

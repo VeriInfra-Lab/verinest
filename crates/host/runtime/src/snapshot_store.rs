@@ -103,7 +103,7 @@ pub struct SnapshotFileMeasurement {
     pub sha256: [u8; 32],
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FileStamp {
     device: u64,
@@ -138,6 +138,7 @@ struct CopiedFile {
     stamp: FileStamp,
     measurement: SnapshotFileMeasurement,
     leaves: Option<Vec<[u8; 32]>>,
+    synced: bool,
 }
 
 /// Verified sealed parent artifact and its self-verified `Merkle4M` leaf sidecar.
@@ -748,7 +749,9 @@ fn sync_stage_before_publish(
     copied: &[CopiedFile],
 ) -> Result<(), RuntimeError> {
     for entry in copied {
-        entry.file.sync_all()?;
+        if !entry.synced {
+            entry.file.sync_all()?;
+        }
     }
     manifest.sync_all()?;
     directory.sync_all()?;
@@ -900,7 +903,7 @@ impl SnapshotStage {
             );
         }
 
-        let defer_sync = observe.is_none() && prepared.len() > 1;
+        let defer_sync = observe.is_none();
         let mut measurements = Vec::with_capacity(prepared.len());
         for (item, outcome) in prepared.into_iter().zip(measured) {
             let measurement = self.finalize_cloned_artifact(
@@ -1021,6 +1024,7 @@ impl SnapshotStage {
             stamp: FileStamp::from_metadata(&metadata),
             measurement: measurement.clone(),
             leaves,
+            synced: sync_now,
         });
         Ok(measurement)
     }
@@ -1092,7 +1096,6 @@ impl SnapshotStage {
                 t0.elapsed().as_secs_f64() * 1_000.0
             );
         }
-        self.persist_published_merkle_leaves();
         let pub_t0 = timing_on.then(std::time::Instant::now);
         matches_entry(&self.parent, OsStr::new(&self.stage_name), &self.directory)?;
         let final_name = key_name("capture-", &self.directory_key);
@@ -1112,6 +1115,9 @@ impl SnapshotStage {
                 t0.elapsed().as_secs_f64() * 1_000.0
             );
         }
+        // Persist best-effort Merkle leaf sidecars after the atomic publish
+        // barrier so they stay off the Pause critical sync path.
+        self.persist_published_merkle_leaves();
         let files = self
             .copied
             .iter()

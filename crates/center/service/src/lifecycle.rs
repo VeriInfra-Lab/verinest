@@ -73,10 +73,13 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
     ) -> Result<sandproof_protocol::lifecycle::PublicRequestWindow, PortError> {
         let owner = tenant_id(owner)?;
         let current = self.snapshot()?;
+        let window = current
+            .public_request_window(&owner)
+            .map_err(|error| crate::application::authority_error(error.into()))?;
+        let next_sequence = window.and_then(|w| current.public_next_sequence(&owner, w));
         Ok(sandproof_protocol::lifecycle::PublicRequestWindow {
-            window: current
-                .public_request_window(&owner)
-                .map_err(|error| crate::application::authority_error(error.into()))?,
+            window,
+            next_sequence,
         })
     }
     /// # Errors
@@ -93,6 +96,7 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
             .lock()
             .map_err(|_| PortError::OutcomeUnknown)?
             .accept_public_destroy(&owner, session, request)?;
+        self.notify_session_state_changed(&intent.request.binding.session);
         self.wake_lifecycle();
         Ok(acceptance(intent))
     }
@@ -106,13 +110,16 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
         let started = timing_log_enabled().then(Instant::now);
         let result = (|| {
             let owner = tenant_id(owner)?;
-            let intent = self
-                .authority
-                .lock()
-                .map_err(|_| PortError::OutcomeUnknown)?
-                .accept_public_create(&owner, request, (&self.config).into(), || self.now())?;
-            self.wake_lifecycle();
-            Ok(acceptance(intent))
+            self.create_lifecycle_with_retry(
+                &request.parameters,
+                || {
+                    self.authority
+                        .lock()
+                        .map_err(|_| PortError::OutcomeUnknown)?
+                        .accept_public_create(&owner, request, (&self.config).into(), || self.now())
+                },
+                || self.snapshot(),
+            )
         })();
         log_timing("create_lifecycle", started, result.is_ok());
         result
@@ -156,6 +163,7 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
         loop {
             match self.accept_unload_from_current_observation(&owner, session, request, deadline) {
                 Ok(intent) => {
+                    self.notify_session_state_changed(&intent.request.binding.session);
                     self.wake_lifecycle();
                     return Ok(acceptance(intent));
                 }
@@ -210,8 +218,9 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
                             return Err(error);
                         }
                         UnloadRetryDecision::SleepAndRetry => {
-                            // Wake reconciliation immediately and wait boundedly for state progress.
-                            self.wake_lifecycle();
+                            // Wake background observer without broadcasting a state-change
+                            // wakeup to long-polling client sessions.
+                            self.wake_observer();
                             self.poll_pause(deadline);
                             if Instant::now() >= deadline {
                                 return Err(error);
@@ -360,7 +369,7 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
                 ) || (matches!(result, Err(PortError::Busy))
                     && is_transitional_session_phase(phase))
                 {
-                    self.wake_lifecycle();
+                    self.wake_observer();
                 }
                 result
             }
@@ -466,8 +475,10 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
                 &mut *authority,
                 &observation,
             ) {
-                Ok(_)
-                | Err(sandproof_center_store::authority::AuthorityError::Decision(
+                Ok(_) => {
+                    self.notify_session_state_changed(session);
+                }
+                Err(sandproof_center_store::authority::AuthorityError::Decision(
                     sandproof_center_core::DecisionError::Stale
                     | sandproof_center_core::DecisionError::Conflict,
                 )) => {}
@@ -494,7 +505,9 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
             &mut *authority,
             &observation,
         ) {
-            Ok(()) => {}
+            Ok(()) => {
+                self.notify_session_state_changed(session);
+            }
             Err(sandproof_center_store::authority::AuthorityError::Decision(
                 sandproof_center_core::DecisionError::Stale
                 | sandproof_center_core::DecisionError::Conflict,
@@ -625,6 +638,7 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
                 now_ms,
             ) {
                 Ok(_) => {
+                    self.notify_session_state_changed(&candidate.session);
                     any_accepted = true;
                 }
                 Err(error) => {
@@ -660,10 +674,53 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             .map_err(|_| PortError::OutcomeUnknown)?
             .frozen_lifecycle_authority()
             .ok_or(PortError::NotFound)?;
-        let now_ms = self.now()?;
-        shared.accept_internal_auto_resume(owner, session, expected_version, now_ms)?;
-        self.wake_lifecycle();
-        Ok(())
+        #[allow(clippy::items_after_statements)]
+        const RECENT_UNLOAD_GRACE_MS: u64 = 60_000;
+        #[allow(clippy::items_after_statements)]
+        const RESUME_CAPACITY_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(8);
+        #[allow(clippy::items_after_statements)]
+        const INITIAL_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
+        #[allow(clippy::items_after_statements)]
+        const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_millis(200);
+
+        let mut deadline: Option<Instant> = None;
+        let mut backoff = INITIAL_BACKOFF;
+        loop {
+            let seen_seq = self.lifecycle_state_seq();
+            let now_ms = self.now()?;
+            match shared.accept_internal_auto_resume(owner, session, expected_version, now_ms) {
+                Ok(_) => {
+                    self.notify_session_state_changed(session);
+                    self.wake_lifecycle();
+                    return Ok(());
+                }
+                Err(PortError::QuotaExceeded) if self.observer_active() => {
+                    let should_retry = self.snapshot().is_ok_and(|state| {
+                        should_retry_resume_after_quota_exceeded(
+                            &state,
+                            owner,
+                            session,
+                            now_ms,
+                            RECENT_UNLOAD_GRACE_MS,
+                        )
+                    });
+                    if !should_retry {
+                        return Err(PortError::QuotaExceeded);
+                    }
+                    let dl = *deadline
+                        .get_or_insert_with(|| Instant::now() + RESUME_CAPACITY_RETRY_WINDOW);
+                    let now = Instant::now();
+                    if now >= dl {
+                        return Err(PortError::QuotaExceeded);
+                    }
+                    self.request_observation_refresh();
+                    self.wake_observer();
+                    self.wait_for_lifecycle_state_change(seen_seq, (dl - now).min(backoff));
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 }
 
@@ -735,6 +792,42 @@ impl<H: HostPort, T: TemplateProvider> LifecyclePort for CenterPort<SharedBusine
         self.application()
             .resume_lifecycle(owner, &session, &request)
     }
+    fn resume_lifecycle_once(
+        &self,
+        owner: &str,
+        session: SessionId,
+        request: PublicResumeRequest,
+    ) -> Result<PublicAcceptance, PortError> {
+        let owner = tenant_id(owner)?;
+        let intent = self
+            .application()
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?
+            .accept_public_resume(&owner, &session, &request, || self.application().now())?;
+        self.application()
+            .notify_session_state_changed(&intent.request.binding.session);
+        self.application().wake_lifecycle();
+        Ok(acceptance(intent))
+    }
+    fn is_resume_quota_retryable(&self, owner: &str, session: &SessionId) -> bool {
+        if !self.application().observer_active() {
+            return false;
+        }
+        let Ok(owner) = tenant_id(owner) else {
+            return false;
+        };
+        let Ok(now_ms) = self.application().now() else {
+            return false;
+        };
+        self.application().snapshot().is_ok_and(|state| {
+            should_retry_resume_after_quota_exceeded(&state, &owner, session, now_ms, 60_000)
+        })
+    }
+    fn request_observer_refresh(&self) {
+        self.application().request_observation_refresh();
+        self.application().wake_observer();
+    }
     fn promote_lifecycle(
         &self,
         owner: &str,
@@ -756,6 +849,60 @@ impl<H: HostPort, T: TemplateProvider> LifecyclePort for CenterPort<SharedBusine
 }
 
 impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H, T> {
+    pub(crate) fn create_lifecycle_with_retry<F, S>(
+        &self,
+        parameters: &sandproof_protocol::lifecycle::CreateParameters,
+        mut attempt_accept: F,
+        snapshot_state: S,
+    ) -> Result<PublicAcceptance, PortError>
+    where
+        F: FnMut() -> Result<AcceptedLifecycleIntent, PortError>,
+        S: Fn() -> Result<sandproof_center_core::CenterState, PortError>,
+    {
+        const RECENT_UNLOAD_GRACE_MS: u64 = 60_000;
+        const CAPACITY_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(8);
+        const INITIAL_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
+        const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_millis(200);
+
+        let mut deadline: Option<Instant> = None;
+        let mut backoff = INITIAL_BACKOFF;
+        loop {
+            let seen_seq = self.lifecycle_state_seq();
+            match attempt_accept() {
+                Ok(intent) => {
+                    self.notify_session_state_changed(&intent.request.binding.session);
+                    self.wake_lifecycle();
+                    return Ok(acceptance(intent));
+                }
+                Err(PortError::QuotaExceeded) if self.observer_active() => {
+                    let now_ms = self.now()?;
+                    let should_retry = snapshot_state().is_ok_and(|state| {
+                        should_retry_create_after_quota_exceeded(
+                            &state,
+                            parameters.resources,
+                            now_ms,
+                            RECENT_UNLOAD_GRACE_MS,
+                        )
+                    });
+                    if !should_retry {
+                        return Err(PortError::QuotaExceeded);
+                    }
+                    let dl =
+                        *deadline.get_or_insert_with(|| Instant::now() + CAPACITY_RETRY_WINDOW);
+                    let now = Instant::now();
+                    if now >= dl {
+                        return Err(PortError::QuotaExceeded);
+                    }
+                    self.request_observation_refresh();
+                    self.wake_observer();
+                    self.wait_for_lifecycle_state_change(seen_seq, (dl - now).min(backoff));
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     pub(crate) fn resume_lifecycle_with_retry<F, S>(
         &self,
         owner: &sandproof_protocol::TenantId,
@@ -767,9 +914,13 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         F: FnMut() -> Result<AcceptedLifecycleIntent, PortError>,
         S: Fn() -> Result<sandproof_center_core::CenterState, PortError>,
     {
+        #[allow(clippy::items_after_statements)]
         const RECENT_UNLOAD_GRACE_MS: u64 = 60_000;
+        #[allow(clippy::items_after_statements)]
         const RESUME_CAPACITY_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(8);
+        #[allow(clippy::items_after_statements)]
         const INITIAL_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
+        #[allow(clippy::items_after_statements)]
         const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_millis(200);
 
         let mut deadline: Option<Instant> = None;
@@ -778,6 +929,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             let seen_seq = self.lifecycle_state_seq();
             match attempt_accept() {
                 Ok(intent) => {
+                    self.notify_session_state_changed(&intent.request.binding.session);
                     self.wake_lifecycle();
                     return Ok(acceptance(intent));
                 }
@@ -846,16 +998,82 @@ pub(crate) fn should_retry_resume_after_quota_exceeded(
         return false;
     }
     let target_node = &last.intent().request.binding.node;
+    let create_resources =
+        record
+            .operations()
+            .first()
+            .and_then(|op| match &op.intent().request.operation {
+                LifecycleOperation::Create { create, .. } => Some(create.resources),
+                _ => None,
+            });
     state
         .reserved(None, Some(target_node))
         .is_some_and(|reserved| {
             state.nodes().iter().any(|node| {
-                &node.identity == target_node
-                    && node.limit.instances > 0
-                    && reserved.instances < node.limit.instances
-                    && node.effective_free_execution_slots() == 0
+                if &node.identity != target_node || node.limit.instances == 0 {
+                    return false;
+                }
+                let slots_lagging = reserved.instances < node.limit.instances
+                    && node.effective_free_execution_slots() == 0;
+                let resources_lagging = create_resources.is_some_and(|req| {
+                    let cpu_lagging = reserved.cpu.saturating_add(req.cpu) <= node.limit.cpu
+                        && node.free.cpu < req.cpu;
+                    let mem_lagging = reserved.memory_bytes.saturating_add(req.memory_bytes)
+                        <= node.limit.memory_bytes
+                        && node.free.memory_bytes < req.memory_bytes;
+                    cpu_lagging || mem_lagging
+                });
+                slots_lagging || resources_lagging
             })
         })
+}
+
+pub(crate) fn should_retry_create_after_quota_exceeded(
+    state: &sandproof_center_core::CenterState,
+    req: sandproof_protocol::internal::lifecycle::Resources,
+    now_ms: u64,
+    grace_ms: u64,
+) -> bool {
+    state.nodes().iter().any(|node| {
+        if node.limit.instances == 0 {
+            return false;
+        }
+        let has_recent_unload = state.sandboxes().iter().any(|record| {
+            if record.phase() != SessionPhase::Unloaded || record.terminating() {
+                return false;
+            }
+            let Some(last) = record.operations().last() else {
+                return false;
+            };
+            if last.intent().request.binding.node != node.identity
+                || !matches!(
+                    last.intent().request.operation,
+                    LifecycleOperation::Unload { .. }
+                )
+            {
+                return false;
+            }
+            last.acceptance_time()
+                .sampled_at_ms()
+                .is_some_and(|accepted_ms| {
+                    now_ms >= accepted_ms && now_ms.saturating_sub(accepted_ms) <= grace_ms
+                })
+        });
+        if !has_recent_unload {
+            return false;
+        }
+        let Some(reserved) = state.reserved(None, Some(&node.identity)) else {
+            return false;
+        };
+        let fits_reserved = reserved.instances.saturating_add(req.instances)
+            <= node.limit.instances
+            && reserved.cpu.saturating_add(req.cpu) <= node.limit.cpu
+            && reserved.memory_bytes.saturating_add(req.memory_bytes) <= node.limit.memory_bytes;
+        let free_shortfall = node.free.instances < req.instances
+            || node.free.cpu < req.cpu
+            || node.free.memory_bytes < req.memory_bytes;
+        fits_reserved && free_shortfall
+    })
 }
 
 fn acceptance(intent: AcceptedLifecycleIntent) -> PublicAcceptance {

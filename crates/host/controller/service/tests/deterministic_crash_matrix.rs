@@ -12,7 +12,8 @@ mod local;
 use local::fixture::{State, TestClock, TestEpoch, TestHost};
 use sandbox_controller_core::{self as core, maintenance::slots::HostSlotPhase};
 use sandproof_controller_service::{
-    ControllerJournal, HostEvidence, HostSlotContext, NeverCrash, WorkerTransportError,
+    ControllerJournal, CrashInjector, CrashPoint, HostEvidence, HostSlotContext, JournalError,
+    NeverCrash, WorkerTransportError,
     application::{
         ApplicationConfig, ApplicationError, Clock, ControllerApplication, DataRelay, HostCapacity,
         HostSlots, LaunchConfiguration, TemplateArtifacts, WorkEvidence, WorkExecution,
@@ -122,10 +123,25 @@ impl HostEvidence for MatrixEvidence {
     }
 }
 
+/// Unwind marker simulating a hard process abort (`SIGKILL`) directly out of a
+/// host call so `advance_current_workflow` cannot execute
+/// `flush_preceding_barrier_receipt` and all uncommitted in-memory state
+/// (`sim_world`, `batch`, `pending_barrier_receipt`) is discarded.
+#[derive(Debug)]
+struct AbortUngracefulPanic;
+
+/// Integration hook for W2's `sandbox_runtime::cgroup::clear_in_process_drained_cgroups_for_test()`.
+/// Invoked on every simulated restart boundary in this matrix.
+fn clear_drained_cgroups_on_restart() {
+    #[cfg(target_os = "linux")]
+    sandbox_runtime::clear_in_process_drained_cgroups_for_test();
+}
+
 #[derive(Default)]
 #[allow(clippy::struct_excessive_bools, reason = "physical simulation flags")]
 struct MatrixState {
     active_cut: Option<CutPoint>,
+    abort_ungraceful: bool,
     cut_fired: bool,
     physical_open_fence: bool,
     physical_terminal_fence: bool,
@@ -144,6 +160,7 @@ struct MatrixState {
     physical_slot_phase: Option<HostSlotPhase>,
     fail_prepare_for_abort: bool,
     block_cleanup_for: Option<core::SandboxId>,
+    reclaim_prepare_calls: usize,
     user_payload_bytes: Vec<u8>,
     sealed_payload_bytes: Option<Vec<u8>>,
     committed_payload_bytes: Option<Vec<u8>>,
@@ -156,6 +173,10 @@ impl MatrixState {
             user_payload_bytes: PAYLOAD.to_vec(),
             ..Self::default()
         }
+    }
+
+    fn maybe_abort_ungraceful(&self) -> bool {
+        self.abort_ungraceful
     }
 
     fn take_before(&mut self, cut: CommandCut) -> bool {
@@ -395,10 +416,20 @@ impl WorkExecution for MatrixHost {
             return Err(WorkerTransportError::ConnectionLost);
         }
         if st.take_before(cut) {
+            let ungraceful = st.maybe_abort_ungraceful();
+            drop(st);
+            if ungraceful {
+                std::panic::panic_any(AbortUngracefulPanic);
+            }
             return Err(WorkerTransportError::ConnectionLost);
         }
         st.mark_command_executed(action.command.command());
         if st.take_after(cut) {
+            let ungraceful = st.maybe_abort_ungraceful();
+            drop(st);
+            if ungraceful {
+                std::panic::panic_any(AbortUngracefulPanic);
+            }
             return Err(WorkerTransportError::ReplyLost);
         }
         Ok(Self::receipt(action, None))
@@ -410,6 +441,26 @@ impl WorkExecution for MatrixHost {
         _work: &RestoreWorkRequest,
         _activation: Option<&RestoreActivationPermit>,
     ) -> Result<WorkReceipt<Self::Evidence>, WorkerTransportError> {
+        let cut = classify_generic_command(action.command.command(), self.terminal_mode);
+        let mut st = self.matrix.lock().unwrap();
+        if st.take_before(cut) {
+            let ungraceful = st.maybe_abort_ungraceful();
+            drop(st);
+            if ungraceful {
+                std::panic::panic_any(AbortUngracefulPanic);
+            }
+            return Err(WorkerTransportError::ConnectionLost);
+        }
+        st.mark_command_executed(action.command.command());
+        if st.take_after(cut) {
+            let ungraceful = st.maybe_abort_ungraceful();
+            drop(st);
+            if ungraceful {
+                std::panic::panic_any(AbortUngracefulPanic);
+            }
+            return Err(WorkerTransportError::ReplyLost);
+        }
+        drop(st);
         let source = self.base.0.lock().unwrap().source.clone();
         Ok(Self::receipt(action, source))
     }
@@ -434,10 +485,20 @@ impl WorkExecution for MatrixHost {
             });
         }
         if st.take_before(cut) {
+            let ungraceful = st.maybe_abort_ungraceful();
+            drop(st);
+            if ungraceful {
+                std::panic::panic_any(AbortUngracefulPanic);
+            }
             return Err(WorkerTransportError::ConnectionLost);
         }
         st.mark_command_executed(action.command.command());
         if st.take_after(cut) {
+            let ungraceful = st.maybe_abort_ungraceful();
+            drop(st);
+            if ungraceful {
+                std::panic::panic_any(AbortUngracefulPanic);
+            }
             return Err(WorkerTransportError::ReplyLost);
         }
         drop(st);
@@ -511,8 +572,40 @@ impl WorkRecovery for MatrixHost {
         action: &WorkAction<core::EffectId>,
         _work: &RestoreWorkRequest,
     ) -> Option<WorkReceipt<Self::Evidence>> {
+        let st = self.matrix.lock().unwrap();
+        let command = action.command.command();
+        if matches!(command, core::Command::PrepareVm { .. })
+            && !st.physical_prepared
+            && st.reclaimed_aborted_prepare
+        {
+            return Some(WorkReceipt {
+                identity: action.identity.clone(),
+                outcome: WorkOutcome::DefinitiveFailure {
+                    code: sandproof_protocol::FailureCode::PolicyRejected,
+                    retryable: false,
+                    partial: None,
+                },
+            });
+        }
+        st.is_command_observed(command).then(|| {
+            let source = self.base.0.lock().unwrap().source.clone();
+            Self::receipt(action, source)
+        })
+    }
+
+    fn continue_unlaunched_restore_prepare(
+        &self,
+        action: &WorkAction<core::EffectId>,
+        _work: &RestoreWorkRequest,
+    ) -> Result<Option<WorkReceipt<Self::Evidence>>, ApplicationError> {
+        let mut st = self.matrix.lock().unwrap();
+        if st.physical_prepared {
+            return Ok(None);
+        }
+        st.mark_command_executed(action.command.command());
+        drop(st);
         let source = self.base.0.lock().unwrap().source.clone();
-        Some(Self::receipt(action, source))
+        Ok(Some(Self::receipt(action, source)))
     }
 
     fn observe(&self, action: &WorkAction<core::EffectId>) -> Option<WorkReceipt<Self::Evidence>> {
@@ -550,6 +643,7 @@ impl WorkRecovery for MatrixHost {
         _action: &WorkAction<core::EffectId>,
     ) -> Result<(), ApplicationError> {
         let mut st = self.matrix.lock().unwrap();
+        st.reclaim_prepare_calls += 1;
         if !st.physical_prepared {
             st.reclaimed_aborted_prepare = true;
             st.physical_abort_prepared = true;
@@ -1054,6 +1148,7 @@ fn create_path_before_and_after_execute_cuts_converge_without_leaks() {
 fn pause_unload_path_before_and_after_execute_cuts_preserve_data_and_free_slot() {
     let mut cuts = Vec::new();
     for cmd in [
+        CommandCut::OpenFence,
         CommandCut::FreezeVm,
         CommandCut::SealSnapshot,
         CommandCut::CommitSnapshot,
@@ -1071,7 +1166,10 @@ fn pause_unload_path_before_and_after_execute_cuts_preserve_data_and_free_slot()
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("controller.db");
         let base = base_state();
-        let matrix = Arc::new(Mutex::new(MatrixState::new(cut)));
+        let matrix = Arc::new(Mutex::new(MatrixState {
+            user_payload_bytes: PAYLOAD.to_vec(),
+            ..MatrixState::default()
+        }));
         let create = local::request();
         let context = local::context();
         let unload;
@@ -1087,6 +1185,8 @@ fn pause_unload_path_before_and_after_execute_cuts_preserve_data_and_free_slot()
                 None,
             )
             .unwrap();
+            // Arm the cut AFTER Create finishes so Pause's own OpenFence (C-1) is hit.
+            matrix.lock().unwrap().active_cut = Some(cut);
             unload = prepare_unload(&app, &base, &create);
             let _ = app.advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node);
             // Under PR-6 fast-commit, advance_recorded_lifecycle_unload may return
@@ -2036,6 +2136,7 @@ fn mid_batch_stuttering_crash_cuts_recover_cleanly_at_16() {
                 4,
                 16,
             );
+            reopened.establish_lifecycle_host_epoch().unwrap();
             let _ = reopened.recover_on_startup();
             for _ in 0..4 {
                 if matches!(
@@ -2200,4 +2301,714 @@ fn mid_batch_stuttering_crash_cuts_recover_cleanly_at_16() {
             );
         }
     }
+}
+
+struct OneShotCrashInjector {
+    target: CrashPoint,
+    fired: bool,
+}
+
+impl OneShotCrashInjector {
+    fn new(target: CrashPoint) -> Self {
+        Self {
+            target,
+            fired: false,
+        }
+    }
+}
+
+impl CrashInjector for OneShotCrashInjector {
+    fn hit(&mut self, point: CrashPoint) -> Result<(), JournalError> {
+        if !self.fired && point == self.target {
+            self.fired = true;
+            return Err(JournalError::InjectedCrash(point));
+        }
+        Ok(())
+    }
+}
+
+fn run_catching_ungraceful<F: FnOnce()>(f: F) -> bool {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(()) => false,
+        Err(payload) => {
+            if payload.is::<AbortUngracefulPanic>() {
+                true
+            } else {
+                std::panic::resume_unwind(payload);
+            }
+        }
+    }
+}
+
+fn make_resume_intent(create: &AcceptedLifecycleIntent) -> AcceptedLifecycleIntent {
+    let mut resume = create.clone();
+    resume.accepted_version = 3;
+    resume.request.binding.expected = ExpectedSession::Version(2);
+    resume.request.binding.key.sequence = 3.try_into().unwrap();
+    resume.request.operation = LifecycleOperation::Resume {
+        source_incarnation: 101.try_into().unwrap(),
+        capture: 1.try_into().unwrap(),
+        manifest_digest: ContentDigest::from_sha256(MANIFEST_DIGEST),
+        target_incarnation: 102.try_into().unwrap(),
+    };
+    resume
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn ungraceful_abort_cuts_across_pause_open_fence_and_resume_path() {
+    // 1) Pause OpenFence (C-1) Before/After ungraceful abort.
+    for cut in [
+        CutPoint::BeforeCommand(CommandCut::OpenFence),
+        CutPoint::AfterCommand(CommandCut::OpenFence),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("controller.db");
+        let base = base_state();
+        let matrix = Arc::new(Mutex::new(MatrixState {
+            user_payload_bytes: PAYLOAD.to_vec(),
+            ..MatrixState::default()
+        }));
+        let create = local::request();
+        let context = local::context();
+        let unload;
+        {
+            let app = open_app_with_tx_inputs(
+                &db,
+                Arc::clone(&base),
+                Arc::clone(&matrix),
+                true,
+                false,
+                4,
+                16,
+            );
+            app.record_lifecycle_intent(&create, &context).unwrap();
+            app.establish_lifecycle_host_epoch().unwrap();
+            app.advance_lifecycle_create_with_verification(
+                &create,
+                &context,
+                Some(local::fixture::template()),
+                local::fixture::compute(),
+                None,
+            )
+            .unwrap();
+            {
+                let mut st = matrix.lock().unwrap();
+                st.active_cut = Some(cut);
+                st.abort_ungraceful = true;
+            }
+            unload = prepare_unload(&app, &base, &create);
+            let aborted = run_catching_ungraceful(|| {
+                let _ =
+                    app.advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node);
+            });
+            assert!(
+                aborted,
+                "C-1 {cut:?}: ungraceful abort must unwind out of host call"
+            );
+        }
+        assert!(matrix.lock().unwrap().cut_fired);
+        clear_drained_cgroups_on_restart();
+        let reopened = open_app_with_tx_inputs(
+            &db,
+            Arc::clone(&base),
+            Arc::clone(&matrix),
+            false,
+            false,
+            4,
+            16,
+        );
+        reopened.establish_lifecycle_host_epoch().unwrap();
+        let _ = reopened.recover_on_startup();
+        for _ in 0..8 {
+            if reopened
+                .observe_lifecycle_unloaded(&unload, &context)
+                .unwrap()
+                .outcome
+                .unloaded()
+                .is_some()
+            {
+                break;
+            }
+            let _ =
+                reopened.advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node);
+        }
+        if let Ok(work) = reopened.lifecycle_work_state(&unload, &context)
+            && let Some(local_binding) = work.local
+        {
+            for _ in 0..8 {
+                if reopened.pending_workflows().unwrap().is_empty() {
+                    break;
+                }
+                let _ = reopened.advance_current_workflow(local_binding.sandbox);
+            }
+        }
+        let obs = reopened
+            .observe_lifecycle_unloaded(&unload, &context)
+            .unwrap();
+        assert!(
+            obs.outcome.unloaded().is_some(),
+            "C-1 {cut:?}: Pause OpenFence ungraceful cut must converge to Unloaded"
+        );
+        assert_eq!(
+            matrix.lock().unwrap().committed_payload_bytes.as_deref(),
+            Some(PAYLOAD)
+        );
+        drop(reopened);
+        let reserve = local::CLEANUP_BYTES + 1000;
+        let host_cfg =
+            local::fixture::complete_fixture::host(&db, NAMESPACE, 4, 2 * 1024 * 1024, reserve);
+        let journal = ControllerJournal::open_complete(
+            &db,
+            NAMESPACE,
+            host_cfg,
+            maintenance_with_tx_inputs(16),
+            0,
+        )
+        .unwrap();
+        assert!(journal.uncertain_actions().unwrap().is_empty());
+        assert!(
+            journal
+                .host_slot_inventory()
+                .unwrap()
+                .iter()
+                .all(|(_, p)| *p == HostSlotPhase::Free),
+            "c1-ungraceful-{cut:?}: all physical host slots must converge to Free"
+        );
+    }
+
+    // 2) Full Resume path ungraceful cuts (PrepareVm, ConfigureNetwork, ApplyFilePolicy, ActivateVm).
+    for cmd in [
+        CommandCut::PrepareVm,
+        CommandCut::ConfigureNetwork,
+        CommandCut::ApplyFilePolicy,
+        CommandCut::ActivateVm,
+    ] {
+        for cut in [CutPoint::BeforeCommand(cmd), CutPoint::AfterCommand(cmd)] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("controller.db");
+            let base = base_state();
+            let matrix = Arc::new(Mutex::new(MatrixState {
+                user_payload_bytes: PAYLOAD.to_vec(),
+                ..MatrixState::default()
+            }));
+            let create = local::request();
+            let context = local::context();
+            let resume = make_resume_intent(&create);
+            let sandbox;
+            {
+                let app = open_app_with_tx_inputs(
+                    &db,
+                    Arc::clone(&base),
+                    Arc::clone(&matrix),
+                    true,
+                    false,
+                    4,
+                    16,
+                );
+                app.record_lifecycle_intent(&create, &context).unwrap();
+                app.establish_lifecycle_host_epoch().unwrap();
+                sandbox = app
+                    .advance_lifecycle_create_with_verification(
+                        &create,
+                        &context,
+                        Some(local::fixture::template()),
+                        local::fixture::compute(),
+                        None,
+                    )
+                    .unwrap()
+                    .local
+                    .unwrap()
+                    .sandbox;
+                let unload = prepare_unload(&app, &base, &create);
+                assert!(
+                    app.advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
+                        .unwrap()
+                );
+                // Drain Gen-1 background reclaim cleanly before arming Gen-2 Resume cut.
+                for _ in 0..8 {
+                    if app.pending_workflows().unwrap().is_empty() {
+                        break;
+                    }
+                    let _ = app.advance_current_workflow(sandbox);
+                }
+                {
+                    let mut st = matrix.lock().unwrap();
+                    st.physical_open_fence = false;
+                    st.physical_prepared = false;
+                    st.physical_networked = false;
+                    st.physical_file_policy = false;
+                    st.physical_activated = false;
+                    st.active_cut = Some(cut);
+                    st.abort_ungraceful = true;
+                    st.cut_fired = false;
+                }
+                app.record_lifecycle_intent(&resume, &context).unwrap();
+                let aborted = run_catching_ungraceful(|| {
+                    for _ in 0..4 {
+                        let _ = app.advance_recorded_lifecycle_resume(
+                            &resume,
+                            &resume.request.binding.node,
+                            local::fixture::compute(),
+                        );
+                    }
+                });
+                assert!(
+                    aborted,
+                    "Resume {cut:?}: ungraceful abort must unwind out of host call"
+                );
+            }
+            assert!(
+                matrix.lock().unwrap().cut_fired,
+                "Resume {cut:?}: cut must fire"
+            );
+            clear_drained_cgroups_on_restart();
+            let reopened = open_app_with_tx_inputs(
+                &db,
+                Arc::clone(&base),
+                Arc::clone(&matrix),
+                false,
+                false,
+                4,
+                16,
+            );
+            reopened.establish_lifecycle_host_epoch().unwrap();
+            let _ = reopened.recover_on_startup();
+            for _ in 0..8 {
+                if reopened
+                    .lifecycle_pending_resumes(&resume.request.binding.node)
+                    .unwrap()
+                    .is_empty()
+                {
+                    break;
+                }
+                let _ = reopened.advance_recorded_lifecycle_resume(
+                    &resume,
+                    &resume.request.binding.node,
+                    local::fixture::compute(),
+                );
+                let _ = reopened.advance_current_workflow(sandbox);
+            }
+            drop(reopened);
+            let reserve = local::CLEANUP_BYTES + 1000;
+            let host_cfg =
+                local::fixture::complete_fixture::host(&db, NAMESPACE, 4, 2 * 1024 * 1024, reserve);
+            let journal = ControllerJournal::open_complete(
+                &db,
+                NAMESPACE,
+                host_cfg,
+                maintenance_with_tx_inputs(16),
+                0,
+            )
+            .unwrap();
+            let world = journal.world().unwrap();
+            let row = world.sandbox_record(sandbox).unwrap();
+            assert!(
+                matches!(row.phase, core::Phase::Running | core::Phase::Destroyed),
+                "Resume {cut:?}: must recover to Running or Destroyed, got {:?}",
+                row.phase
+            );
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn c3_resume_prepare_vm_under_destroy_converges_unlaunched_and_launched() {
+    for already_launched in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("controller.db");
+        let base = base_state();
+        let matrix = Arc::new(Mutex::new(MatrixState {
+            user_payload_bytes: PAYLOAD.to_vec(),
+            ..MatrixState::default()
+        }));
+        let create = local::request();
+        let context = local::context();
+        let resume = make_resume_intent(&create);
+        let mut destroy = create.clone();
+        destroy.accepted_version = 4;
+        destroy.request.binding.expected = ExpectedSession::Version(3);
+        destroy.request.binding.key.sequence = 4.try_into().unwrap();
+        destroy.request.operation = LifecycleOperation::Destroy {};
+        let sandbox;
+        {
+            let app = open_app_with_tx_inputs(
+                &db,
+                Arc::clone(&base),
+                Arc::clone(&matrix),
+                true,
+                false,
+                4,
+                16,
+            );
+            app.record_lifecycle_intent(&create, &context).unwrap();
+            app.establish_lifecycle_host_epoch().unwrap();
+            sandbox = app
+                .advance_lifecycle_create_with_verification(
+                    &create,
+                    &context,
+                    Some(local::fixture::template()),
+                    local::fixture::compute(),
+                    None,
+                )
+                .unwrap()
+                .local
+                .unwrap()
+                .sandbox;
+            let unload = prepare_unload(&app, &base, &create);
+            assert!(
+                app.advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
+                    .unwrap()
+            );
+            for _ in 0..8 {
+                if app.pending_workflows().unwrap().is_empty() {
+                    break;
+                }
+                let _ = app.advance_current_workflow(sandbox);
+            }
+            {
+                let mut st = matrix.lock().unwrap();
+                st.physical_open_fence = false;
+                st.physical_prepared = false;
+                st.physical_networked = false;
+                st.physical_file_policy = false;
+                st.physical_activated = false;
+                st.physical_terminal_fence = false;
+                st.physical_vm_stopped = false;
+                st.physical_vm_cleaned = false;
+                st.physical_slot_closed = false;
+                st.reclaimed_aborted_prepare = false;
+                st.reclaim_prepare_calls = 0;
+                st.active_cut = Some(if already_launched {
+                    CutPoint::AfterCommand(CommandCut::PrepareVm)
+                } else {
+                    CutPoint::BeforeCommand(CommandCut::PrepareVm)
+                });
+                st.abort_ungraceful = true;
+                st.cut_fired = false;
+            }
+            app.record_lifecycle_intent(&resume, &context).unwrap();
+            let aborted = run_catching_ungraceful(|| {
+                let _ = app.advance_recorded_lifecycle_resume(
+                    &resume,
+                    &resume.request.binding.node,
+                    local::fixture::compute(),
+                );
+            });
+            assert!(
+                aborted,
+                "C-3 already_launched={already_launched}: must abort during Resume PrepareVm"
+            );
+        }
+        clear_drained_cgroups_on_restart();
+        // Reopen and record Destroy while Resume PrepareVm is Dispatched/uncertain.
+        let reopened = open_app_with_tx_inputs(
+            &db,
+            Arc::clone(&base),
+            Arc::clone(&matrix),
+            false,
+            true,
+            4,
+            16,
+        );
+        reopened.establish_lifecycle_host_epoch().unwrap();
+        reopened
+            .record_lifecycle_intent(&destroy, &context)
+            .unwrap();
+        for _ in 0..8 {
+            if reopened.pending_workflows().unwrap().is_empty() {
+                break;
+            }
+            let _ = reopened.advance_current_workflow(sandbox);
+        }
+        let (reclaim_calls, reclaimed_aborted) = {
+            let st = matrix.lock().unwrap();
+            (st.reclaim_prepare_calls, st.reclaimed_aborted_prepare)
+        };
+        assert!(
+            reopened.pending_workflows().unwrap().is_empty(),
+            "C-3 already_launched={already_launched}: zero pending workflows expected after recovery"
+        );
+        if !already_launched {
+            assert!(
+                reclaim_calls >= 1 && reclaimed_aborted,
+                "C-3 unlaunched Resume PrepareVm under Revoking must invoke reclaim_incomplete_prepare and tombstone"
+            );
+        }
+        drop(reopened);
+        let reserve = local::CLEANUP_BYTES + 1000;
+        let host_cfg =
+            local::fixture::complete_fixture::host(&db, NAMESPACE, 4, 2 * 1024 * 1024, reserve);
+        let journal = ControllerJournal::open_complete(
+            &db,
+            NAMESPACE,
+            host_cfg,
+            maintenance_with_tx_inputs(16),
+            0,
+        )
+        .unwrap();
+        let world = journal.world().unwrap();
+        let row = world.sandbox_record(sandbox).unwrap();
+        assert_eq!(
+            row.phase,
+            core::Phase::Destroyed,
+            "C-3 already_launched={already_launched}: must converge to Destroyed"
+        );
+        assert!(row.terminal);
+        if already_launched {
+            assert!(
+                world.effect_ids().iter().any(|e| {
+                    e.command().sandbox() == sandbox
+                        && matches!(e.command(), core::Command::StopVm { generation: 2, .. })
+                        && matches!(
+                            world.effect_status(e),
+                            Some(core::EffectStatus::Acknowledged(_))
+                        )
+                }),
+                "C-3 already_launched=true: record_late_startup must run and acknowledge gen-2 StopVm"
+            );
+        }
+        assert!(journal.uncertain_actions().unwrap().is_empty());
+        assert!(
+            journal
+                .host_slot_inventory()
+                .unwrap()
+                .iter()
+                .all(|(_, p)| *p == HostSlotPhase::Free),
+            "c3-launched-{already_launched}: all physical host slots must converge to Free"
+        );
+    }
+}
+
+#[test]
+fn journal_crash_injector_before_and_after_commit_roundtrip() {
+    for target in [CrashPoint::BeforeCommit, CrashPoint::AfterCommit] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("controller.db");
+        let reserve = local::CLEANUP_BYTES + 1000;
+        let create = local::request();
+        let context = local::context();
+        {
+            let host_cfg =
+                local::fixture::complete_fixture::host(&db, NAMESPACE, 4, 2 * 1024 * 1024, reserve);
+            let mut journal = ControllerJournal::open_complete(
+                &db,
+                NAMESPACE,
+                host_cfg,
+                maintenance_with_tx_inputs(16),
+                0,
+            )
+            .unwrap();
+            journal
+                .initialize_lifecycle_inbox(
+                    local::config(),
+                    local::source_limits(),
+                    &mut NeverCrash,
+                )
+                .unwrap();
+            let mut injector = OneShotCrashInjector::new(target);
+            let err = journal
+                .record_lifecycle_intent(&create, &context, &mut injector)
+                .unwrap_err();
+            assert!(injector.fired, "{target:?}: crash injector must fire");
+            assert!(
+                matches!(err, JournalError::InjectedCrash(p) if p == target),
+                "expected InjectedCrash({target:?}), got {err:?}"
+            );
+        }
+        clear_drained_cgroups_on_restart();
+        // Reopen from disk and verify exact BeforeCommit rollback vs AfterCommit durability.
+        let host_cfg =
+            local::fixture::complete_fixture::host(&db, NAMESPACE, 4, 2 * 1024 * 1024, reserve);
+        let mut reopened = ControllerJournal::open_complete(
+            &db,
+            NAMESPACE,
+            host_cfg,
+            maintenance_with_tx_inputs(16),
+            0,
+        )
+        .unwrap();
+        let pending = reopened
+            .lifecycle_pending_creates(&create.request.binding.node)
+            .unwrap();
+        match target {
+            CrashPoint::BeforeCommit => {
+                assert!(
+                    pending.is_empty(),
+                    "BeforeCommit crash must roll back uncommitted intent"
+                );
+                // Re-recording must succeed cleanly.
+                let state = reopened
+                    .record_lifecycle_intent(&create, &context, &mut NeverCrash)
+                    .unwrap();
+                assert!(state.current);
+            }
+            CrashPoint::AfterCommit => {
+                assert_eq!(
+                    pending.len(),
+                    1,
+                    "AfterCommit crash must preserve committed intent"
+                );
+                // Replaying must be idempotent.
+                let state = reopened
+                    .record_lifecycle_intent(&create, &context, &mut NeverCrash)
+                    .unwrap();
+                assert!(state.current);
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn background_reclaim_commit_count_and_dual_gen_interleaved_abort() {
+    // Part A: verify bounded SQLite commit count for coalesced background reclaim.
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("controller.db");
+    let base = base_state();
+    let matrix = Arc::new(Mutex::new(MatrixState {
+        user_payload_bytes: PAYLOAD.to_vec(),
+        ..MatrixState::default()
+    }));
+    let create = local::request();
+    let context = local::context();
+    let app = open_app_with_tx_inputs(
+        &db,
+        Arc::clone(&base),
+        Arc::clone(&matrix),
+        true,
+        false,
+        4,
+        16,
+    );
+    app.record_lifecycle_intent(&create, &context).unwrap();
+    app.establish_lifecycle_host_epoch().unwrap();
+    let sandbox = app
+        .advance_lifecycle_create_with_verification(
+            &create,
+            &context,
+            Some(local::fixture::template()),
+            local::fixture::compute(),
+            None,
+        )
+        .unwrap()
+        .local
+        .unwrap()
+        .sandbox;
+    let unload = prepare_unload(&app, &base, &create);
+    assert!(
+        app.advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
+            .unwrap()
+    );
+    let mut bg_reclaim_commits = 0_u64;
+    for _ in 0..8 {
+        if app.pending_workflows().unwrap().is_empty() {
+            break;
+        }
+        let _ = app.advance_current_workflow(sandbox);
+        bg_reclaim_commits = bg_reclaim_commits.saturating_add(app.last_advance_sqlite_commits());
+    }
+    assert!(
+        bg_reclaim_commits <= 3,
+        "expected coalesced post-fast-commit reclaim commits (StopVm + coalesced CleanupVm/CleanupSlot/BeginRelease + ConfirmRelease <= 3), got {bg_reclaim_commits}"
+    );
+    assert!(app.pending_workflows().unwrap().is_empty());
+
+    // Part B: dual-generation interleaved Fast-Commit Paused + inbox Resume + mid-reclaim abort.
+    let dir2 = tempfile::tempdir().unwrap();
+    let db2 = dir2.path().join("controller.db");
+    let base2 = base_state();
+    let matrix2 = Arc::new(Mutex::new(MatrixState {
+        user_payload_bytes: PAYLOAD.to_vec(),
+        ..MatrixState::default()
+    }));
+    let resume = make_resume_intent(&create);
+    let sandbox2;
+    {
+        let app2 = open_app_with_tx_inputs(
+            &db2,
+            Arc::clone(&base2),
+            Arc::clone(&matrix2),
+            true,
+            false,
+            4,
+            16,
+        );
+        app2.record_lifecycle_intent(&create, &context).unwrap();
+        app2.establish_lifecycle_host_epoch().unwrap();
+        sandbox2 = app2
+            .advance_lifecycle_create_with_verification(
+                &create,
+                &context,
+                Some(local::fixture::template()),
+                local::fixture::compute(),
+                None,
+            )
+            .unwrap()
+            .local
+            .unwrap()
+            .sandbox;
+        let unload2 = prepare_unload(&app2, &base2, &create);
+        assert!(
+            app2.advance_recorded_lifecycle_unload(&unload2, &unload2.request.binding.node)
+                .unwrap()
+        );
+        {
+            let mut st = matrix2.lock().unwrap();
+            st.active_cut = Some(CutPoint::BeforeCommand(CommandCut::PostCommitCleanupSlot));
+            st.abort_ungraceful = true;
+        }
+        app2.record_lifecycle_intent(&resume, &context).unwrap();
+        let aborted = run_catching_ungraceful(|| {
+            let _ = app2.advance_recorded_lifecycle_resume(
+                &resume,
+                &resume.request.binding.node,
+                local::fixture::compute(),
+            );
+        });
+        assert!(
+            aborted,
+            "dual-gen interleaved cut must abort during background CleanupSlot"
+        );
+    }
+    clear_drained_cgroups_on_restart();
+    let reopened2 = open_app_with_tx_inputs(
+        &db2,
+        Arc::clone(&base2),
+        Arc::clone(&matrix2),
+        false,
+        false,
+        4,
+        16,
+    );
+    reopened2.establish_lifecycle_host_epoch().unwrap();
+    let _ = reopened2.recover_on_startup();
+    for _ in 0..8 {
+        if reopened2
+            .lifecycle_pending_resumes(&resume.request.binding.node)
+            .unwrap()
+            .is_empty()
+        {
+            break;
+        }
+        let _ = reopened2.advance_recorded_lifecycle_resume(
+            &resume,
+            &resume.request.binding.node,
+            local::fixture::compute(),
+        );
+        let _ = reopened2.advance_current_workflow(sandbox2);
+    }
+    assert!(
+        reopened2
+            .lifecycle_pending_resumes(&resume.request.binding.node)
+            .unwrap()
+            .is_empty(),
+        "dual-gen interleaved Resume must converge cleanly after mid-reclaim crash"
+    );
+    assert_eq!(
+        matrix2.lock().unwrap().committed_payload_bytes.as_deref(),
+        Some(PAYLOAD)
+    );
 }

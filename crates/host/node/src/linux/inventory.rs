@@ -333,6 +333,9 @@ impl LinuxWorker {
         let prewarm_prefix = format!("{PREWARM_PREFIX}{}-", self.config.namespace);
         let prewarm_root = self.config.chroot_base.join(prewarm_pool::PREWARM_DIR_NAME);
         let bound_netns_ids = self.prewarm_pool.collect_active_bound_netns_ids(&bound)?;
+        let unlaunched_prewarm_ids = self
+            .prewarm_pool
+            .collect_unlaunched_prepare_intent_shell_ids(&self.config.chroot_base.join(".claims"));
         match fs::read_dir(networks) {
             Ok(entries) => {
                 check_trusted_path(networks)?;
@@ -380,6 +383,9 @@ impl LinuxWorker {
                     ) {
                         PrewarmStartupAction::ReclaimUnboundPrewarmed => continue,
                         PrewarmStartupAction::RejectAmbiguousResource => {
+                            if !has_active_binding && unlaunched_prewarm_ids.contains(&name) {
+                                continue;
+                            }
                             return Err(
                                 format!("ambiguous prewarmed network namespace {name}").into()
                             );
@@ -430,6 +436,9 @@ impl LinuxWorker {
                     );
                     match decide_prewarm_startup_action(true, has_active_binding, ever_bound) {
                         PrewarmStartupAction::RejectAmbiguousResource => {
+                            if !has_active_binding && unlaunched_prewarm_ids.contains(&name) {
+                                continue;
+                            }
                             return Err(
                                 format!("ambiguous prewarmed shell directory {name}").into()
                             );

@@ -753,6 +753,30 @@ impl WorkRecovery for NodeHost {
         action: &WorkAction<core::EffectId>,
         work: &sandproof_controller_service::capture::RestoreWorkRequest,
     ) -> Option<WorkReceipt<Self::Evidence>> {
+        if let core::Command::PrepareVm {
+            sandbox,
+            generation,
+            vm,
+            slot,
+            source: Some(_),
+            ..
+        } = action.command.command()
+            && self.worker.is_restore_prepare_reclaimed_unlaunched(
+                *sandbox,
+                *generation,
+                *vm,
+                *slot,
+            )
+        {
+            return Some(WorkReceipt {
+                identity: action.identity.clone(),
+                outcome: sandproof_protocol::WorkOutcome::DefinitiveFailure {
+                    code: sandproof_protocol::FailureCode::InvalidResource,
+                    retryable: false,
+                    partial: None,
+                },
+            });
+        }
         self.restore_action_observation(action, work, None, true)
             .inspect_err(|error| {
                 project(
@@ -1304,6 +1328,23 @@ impl DataRelay for NodeHost {
                 FaultContext::slot(context),
             )
         })
+    }
+
+    #[cfg(unix)]
+    fn connect_data_relay_mux(
+        &self,
+        sandbox: core::SandboxId,
+        vm: core::VmId,
+        generation: core::Generation,
+        control: bool,
+    ) -> Result<Option<std::os::unix::net::UnixStream>, ApplicationError> {
+        self.worker
+            .connect_data_relay_mux(sandbox, vm, generation, control, &self.relay_executable)
+            .map_err(|error| relay_launch_error(error.as_ref(), sandbox, vm, generation))
+    }
+
+    fn teardown_data_relay_mux(&self, sandbox: core::SandboxId) {
+        self.worker.teardown_data_relay_mux(sandbox);
     }
 }
 

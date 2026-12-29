@@ -204,6 +204,7 @@ fn require_snapshot_version(response: &[u8]) -> Result<(), RuntimeError> {
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn sync_restore_staging(
     root: &File,
     backing: &File,
@@ -406,7 +407,33 @@ impl RestoreIntent {
     }
 }
 
+/// `(manifest_sha256, work_sha256)` extracted from a durable restore prepare-intent record.
+pub type RestoreIntentDigests = ([u8; 32], [u8; 32]);
+
 impl Runtime {
+    /// Read `(manifest_sha256, work_sha256)` from a durable restore
+    /// `prepare-intent.json` without modifying host state.
+    /// # Errors
+    /// Rejects malformed or mismatched prepare-intent records.
+    pub fn tracked_restore_intent_digests(
+        &self,
+        id: &str,
+    ) -> Result<Option<RestoreIntentDigests>, RuntimeError> {
+        validate_id(id)?;
+        let claim = self.config.chroot_base.join(".claims").join(id);
+        let path = claim.join(super::prepare_intent::PREPARE_INTENT_FILE);
+        if !super::path_present(&path)? {
+            return Ok(None);
+        }
+        let prepare: super::prepare_intent::PrepareIntent = read_trusted_record(&path)?;
+        if prepare.version != 1 || prepare.resource_id != id {
+            return Err(invalid("tracked restore prepare intent differs"));
+        }
+        Ok(prepare
+            .restore
+            .map(|intent| (intent.manifest_sha256, intent.work_sha256)))
+    }
+
     pub(super) fn tracked_restore(
         &self,
         id: &str,
@@ -536,6 +563,34 @@ impl Runtime {
         options: SnapshotRestoreOptions,
         claim_prewarm: impl FnOnce() -> Option<PrewarmedNetworkHandoff>,
     ) -> Result<LoadedSnapshotObservation, RuntimeError> {
+        self.load_paused_snapshot_with_prewarm_intent(
+            id,
+            bundle,
+            layout,
+            manifest_sha256,
+            work_sha256,
+            options,
+            None,
+            claim_prewarm,
+        )
+    }
+
+    /// Issue the only load for a fresh candidate, persisting `prewarm_shell_id`
+    /// into `prepare-intent.json` before invoking `claim_prewarm`.
+    /// # Errors
+    /// Every error preserves the claim, source and partial private materials.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_paused_snapshot_with_prewarm_intent(
+        &self,
+        id: &str,
+        bundle: &SnapshotBundle,
+        layout: &SnapshotLayout,
+        manifest_sha256: [u8; 32],
+        work_sha256: [u8; 32],
+        options: SnapshotRestoreOptions,
+        prewarm_shell_id: Option<String>,
+        claim_prewarm: impl FnOnce() -> Option<PrewarmedNetworkHandoff>,
+    ) -> Result<LoadedSnapshotObservation, RuntimeError> {
         self.load_paused_snapshot_inner(
             id,
             bundle,
@@ -544,6 +599,7 @@ impl Runtime {
             work_sha256,
             options,
             None,
+            prewarm_shell_id,
             claim_prewarm,
             &uffd::MemBackend::default_restore_file(),
             |_, _| Ok(()),
@@ -586,6 +642,7 @@ impl Runtime {
             manifest_sha256,
             work_sha256,
             options,
+            None,
             None,
             || None,
             &mem_backend,
@@ -646,6 +703,7 @@ impl Runtime {
         work_sha256: [u8; 32],
         options: SnapshotRestoreOptions,
         prewarm_net: Option<&PrewarmedNetworkHandoff>,
+        prewarm_shell_id: Option<String>,
         claim_prewarm: impl FnOnce() -> Option<PrewarmedNetworkHandoff>,
         mem_backend: &uffd::MemBackend,
         prepare_uffd: impl FnOnce(&Path, &Path) -> Result<(), RuntimeError>,
@@ -675,7 +733,8 @@ impl Runtime {
             track_dirty_pages,
         };
         let claim = self.claim_resource(id)?;
-        let prepare_intent = self.build_prepare_intent(id, 0, None, Some(intent.clone()))?;
+        let prepare_intent =
+            self.build_prepare_intent(id, 0, prewarm_shell_id, Some(intent.clone()))?;
         self.write_new_record(
             &claim.join(super::prepare_intent::PREPARE_INTENT_FILE),
             &prepare_intent,
@@ -709,18 +768,13 @@ impl Runtime {
         let backing = self.stage_restore_backing(&root, layout, bundle)?;
         let diff_parent =
             self.prepare_restore_memory_backing(&backing, track_dirty_pages, mem_backend)?;
-        let rootfs_file = bundle.clone_for_restore(
+        let _rootfs_file = bundle.clone_for_restore(
             &root,
             SnapshotArtifact::Disk(0),
             self.config.vm_uid,
             self.config.vm_gid,
         )?;
-        sync_restore_staging(
-            &root,
-            &backing,
-            &rootfs_file,
-            diff_parent.as_ref().map(|(memory, _)| memory),
-        )?;
+        let _ = &diff_parent;
         let jail_root_path = self.root_path(id);
         prepare_uffd(
             &jail_root_path,
@@ -1845,6 +1899,33 @@ mod tests {
                 .is_err()
         );
         assert!(bad_dig.exists());
+
+        // H-1: `.staging-record.json` without `record.json` classifies as
+        // unlaunched staging and is removed idempotently during cleanup.
+        let staging_claim = claims.join("vm-w2-staging");
+        std::fs::create_dir(&staging_claim).unwrap();
+        std::fs::set_permissions(&staging_claim, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_json(
+            &staging_claim.join(prepare_intent::PREPARE_INTENT_FILE),
+            &serde_json::to_value(make_prepare("vm-w2-staging", manifest, work)).unwrap(),
+        );
+        std::fs::write(
+            staging_claim.join(".staging-record.json"),
+            br#"{"resource_id":"vm-w2-staging""#,
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            staging_claim.join(".staging-record.json"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        assert_eq!(
+            runtime
+                .reset_unloaded_restore_staging_for_owner("vm-w2-staging", manifest, work, owner)
+                .unwrap(),
+            UnloadedRestoreCleanup::ReadyToLoad
+        );
+        assert!(!staging_claim.exists());
 
         // record.json without prepare-intent.json must refuse.
         let no_intent = claims.join("vm-no-intent");

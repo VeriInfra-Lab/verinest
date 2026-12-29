@@ -49,7 +49,7 @@ pub(crate) fn inbox_row_bounds_valid(length: i64, reserve: i64, max_sql_value_by
     }
     let length = length as u64;
     let reserve = reserve as u64;
-    reserve >= length && reserve <= max_sql_value_bytes && reserve <= 16 * 1024 * 1024
+    reserve >= length && reserve <= max_sql_value_bytes && reserve <= 64 * 1024 * 1024
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

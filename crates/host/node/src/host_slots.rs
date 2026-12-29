@@ -224,7 +224,6 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> NodeResult<T> {
         return Err("host position record is not private or exceeds its byte bound".into());
     }
     let value = crate::json_file::from_reader(File::open(path)?)?;
-    File::open(path.parent().ok_or("host record parent")?)?.sync_all()?;
     Ok(value)
 }
 
@@ -1607,6 +1606,86 @@ impl LinuxWorker {
         Ok(child)
     }
 
+    /// Connect to the persistent per-VM `relay-mux` Unix socket (Contract A).
+    ///
+    /// Steady-state requests hit the in-memory `RelayMuxPool`, verify
+    /// `(sandbox, vm, generation)` + live child, and return
+    /// `UnixStream::connect(&sock_path)` with zero `fork/execve`, zero disk
+    /// `fsync`, and zero main-process `setns` sockets.
+    ///
+    /// # Errors
+    /// Returns an error if the host slot lookup, trusted socket setup, or
+    /// `relay-mux` helper spawn fails.
+    #[cfg(unix)]
+    pub fn connect_data_relay_mux(
+        &self,
+        sandbox: core::SandboxId,
+        vm: core::VmId,
+        generation: core::Generation,
+        control: bool,
+        executable: &Path,
+    ) -> NodeResult<Option<std::os::unix::net::UnixStream>> {
+        if let Some(stream) = self
+            .relay_mux_pool
+            .try_connect_existing(sandbox, vm, generation)
+        {
+            return Ok(Some(stream));
+        }
+        check_trusted_path(executable)?;
+        if !executable.is_file() {
+            return Err("data relay executable is not a trusted file".into());
+        }
+        let rows = self.read_host_positions()?;
+        let row = rows
+            .iter()
+            .find(|row| row.context.binding.vm == vm)
+            .ok_or("relay VM not bound")?;
+        if row.context.binding.sandbox != sandbox || row.context.binding.generation != generation {
+            return Err("relay incarnation mismatch".into());
+        }
+        row.require_occupied(row.context.binding)?;
+        let (global, own) = self.durable_route_counts(&rows, row.context.position)?;
+        let bounded = &self.config.bounded_host;
+        if !data_route_has_capacity(bounded, global, own, control) {
+            return Err(super::RouteCapacityExceeded.into());
+        }
+        let context = self.runtime_host_slot(row.context.position, vm)?;
+        let guard = context.helper_gate.try_acquire_shared(Some(&context))?;
+        let name = self.vm_name(vm);
+        let executable_str = executable
+            .to_str()
+            .ok_or("relay executable path is not UTF-8")?;
+        let stream =
+            self.relay_mux_pool
+                .spawn_and_connect(sandbox, vm, generation, |sock_path| {
+                    let sock_str = sock_path
+                        .to_str()
+                        .ok_or("relay-mux socket path is not UTF-8")?;
+                    let child = guard.spawn_route(
+                        &context,
+                        control,
+                        "/usr/bin/ip",
+                        &[
+                            "netns",
+                            "exec",
+                            &name,
+                            executable_str,
+                            "relay-mux",
+                            sock_str,
+                        ],
+                    )?;
+                    Ok(child)
+                })?;
+        Ok(Some(stream))
+    }
+
+    /// Kill + reap any persistent `relay-mux` child for `sandbox` and unlink
+    /// its Unix socket so `data_gate_drained` and `observe_netns_unheld` see
+    /// zero processes holding the VM netns (Contract A).
+    pub fn teardown_data_relay_mux(&self, sandbox: core::SandboxId) {
+        self.relay_mux_pool.teardown(sandbox);
+    }
+
     /// Observe the original branch scope in the shared durable route cells.
     /// The caller must have fenced that branch and holds the management lock.
     /// # Errors
@@ -1659,6 +1738,10 @@ impl LinuxWorker {
     /// # Errors
     /// Rejects a mismatched context or untrusted gate.
     pub fn data_gate_drained(&self, context: &HostSlotContext) -> NodeResult<bool> {
+        // Always tear down any persistent relay-mux child for this revoked
+        // sandbox before checking the helper gate so drain never deadlocks
+        // and no process retains the VM netns.
+        self.teardown_data_relay_mux(context.binding.sandbox);
         let rows = self.read_host_positions()?;
         let row = rows
             .iter()

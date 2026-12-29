@@ -84,6 +84,8 @@ pub struct PublicAcceptance {
 #[serde(deny_unknown_fields)]
 pub struct PublicRequestWindow {
     pub window: Option<RequestWindowId>,
+    #[serde(default)]
+    pub next_sequence: Option<u64>,
 }
 
 /// Current center facts. Unloaded requires the exact durable host result;

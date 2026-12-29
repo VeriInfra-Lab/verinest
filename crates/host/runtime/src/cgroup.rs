@@ -47,6 +47,15 @@ fn drained_cgroups_registry() -> &'static Mutex<BTreeMap<DrainedCgroupSlotKey, S
     IN_PROCESS_DRAINED_CGROUPS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
+/// Clear all in-process drained cgroup witnesses. Intended for crash-matrix
+/// tests that simulate a host restart within the same test process.
+pub fn clear_in_process_drained_cgroups_for_test() {
+    drained_cgroups_registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+}
+
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 const CPU_PERIOD_US: u64 = 100_000;
 const CGROUP2_MAGIC: i64 = 0x6367_7270;
@@ -337,11 +346,9 @@ impl Runtime {
         if !path_present(&path)? {
             return Ok(None);
         }
-        let claim = self.cgroup_claim(id);
         let (record, has_terminal_record) = self.read_cgroup_record(id)?;
         if record.is_none()
             && !has_terminal_record
-            && !path_present(&claim.join(".staging-record.json"))?
             && let Some(intent) = self.read_cgroup_intent(id)?
         {
             if intent != self.cgroup_intent(id, settings)? {
@@ -550,7 +557,6 @@ impl Runtime {
         if !path_present(&path)? {
             return Ok(None);
         }
-        let claim = self.cgroup_claim(id);
         let (record, has_terminal_record) = self.read_cgroup_record(id)?;
         if let Some(record) = record {
             let intent = self
@@ -570,7 +576,7 @@ impl Runtime {
             }
             return Ok(Some(record));
         }
-        if has_terminal_record || path_present(&claim.join(".staging-record.json"))? {
+        if has_terminal_record {
             return Err(RuntimeError::IdentityMismatch(
                 "cgroup has no identity record",
             ));
@@ -604,7 +610,6 @@ impl Runtime {
         if !path_present(&path)? {
             return Ok(None);
         }
-        let claim = self.cgroup_claim(id);
         let (record, has_terminal_record) = self.read_cgroup_record(id)?;
         if let Some(record) = record {
             let intent = self
@@ -613,10 +618,7 @@ impl Runtime {
                     "cgroup intent missing from prepare-intent.json",
                 ))?;
             self.verify_cgroup_record_against_fs(id, settings, &intent, &record)?;
-        } else if unlaunched
-            && !has_terminal_record
-            && !path_present(&claim.join(".staging-record.json"))?
-        {
+        } else if unlaunched && !has_terminal_record {
             // A private parent has one allocator, and resource IDs are never
             // reused. Reclaim only an empty intent-bound creation interrupted
             // before recording its inode, with no launch gate ever released.
@@ -1396,19 +1398,31 @@ mod tests {
             .mode(0o700)
             .create(&claim)
             .unwrap();
+        let leaf = parent.join(id);
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(parent.join(id))
+            .create(&leaf)
             .unwrap();
+        fs::write(leaf.join("cgroup.procs"), b"").unwrap();
+        fs::write(leaf.join("cgroup.events"), b"populated 0\nfrozen 0\n").unwrap();
         let intent = rt
             .cgroup_intent(id, rt.config.host_resources.as_ref().unwrap())
             .unwrap();
         write_prepare_intent_with_cgroup(&rt, id, intent);
         fs::write(claim.join(".staging-record.json"), b"{}").unwrap();
-        assert!(rt.cleanup_cgroup(id, true).is_err());
-        assert!(rt.cgroup_inode(id).is_err());
-        assert!(parent.join(id).exists());
+        // H-1: `.staging-record.json` without `record.json` is unlaunched staging.
+        // On a synthetic regular directory (not real cgroupfs), `rmdir` passes the
+        // guard and returns ENOTEMPTY due to the fake control files.
+        assert!(rt.cgroup_inode(id).unwrap().is_some());
+        match rt.cleanup_cgroup(id, true) {
+            Ok(_) => assert!(!leaf.exists()),
+            Err(RuntimeError::Io(err))
+                if err.raw_os_error() == Some(rustix::io::Errno::NOTEMPTY.raw_os_error()) => {}
+            Err(other) => {
+                panic!("expected Ok or synthetic ENOTEMPTY from cleanup_cgroup, got {other:?}")
+            }
+        }
     }
 
     #[test]

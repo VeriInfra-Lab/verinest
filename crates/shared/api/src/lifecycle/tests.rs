@@ -26,6 +26,7 @@ impl LifecyclePort for Port {
         self.2.lock().unwrap().push(owner.to_owned());
         Ok(PublicRequestWindow {
             window: Some(7.try_into().unwrap()),
+            next_sequence: Some(1),
         })
     }
     fn destroy_lifecycle(
@@ -725,5 +726,112 @@ async fn query_promote_validates_auth_session_and_canonical_promote_key() {
             "original-session".try_into().unwrap(),
             "original-session:1:4".to_owned()
         )]
+    );
+}
+
+#[tokio::test]
+async fn long_poll_transitional_phase_has_bounded_queries_without_self_wakeup() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TransitionalPort {
+        queries: AtomicUsize,
+        notify: Arc<tokio::sync::Notify>,
+    }
+
+    impl LifecyclePort for TransitionalPort {
+        fn request_window(&self, _owner: &str) -> Result<PublicRequestWindow, PortError> {
+            Ok(PublicRequestWindow {
+                window: Some(1.try_into().unwrap()),
+                next_sequence: Some(1),
+            })
+        }
+        fn destroy_lifecycle(
+            &self,
+            _owner: &str,
+            _session: SessionId,
+            _request: PublicDestroyRequest,
+        ) -> Result<PublicAcceptance, PortError> {
+            Err(PortError::NotFound)
+        }
+        fn create_lifecycle(
+            &self,
+            _owner: &str,
+            _request: PublicCreateRequest,
+        ) -> Result<PublicAcceptance, PortError> {
+            Err(PortError::NotFound)
+        }
+        fn unload_lifecycle(
+            &self,
+            _owner: &str,
+            _session: SessionId,
+            _request: PublicUnloadRequest,
+        ) -> Result<PublicAcceptance, PortError> {
+            Err(PortError::NotFound)
+        }
+        fn resume_lifecycle(
+            &self,
+            _owner: &str,
+            _session: SessionId,
+            _request: PublicResumeRequest,
+        ) -> Result<PublicAcceptance, PortError> {
+            Err(PortError::NotFound)
+        }
+        fn query_lifecycle(
+            &self,
+            _owner: &str,
+            session: SessionId,
+        ) -> Result<PublicSessionView, PortError> {
+            self.queries.fetch_add(1, Ordering::SeqCst);
+            Ok(PublicSessionView {
+                session,
+                operation: OperationKey {
+                    deployment: "dep-1".try_into().unwrap(),
+                    owner: "8".try_into().unwrap(),
+                    window: 1.try_into().unwrap(),
+                    sequence: 1.try_into().unwrap(),
+                },
+                current_version: 1,
+                phase: PublicSessionPhase::Creating,
+                unload_outcome: None,
+                create_refusal: None,
+            })
+        }
+        fn lifecycle_session_notify(
+            &self,
+            _session: &SessionId,
+        ) -> Option<Arc<tokio::sync::Notify>> {
+            Some(Arc::clone(&self.notify))
+        }
+    }
+
+    let port = Arc::new(TransitionalPort {
+        queries: AtomicUsize::new(0),
+        notify: Arc::new(tokio::sync::Notify::new()),
+    });
+    let router = router_with_admission(
+        Arc::clone(&port),
+        vec![ApiCredential {
+            tenant: "8".into(),
+            secret: SECRET.into(),
+        }],
+        Arc::new(RequestAdmission::default()),
+    )
+    .unwrap();
+    let req = Request::builder()
+        .uri("/sandproof/lifecycle/sessions/s-wait?wait_ms=150&while_phase=creating")
+        .header("x-api-key", SECRET)
+        .body(Body::empty())
+        .unwrap();
+    let start = std::time::Instant::now();
+    let response = router.oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        start.elapsed() >= std::time::Duration::from_millis(120),
+        "long-poll should wait instead of spinning in 0us loop"
+    );
+    let query_count = port.queries.load(Ordering::SeqCst);
+    assert!(
+        query_count <= 3,
+        "expected bounded query count during transitional wait, got {query_count}"
     );
 }

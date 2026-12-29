@@ -1,10 +1,10 @@
 //! Only definite helper-gate contention before relay launch permits a retry.
-#[cfg(test)]
-use super::DataAccessPort;
 use super::pre_dispatch::{Completion, Decision, decide};
+#[cfg(test)]
+use super::{DataAccessPort, drain};
 use super::{
     DataAuthorization, DataKind, HostBranchAuthorizationError, HostBranchObservation, PortError,
-    RequestLease, TrackedRelayChild, drain, until_revoked,
+    RequestLease, until_revoked,
 };
 use axum::http::StatusCode;
 use std::{sync::Arc, time::Duration};
@@ -126,14 +126,14 @@ pub(super) async fn launch_authorized<P, F, L>(
     lease: &Arc<RequestLease>,
     authorize: &Arc<F>,
     mut wait: GateWait,
-) -> Result<(P, drain::RelayProcess), StatusCode>
+) -> Result<(P, super::RelayHandle), StatusCode>
 where
     P: DataAuthorization,
     F: Fn(DataKind, Option<&Arc<HostBranchObservation>>) -> Authorization<P>
         + Send
         + Sync
         + 'static,
-    L: Fn(&P, bool) -> Result<TrackedRelayChild, PortError> + Send + Sync + 'static,
+    L: Fn(&P, bool) -> Result<super::RelayHandle, PortError> + Send + Sync + 'static,
 {
     let destination = permit.target();
     let mut original_revocation = permit.revocation().clone();
@@ -179,12 +179,12 @@ enum LaunchFailure {
 }
 
 async fn try_launch<P: DataAuthorization>(
-    launch: Arc<impl Fn(&P, bool) -> Result<TrackedRelayChild, PortError> + Send + Sync + 'static>,
+    launch: Arc<impl Fn(&P, bool) -> Result<super::RelayHandle, PortError> + Send + Sync + 'static>,
     permit: P,
     control: bool,
     request_lease: Arc<RequestLease>,
     deadline: Option<Instant>,
-) -> Result<(P, drain::RelayProcess), LaunchFailure> {
+) -> Result<(P, super::RelayHandle), LaunchFailure> {
     use LaunchFailure::Status;
     let (permit, launched) = tokio::task::spawn_blocking(move || {
         let _lease = request_lease;
@@ -197,7 +197,7 @@ async fn try_launch<P: DataAuthorization>(
     .await
     .map_err(|_| Status(StatusCode::BAD_GATEWAY))??;
     match launched {
-        Ok(child) => Ok((permit, drain::RelayProcess::new(child))),
+        Ok(handle) => Ok((permit, handle)),
         Err(PortError::DataGateBusy) => Err(LaunchFailure::GateBusy),
         Err(PortError::NotFound | PortError::Invalid) => Err(Status(StatusCode::UNAUTHORIZED)),
         Err(PortError::QuotaExceeded) => Err(Status(StatusCode::TOO_MANY_REQUESTS)),
@@ -215,8 +215,11 @@ pub(super) async fn launch_data_route<P: DataAccessPort>(
     control: bool,
     lease: Arc<RequestLease>,
 ) -> Result<(P::Permit, drain::RelayProcess), StatusCode> {
-    try_launch(
-        Arc::new(move |permit: &P::Permit, control| port.spawn_data_relay(permit, control)),
+    let (permit, handle) = try_launch(
+        Arc::new(move |permit: &P::Permit, control| {
+            port.spawn_data_relay(permit, control)
+                .map(super::RelayHandle::Child)
+        }),
         permit,
         control,
         lease,
@@ -226,7 +229,12 @@ pub(super) async fn launch_data_route<P: DataAccessPort>(
     .map_err(|error| match error {
         LaunchFailure::GateBusy => StatusCode::SERVICE_UNAVAILABLE,
         LaunchFailure::Status(status) => status,
-    })
+    })?;
+    match handle {
+        super::RelayHandle::Child(child) => Ok((permit, drain::RelayProcess::new(child))),
+        #[cfg(unix)]
+        super::RelayHandle::Mux(_) => Err(StatusCode::BAD_GATEWAY),
+    }
 }
 
 fn log(stage: super::FaultStage, error: PortError) {

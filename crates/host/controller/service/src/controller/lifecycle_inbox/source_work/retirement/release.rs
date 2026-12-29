@@ -81,14 +81,27 @@ pub(in crate::controller) fn validate(
     for (witness, producer) in [(facts.producer, true), (facts.consumer, false)] {
         let Some(witness) = witness else { continue };
         let binding = witness.context.binding;
+        let vm_released = match world.vm_record(binding.vm) {
+            Some(vm) => vm.status == core::VmStatus::Reclaimed,
+            None => {
+                // An unlaunched Resume aborted before `PrepareVm` created a VM record
+                // still releases its reserved host slot once terminally destroyed.
+                !producer
+                    && world.slot_record(binding.network).is_none()
+                    && record.restore.as_ref().is_some_and(|claim| {
+                        claim.activation.is_none()
+                            && world.sandbox_record(binding.sandbox).is_some_and(|row| {
+                                row.terminal && row.phase == core::Phase::Destroyed
+                            })
+                    })
+            }
+        };
         if record.capture.is_none()
             || witness.input_sequence == 0
             || witness.input_sequence > high_water
             || checkpoint::execution_binding(world, binding.sandbox, binding.generation)?
                 != Some(binding)
-            || world
-                .vm_record(binding.vm)
-                .is_none_or(|vm| vm.status != core::VmStatus::Reclaimed)
+            || !vm_released
             || if producer {
                 !matches_producer(record, witness)
             } else {

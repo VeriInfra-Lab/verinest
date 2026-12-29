@@ -411,13 +411,26 @@ async fn template_seal_sentinel_adopts_real_instance_once_and_pins_thereafter() 
     session.initialize(&body_2).await.unwrap();
     assert!(session.authorize(Some("tok-2")).await.is_ok());
 
-    // Switching to a SECOND real instance_id after adoption must fail closed.
+    // Under Contract D, rotating to a SECOND real instance_id requires matching
+    // live MMDS token hash and same template_id.
     source.set("sb-real-2", "sandproof-base", "tok-3");
+    assert!(matches!(
+        session.initialize(&body_2).await,
+        Err(ServiceError::Unauthenticated)
+    ));
+    source.set("sb-real-2", "other-template", "tok-3");
     let body_3 = serde_json::to_vec(&serde_json::json!({ "accessToken": "tok-3" })).unwrap();
     assert!(matches!(
         session.initialize(&body_3).await,
+        Err(ServiceError::Unavailable)
+    ));
+    source.set("sb-real-2", "sandproof-base", "tok-3");
+    session.initialize(&body_3).await.unwrap();
+    assert!(matches!(
+        session.authorize(Some("tok-2")).await,
         Err(ServiceError::Unauthenticated)
     ));
+    assert!(session.authorize(Some("tok-3")).await.is_ok());
 
     // Normal non-seal startup continues rejecting any instance_id change immediately.
     let (root2, owner2) = root();

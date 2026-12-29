@@ -8,10 +8,12 @@ use rustix::fs::{self, Mode, OFlags};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     ffi::OsStr,
     fs::{File, Metadata},
     io::{self, Read},
     os::unix::fs::MetadataExt,
+    sync::{Mutex, OnceLock},
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -120,6 +122,51 @@ fn original_file(original: &OriginalVmSource, name: &str) -> Result<File, Runtim
     Ok(file)
 }
 
+fn readonly_root_digest_cache() -> &'static Mutex<HashMap<FileStamp, [u8; 32]>> {
+    static CACHE: OnceLock<Mutex<HashMap<FileStamp, [u8; 32]>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn measure_cached_readonly_root(
+    file: &mut File,
+    maximum: u64,
+) -> Result<([u8; 32], FileStamp), RuntimeError> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.nlink() != 1
+        || metadata.len() == 0
+        || metadata.len() > maximum
+    {
+        return Err(error("source profile file type, links or budget"));
+    }
+    let stamp = FileStamp::from_metadata(&metadata);
+    let cache_eligible = metadata.uid() == 0 && (metadata.mode() & 0o222) == 0;
+    if cache_eligible {
+        let cached = readonly_root_digest_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&stamp)
+            .copied();
+        if let Some(digest) = cached {
+            if FileStamp::from_metadata(&file.metadata()?) != stamp {
+                return Err(error("source profile file changed"));
+            }
+            return Ok((digest, stamp));
+        }
+    }
+    let (digest, measured_stamp) = measure(file, maximum)?;
+    if cache_eligible && measured_stamp == stamp {
+        let mut cache = readonly_root_digest_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(measured_stamp.clone(), digest);
+    }
+    Ok((digest, measured_stamp))
+}
+
 fn measure(file: &mut File, maximum: u64) -> Result<([u8; 32], FileStamp), RuntimeError> {
     measure_with(file, maximum, || Ok(()))
 }
@@ -223,6 +270,7 @@ impl Runtime {
     /// # Errors
     /// Unknown/missing/changed sources, files or replies remain unresolved. No
     /// error grants cleanup or implies that the unique original state is gone.
+    #[allow(clippy::too_many_lines)]
     pub fn observe_original_configuration(
         &self,
         id: &str,
@@ -244,16 +292,31 @@ impl Runtime {
             .check_full_configuration(&configuration, tracked_restore)?;
         let mut actual_executable = executable(expected.pid)?;
         let (executable_sha256, executable_stamp) =
-            measure(&mut actual_executable, limits.executable_bytes)?;
+            measure_cached_readonly_root(&mut actual_executable, limits.executable_bytes)?;
         let mut kernel = original_file(&original, "vmlinux")?;
-        private_metadata(
-            &kernel.metadata()?,
-            self.config.vm_uid,
-            self.config.vm_gid,
-            0o400,
-            limits.kernel_bytes,
-        )?;
-        let (kernel_sha256, kernel_stamp) = measure(&mut kernel, limits.kernel_bytes)?;
+        let kernel_meta = kernel.metadata()?;
+        let (kernel_sha256, kernel_stamp) = if kernel_meta.uid() == 0
+            && kernel_meta.gid() == self.config.vm_gid
+            && kernel_meta.mode() & 0o7777 == 0o440
+        {
+            private_metadata(
+                &kernel_meta,
+                0,
+                self.config.vm_gid,
+                0o440,
+                limits.kernel_bytes,
+            )?;
+            measure_cached_readonly_root(&mut kernel, limits.kernel_bytes)?
+        } else {
+            private_metadata(
+                &kernel_meta,
+                self.config.vm_uid,
+                self.config.vm_gid,
+                0o400,
+                limits.kernel_bytes,
+            )?;
+            measure(&mut kernel, limits.kernel_bytes)?
+        };
         if let Some((sha256, bytes)) = self.config.workcheckpoint_kernel_identity()
             && (kernel.metadata()?.len() != bytes
                 || format!("{:x}", sha2::digest::Output::<Sha256>::from(kernel_sha256)) != sha256)
@@ -280,13 +343,26 @@ impl Runtime {
         matches_entry(&original.root, OsStr::new("vmlinux"), &kernel)?;
         matches_entry(&original.root, OsStr::new("rootfs.ext4"), &disk)?;
         let kernel_metadata = kernel.metadata()?;
-        private_metadata(
-            &kernel_metadata,
-            self.config.vm_uid,
-            self.config.vm_gid,
-            0o400,
-            limits.kernel_bytes,
-        )?;
+        if kernel_metadata.uid() == 0
+            && kernel_metadata.gid() == self.config.vm_gid
+            && kernel_metadata.mode() & 0o7777 == 0o440
+        {
+            private_metadata(
+                &kernel_metadata,
+                0,
+                self.config.vm_gid,
+                0o440,
+                limits.kernel_bytes,
+            )?;
+        } else {
+            private_metadata(
+                &kernel_metadata,
+                self.config.vm_uid,
+                self.config.vm_gid,
+                0o400,
+                limits.kernel_bytes,
+            )?;
+        }
         if FileStamp::from_metadata(&kernel_metadata) != kernel_stamp
             || FileStamp::from_metadata(&executable(expected.pid)?.metadata()?) != executable_stamp
         {

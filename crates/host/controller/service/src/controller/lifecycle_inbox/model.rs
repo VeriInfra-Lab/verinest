@@ -86,7 +86,7 @@ pub(crate) fn config_bounds_valid(
             max_options_bytes,
             max_profile_bytes,
             max_manifest_bytes,
-        ) <= 16 * 1024 * 1024
+        ) <= 64 * 1024 * 1024
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -713,7 +713,10 @@ pub(super) fn release_reclaimed_slots<H: ControllerHost>(
     let reclaimed = reclaimed_sandboxes(&world);
     for (context, phase) in inner.journal.host_slot_inventory().map_err(map_journal)? {
         let resources_reclaimed = reclaimed.contains(&context.binding.sandbox);
-        if phase == core::maintenance::slots::HostSlotPhase::Free || !resources_reclaimed {
+        if phase == core::maintenance::slots::HostSlotPhase::Free
+            || !resources_reclaimed
+            || inner.active_sandboxes.contains(&context.binding.sandbox)
+        {
             continue;
         }
         if !try_release_reclaimed_slot(inner, context, resources_reclaimed)? {

@@ -59,6 +59,12 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 }
                 Err(error) => return Err(map_admission(error)),
             }
+            if inner.active_sandboxes.contains(&sandbox) {
+                // H-14: durable expiry intent and data revocation are persisted;
+                // never invoke host.execute concurrently with an active executor.
+                report.unresolved_sandboxes += 1;
+                continue;
+            }
             let Inner { journal, host, .. } = &mut *inner;
             match finish_accepted_kill(journal, sandbox, operation, &mut |action| {
                 host.execute(action)
@@ -211,6 +217,10 @@ impl<H: ControllerHost> ControllerApplication<H> {
             // Reuse the already accepted kill. Observation may complete a
             // lost receipt, but it cannot allocate a new operation or VM.
             inner.revoke_data(sandbox);
+            if inner.active_sandboxes.contains(&sandbox) {
+                // H-14: an active executor owns physical work for this sandbox.
+                return Err(ApplicationError::OutcomeUnknown);
+            }
             recover_locked(inner, Some(sandbox), self.clock.as_ref())
                 .map_err(|error| map_unknown_application(error, FaultStage::Recovery, context))?;
             let recovered = inner
@@ -257,6 +267,11 @@ impl<H: ControllerHost> ControllerApplication<H> {
             FaultRecord::journal(FaultStage::KillWorkflow, &error, context).emit();
             map_journal(error)
         })?;
+        if inner.active_sandboxes.contains(&sandbox) {
+            // H-14: durable Kill intent and revocation are persisted; let the
+            // active executor drive physical teardown without concurrent host.execute.
+            return Err(ApplicationError::OutcomeUnknown);
+        }
         let Inner { journal, host, .. } = &mut *inner;
         let world = journal
             .world()

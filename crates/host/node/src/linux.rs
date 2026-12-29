@@ -67,6 +67,7 @@ pub use prewarm_pool::{
 };
 mod readonly;
 mod recovery;
+mod relay_mux;
 mod restore;
 mod source_observation;
 mod source_process;
@@ -426,6 +427,7 @@ pub struct LinuxWorker {
     cached_image_digests: Mutex<Option<CachedImageDigests>>,
     cached_template_bundle: sandbox_runtime::TemplateBundleDigestCache,
     slot_namespace_locks: Mutex<BTreeMap<u64, Arc<guest_transport::SlotNamespaceLock>>>,
+    relay_mux_pool: relay_mux::RelayMuxPool,
     seal_seq: AtomicU64,
     snapshot_layout: Mutex<Option<Arc<sandbox_runtime::SnapshotLayout>>>,
 }
@@ -638,6 +640,7 @@ impl LinuxWorker {
             cached_image_digests: Mutex::new(None),
             cached_template_bundle: sandbox_runtime::TemplateBundleDigestCache::default(),
             slot_namespace_locks: Mutex::new(BTreeMap::new()),
+            relay_mux_pool: relay_mux::RelayMuxPool::default(),
             seal_seq: AtomicU64::new(0),
             snapshot_layout: Mutex::new(None),
         };

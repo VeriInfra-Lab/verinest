@@ -130,34 +130,43 @@ impl<S: AuthorityState> CenterAuthority<S> {
             .map(|value| value.revision().get())
             .ok_or(AuthorityError::RecoveryRequired)
     }
+    /// Read-only confirmation against Redis without `HSET`, AOF `fsync`, or
+    /// JSON decode on hit. Any mismatch or disconnect clears `observed` and
+    /// raises the write fence.
+    /// # Errors
+    /// Storage failures invalidate even the previously observed view.
+    fn confirm_observed(&mut self) -> Result<(), AuthorityError> {
+        let observed = self
+            .observed
+            .as_ref()
+            .ok_or(AuthorityError::RecoveryRequired)?;
+        match self.ledger.read_confirm(observed) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.observed = None;
+                Err(error.into())
+            }
+        }
+    }
     /// A public read/authorization view must be confirmed during this call,
-    /// not taken from a pre-request cache. Reaffirm never lifts an unknown
-    /// write fence; that requires explicit recovery of the original block.
+    /// not taken from a pre-request cache. Uses read-only `READ_CONFIRM`
+    /// (zero `HSET`, zero AOF `fsync`, zero JSON decode on hit). Any mismatch
+    /// or disconnect clears `observed` and raises the write fence.
     /// # Errors
     /// Storage failures invalidate even the previously observed view.
     pub fn snapshot(&mut self) -> Result<CenterState, AuthorityError> {
         Ok(self.snapshot_envelope()?.center().clone())
     }
     /// Fresh durable view of both lifecycle and business metadata, never a
-    /// business-only cache or a second Redis key.
+    /// business-only cache or a second Redis key. Uses read-only `READ_CONFIRM`.
     /// # Errors
     /// Any shared storage fault fences every projection of this authority.
     pub fn snapshot_envelope(&mut self) -> Result<S, AuthorityError> {
-        let observed = self
-            .observed
+        self.confirm_observed()?;
+        self.observed
             .as_ref()
-            .ok_or(AuthorityError::RecoveryRequired)?;
-        match self.ledger.reaffirm(observed) {
-            Ok(committed) => {
-                let state = committed.state().clone();
-                self.observed = Some(committed.into_observed());
-                Ok(state)
-            }
-            Err(error) => {
-                self.observed = None;
-                Err(error.into())
-            }
-        }
+            .map(|value| value.state().clone())
+            .ok_or(AuthorityError::RecoveryRequired)
     }
     fn commit(&mut self, next: &S) -> Result<(), AuthorityError> {
         permits_commit(
@@ -264,5 +273,71 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn read_confirm_script_is_read_only_and_avoids_tonumber_revision() {
+        let script = crate::scripts::READ_CONFIRM;
+        assert!(
+            !script.contains("HSET"),
+            "READ_CONFIRM must not mutate state"
+        );
+        assert!(
+            !script.contains("SET "),
+            "READ_CONFIRM must not mutate state"
+        );
+        assert!(
+            !script.contains("DEL "),
+            "READ_CONFIRM must not mutate state"
+        );
+        assert!(
+            !script.contains("tonumber(ARGV[3])"),
+            "revision must be compared as exact decimal string"
+        );
+        assert!(script.contains("HGET', KEYS[1], 'revision') ~= ARGV[3]"));
+        assert!(script.contains("return 0"));
+        assert!(script.contains("return 1"));
+        assert!(script.contains("return 3"));
+        assert!(script.contains("return 4"));
+    }
+
+    #[test]
+    fn classify_read_confirm_maps_codes_strictly() {
+        assert_eq!(
+            crate::store::classify_read_confirm_response(Some(0)),
+            Ok(())
+        );
+        assert_eq!(
+            crate::store::classify_read_confirm_response(Some(1)),
+            Err(StoreError::Missing)
+        );
+        assert_eq!(
+            crate::store::classify_read_confirm_response(Some(3)),
+            Err(StoreError::InvalidRecord)
+        );
+        assert_eq!(
+            crate::store::classify_read_confirm_response(Some(4)),
+            Err(StoreError::Conflict)
+        );
+        assert_eq!(
+            crate::store::classify_read_confirm_response(Some(9)),
+            Err(StoreError::Unavailable)
+        );
+        assert_eq!(
+            crate::store::classify_read_confirm_response(None),
+            Err(StoreError::Unavailable)
+        );
+    }
+
+    #[test]
+    fn lifecycle_persistence_replay_reaffirms_and_change_commits() {
+        assert_eq!(
+            lifecycle::decide_lifecycle_persistence(false),
+            lifecycle::LifecyclePersistAction::ReaffirmOnly
+        );
+        assert_eq!(
+            lifecycle::decide_lifecycle_persistence(true),
+            lifecycle::LifecyclePersistAction::CommitNew
+        );
     }
 }

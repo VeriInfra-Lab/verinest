@@ -188,6 +188,7 @@ pub struct SandboxLifecycle {
 #[serde(rename_all = "lowercase")]
 pub enum SandboxOnTimeout {
     Kill,
+    Pause,
 }
 
 /// Implementations must check `tenant` and current lifecycle authorization for

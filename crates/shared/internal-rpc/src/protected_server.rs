@@ -106,15 +106,31 @@ impl<H: ProtectedHttp> ProtectedServer<H> {
                             let service = service_fn(move |request| {
                                 let handler = Arc::clone(&handler);
                                 let streaming = streaming.clone();
+                                let streaming_reset = streaming.clone();
                                 let req_deadline_tx = req_deadline_tx.clone();
                                 let first_request = Arc::clone(&first_request);
                                 async move {
-                                    if !first_request.swap(false, std::sync::atomic::Ordering::Relaxed) {
-                                        let _ = req_deadline_tx
-                                            .send(Some(tokio::time::Instant::now() + limits.request_timeout));
+                                    // Reset streaming flag and re-arm the short request deadline
+                                    // at the entry of EVERY subsequent request (including after
+                                    // a prior streaming request on the same kept-alive connection),
+                                    // while preserving the original accept-time deadline for the
+                                    // first request.
+                                    let is_first = first_request
+                                        .swap(false, std::sync::atomic::Ordering::Relaxed);
+                                    let _ = streaming_reset.send_if_modified(|flag| {
+                                        let was = *flag;
+                                        *flag = false;
+                                        was
+                                    });
+                                    if !is_first {
+                                        let _ = req_deadline_tx.send(Some(
+                                            tokio::time::Instant::now() + limits.request_timeout,
+                                        ));
                                     }
                                     let response = handler.respond(peer, request, streaming).await;
-                                    let _ = req_deadline_tx.send(None);
+                                    if !*streaming_reset.borrow() {
+                                        let _ = req_deadline_tx.send(None);
+                                    }
                                     response
                                 }
                             });
@@ -131,7 +147,12 @@ impl<H: ProtectedHttp> ProtectedServer<H> {
                         };
                         tokio::pin!(work);
                         loop {
-                            let current_deadline = *req_deadline_rx.borrow_and_update();
+                            let is_streaming = *stream_status.borrow_and_update();
+                            let current_deadline = if is_streaming {
+                                None
+                            } else {
+                                *req_deadline_rx.borrow_and_update()
+                            };
                             let sleep_fut = async {
                                 match current_deadline {
                                     Some(at) => tokio::time::sleep_until(at).await,
@@ -141,7 +162,7 @@ impl<H: ProtectedHttp> ProtectedServer<H> {
                             tokio::select! {
                                 biased;
                                 result = &mut work => break result,
-                                Ok(()) = stream_status.changed() => break work.await,
+                                Ok(()) = stream_status.changed() => {},
                                 Ok(()) = req_deadline_rx.changed() => {},
                                 () = sleep_fut => break Err(TransportError::Deadline),
                             }

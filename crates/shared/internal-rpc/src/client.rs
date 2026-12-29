@@ -81,11 +81,58 @@ const DEFAULT_CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 type ClientTlsStream = tokio_rustls::client::TlsStream<TcpStream>;
 type Http1Sender = http1::SendRequest<Full<Bytes>>;
 type Http1Connection = Pin<Box<http1::Connection<TokioIo<ClientTlsStream>, Full<Bytes>>>>;
+type StreamHttp1Sender = http1::SendRequest<axum::body::Body>;
+type StreamHttp1Connection = Pin<
+    Box<
+        http1::Connection<
+            TokioIo<sandproof_data_transport::WriteIdle<ClientTlsStream>>,
+            axum::body::Body,
+        >,
+    >,
+>;
 
 struct PooledConnection {
     sender: Http1Sender,
     connection: Http1Connection,
     last_used: Instant,
+}
+
+struct PooledStreamConnection {
+    sender: StreamHttp1Sender,
+    connection: StreamHttp1Connection,
+    last_used: Instant,
+}
+
+struct StreamConnectionPool {
+    max_size: usize,
+    idle_timeout: Duration,
+    idle: Mutex<VecDeque<PooledStreamConnection>>,
+}
+
+impl StreamConnectionPool {
+    fn new(limits: Limits) -> Self {
+        let max_size = limits.max_connections.min(DEFAULT_MAX_POOL_SIZE);
+        let idle_timeout = limits
+            .request_timeout
+            .saturating_sub(Duration::from_millis(250))
+            .max(Duration::from_millis(50))
+            .min(DEFAULT_CLIENT_IDLE_TIMEOUT);
+        Self {
+            max_size,
+            idle_timeout,
+            idle: Mutex::new(VecDeque::with_capacity(max_size)),
+        }
+    }
+
+    fn evict_expired(guard: &mut VecDeque<PooledStreamConnection>, now: Instant, ttl: Duration) {
+        while let Some(front) = guard.front() {
+            if now.saturating_duration_since(front.last_used) >= ttl {
+                guard.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
 }
 
 struct ConnectionPool {
@@ -132,6 +179,7 @@ pub struct InternalClient {
     limits: Limits,
     calls: Arc<Semaphore>,
     pool: Arc<ConnectionPool>,
+    stream_pool: Arc<StreamConnectionPool>,
 }
 
 impl InternalClient {
@@ -143,6 +191,7 @@ impl InternalClient {
             limits,
             calls: Arc::new(Semaphore::new(limits.max_connections)),
             pool: Arc::new(ConnectionPool::new(limits)),
+            stream_pool: Arc::new(StreamConnectionPool::new(limits)),
         }
     }
 
@@ -155,6 +204,18 @@ impl InternalClient {
     pub fn pooled_connections(&self) -> usize {
         self.pool.idle.lock().map_or(0, |mut guard| {
             ConnectionPool::evict_expired(&mut guard, Instant::now(), self.pool.idle_timeout);
+            guard.len()
+        })
+    }
+
+    #[must_use]
+    pub fn pooled_stream_connections(&self) -> usize {
+        self.stream_pool.idle.lock().map_or(0, |mut guard| {
+            StreamConnectionPool::evict_expired(
+                &mut guard,
+                Instant::now(),
+                self.stream_pool.idle_timeout,
+            );
             guard.len()
         })
     }
@@ -313,13 +374,29 @@ impl InternalClient {
             .limits
             .max_connections
             .saturating_sub(self.active_calls());
-        let dropped = self.pool.idle.lock().is_ok_and(|mut guard| {
-            let before = guard.len();
-            while guard.len() > max_idle {
-                guard.pop_front();
+        let mut dropped = false;
+        let mut total = 0usize;
+        if let Ok(guard) = self.pool.idle.lock() {
+            total += guard.len();
+        }
+        if let Ok(guard) = self.stream_pool.idle.lock() {
+            total += guard.len();
+        }
+        if total > max_idle {
+            let mut to_drop = total - max_idle;
+            if let Ok(mut guard) = self.pool.idle.lock() {
+                while to_drop > 0 && guard.pop_front().is_some() {
+                    to_drop -= 1;
+                    dropped = true;
+                }
             }
-            guard.len() < before
-        });
+            if let Ok(mut guard) = self.stream_pool.idle.lock() {
+                while to_drop > 0 && guard.pop_front().is_some() {
+                    to_drop -= 1;
+                    dropped = true;
+                }
+            }
+        }
         if dropped {
             tokio::task::yield_now().await;
             tokio::task::yield_now().await;

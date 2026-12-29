@@ -113,7 +113,7 @@ fn lifecycle_lost_actual_cas_reply_fences_every_projection_and_recovers_same_key
     let fixture = Engine::new();
     let proxy = ReplyLoss::new(fixture.address);
     let mut authority = initialize(&fixture, proxy.address);
-    proxy.lose_after(1);
+    proxy.lose_after(0);
     assert_eq!(
         authority.accept_lifecycle(&"1".try_into().unwrap(), &input("1"), 10),
         Err(AuthorityError::Store(StoreError::OutcomeUnknown))
@@ -185,11 +185,17 @@ fn recover_enforces_permits_attach_before_reaffirm() {
     let fixture = Engine::new();
     let proxy = ReplyLoss::new(fixture.address);
     let mut authority = initialize(&fixture, proxy.address);
+    // `snapshot()` uses read-only READ_CONFIRM (0 HSET writes); trip the write
+    // fence via a no-op reaffirm write (`terminate_expired(10)`).
     proxy.lose_after(0);
     assert_eq!(
-        authority.snapshot(),
+        authority.terminate_expired(10),
         Err(AuthorityError::Store(StoreError::OutcomeUnknown))
     );
+    assert!(matches!(
+        authority.snapshot(),
+        Err(AuthorityError::RecoveryRequired)
+    ));
     let mut oversized_value = serde_json::to_value(configured()).unwrap();
     oversized_value["bounds"]["max_sandboxes"] = 8.into();
     let oversized: CenterState = serde_json::from_value(oversized_value).unwrap();

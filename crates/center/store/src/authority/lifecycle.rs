@@ -24,7 +24,25 @@ pub(crate) fn decide_lifecycle_persistence(changed: bool) -> LifecyclePersistAct
 impl<S: AuthorityState> CenterAuthority<S> {
     fn persist_center_if_changed(&mut self, next: CenterState) -> Result<(), AuthorityError> {
         match decide_lifecycle_persistence(&next != self.state()?) {
-            LifecyclePersistAction::ReaffirmOnly => Ok(()),
+            LifecyclePersistAction::ReaffirmOnly => {
+                // Preserve `DecideLifecyclePersistenceReplayReaffirms`: replay/no-op
+                // paths perform a full durable reaffirm (`HSET revision` + uncached
+                // post-write health check).
+                let observed = self
+                    .observed
+                    .as_ref()
+                    .ok_or(AuthorityError::RecoveryRequired)?;
+                match self.ledger.reaffirm(observed) {
+                    Ok(committed) => {
+                        self.observed = Some(committed.into_observed());
+                        Ok(())
+                    }
+                    Err(error) => {
+                        self.observed = None;
+                        Err(error.into())
+                    }
+                }
+            }
             LifecyclePersistAction::CommitNew => self.commit_center(next),
         }
     }
@@ -37,7 +55,7 @@ impl<S: AuthorityState> CenterAuthority<S> {
         &mut self,
         observation: &sandproof_protocol::lifecycle::ResumeObservation,
     ) -> Result<(), AuthorityError> {
-        self.snapshot()?;
+        self.confirm_observed()?;
         let next = self
             .state()?
             .accept_lifecycle_resume_observation(observation)?;
@@ -52,7 +70,7 @@ impl<S: AuthorityState> CenterAuthority<S> {
         &mut self,
         acknowledgement: &sandproof_protocol::lifecycle::ConfirmedRenewal,
     ) -> Result<(), AuthorityError> {
-        self.snapshot()?;
+        self.confirm_observed()?;
         let next = self.state()?.confirm_lifecycle_renewal(acknowledgement)?;
         self.persist_center_if_changed(next)
     }
@@ -64,7 +82,7 @@ impl<S: AuthorityState> CenterAuthority<S> {
         &mut self,
         observation: &sandproof_protocol::lifecycle::CreateObservation,
     ) -> Result<AcceptedLifecycleIntent, AuthorityError> {
-        self.snapshot()?;
+        self.confirm_observed()?;
         let (next, destroy) = self.state()?.accept_lifecycle_create_refusal(observation)?;
         self.persist_center_if_changed(next)?;
         Ok(destroy)
@@ -73,7 +91,7 @@ impl<S: AuthorityState> CenterAuthority<S> {
     /// # Errors
     /// Same original authority and business pins; no host I/O or public owner bypass.
     pub fn terminate_expired(&mut self, now_ms: u64) -> Result<(), AuthorityError> {
-        self.snapshot()?;
+        self.confirm_observed()?;
         let next = self.state()?.terminate_expired(now_ms)?;
         self.persist_center_if_changed(next)
     }
@@ -86,7 +104,7 @@ impl<S: AuthorityState> CenterAuthority<S> {
         submission: &LifecycleSubmission,
         now_ms: u64,
     ) -> Result<AcceptedLifecycleIntent, AuthorityError> {
-        self.snapshot()?;
+        self.confirm_observed()?;
         let (next, intent) = self.state()?.accept_lifecycle(owner, submission, now_ms)?;
         self.persist_center_if_changed(next)?;
         Ok(intent)
@@ -120,7 +138,7 @@ impl<S: AuthorityState> CenterAuthority<S> {
         &mut self,
         observation: &sandproof_protocol::lifecycle::CreateObservation,
     ) -> Result<(), AuthorityError> {
-        self.snapshot()?;
+        self.confirm_observed()?;
         let next = self
             .state()?
             .accept_lifecycle_create_observation(observation)?;
@@ -135,7 +153,7 @@ impl<S: AuthorityState> CenterAuthority<S> {
         observation: &sandproof_protocol::lifecycle::UnloadObservation,
         now_ms: u64,
     ) -> Result<(), AuthorityError> {
-        self.snapshot()?;
+        self.confirm_observed()?;
         let next = self
             .state()?
             .accept_lifecycle_unload_observation(observation, now_ms)?;
@@ -150,7 +168,7 @@ impl<S: AuthorityState> CenterAuthority<S> {
         result: &sandproof_protocol::lifecycle::TerminalLifecycleObservation,
         now_ms: u64,
     ) -> Result<(), AuthorityError> {
-        self.snapshot()?;
+        self.confirm_observed()?;
         let next = self
             .state()?
             .accept_lifecycle_terminal_observation(result, now_ms)?;

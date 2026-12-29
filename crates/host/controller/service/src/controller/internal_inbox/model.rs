@@ -45,7 +45,7 @@ impl InternalInboxConfig {
         (1..=4096).contains(&self.max_sandboxes)
             && (2..=64).contains(&self.operations_per_sandbox)
             && (1..=65_536).contains(&self.max_options_bytes)
-            && self.required_bytes() <= 16 * 1024 * 1024
+            && self.required_bytes() <= 64 * 1024 * 1024
     }
     /// Conservative reserved row envelope, including every retained request
     /// and response. Protected entrypoints use this SAME capacity formula.

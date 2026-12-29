@@ -764,9 +764,9 @@ impl crate::application::WorkRecovery for F5ResumeRecoveryHost {
 
     fn reclaim_incomplete_prepare(
         &self,
-        _action: &WorkAction<core::EffectId>,
+        action: &WorkAction<core::EffectId>,
     ) -> Result<(), crate::application::ApplicationError> {
-        panic!("Resume PrepareVm must never call Create's tombstone reclaim_incomplete_prepare");
+        self.base.reclaim_incomplete_prepare(action)
     }
 
     fn reclaim_incomplete_cleanup(

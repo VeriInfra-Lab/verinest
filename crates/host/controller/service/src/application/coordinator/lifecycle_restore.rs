@@ -57,43 +57,6 @@ impl<H: ControllerHost> ControllerApplication<H> {
         self.advance_lifecycle_resume(&permit.resume, node, compute, Some(permit))
     }
 
-    fn paused_reclaim_pending_for_resume(
-        &self,
-        intent: &AcceptedLifecycleIntent,
-        context: &sandproof_protocol::lifecycle::AuthenticatedCenterContext,
-    ) -> Result<Option<core::SandboxId>, ApplicationError> {
-        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
-        let state = inner
-            .journal
-            .lifecycle_work_state(intent, context)
-            .map_err(map_journal)?;
-        if state.local_operation.is_some() {
-            return Ok(None);
-        }
-        let Some(local) = state.local else {
-            return Ok(None);
-        };
-        let world = inner.journal.world().map_err(map_journal)?;
-        let paused_non_terminal = world
-            .sandbox_record(local.sandbox)
-            .is_some_and(|row| row.phase == core::Phase::Paused && !row.terminal);
-        if !paused_non_terminal {
-            return Ok(None);
-        }
-        let resources_reclaimed =
-            super::execution::runtime_resources_reclaimed(&world, local.sandbox);
-        let has_non_free_slot = inner
-            .journal
-            .host_slot_inventory()
-            .map_err(map_journal)?
-            .into_iter()
-            .any(|(c, p)| {
-                c.binding.sandbox == local.sandbox
-                    && p != core::maintenance::slots::HostSlotPhase::Free
-            });
-        Ok((!resources_reclaimed || has_non_free_slot).then_some(local.sandbox))
-    }
-
     fn advance_lifecycle_resume(
         &self,
         intent: &AcceptedLifecycleIntent,
@@ -111,12 +74,22 @@ impl<H: ControllerHost> ControllerApplication<H> {
         let Some(_session) = self.acquire_lifecycle_session(intent, &context)? else {
             return Ok(false);
         };
-        if let Some(target_sandbox) = self.paused_reclaim_pending_for_resume(intent, &context)? {
+        let pending_reclaim_sandbox = {
+            let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+            let state = inner
+                .journal
+                .lifecycle_work_state(intent, &context)
+                .map_err(map_journal)?;
+            (state.local_operation.is_none())
+                .then_some(state.local)
+                .flatten()
+                .map(|local| local.sandbox)
+        };
+        if let Some(target_sandbox) = pending_reclaim_sandbox
+            && self.cleanup_sandboxes()?.contains(&target_sandbox)
+        {
             self.advance_current_workflow(target_sandbox)?;
-            if self
-                .paused_reclaim_pending_for_resume(intent, &context)?
-                .is_some()
-            {
+            if self.cleanup_sandboxes()?.contains(&target_sandbox) {
                 return Ok(false);
             }
         }
@@ -406,5 +379,84 @@ impl<H: ControllerHost> ControllerApplication<H> {
             }
             Some(_) | None => Ok(None),
         }
+    }
+
+    // Contract B (C-3): called only by the owner of `ActiveSandbox` for a
+    // `Dispatched`/`OutcomeUnknown` `PrepareVm { source: Some(_) }` under
+    // terminal `Revoking` after readonly observation returned `None`.
+    // - If unlaunched, `host.reclaim_incomplete_prepare` resets restore staging
+    //   and records aborted unlaunched state so `observe_capture_action` returns
+    //   `DefinitiveFailure`.
+    // - If already launched/loaded, `host.reclaim_incomplete_prepare` no-ops so
+    //   `observe_capture_action` returns `ObservedSuccess` and
+    //   `record_late_startup` converges via `StopVm + CleanupVm`.
+    pub(super) fn reclaim_terminal_restore_prepare(
+        &self,
+        host: &H,
+        action: &WorkAction<core::EffectId>,
+    ) -> Result<Option<sandproof_protocol::WorkReceipt<H::Evidence>>, ApplicationError> {
+        let core::Command::PrepareVm {
+            sandbox,
+            epoch,
+            generation,
+            vm,
+            slot,
+            source: Some(_),
+        } = *action.command.command()
+        else {
+            return Ok(None);
+        };
+        let (phase, terminal) = {
+            let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+            let world = inner.journal.world().map_err(map_journal)?;
+            let Some(row) = world.sandbox_record(sandbox) else {
+                return Ok(None);
+            };
+            let is_kill_abort = row.current_operation.is_some_and(|op| {
+                op.kind == core::OperationKind::Kill
+                    && op.epoch == row.epoch
+                    && matches!(
+                        op.status,
+                        core::OperationStatus::Pending | core::OperationStatus::OutcomeUnknown
+                    )
+            }) && epoch.checked_add(1) == Some(row.epoch)
+                && row.current_vm.is_none()
+                && row.net_slot.is_none()
+                && matches!(
+                    world.effect_status(&action.command),
+                    Some(core::EffectStatus::Dispatched | core::EffectStatus::OutcomeUnknown)
+                );
+            let is_compensating_abort = row.epoch == epoch
+                && core::terminal::startup_effect_in_current_abort(&world, &action.command);
+            if !row.terminal
+                || row.phase != core::Phase::Revoking
+                || row.generation != generation
+                || !(is_compensating_abort || is_kill_abort)
+                || !world
+                    .logical_effect(&action.command.logical)
+                    .is_some_and(|logical| {
+                        matches!(logical.origin, core::EffectOrigin::Operation(origin)
+                            if world.operation_record(origin).is_some_and(|op|
+                                op.operation.kind == core::OperationKind::Resume))
+                    })
+            {
+                return Ok(None);
+            }
+            if world.vm_record(vm).is_some() || world.slot_record(slot).is_some() {
+                return Ok(None);
+            }
+            (row.phase, row.terminal)
+        };
+        host.reclaim_incomplete_prepare(action)?;
+        Ok(self
+            .observe_capture_action(host, action)?
+            .and_then(|receipt| {
+                super::crash_dispatch::filter_observed_receipt(
+                    action.command.command(),
+                    receipt,
+                    phase,
+                    terminal,
+                )
+            }))
     }
 }

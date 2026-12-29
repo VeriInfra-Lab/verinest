@@ -146,6 +146,15 @@ impl<H: ControllerHost> NativeDataPort<H> {
     }
 }
 
+/// Unified relay transport returned by authorization+launch: either a fast
+/// persistent `relay-mux` Unix stream (0 `fork/execve`, 0 `fsync`) or a
+/// per-request spawned `relay` child process.
+pub(crate) enum RelayHandle {
+    #[cfg(unix)]
+    Mux(std::os::unix::net::UnixStream),
+    Child(TrackedRelayChild),
+}
+
 /// `InternalServer` invokes this only AFTER mTLS and complete node/header checks.
 /// The native application checks full durable current identity again. Only the
 /// original guest credential is forwarded; it never returns to the center.
@@ -166,8 +175,18 @@ pub async fn handle_internal<H: ControllerHost + Send + 'static>(
         identity,
         context,
     };
-    handle_prepared_for_session(
-        move |permit, control| application.spawn_data_relay(permit, control),
+    handle_prepared_for_session_relay(
+        move |permit, control| {
+            #[cfg(unix)]
+            {
+                if let Some(stream) = application.connect_data_relay_mux(permit, control)? {
+                    return Ok(RelayHandle::Mux(stream));
+                }
+            }
+            application
+                .spawn_data_relay(permit, control)
+                .map(RelayHandle::Child)
+        },
         Some(gateway),
         Some(session_id),
         request,
@@ -221,11 +240,42 @@ async fn handle_prepared<P: DataAuthorization>(
     + Sync
     + 'static,
 ) -> Response<Body> {
-    handle_prepared_for_session(launch, gateway, None, request, selection, authorize).await
+    handle_prepared_for_session_relay(
+        move |permit, control| launch(permit, control).map(RelayHandle::Child),
+        gateway,
+        None,
+        request,
+        selection,
+        authorize,
+    )
+    .await
 }
 
 async fn handle_prepared_for_session<P: DataAuthorization>(
     launch: impl Fn(&P, bool) -> Result<TrackedRelayChild, PortError> + Send + Sync + 'static,
+    gateway: Option<Arc<Gateway>>,
+    session_id: Option<String>,
+    request: Request<Body>,
+    selection: (DataKind, bool),
+    authorize: impl Fn(DataKind, Option<&Arc<HostBranchObservation>>) -> Authorization<P>
+    + Send
+    + Sync
+    + 'static,
+) -> Response<Body> {
+    handle_prepared_for_session_relay(
+        move |permit, control| launch(permit, control).map(RelayHandle::Child),
+        gateway,
+        session_id,
+        request,
+        selection,
+        authorize,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn handle_prepared_for_session_relay<P: DataAuthorization>(
+    launch: impl Fn(&P, bool) -> Result<RelayHandle, PortError> + Send + Sync + 'static,
     gateway: Option<Arc<Gateway>>,
     session_id: Option<String>,
     mut request: Request<Body>,
@@ -304,7 +354,7 @@ async fn handle_prepared_for_session<P: DataAuthorization>(
         Some(Err(rejection)) => return rejection,
         None => return response(StatusCode::UNAUTHORIZED),
     };
-    let (permit, child) = match launch_authorized(
+    let (permit, handle) = match launch_authorized(
         &Arc::new(launch),
         permit,
         (kind, control, guest_credential.as_deref()),
@@ -320,7 +370,80 @@ async fn handle_prepared_for_session<P: DataAuthorization>(
         }
         Err(status) => return response(status),
     };
-    forward_via_relay_with_activity(permit, child, request, limits, lease, activity_lease).await
+    match handle {
+        RelayHandle::Child(child) => {
+            forward_via_relay_with_activity(
+                permit,
+                drain::RelayProcess::new(child),
+                request,
+                limits,
+                lease,
+                activity_lease,
+            )
+            .await
+        }
+        #[cfg(unix)]
+        RelayHandle::Mux(stream) => {
+            forward_via_mux_with_activity(permit, stream, request, limits, lease, activity_lease)
+                .await
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn forward_via_mux_with_activity(
+    mut permit: impl DataAuthorization,
+    stream: std::os::unix::net::UnixStream,
+    request: Request<Body>,
+    limits: Option<&TransferLimits>,
+    lease: Option<Arc<admission::Lease>>,
+    activity_lease: Option<Arc<ActivityLeaseGuard>>,
+) -> Response<Body> {
+    let Ok(stream) = connect_relay_mux_stream(stream) else {
+        return response(StatusCode::BAD_GATEWAY);
+    };
+    let tunnel = WriteIdle::new(
+        stream,
+        limits.map(|limits| Duration::from_secs(limits.write_idle_seconds)),
+    );
+    let mut builder = http1::Builder::new();
+    if limits.is_some() {
+        builder.max_buf_size(64 * 1024);
+    }
+    let handshake =
+        until_revoked(permit.revocation(), builder.handshake(TokioIo::new(tunnel))).await;
+    let Some(Ok((mut sender, connection))) = handshake else {
+        return response(if handshake.is_none() {
+            StatusCode::UNAUTHORIZED
+        } else {
+            StatusCode::BAD_GATEWAY
+        });
+    };
+    let connection_lease = lease.clone();
+    let connection_activity_lease = activity_lease.clone();
+    let mut connection_revocation = permit.revocation().clone();
+    let drain = permit.drain().clone();
+    tokio::spawn(async move {
+        let _ = until_revoked(&mut connection_revocation, connection).await;
+        drop(connection_lease);
+        drop(connection_activity_lease);
+        drop(drain);
+    });
+    let response = until_revoked(
+        permit.revocation(),
+        forward_request(&mut sender, request, limits),
+    )
+    .await
+    .unwrap_or_else(|| response(StatusCode::UNAUTHORIZED));
+    let response = drain::DrainBody::wrap(response, permit.drain().clone());
+    match (lease, activity_lease) {
+        (Some(lease), Some(activity_lease)) => {
+            hold_response(response, Arc::new((lease, activity_lease)))
+        }
+        (Some(lease), None) => hold_response(response, lease),
+        (None, Some(activity_lease)) => hold_response(response, activity_lease),
+        (None, None) => response,
+    }
 }
 
 #[cfg(test)]
@@ -464,6 +587,234 @@ pub async fn relay() -> Result<(), Box<dyn Error>> {
 #[cfg(target_os = "linux")]
 pub async fn relay_branch(port: BranchRelayPort) -> Result<(), Box<dyn Error>> {
     relay_to(SocketAddrV4::new(GUEST_ADDRESS, port.get())).await
+}
+
+#[cfg(unix)]
+const MAX_RELAY_MUX_CONNECTIONS: usize = 64;
+#[cfg(unix)]
+const MAX_RELAY_MUX_PATH_BYTES: usize = 100;
+
+/// Persistent per-VM netns relay multiplexer. Binds a `0o600` Unix domain socket
+/// inside the VM netns, prints `READY\n` to stdout, and relays each concurrent
+/// accepted Unix connection bidirectionally to `ENVD_ADDRESS` using pure safe
+/// Tokio (zero `unsafe`). Unlinks `sock_path` on exit.
+///
+/// # Errors
+/// Fails if `sock_path` is invalid, binding/chmod fails, or stdout write fails.
+#[cfg(unix)]
+pub async fn relay_mux(sock_path: std::path::PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(target_os = "linux")]
+    let target = std::net::SocketAddr::from(ENVD_ADDRESS);
+    #[cfg(not(target_os = "linux"))]
+    let target = std::net::SocketAddr::from(([172, 16, 0, 2], 49_983));
+    relay_mux_to(sock_path, target, MAX_RELAY_MUX_CONNECTIONS, None)
+        .await
+        .map_err(|err| err as Box<dyn std::error::Error>)
+}
+
+/// Hook helper used by `DataAccessPort::connect_data_relay_mux` once wired by
+/// Coordinator at PR-9 integration.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub(crate) fn connect_relay_mux_stream(
+    stream: std::os::unix::net::UnixStream,
+) -> io::Result<tokio::net::UnixStream> {
+    stream.set_nonblocking(true)?;
+    tokio::net::UnixStream::from_std(stream)
+}
+
+#[cfg(unix)]
+struct SocketUnlinkGuard(std::path::PathBuf);
+
+#[cfg(unix)]
+impl Drop for SocketUnlinkGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(unix)]
+async fn relay_mux_to(
+    sock_path: std::path::PathBuf,
+    target: std::net::SocketAddr,
+    max_connections: usize,
+    shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    let raw = sock_path
+        .to_str()
+        .ok_or("relay-mux socket path is not UTF-8")?;
+    if !sock_path.is_absolute() || raw.len() > MAX_RELAY_MUX_PATH_BYTES || raw.contains('\0') {
+        return Err("relay-mux requires an absolute UTF-8 socket path <= 100 bytes".into());
+    }
+    let parent = sock_path
+        .parent()
+        .ok_or("relay-mux socket parent missing")?;
+    match std::fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            use std::os::unix::fs::MetadataExt as _;
+            if !meta.is_dir() {
+                return Err("relay-mux socket parent is not a directory".into());
+            }
+            if (meta.mode() & 0o077) != 0 {
+                return Err("relay-mux socket parent has untrusted group/other permissions".into());
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let self_uid = std::fs::metadata("/proc/self")?.uid();
+                if meta.uid() != self_uid {
+                    return Err("relay-mux socket parent owner mismatch".into());
+                }
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
+        }
+        Err(err) => return Err(err.into()),
+    }
+    match std::fs::symlink_metadata(&sock_path) {
+        Ok(meta) if meta.is_dir() => {
+            return Err("relay-mux socket path is a directory".into());
+        }
+        Ok(_) => {
+            std::fs::remove_file(&sock_path)?;
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    let listener = tokio::net::UnixListener::bind(&sock_path)?;
+    let _unlink = SocketUnlinkGuard(sock_path.clone());
+    std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))?;
+    {
+        let mut stdout = io::stdout().lock();
+        writeln!(stdout, "READY")?;
+        stdout.flush()?;
+    }
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(max_connections.max(1)));
+    let mut shutdown = shutdown;
+    loop {
+        let accepted = match shutdown.as_mut() {
+            Some(rx) => tokio::select! {
+                _ = rx => break,
+                res = listener.accept() => res?,
+            },
+            None => listener.accept().await?,
+        };
+        let (mut unix_stream, _) = accepted;
+        let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
+            drop(unix_stream);
+            continue;
+        };
+        tokio::spawn(async move {
+            let _permit = permit;
+            if let Ok(mut tcp_stream) = tokio::net::TcpStream::connect(target).await {
+                let _ = tcp_stream.set_nodelay(true);
+                let _ = tokio::io::copy_bidirectional(&mut unix_stream, &mut tcp_stream).await;
+            }
+        });
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, test))]
+mod relay_mux_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn relay_mux_binds_0600_socket_relays_concurrently_and_unlinks() {
+        let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_listener.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (mut socket, _) = echo_listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 64];
+                    let n = socket.read(&mut buf).await.unwrap();
+                    socket.write_all(&buf[..n]).await.unwrap();
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let sock_path =
+            std::env::temp_dir().join(format!("sp-rmux-test-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock_path);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let server_path = sock_path.clone();
+        let server_task = tokio::spawn(async move {
+            relay_mux_to(server_path, echo_addr, 8, Some(shutdown_rx)).await
+        });
+
+        for _ in 0..100 {
+            if sock_path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(sock_path.exists(), "relay-mux socket was not created");
+        let mode = std::fs::symlink_metadata(&sock_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let mut handles = Vec::new();
+        for i in 0..4 {
+            let p = sock_path.clone();
+            handles.push(tokio::spawn(async move {
+                let mut stream = tokio::net::UnixStream::connect(&p).await.unwrap();
+                let msg = format!("ping-{i}");
+                stream.write_all(msg.as_bytes()).await.unwrap();
+                stream.shutdown().await.unwrap();
+                let mut out = String::new();
+                stream.read_to_string(&mut out).await.unwrap();
+                assert_eq!(out, msg);
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        echo_task.await.unwrap();
+        let _ = shutdown_tx.send(());
+        server_task.await.unwrap().unwrap();
+        assert!(!sock_path.exists(), "relay-mux socket must unlink on exit");
+    }
+
+    #[tokio::test]
+    async fn relay_mux_rejects_untrusted_mode_and_symlink_parent_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let echo_addr: std::net::SocketAddr = "127.0.0.1:49983".parse().unwrap();
+
+        // 0o777 parent directory must be rejected.
+        let wide_dir = dir.path().join("wide");
+        std::fs::create_dir(&wide_dir).unwrap();
+        std::fs::set_permissions(&wide_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let err = relay_mux_to(wide_dir.join("m.s"), echo_addr, 4, None)
+            .await
+            .expect_err("0o777 parent dir must fail closed");
+        assert!(err.to_string().contains("untrusted"), "got {err}");
+
+        // Symlink parent directory must be rejected.
+        let real_dir = dir.path().join("real");
+        std::fs::create_dir(&real_dir).unwrap();
+        std::fs::set_permissions(&real_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link_dir = dir.path().join("link");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        let err = relay_mux_to(link_dir.join("m.s"), echo_addr, 4, None)
+            .await
+            .expect_err("symlink parent dir must fail closed");
+        assert!(err.to_string().contains("not a directory"), "got {err}");
+    }
 }
 
 #[cfg(target_os = "linux")]

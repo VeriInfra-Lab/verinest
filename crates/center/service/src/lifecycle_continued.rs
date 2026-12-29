@@ -133,6 +133,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         authority
             .accept_lifecycle_resume_observation(observation)
             .map_err(authority_error)?;
+        self.notify_session_state_changed(session);
         let state = AuthorityPort::snapshot(&mut *authority).map_err(authority_error)?;
         let current = state
             .lifecycle_session(owner, session)

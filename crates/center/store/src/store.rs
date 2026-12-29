@@ -10,7 +10,7 @@ use std::{
 pub(crate) mod diagnostics;
 use diagnostics::{Failure, Phase};
 
-const MAX_BLOCK_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BLOCK_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_HEALTH_CHECK_TTL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +44,16 @@ pub(crate) fn classify_cas_response(
         Some(3) => CasWriteOutcome::StoreErr(StoreError::InvalidRecord),
         Some(4) => CasWriteOutcome::StoreErr(StoreError::Conflict),
         _ => CasWriteOutcome::FenceUnknown,
+    }
+}
+
+pub(crate) fn classify_read_confirm_response(query_result: Option<i64>) -> Result<(), StoreError> {
+    match query_result {
+        Some(0) => Ok(()),
+        Some(1) => Err(StoreError::Missing),
+        Some(3) => Err(StoreError::InvalidRecord),
+        Some(4) => Err(StoreError::Conflict),
+        _ => Err(StoreError::Unavailable),
     }
 }
 
@@ -195,6 +205,8 @@ pub struct RedisLedger<T> {
     write_fenced: bool,
     last_healthy_at: Option<Instant>,
     health_check_count: u64,
+    write_count: u64,
+    read_confirm_count: u64,
     _state: std::marker::PhantomData<T>,
 }
 
@@ -210,6 +222,14 @@ impl<T: ControlState> RedisLedger<T> {
     #[must_use]
     pub const fn health_check_count(&self) -> u64 {
         self.health_check_count
+    }
+    #[must_use]
+    pub const fn write_count(&self) -> u64 {
+        self.write_count
+    }
+    #[must_use]
+    pub const fn read_confirm_count(&self) -> u64 {
+        self.read_confirm_count
     }
 
     /// Explicit provisioning only; never called by ordinary startup/recovery.
@@ -261,6 +281,8 @@ impl<T: ControlState> RedisLedger<T> {
             write_fenced: false,
             last_healthy_at: None,
             health_check_count: 0,
+            write_count: 0,
+            read_confirm_count: 0,
             _state: std::marker::PhantomData,
         };
         ledger.reconnect()?;
@@ -360,6 +382,55 @@ impl<T: ControlState> RedisLedger<T> {
         })
     }
 
+    /// Read-only confirmation against Redis without `HSET`, AOF `fsync`, or
+    /// JSON decode on hit. Uses the steady-state `health_check_ttl` cache.
+    /// Any mismatch or disconnect clears the health cache and raises the write
+    /// fence so subsequent writes require explicit recovery.
+    /// # Errors
+    /// Rejects unhealthy, missing, stale, corrupt, or disconnected storage.
+    pub fn read_confirm(&mut self, expected: &Observed<T>) -> Result<(), StoreError> {
+        permits_commit_start(self.write_fenced)?;
+        if expected.deployment != self.config.deployment {
+            self.last_healthy_at = None;
+            self.write_fenced = true;
+            return Err(StoreError::InvalidRecord);
+        }
+        let deadline = self.deadline();
+        if let Err(error) = self.check_health(deadline) {
+            self.last_healthy_at = None;
+            self.write_fenced = true;
+            return Err(error);
+        }
+        self.read_confirm_count = self.read_confirm_count.saturating_add(1);
+        let revision = expected.revision.get().to_string();
+        let mut command = redis::cmd("EVAL");
+        command
+            .arg(scripts::READ_CONFIRM)
+            .arg(1)
+            .arg(self.config.key())
+            .arg(self.config.deployment.as_str())
+            .arg(T::FORMAT_VERSION)
+            .arg(&revision)
+            .arg(self.config.max_block_bytes)
+            .arg(expected.encoded.as_slice());
+        let query_result = self.query::<i64>(&mut command, deadline, Phase::Read);
+        match query_result {
+            Ok(code) => {
+                let classified = classify_read_confirm_response(Some(code));
+                if classified.is_err() {
+                    self.last_healthy_at = None;
+                    self.write_fenced = true;
+                }
+                classified
+            }
+            Err(error) => {
+                self.last_healthy_at = None;
+                self.write_fenced = true;
+                Err(error)
+            }
+        }
+    }
+
     /// # Errors
     /// Refuses while write-fenced; CAS conflicts do not mutate the record.
     /// Any write transport/error/late health failure is `OutcomeUnknown`.
@@ -437,6 +508,7 @@ impl<T: ControlState> RedisLedger<T> {
             .arg(expected.map_or(&[][..], |value| value.encoded.as_slice()));
         let query_code = self.query::<i64>(&mut command, deadline, Phase::Cas).ok();
         let post_health_ok = if query_code == Some(0) {
+            self.write_count = self.write_count.saturating_add(1);
             self.last_healthy_at = None;
             self.check_health(deadline).is_ok()
         } else {
@@ -516,6 +588,49 @@ impl<T: ControlState> RedisLedger<T> {
         result
     }
 
+    fn query_pipeline<R: redis::FromRedisValue>(
+        &mut self,
+        pipe: &redis::Pipeline,
+        deadline: Instant,
+        phase: Phase,
+    ) -> Result<R, StoreError> {
+        let started = Instant::now();
+        let remaining = deadline
+            .checked_duration_since(started)
+            .filter(|value| !value.is_zero())
+            .ok_or_else(|| {
+                diagnostics::emit(
+                    phase,
+                    Failure::BudgetExpired,
+                    Duration::ZERO,
+                    Duration::ZERO,
+                );
+                StoreError::Unavailable
+            })?;
+        let mut failure = Failure::MissingConnection;
+        let result = (|| {
+            let connection = self.connection.as_mut().ok_or(StoreError::Unavailable)?;
+            failure = Failure::ReadTimeoutSetup;
+            connection
+                .set_read_timeout(Some(remaining))
+                .map_err(|_| StoreError::Unavailable)?;
+            failure = Failure::WriteTimeoutSetup;
+            connection
+                .set_write_timeout(Some(remaining))
+                .map_err(|_| StoreError::Unavailable)?;
+            pipe.query(connection).map_err(|error| {
+                failure = diagnostics::classify(&error);
+                StoreError::Unavailable
+            })
+        })();
+        if result.is_err() {
+            self.connection = None;
+            self.last_healthy_at = None;
+            diagnostics::emit(phase, failure, started.elapsed(), remaining);
+        }
+        result
+    }
+
     fn check_health(&mut self, deadline: Instant) -> Result<(), StoreError> {
         if !self.config.health_check_ttl.is_zero()
             && self
@@ -526,11 +641,21 @@ impl<T: ControlState> RedisLedger<T> {
         }
         self.last_healthy_at = None;
         self.health_check_count = self.health_check_count.saturating_add(1);
-        let info: String = self.query(
-            redis::cmd("INFO").arg("server"),
-            deadline,
-            Phase::ServerHealth,
-        )?;
+        let mut pipe = redis::pipe();
+        pipe.cmd("INFO")
+            .arg("server")
+            .cmd("CONFIG")
+            .arg("GET")
+            .arg("appendonly")
+            .arg("appendfsync")
+            .arg("maxmemory-policy")
+            .arg("no-appendfsync-on-rewrite")
+            .arg("aof-load-truncated")
+            .arg("maxmemory")
+            .cmd("INFO")
+            .arg("persistence");
+        let (info, settings, persistence): (String, BTreeMap<String, String>, String) =
+            self.query_pipeline(&pipe, deadline, Phase::ServerHealth)?;
         if info_field(&info, "redis_version") != Some(REDIS_VERSION) {
             diagnostics::emit(
                 Phase::ServerHealth,
@@ -540,18 +665,6 @@ impl<T: ControlState> RedisLedger<T> {
             );
             return Err(StoreError::Configuration);
         }
-        let settings: BTreeMap<String, String> = self.query(
-            redis::cmd("CONFIG")
-                .arg("GET")
-                .arg("appendonly")
-                .arg("appendfsync")
-                .arg("maxmemory-policy")
-                .arg("no-appendfsync-on-rewrite")
-                .arg("aof-load-truncated")
-                .arg("maxmemory"),
-            deadline,
-            Phase::SettingsHealth,
-        )?;
         let memory = self.config.redis_memory_bytes.to_string();
         for (key, required) in [
             ("appendonly", "yes"),
@@ -571,11 +684,6 @@ impl<T: ControlState> RedisLedger<T> {
                 return Err(StoreError::Configuration);
             }
         }
-        let persistence: String = self.query(
-            redis::cmd("INFO").arg("persistence"),
-            deadline,
-            Phase::PersistenceHealth,
-        )?;
         for (key, required) in [
             ("loading", "0"),
             ("aof_enabled", "1"),

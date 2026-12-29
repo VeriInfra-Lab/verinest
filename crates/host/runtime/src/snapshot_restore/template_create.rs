@@ -919,7 +919,7 @@ fn stage_verified_template_files(
     target_user: u32,
     target_group: u32,
     use_file_backend: bool,
-    track_dirty_pages: bool,
+    _track_dirty_pages: bool,
     start: Instant,
 ) -> Result<StagedTemplateFiles, RuntimeError> {
     matches_entry(&bundle.dir, OsStr::new(BASE_STATE_FILE), &bundle.base_state)?;
@@ -980,12 +980,6 @@ fn stage_verified_template_files(
     )
     .map_err(std::io::Error::from)?;
     backing_dir.set_permissions(std::fs::Permissions::from_mode(0o500))?;
-    super::sync_restore_staging(
-        jail_root,
-        &backing_dir,
-        &disk_file,
-        track_dirty_pages.then_some(&memory_file),
-    )?;
     drop((state_file, memory_file, disk_file));
 
     if FileStamp::from_metadata(&bundle.base_state.metadata()?) != bundle.base_state_stamp
@@ -1338,6 +1332,7 @@ impl Runtime {
             bundle,
             layout,
             prewarm_net,
+            None,
             || prewarm_net.cloned(),
             |_, _| Ok(()),
         )
@@ -1369,12 +1364,50 @@ impl Runtime {
         spec.track_dirty_pages = track_dirty_pages;
         spec.resume_vm = resume_vm;
         self.validate_template_launch_preconditions(id, &spec, layout, None)?;
+        self.create_from_verified_template_snapshot_with_prewarm_intent(
+            id,
+            bundle,
+            layout,
+            track_dirty_pages,
+            resume_vm,
+            timeout,
+            None,
+            claim_prewarm,
+        )
+    }
+
+    /// Fast-create a sandbox from a verified template bundle, persisting
+    /// `prewarm_shell_id` in `prepare-intent.json` before invoking `claim_prewarm`.
+    /// # Errors
+    /// Returns [`RuntimeError`] if validation, bundle inspection checks,
+    /// network adoption, cloning, jail launch, or `/snapshot/load` fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_from_verified_template_snapshot_with_prewarm_intent(
+        &self,
+        id: &str,
+        bundle: &VerifiedTemplateBundle,
+        layout: Option<&SnapshotLayout>,
+        track_dirty_pages: bool,
+        resume_vm: bool,
+        timeout: Duration,
+        prewarm_shell_id: Option<String>,
+        claim_prewarm: impl FnOnce() -> Option<PrewarmedNetworkHandoff>,
+    ) -> Result<LoadedSnapshotObservation, RuntimeError> {
+        let mut spec = TemplateSnapshotSpec::for_fast_create(
+            &bundle.template_dir,
+            self.config.memory_mib,
+            timeout,
+        );
+        spec.track_dirty_pages = track_dirty_pages;
+        spec.resume_vm = resume_vm;
+        self.validate_template_launch_preconditions(id, &spec, layout, None)?;
         self.create_from_template_snapshot_with_bundle_inner(
             id,
             &spec,
             bundle,
             layout,
             None,
+            prewarm_shell_id,
             claim_prewarm,
             |_, _| Ok(()),
         )
@@ -1552,6 +1585,7 @@ impl Runtime {
             &bundle,
             layout,
             prewarm_net,
+            None,
             || prewarm_net.cloned(),
             prepare_uffd,
         )
@@ -1598,6 +1632,7 @@ impl Runtime {
         bundle: &VerifiedTemplateBundle,
         layout: Option<&SnapshotLayout>,
         _prewarm_net: Option<&PrewarmedNetworkHandoff>,
+        prewarm_shell_id: Option<String>,
         claim_prewarm: impl FnOnce() -> Option<PrewarmedNetworkHandoff>,
         prepare_uffd: impl FnOnce(&Path, &Path) -> Result<(), RuntimeError>,
     ) -> Result<LoadedSnapshotObservation, RuntimeError> {
@@ -1641,7 +1676,8 @@ impl Runtime {
         };
 
         let mut _gate = None;
-        let prepare_intent = self.build_prepare_intent(id, 0, None, Some(intent.clone()))?;
+        let prepare_intent =
+            self.build_prepare_intent(id, 0, prewarm_shell_id, Some(intent.clone()))?;
         let mut prepare_uffd = Some(prepare_uffd);
         let mut claim_prewarm = Some(claim_prewarm);
 

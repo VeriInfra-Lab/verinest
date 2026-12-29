@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 const TABLE: &str = "CREATE TABLE controller_source_work(id INTEGER PRIMARY KEY CHECK(id=1),state_json BLOB NOT NULL,sha256 BLOB NOT NULL CHECK(length(sha256)=32),reserve_bytes INTEGER NOT NULL CHECK(reserve_bytes>0))";
 const RECORDS_TABLE: &str = "CREATE TABLE controller_source_work_records(id INTEGER PRIMARY KEY CHECK(id>=1),state_json BLOB NOT NULL,sha256 BLOB NOT NULL CHECK(length(sha256)=32),reserve_bytes INTEGER NOT NULL CHECK(reserve_bytes>0),work_key BLOB UNIQUE CHECK(work_key IS NULL OR length(work_key)=32))";
 const METADATA_BYTES: u64 = 8192;
-const VALUE_LIMIT: u64 = 16 * 1024 * 1024;
+const VALUE_LIMIT: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -389,6 +389,16 @@ impl<H: ControllerHost> ControllerApplication<H> {
         action: &WorkAction<core::EffectId>,
     ) -> Result<Result<WorkReceipt<H::Evidence>, crate::WorkerTransportError>, ApplicationError>
     {
+        self.execute_capture_action_in_world(host, action, None)
+    }
+
+    pub(super) fn execute_capture_action_in_world(
+        &self,
+        host: &H,
+        action: &WorkAction<core::EffectId>,
+        world_override: Option<&core::World>,
+    ) -> Result<Result<WorkReceipt<H::Evidence>, crate::WorkerTransportError>, ApplicationError>
+    {
         if let Some((work, permit)) = self.original_continue_execution_context(action)? {
             return Ok(host.execute_lifecycle_original_continue(action, &work, &permit));
         }
@@ -400,7 +410,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 .observe_unlaunched_abort(action, &permit)
                 .ok_or(crate::WorkerTransportError::ReplyLost));
         }
-        let Some((record, expected)) = self.capture_action_context(action)? else {
+        let Some((record, expected)) = self.capture_action_context(action, world_override)? else {
             return Ok(host.execute(action));
         };
         let full = record
@@ -501,7 +511,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         if let Some(permit) = self.unlaunched_abort_permit(action)? {
             return Ok(host.observe_unlaunched_abort(action, &permit));
         }
-        let Some((record, expected)) = self.capture_action_context(action)? else {
+        let Some((record, expected)) = self.capture_action_context(action, None)? else {
             return Ok(host.observe(action));
         };
         let full = record
@@ -546,17 +556,35 @@ impl<H: ControllerHost> ControllerApplication<H> {
     fn capture_action_context(
         &self,
         action: &WorkAction<core::EffectId>,
+        world_override: Option<&core::World>,
     ) -> Result<Option<CaptureActionContext>, ApplicationError> {
         let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
-        let Some(record) = inner
-            .journal
-            .lifecycle_capture_action_record(action)
-            .map_err(map_journal)?
-        else {
+        let record = if action.identity.logical_action.as_str() == "speculative-0"
+            && matches!(
+                action.command.command(),
+                core::Command::CleanupVm { .. } | core::Command::CleanupSlot { .. }
+            ) {
+            inner
+                .journal
+                .lifecycle_capture_record(action.command.command().sandbox())
+                .map_err(map_journal)?
+        } else {
+            inner
+                .journal
+                .lifecycle_capture_action_record(action)
+                .map_err(map_journal)?
+        };
+        let Some(record) = record else {
             return Ok(None);
         };
-        let world = inner.journal.world().map_err(map_journal)?;
-        if !capture_action_matches(&world, &record, action) {
+        let owned_world;
+        let world = if let Some(sim_world) = world_override {
+            sim_world
+        } else {
+            owned_world = inner.journal.world().map_err(map_journal)?;
+            &owned_world
+        };
+        if !capture_action_matches(world, &record, action) {
             return Ok(None);
         }
         let expected = if matches!(

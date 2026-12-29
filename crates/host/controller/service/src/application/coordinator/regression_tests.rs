@@ -2030,12 +2030,49 @@ fn mid_pause_dispatched_cleanup_vm_crash_reopens_and_completes_unload() {
             app.advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
                 .unwrap()
         );
-        let progressed = app.advance_current_workflow(sandbox).unwrap();
-        assert!(!progressed, "CleanupVm crash must leave turn incomplete");
-        assert!(
-            !capture_state.lock().unwrap().physical_vm_cleaned,
-            "simulated crash must happen before physical VM cleanup finishes"
-        );
+        // PR-9 legitimately coalesces post-Paused CleanupVm speculatively, so
+        // stage the exact PR #1333 crash state (StopVm acknowledged, CleanupVm
+        // durably Dispatched without receipt) before reopening ControllerApplication.
+        {
+            let mut inner = app.inner.lock().unwrap();
+            loop {
+                let world = inner.journal.world().unwrap();
+                match core::workflow::next_step(&world, sandbox) {
+                    core::workflow::WorkflowStep::Apply(input) => {
+                        inner.journal.apply(*input, &mut NeverCrash).unwrap();
+                    }
+                    core::workflow::WorkflowStep::Claim => {
+                        let claimed = inner
+                            .journal
+                            .claim_next(Some(sandbox), &mut NeverCrash)
+                            .unwrap()
+                            .expect("expected claimable action after fast-commit Paused");
+                        if matches!(claimed.command.command(), core::Command::CleanupVm { .. }) {
+                            break;
+                        }
+                        assert!(
+                            matches!(claimed.command.command(), core::Command::StopVm { .. }),
+                            "unexpected pre-CleanupVm action: {:?}",
+                            claimed.command.command()
+                        );
+                        let stop_receipt = CrashRecoveryHost::receipt(&claimed, None);
+                        inner
+                            .journal
+                            .complete(&stop_receipt, &mut NeverCrash)
+                            .unwrap();
+                    }
+                    other => panic!("unexpected workflow step staging CleanupVm: {other:?}"),
+                }
+            }
+        }
+        {
+            let mut st = capture_state.lock().unwrap();
+            assert!(
+                !st.physical_vm_cleaned,
+                "simulated crash must happen before physical VM cleanup finishes"
+            );
+            st.crash_target = None;
+        }
     }
 
     // Reopen fresh ControllerApplication from the persisted SQLite DB.

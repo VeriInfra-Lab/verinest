@@ -559,6 +559,23 @@ impl CenterState {
             .map(|window| window.current)
             .ok_or(DecisionError::NotFound)
     }
+    /// Next unused request sequence for `owner` within `window`, scanning all
+    /// retained sandbox operations for the owner so independent clients/sandboxes
+    /// do not collide on `(owner, window, sequence)`.
+    /// Minimum returned value is `Some(1)`. Returns `None` if `u64::MAX` is used.
+    #[must_use]
+    pub fn public_next_sequence(&self, owner: &TenantId, window: RequestWindowId) -> Option<u64> {
+        let mut max_used: u64 = 0;
+        for record in &self.sandboxes {
+            for op in &record.operations {
+                let key = &op.intent.request.binding.key;
+                if key.owner == *owner && key.window == window {
+                    max_used = max_used.max(key.sequence.get());
+                }
+            }
+        }
+        max_used.checked_add(1)
+    }
     #[must_use]
     pub fn required_authority_bytes(&self) -> usize {
         self.bounds
@@ -594,6 +611,9 @@ impl CenterState {
             .iter()
             .filter_map(|record| {
                 let operation = record.operations.last()?;
+                if operation.resume_state_lost {
+                    return None;
+                }
                 if operation.unloaded.is_some()
                     && (operation.running().is_none() || record.unconfirmed_sdk_renewal().is_none())
                 {

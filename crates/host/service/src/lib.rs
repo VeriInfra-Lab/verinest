@@ -905,60 +905,22 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
             .as_protocol_id()
             .as_str()
             .to_owned();
-        let is_destroy = matches!(
-            intent.request.operation,
-            sandproof_protocol::lifecycle::LifecycleOperation::Destroy {}
-        );
-        let deadline =
-            is_destroy.then(|| tokio::time::Instant::now() + std::time::Duration::from_secs(10));
-        let session_notify = is_destroy.then(|| self.session_notify(&session));
-        loop {
-            let mut session_notified = session_notify
-                .as_ref()
-                .map(|notify| Box::pin(notify.notified()));
-            let mut global_notified =
-                is_destroy.then(|| Box::pin(self.session_notifier.global.notified()));
-            if let Some(fut) = session_notified.as_mut() {
-                fut.as_mut().enable();
-            }
-            if let Some(fut) = global_notified.as_mut() {
-                fut.as_mut().enable();
-            }
-            match self
-                .record_lifecycle_once(intent.clone(), context.clone())
-                .await
-            {
-                Ok((recorded, changed)) => {
-                    if changed {
-                        self.notify_session_changed(&session);
-                        self.wake_driver();
-                    }
-                    return Ok(recorded);
+        // H-7: never block Center's Background thread with a 10s synchronous wait loop
+        // inside record_lifecycle(Destroy); return promptly so observation::refresh
+        // stays well below health_window_ms = 6,000 ms, while waking the driver.
+        match self.record_lifecycle_once(intent, context).await {
+            Ok((recorded, changed)) => {
+                if changed {
+                    self.notify_session_changed(&session);
+                    self.wake_driver();
                 }
-                Err((mapped, true)) if is_destroy => {
-                    if !matches!(mapped, ReceiveError::Capacity) {
-                        self.wake_driver();
-                    }
-                    let Some(deadline) = deadline else {
-                        return Err(mapped);
-                    };
-                    let now = tokio::time::Instant::now();
-                    if now >= deadline {
-                        return Err(mapped);
-                    }
-                    let slice = (deadline - now).min(LONG_POLL_RECHECK_SLICE);
-                    let _ = tokio::time::timeout(slice, async {
-                        match (session_notified, global_notified) {
-                            (Some(s), Some(g)) => tokio::select! {
-                                () = s => {},
-                                () = g => {},
-                            },
-                            _ => std::future::pending::<()>().await,
-                        }
-                    })
-                    .await;
+                Ok(recorded)
+            }
+            Err((mapped, retryable)) => {
+                if retryable && !matches!(mapped, ReceiveError::Capacity) {
+                    self.wake_driver();
                 }
-                Err((mapped, _)) => return Err(mapped),
+                Err(mapped)
             }
         }
     }

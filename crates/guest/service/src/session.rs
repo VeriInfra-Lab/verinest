@@ -98,6 +98,49 @@ struct Initialized {
     last_activation_nonce: Option<String>,
 }
 
+/// Pure decision for live MMDS identity verification during `/init` or `/activate`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum GuestActivationIdentityDecision {
+    AcceptInitial,
+    AcceptSameInstance,
+    AcceptAuthorizedForkRotation,
+    RejectUnauthenticated,
+}
+
+/// Evaluate whether a live MMDS fetch authorizes initializing or rotating guest identity.
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+pub fn decide_guest_activation_identity(
+    metadata_instance_valid: bool,
+    metadata_template_valid: bool,
+    metadata_is_template_seal: bool,
+    metadata_hash_nonzero: bool,
+    request_matches_mmds_hash: bool,
+    has_existing_identity: bool,
+    same_instance: bool,
+    same_template: bool,
+) -> GuestActivationIdentityDecision {
+    if !metadata_instance_valid
+        || !metadata_template_valid
+        || metadata_is_template_seal
+        || !metadata_hash_nonzero
+        || !request_matches_mmds_hash
+    {
+        return GuestActivationIdentityDecision::RejectUnauthenticated;
+    }
+    if !has_existing_identity {
+        return GuestActivationIdentityDecision::AcceptInitial;
+    }
+    if !same_template {
+        return GuestActivationIdentityDecision::RejectUnauthenticated;
+    }
+    if same_instance {
+        GuestActivationIdentityDecision::AcceptSameInstance
+    } else {
+        GuestActivationIdentityDecision::AcceptAuthorizedForkRotation
+    }
+}
+
 /// Verified outcome of an idempotent single-request guest activation.
 pub struct ActivateOutcome {
     pub access_token: Zeroizing<String>,
@@ -254,35 +297,49 @@ impl<M: MetadataSource> Session<M> {
         Ok(())
     }
 
-    async fn verify_or_reuse_identity(
+    async fn verify_live_mmds_identity(
         &self,
-        current_hash: Option<[u8; 64]>,
         identity: Option<(String, String)>,
         digest: [u8; 64],
     ) -> Result<(String, String), ServiceError> {
-        if current_hash.is_some_and(|hash| bool::from(hash.ct_eq(&digest))) {
-            return identity.ok_or(ServiceError::Unavailable);
-        }
         let metadata = self.metadata.fetch().await?;
-        if metadata.instance_id.is_empty()
-            || metadata.template_id.is_empty()
-            || metadata.instance_id.contains('\0')
-            || metadata.template_id.contains('\0')
-            || metadata.instance_id.len() > self.limits.state_bytes
-            || metadata.template_id.len() > self.limits.state_bytes
-            || metadata.instance_id == crate::startup::TEMPLATE_SEAL_INSTANCE_ID
-            || bool::from(metadata.access_token_sha512.ct_eq(&[0_u8; 64]))
-            || identity
-                .as_ref()
-                .is_some_and(|(original_instance, original_template)| {
-                    original_instance != &metadata.instance_id
-                        || original_template != &metadata.template_id
-                })
-            || !bool::from(metadata.access_token_sha512.ct_eq(&digest))
-        {
-            return Err(ServiceError::Unauthenticated);
+        let metadata_instance_valid = !metadata.instance_id.is_empty()
+            && !metadata.instance_id.contains('\0')
+            && metadata.instance_id.len() <= self.limits.state_bytes;
+        let metadata_template_valid = !metadata.template_id.is_empty()
+            && !metadata.template_id.contains('\0')
+            && metadata.template_id.len() <= self.limits.state_bytes;
+        let metadata_is_template_seal =
+            metadata.instance_id == crate::startup::TEMPLATE_SEAL_INSTANCE_ID;
+        let metadata_hash_nonzero = !bool::from(metadata.access_token_sha512.ct_eq(&[0_u8; 64]));
+        let request_matches_mmds_hash = bool::from(metadata.access_token_sha512.ct_eq(&digest));
+        let (has_existing_identity, same_instance, same_template) = match identity.as_ref() {
+            Some((original_instance, original_template)) => (
+                true,
+                original_instance == &metadata.instance_id,
+                original_template == &metadata.template_id,
+            ),
+            None => (false, false, false),
+        };
+        match decide_guest_activation_identity(
+            metadata_instance_valid,
+            metadata_template_valid,
+            metadata_is_template_seal,
+            metadata_hash_nonzero,
+            request_matches_mmds_hash,
+            has_existing_identity,
+            same_instance,
+            same_template,
+        ) {
+            GuestActivationIdentityDecision::AcceptInitial
+            | GuestActivationIdentityDecision::AcceptSameInstance
+            | GuestActivationIdentityDecision::AcceptAuthorizedForkRotation => {
+                Ok((metadata.instance_id, metadata.template_id))
+            }
+            GuestActivationIdentityDecision::RejectUnauthenticated => {
+                Err(ServiceError::Unauthenticated)
+            }
         }
-        Ok((metadata.instance_id, metadata.template_id))
     }
 
     async fn apply_inner(
@@ -318,9 +375,7 @@ impl<M: MetadataSource> Session<M> {
                 Err(ServiceError::Unauthenticated)
             };
         }
-        let (instance, template) = self
-            .verify_or_reuse_identity(current_hash, identity, digest)
-            .await?;
+        let (instance, template) = self.verify_live_mmds_identity(identity, digest).await?;
         let timestamp_unix_ms = request.timestamp_unix_ms.take();
         let entropy_seed_hex = request.entropy_seed_hex.take();
         if timestamp_unix_ms == Some(0) {
@@ -629,6 +684,217 @@ mod tests {
         assert_eq!(
             wall_clock_date_args(1_000),
             ("@1.000".to_owned(), "@1".to_owned())
+        );
+    }
+
+    type MockMetadataState = Result<(String, String, [u8; 64]), ServiceError>;
+
+    struct MockMetadata {
+        fetch_count: std::sync::atomic::AtomicUsize,
+        current: std::sync::Mutex<MockMetadataState>,
+    }
+
+    impl MockMetadata {
+        fn new(instance_id: &str, template_id: &str, token: &str) -> Self {
+            Self {
+                fetch_count: std::sync::atomic::AtomicUsize::new(0),
+                current: std::sync::Mutex::new(Ok((
+                    instance_id.to_owned(),
+                    template_id.to_owned(),
+                    Sha512::digest(token.as_bytes()).into(),
+                ))),
+            }
+        }
+
+        fn set(&self, instance_id: &str, template_id: &str, hash: [u8; 64]) {
+            *self.current.lock().unwrap() =
+                Ok((instance_id.to_owned(), template_id.to_owned(), hash));
+        }
+
+        fn fetches(&self) -> usize {
+            self.fetch_count.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl MetadataSource for MockMetadata {
+        async fn fetch(&self) -> Result<Metadata, ServiceError> {
+            self.fetch_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (instance_id, template_id, access_token_sha512) =
+                self.current.lock().unwrap().clone()?;
+            Ok(Metadata {
+                instance_id,
+                template_id,
+                access_token_sha512,
+            })
+        }
+    }
+
+    fn test_limits() -> InitLimits {
+        InitLimits {
+            body_bytes: 4096,
+            token_bytes: 256,
+            state_bytes: 4096,
+            env_entries: 32,
+            in_flight: 4,
+            timeout: Duration::from_secs(5),
+        }
+    }
+
+    #[test]
+    fn decide_guest_activation_identity_matrix() {
+        assert_eq!(
+            decide_guest_activation_identity(true, true, false, true, true, false, false, false),
+            GuestActivationIdentityDecision::AcceptInitial
+        );
+        assert_eq!(
+            decide_guest_activation_identity(true, true, false, true, true, true, true, true),
+            GuestActivationIdentityDecision::AcceptSameInstance
+        );
+        assert_eq!(
+            decide_guest_activation_identity(true, true, false, true, true, true, false, true),
+            GuestActivationIdentityDecision::AcceptAuthorizedForkRotation
+        );
+        // Cross-template always rejected.
+        assert_eq!(
+            decide_guest_activation_identity(true, true, false, true, true, true, false, false),
+            GuestActivationIdentityDecision::RejectUnauthenticated
+        );
+        assert_eq!(
+            decide_guest_activation_identity(true, true, false, true, true, true, true, false),
+            GuestActivationIdentityDecision::RejectUnauthenticated
+        );
+        // Any invalid metadata / seal / zero hash / mismatched digest is rejected.
+        for (inst_ok, tmpl_ok, is_seal, nonzero, matches) in [
+            (false, true, false, true, true),
+            (true, false, false, true, true),
+            (true, true, true, true, true),
+            (true, true, false, false, true),
+            (true, true, false, true, false),
+        ] {
+            for has_existing in [false, true] {
+                assert_eq!(
+                    decide_guest_activation_identity(
+                        inst_ok,
+                        tmpl_ok,
+                        is_seal,
+                        nonzero,
+                        matches,
+                        has_existing,
+                        true,
+                        true,
+                    ),
+                    GuestActivationIdentityDecision::RejectUnauthenticated
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn session_always_fetches_mmds_and_authorizes_fork_rotation() {
+        let meta = MockMetadata::new("sbx-1", "tmpl-a", "tok-initial");
+        let session = Session::new(meta, test_limits()).unwrap();
+
+        // Initial activate fetches MMDS once.
+        let body_initial = br#"{"activationNonce":"nonce-1","accessToken":"tok-initial"}"#;
+        let out = session.activate(body_initial).await.unwrap();
+        assert_eq!(&*out.access_token, "tok-initial");
+        assert_eq!(session.metadata.fetches(), 1);
+
+        // Same-nonce replay reuses verified identity without extra MMDS fetch.
+        let replay = session.activate(body_initial).await.unwrap();
+        assert_eq!(&*replay.access_token, "tok-initial");
+        assert_eq!(session.metadata.fetches(), 1);
+
+        // Same-token replay with a new nonce MUST still fetch live MMDS (F-4.2).
+        session.metadata.set(
+            "sbx-1",
+            "tmpl-a",
+            Sha512::digest(b"tok-rotated-away").into(),
+        );
+        let body_new_nonce_stale = br#"{"activationNonce":"nonce-2","accessToken":"tok-initial"}"#;
+        assert_eq!(
+            session.activate(body_new_nonce_stale).await.err(),
+            Some(ServiceError::Unauthenticated)
+        );
+        assert_eq!(session.metadata.fetches(), 2);
+
+        // Same-token /init MUST also fetch live MMDS and fail if rotated away.
+        let init_stale = br#"{"accessToken":"tok-initial"}"#;
+        assert_eq!(
+            session.initialize(init_stale).await,
+            Err(ServiceError::Unauthenticated)
+        );
+        assert_eq!(session.metadata.fetches(), 3);
+
+        // Same-instance re-activation succeeds when MMDS matches.
+        session
+            .metadata
+            .set("sbx-1", "tmpl-a", Sha512::digest(b"tok-same-inst").into());
+        let out = session
+            .activate(br#"{"activationNonce":"nonce-3","accessToken":"tok-same-inst"}"#)
+            .await
+            .unwrap();
+        assert_eq!(&*out.access_token, "tok-same-inst");
+        assert_eq!(session.metadata.fetches(), 4);
+
+        // Authorized fork rotation (new instance_id, same template_id) succeeds and updates env.
+        session
+            .metadata
+            .set("sbx-fork-2", "tmpl-a", Sha512::digest(b"tok-fork").into());
+        let out = session
+            .activate(br#"{"activationNonce":"nonce-4","accessToken":"tok-fork"}"#)
+            .await
+            .unwrap();
+        assert_eq!(&*out.access_token, "tok-fork");
+        assert_eq!(session.metadata.fetches(), 5);
+        // Old token is invalidated.
+        assert_eq!(
+            session.authorize(Some("tok-same-inst")).await.err(),
+            Some(ServiceError::Unauthenticated)
+        );
+        let permit = session.authorize(Some("tok-fork")).await.unwrap();
+        assert_eq!(
+            permit
+                .defaults()
+                .env
+                .get("E2B_SANDBOX_ID")
+                .map(String::as_str),
+            Some("sbx-fork-2")
+        );
+        assert_eq!(
+            permit
+                .defaults()
+                .env
+                .get("E2B_TEMPLATE_ID")
+                .map(String::as_str),
+            Some("tmpl-a")
+        );
+        drop(permit);
+
+        // Seal instance_id is always rejected.
+        let seal_body =
+            "{\"activationNonce\":\"nonce-5\",\"accessToken\":\"tok-seal\"}".to_string();
+        session.metadata.set(
+            crate::startup::TEMPLATE_SEAL_INSTANCE_ID,
+            "tmpl-a",
+            Sha512::digest(b"tok-seal").into(),
+        );
+        assert_eq!(
+            session.activate(seal_body.as_bytes()).await.err(),
+            Some(ServiceError::Unauthenticated)
+        );
+
+        // Cross-template rotation is always rejected.
+        session
+            .metadata
+            .set("sbx-fork-3", "tmpl-b", Sha512::digest(b"tok-cross").into());
+        assert_eq!(
+            session
+                .activate(br#"{"activationNonce":"nonce-6","accessToken":"tok-cross"}"#)
+                .await
+                .err(),
+            Some(ServiceError::Unauthenticated)
         );
     }
 }

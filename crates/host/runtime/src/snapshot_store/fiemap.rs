@@ -79,6 +79,7 @@ fn extents_sorted_and_disjoint(extents: &[ExtentRecord]) -> bool {
 fn collect_fiemap_extents(file: &File) -> Option<Vec<ExtentRecord>> {
     let mut extents = Vec::new();
     let mut prev_end = 0_u64;
+    let mut saw_last = false;
     for item in Fiemap::with_flags(file, FiemapFlags::SYNC) {
         let ext = item.ok()?;
         if ext.fe_length == 0 {
@@ -90,12 +91,16 @@ fn collect_fiemap_extents(file: &File) -> Option<Vec<ExtentRecord>> {
             return None;
         }
         prev_end = logical_end;
+        saw_last = ext.fe_flags.contains(FiemapExtentFlags::LAST);
         extents.push(ExtentRecord {
             logical: ext.fe_logical,
             physical: ext.fe_physical,
             length: ext.fe_length,
             flags: ext.fe_flags,
         });
+    }
+    if !extents.is_empty() && !saw_last {
+        return None;
     }
     Some(extents)
 }

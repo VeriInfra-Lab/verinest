@@ -413,15 +413,27 @@ impl Gateway {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn resolve_authorized(
         &self,
         headers: &HeaderMap,
         token: &str,
         is_user_data_request: bool,
-    ) -> Result<ResolvedReady, Response<Body>> {
+        mut request_lease: Option<Arc<sandproof_api::admission::RequestLease>>,
+    ) -> Result<
+        (
+            ResolvedReady,
+            Option<Arc<sandproof_api::admission::RequestLease>>,
+        ),
+        Response<Body>,
+    > {
         let wake_deadline = tokio::time::Instant::now() + self.wake_timeout;
+        let mut tracked_session: Option<SessionId> = None;
         loop {
-            let notified = self.arm_wait_notify();
+            let notified = tracked_session
+                .as_ref()
+                .and_then(|session| self.arm_wait_session_notify(session))
+                .or_else(|| self.arm_wait_notify());
             let step = resolve_step(
                 Arc::clone(&self.routes),
                 self.hosts.clone(),
@@ -437,7 +449,7 @@ impl Gateway {
                 terminal_or_destroyed,
                 current_version,
             ) = match step {
-                Ok(AuthorizeStep::Ready(ready)) => return Ok(*ready),
+                Ok(AuthorizeStep::Ready(ready)) => return Ok((*ready, request_lease)),
                 Ok(AuthorizeStep::NeedsGate {
                     owner,
                     session,
@@ -445,14 +457,20 @@ impl Gateway {
                     auto_resume_enabled,
                     terminal_or_destroyed,
                     current_version,
-                }) => (
-                    owner,
-                    session,
-                    phase,
-                    auto_resume_enabled,
-                    terminal_or_destroyed,
-                    current_version,
-                ),
+                }) => {
+                    // Release Ordinary admission permit while waiting for wake so
+                    // long-running auto-resume waits never starve other requests.
+                    drop(request_lease.take());
+                    tracked_session = Some(session.clone());
+                    (
+                        owner,
+                        session,
+                        phase,
+                        auto_resume_enabled,
+                        terminal_or_destroyed,
+                        current_version,
+                    )
+                }
                 Err(PortError::NotFound | PortError::Invalid) => {
                     return Err(response(StatusCode::UNAUTHORIZED));
                 }
@@ -467,6 +485,21 @@ impl Gateway {
                 }
             };
 
+            let session_notified: Option<
+                std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+            > = match (self.arm_wait_session_notify(&session), notified) {
+                (Some(s), Some(g)) => Some(Box::pin(async move {
+                    tokio::select! {
+                        () = s => {},
+                        () = g => {},
+                    }
+                })),
+                (Some(s), None) => Some(s),
+                (None, g) => g.map(|fut| {
+                    fut as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+                }),
+            };
+
             match self.wake_map.enter_gate(
                 &session,
                 session_phase_to_auto_resume_kind(phase),
@@ -475,7 +508,7 @@ impl Gateway {
                 terminal_or_destroyed,
             ) {
                 WakeGateOutcome::StartLeader(guard) => {
-                    return self
+                    let ready = self
                         .run_wake_leader(
                             guard,
                             headers,
@@ -485,15 +518,72 @@ impl Gateway {
                             current_version,
                             wake_deadline,
                         )
-                        .await;
+                        .await?;
+                    return Ok((ready, None));
                 }
                 WakeGateOutcome::JoinFollower(rx) => {
-                    self.wait_for_follower(rx, wake_deadline).await?;
+                    if !self.wait_for_follower(rx, wake_deadline).await? {
+                        // Re-check session phase after leader drop/failure:
+                        // - If `Resuming` (or `Unloading`/`Creating`) is already
+                        //   committed in Redis, followers MUST keep waiting for
+                        //   `Resuming -> Running`.
+                        // - If still `Unloaded` (e.g. CAS race or leader failed
+                        //   before committing `Resuming`), return retryable 503
+                        //   instead of triggering a duplicate resume storm.
+                        match resolve_step(
+                            Arc::clone(&self.routes),
+                            self.hosts.clone(),
+                            headers.clone(),
+                            token.to_owned(),
+                        )
+                        .await
+                        {
+                            Ok(AuthorizeStep::Ready(ready)) => {
+                                return Ok((*ready, None));
+                            }
+                            Ok(AuthorizeStep::NeedsGate {
+                                phase,
+                                auto_resume_enabled: true,
+                                terminal_or_destroyed: false,
+                                ..
+                            }) if matches!(
+                                session_phase_to_auto_resume_kind(phase),
+                                AutoResumePhaseKind::Resuming
+                                    | AutoResumePhaseKind::Unloading
+                                    | AutoResumePhaseKind::Creating
+                            ) =>
+                            {
+                                if tokio::time::Instant::now() >= wake_deadline {
+                                    return Err(service_unavailable_retry_after());
+                                }
+                            }
+                            Ok(AuthorizeStep::NeedsGate {
+                                auto_resume_enabled,
+                                terminal_or_destroyed,
+                                phase,
+                                ..
+                            }) if terminal_or_destroyed
+                                || !auto_resume_enabled
+                                || matches!(
+                                    session_phase_to_auto_resume_kind(phase),
+                                    AutoResumePhaseKind::Terminal
+                                ) =>
+                            {
+                                return Err(response(StatusCode::UNAUTHORIZED));
+                            }
+                            Err(PortError::NotFound | PortError::Invalid) => {
+                                return Err(response(StatusCode::UNAUTHORIZED));
+                            }
+                            _ => {
+                                return Err(service_unavailable_retry_after());
+                            }
+                        }
+                    }
                 }
                 WakeGateOutcome::ForwardToRunning
                 | WakeGateOutcome::WaitStateChange
                 | WakeGateOutcome::WaitUnloading => {
-                    if !self.wait_wake_step(notified, wake_deadline).await {
+                    if !self.wait_wake_step(session_notified, wake_deadline).await {
                         return Err(service_unavailable_retry_after());
                     }
                 }
@@ -588,7 +678,7 @@ impl Gateway {
         &self,
         mut rx: tokio::sync::watch::Receiver<WakeStatus>,
         wake_deadline: tokio::time::Instant,
-    ) -> Result<(), Response<Body>> {
+    ) -> Result<bool, Response<Body>> {
         loop {
             let status = *rx.borrow_and_update();
             match status {
@@ -600,23 +690,26 @@ impl Gateway {
                     }
                     match tokio::time::timeout(remaining, rx.changed()).await {
                         Ok(Ok(())) => {}
-                        Ok(Err(_)) if *rx.borrow_and_update() == WakeStatus::Ready => return Ok(()),
+                        Ok(Err(_)) if *rx.borrow_and_update() == WakeStatus::Ready => {
+                            return Ok(true);
+                        }
                         Ok(Err(_)) if *rx.borrow_and_update() == WakeStatus::Unauthorized => {
                             return Err(response(StatusCode::UNAUTHORIZED));
                         }
-                        Ok(Err(_)) | Err(_) => return Err(service_unavailable_retry_after()),
+                        Ok(Err(_)) => return Ok(false),
+                        Err(_) => return Err(service_unavailable_retry_after()),
                     }
                 }
-                WakeStatus::Ready => return Ok(()),
+                WakeStatus::Ready => return Ok(true),
                 WakeStatus::Unauthorized => return Err(response(StatusCode::UNAUTHORIZED)),
-                WakeStatus::Failed => return Err(service_unavailable_retry_after()),
+                WakeStatus::Failed => return Ok(false),
             }
         }
     }
 
     async fn wait_wake_step(
         &self,
-        notified: Option<std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>>,
+        notified: Option<impl std::future::Future<Output = ()> + Send>,
         wake_deadline: tokio::time::Instant,
     ) -> bool {
         let remaining = wake_deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -632,6 +725,7 @@ impl Gateway {
         tokio::time::Instant::now() < wake_deadline
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn handle(&self, mut request: Request<Body>) -> Response<Body> {
         let (_, file) = match request_kind(&request) {
             Ok(kind) => kind,
@@ -647,35 +741,30 @@ impl Gateway {
         } else {
             RequestClass::Ordinary
         };
-        let Some(_request_lease) = self.admission.try_acquire(class) else {
+        let Some(request_lease) = self.admission.try_acquire(class) else {
             return admission_limit_429("request admission limit reached");
         };
         let is_user_data_request = !is_health_probe_path(request.uri().path());
-        let ResolvedReady {
-            route,
-            client,
-            deadline,
-            refreshed_token,
-        } = match self
-            .resolve_authorized(request.headers(), &token, is_user_data_request)
+        let (mut ready, mut held_lease) = match self
+            .resolve_authorized(
+                request.headers(),
+                &token,
+                is_user_data_request,
+                Some(request_lease),
+            )
             .await
         {
-            Ok(ready) => ready,
+            Ok(pair) => pair,
             Err(rejection) => return rejection,
         };
-        let identity = route.identity;
-        let instance = (
-            identity.node.node_id.as_str().to_owned(),
-            identity.node.node_generation.get(),
-            identity.session.as_protocol_id().as_str().to_owned(),
-        );
-        let lease = match self.transfers.acquire(instance, control) {
-            Ok(lease) => lease,
-            Err(StatusCode::TOO_MANY_REQUESTS) => {
-                return admission_limit_429("transfer concurrency limit reached");
-            }
-            Err(status) => return response(status),
-        };
+        // If `Ordinary` permit was released during an auto-resume wake wait,
+        // re-acquire it before acquiring transfer capacity and forwarding.
+        if held_lease.is_none() {
+            let Some(reacquired) = self.admission.try_acquire(class) else {
+                return admission_limit_429("request admission limit reached");
+            };
+            held_lease = Some(reacquired);
+        }
         // Backend credentials authorize only the center. Neither the host nor
         // the untrusted guest receives the private key or owner assertion.
         request
@@ -686,33 +775,143 @@ impl Gateway {
             Ok(request) => request,
             Err(rejection) => return rejection,
         };
-        let response_result = match (route.restored, route.branch) {
-            (Some(restored), _) => {
-                client
-                    .stream_restored_data(&identity, &restored, request, lease, deadline)
-                    .await
-            }
-            (None, Some(selector)) => {
-                let access =
-                    sandproof_controller_service::application::branching::BranchAccessIdentity {
-                        parent: identity.clone(),
-                        selector,
-                    };
-                client
-                    .stream_branch_data(&access, request, lease, deadline)
-                    .await
-            }
-            (None, None) => {
-                client
-                    .stream_data(&identity, request, lease, deadline)
-                    .await
-            }
+        let (req_parts, req_body) = request.into_parts();
+        let replay_bytes = snapshot_replayable_body(&req_parts.headers, req_body).await;
+        let (mut next_body, replay_buf) = match replay_bytes {
+            Ok((body, saved)) => (body, saved),
+            Err(rejection) => return rejection,
         };
-        finalize_dispatch_response(
-            response_result,
-            identity.accepted_version,
-            refreshed_token.as_deref(),
-        )
+
+        let mut retried_after_401 = false;
+        loop {
+            let ResolvedReady {
+                route,
+                client,
+                deadline,
+                refreshed_token,
+            } = ready;
+            let identity = route.identity;
+            let instance = (
+                identity.node.node_id.as_str().to_owned(),
+                identity.node.node_generation.get(),
+                identity.session.as_protocol_id().as_str().to_owned(),
+            );
+            let lease = match self.transfers.acquire(instance, control) {
+                Ok(lease) => lease,
+                Err(StatusCode::TOO_MANY_REQUESTS) => {
+                    return admission_limit_429("transfer concurrency limit reached");
+                }
+                Err(status) => return response(status),
+            };
+            let outbound = Request::from_parts(req_parts.clone(), next_body);
+            let response_result = match (route.restored, route.branch) {
+                (Some(restored), _) => {
+                    client
+                        .stream_restored_data(&identity, &restored, outbound, lease, deadline)
+                        .await
+                }
+                (None, Some(selector)) => {
+                    let access =
+                        sandproof_controller_service::application::branching::BranchAccessIdentity {
+                            parent: identity.clone(),
+                            selector,
+                        };
+                    client
+                        .stream_branch_data(&access, outbound, lease, deadline)
+                        .await
+                }
+                (None, None) => {
+                    client
+                        .stream_data(&identity, outbound, lease, deadline)
+                        .await
+                }
+            };
+            if matches!(response_result, Err(TransportError::Rejected)) && is_user_data_request {
+                // Concurrent host auto-pause fast-commit can reject an already-authorized
+                // token with 401. Re-check session phase before surfacing 401 to the caller.
+                let recheck = resolve_step(
+                    Arc::clone(&self.routes),
+                    self.hosts.clone(),
+                    req_parts.headers.clone(),
+                    token.clone(),
+                )
+                .await;
+                let auto_pause_race = matches!(
+                    recheck,
+                    Ok(AuthorizeStep::NeedsGate {
+                        phase,
+                        auto_resume_enabled: true,
+                        terminal_or_destroyed: false,
+                        ..
+                    }) if !matches!(
+                        session_phase_to_auto_resume_kind(phase),
+                        AutoResumePhaseKind::Terminal
+                    )
+                );
+                if auto_pause_race {
+                    if !retried_after_401 && let Some(saved) = replay_buf.as_ref() {
+                        retried_after_401 = true;
+                        let (new_ready, mut new_lease) = match self
+                            .resolve_authorized(
+                                &req_parts.headers,
+                                &token,
+                                is_user_data_request,
+                                held_lease.take(),
+                            )
+                            .await
+                        {
+                            Ok(pair) => pair,
+                            Err(rejection) => return rejection,
+                        };
+                        if new_lease.is_none() {
+                            let Some(reacquired) = self.admission.try_acquire(class) else {
+                                return admission_limit_429("request admission limit reached");
+                            };
+                            new_lease = Some(reacquired);
+                        }
+                        held_lease = new_lease;
+                        ready = new_ready;
+                        next_body = Body::from(saved.clone());
+                        continue;
+                    }
+                    return service_unavailable_retry_after();
+                }
+            }
+            let _keep_lease = held_lease;
+            return finalize_dispatch_response(
+                response_result,
+                identity.accepted_version,
+                refreshed_token.as_deref(),
+            );
+        }
+    }
+}
+
+const MAX_REPLAYABLE_REQUEST_BODY_BYTES: usize = 64 * 1024;
+
+async fn snapshot_replayable_body(
+    headers: &HeaderMap,
+    body: Body,
+) -> Result<(Body, Option<axum::body::Bytes>), Response<Body>> {
+    use axum::body::HttpBody as _;
+    let hint = body.size_hint();
+    if hint.exact() == Some(0) {
+        return Ok((Body::empty(), Some(axum::body::Bytes::new())));
+    }
+    let content_len = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok());
+    let small_bounded = hint
+        .upper()
+        .is_some_and(|n| n <= MAX_REPLAYABLE_REQUEST_BODY_BYTES as u64)
+        || content_len.is_some_and(|n| n <= MAX_REPLAYABLE_REQUEST_BODY_BYTES);
+    if !small_bounded {
+        return Ok((body, None));
+    }
+    match axum::body::to_bytes(body, MAX_REPLAYABLE_REQUEST_BODY_BYTES).await {
+        Ok(bytes) => Ok((Body::from(bytes.clone()), Some(bytes))),
+        Err(_) => Err(response(StatusCode::PAYLOAD_TOO_LARGE)),
     }
 }
 
@@ -1383,8 +1582,40 @@ mod auto_resume_tests {
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
         drop(guard);
-        let resp = follower.await.unwrap().unwrap_err();
+        assert!(
+            matches!(follower.await.unwrap(), Ok(false)),
+            "dropped leader guard must wake follower with Ok(false) so resolve_authorized re-checks Redis phase"
+        );
         assert!(started.elapsed() < Duration::from_millis(500));
+
+        // Verify resolve_authorized converts dropped-leader Ok(false) into 503 Retry-After: 1
+        // when the session is still Unloaded (not yet Resuming).
+        let WakeGateOutcome::StartLeader(g2) =
+            wake_map.enter_gate(&session, AutoResumePhaseKind::Unloaded, true, true, false)
+        else {
+            panic!("expected leader");
+        };
+        let gateway2 = Gateway {
+            routes: Arc::new(MockRoutes::new(MockState::UnloadedEnabled, false)),
+            hosts: dummy_hosts(),
+            admission: test_admission(),
+            transfers: TransferBudget::new(test_limits()).unwrap(),
+            limits: test_limits(),
+            wake_map: Arc::clone(&wake_map),
+            wake_timeout: Duration::from_secs(2),
+        };
+        let f2 = tokio::spawn(async move {
+            gateway2
+                .resolve_authorized(&HeaderMap::new(), "valid-token", true, None)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(g2);
+        let resp = f2
+            .await
+            .unwrap()
+            .err()
+            .expect("Unloaded after dropped leader must return 503");
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
             resp.headers()
@@ -1459,8 +1690,8 @@ mod auto_resume_tests {
             })
         };
 
-        let ready = gateway
-            .resolve_authorized(&HeaderMap::new(), "valid-token", true)
+        let (ready, _lease) = gateway
+            .resolve_authorized(&HeaderMap::new(), "valid-token", true, None)
             .await
             .expect("should resolve once Renewing transitions to Running");
         flipper.await.unwrap();
@@ -1505,5 +1736,134 @@ mod auto_resume_tests {
         assert_eq!(body["code"], 429);
         assert_eq!(body["reason"], "request_admission_limit");
         assert!(body["message"].as_str().is_some_and(|m| !m.is_empty()));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn follower_keeps_waiting_when_wake_leader_disconnects_after_resuming_committed() {
+        struct ResumingRoutes {
+            phase: AsyncMutex<SessionPhase>,
+            notify: Arc<tokio::sync::Notify>,
+            resolve_calls: AtomicUsize,
+        }
+
+        impl DataRouteAuthorizer for ResumingRoutes {
+            fn resolve(&self, _: &HeaderMap, _: &str) -> Result<DataRoute, PortError> {
+                Err(PortError::NotFound)
+            }
+            fn resolve_or_wake(
+                &self,
+                _: &HeaderMap,
+                _: &str,
+            ) -> Result<DataRouteResolution, PortError> {
+                self.resolve_calls.fetch_add(1, Ordering::SeqCst);
+                let phase = *self.phase.blocking_lock();
+                match phase {
+                    SessionPhase::Running => Ok(DataRouteResolution::Ready {
+                        route: Box::new(MockRoutes::route_with_version(2)),
+                        refreshed_token: None,
+                    }),
+                    other => Ok(DataRouteResolution::NeedsGate {
+                        owner: "1".try_into().unwrap(),
+                        session: "sandbox-auto-1".try_into().unwrap(),
+                        phase: other,
+                        auto_resume_enabled: true,
+                        terminal_or_destroyed: false,
+                        current_version: 2,
+                    }),
+                }
+            }
+            fn wait_session_notify(&self, _: &SessionId) -> Option<Arc<tokio::sync::Notify>> {
+                Some(Arc::clone(&self.notify))
+            }
+        }
+
+        let routes = Arc::new(ResumingRoutes {
+            phase: AsyncMutex::new(SessionPhase::Unloaded),
+            notify: Arc::new(tokio::sync::Notify::new()),
+            resolve_calls: AtomicUsize::new(0),
+        });
+        let wake_map = Arc::new(SingleflightWakeMap::new());
+        let session: SessionId = "sandbox-auto-1".try_into().unwrap();
+        let WakeGateOutcome::StartLeader(leader_guard) =
+            wake_map.enter_gate(&session, AutoResumePhaseKind::Unloaded, true, true, false)
+        else {
+            panic!("expected leader guard");
+        };
+
+        let gateway = Arc::new(Gateway {
+            routes: Arc::clone(&routes) as Arc<dyn DataRouteAuthorizer>,
+            hosts: dummy_hosts(),
+            admission: test_admission(),
+            transfers: TransferBudget::new(test_limits()).unwrap(),
+            limits: test_limits(),
+            wake_map,
+            wake_timeout: Duration::from_secs(2),
+        });
+
+        let task = {
+            let routes = Arc::clone(&routes);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                // Leader committed Resuming, then disconnected (drops guard -> WakeStatus::Failed).
+                *routes.phase.lock().await = SessionPhase::Resuming;
+                drop(leader_guard);
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                *routes.phase.lock().await = SessionPhase::Running;
+                routes.notify.notify_waiters();
+            })
+        };
+
+        let (ready, _lease) = gateway
+            .resolve_authorized(&HeaderMap::new(), "valid-token", true, None)
+            .await
+            .expect(
+                "follower must keep waiting after leader disconnect once Resuming is committed",
+            );
+        task.await.unwrap();
+        assert_eq!(ready.route.identity.accepted_version, 2);
+    }
+
+    #[tokio::test]
+    async fn gateway_wake_wait_releases_ordinary_admission_permit() {
+        let admission = RequestAdmission::new(RequestAdmissionLimits {
+            max_pending_requests: 2,
+            control_reserve: 1,
+        })
+        .unwrap();
+        let routes = Arc::new(MockRoutes::new(MockState::UnloadedEnabled, false));
+        let gateway = Arc::new(Gateway {
+            routes: Arc::clone(&routes) as Arc<dyn DataRouteAuthorizer>,
+            hosts: dummy_hosts(),
+            admission: Arc::clone(&admission),
+            transfers: TransferBudget::new(test_limits()).unwrap(),
+            limits: test_limits(),
+            wake_map: Arc::new(SingleflightWakeMap::new()),
+            wake_timeout: Duration::from_secs(2),
+        });
+
+        // Acquire the sole Ordinary permit and pass it into resolve_authorized.
+        let initial_permit = admission.try_acquire(RequestClass::Ordinary).unwrap();
+        assert!(admission.try_acquire(RequestClass::Ordinary).is_none());
+
+        let gw = Arc::clone(&gateway);
+        let waiter = tokio::spawn(async move {
+            gw.resolve_authorized(&HeaderMap::new(), "valid-token", true, Some(initial_permit))
+                .await
+        });
+
+        // Give resolve_authorized time to enter NeedsGate and drop the Ordinary permit.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let other = admission.try_acquire(RequestClass::Ordinary);
+        assert!(
+            other.is_some(),
+            "Ordinary permit must be released while waiting for auto-resume wake"
+        );
+        drop(other);
+
+        // Complete the wake and verify waiter resolves cleanly.
+        *routes.state.lock().await = MockState::Running { version: 2 };
+        routes.notify.notify_waiters();
+        let (ready, _) = waiter.await.unwrap().expect("waiter should succeed");
+        assert_eq!(ready.route.identity.accepted_version, 2);
     }
 }

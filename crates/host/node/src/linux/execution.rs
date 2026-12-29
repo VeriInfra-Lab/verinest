@@ -363,16 +363,20 @@ impl LinuxWorker {
                         let mut claimed_guard =
                             super::prewarm_pool::ClaimedPrewarmShellGuard::new(&self.prewarm_pool);
                         let prewarmed = std::cell::Cell::new(false);
+                        let planned_shell_id = self.prewarm_pool.peek_ready_shell_id();
                         let result = runtime
-                            .create_from_verified_template_snapshot_with_lazy_handoff(
+                            .create_from_verified_template_snapshot_with_prewarm_intent(
                                 &name,
                                 &bundle,
                                 None,
                                 track_dirty_pages,
                                 true,
                                 Duration::from_secs(30),
+                                planned_shell_id.clone(),
                                 || {
-                                    let shell = self.prewarm_pool.claim_prewarm_shell();
+                                    let shell = planned_shell_id.as_deref().and_then(|id| {
+                                        self.prewarm_pool.claim_prewarm_shell_by_id(id)
+                                    });
                                     let handoff = shell.as_ref().map(|shell| {
                                         sandbox_runtime::PrewarmedNetworkHandoff {
                                             source_netns: shell.netns_name.clone(),

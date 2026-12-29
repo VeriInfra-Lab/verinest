@@ -198,6 +198,7 @@ impl<H: ControllerHost> Inner<H> {
                 pin.revoke();
             }
         }
+        self.host.teardown_data_relay_mux(sandbox);
     }
 }
 

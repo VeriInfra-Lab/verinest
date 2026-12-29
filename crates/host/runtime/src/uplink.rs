@@ -208,6 +208,8 @@ impl UplinkPlan {
     pub fn root_firewall_script(&self) -> String {
         let mut script = format!(
             "add table inet {filter}\n\
+             add chain inet {filter} prerouting {{ type filter hook prerouting priority -150; policy accept; }}\n\
+             add rule inet {filter} prerouting iifname \"{iface}\" fib daddr type local drop\n\
              add chain inet {filter} input {{ type filter hook input priority -10; policy accept; }}\n\
              add chain inet {filter} forward {{ type filter hook forward priority -10; policy accept; }}\n\
              add rule inet {filter} input iifname \"{iface}\" drop\n",
@@ -1674,6 +1676,15 @@ impl Runtime {
             "raise root uplink",
             &["link", "set", &plan.root_interface, "up"],
         )?;
+        let disable_ipv6_path = format!(
+            "/proc/sys/net/ipv6/conf/{}/disable_ipv6",
+            plan.root_interface
+        );
+        if let Err(err) = std::fs::write(&disable_ipv6_path, b"1\n")
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(RuntimeError::Io(err));
+        }
         self.run_ip(
             "assign namespace uplink address",
             &[
@@ -1701,6 +1712,17 @@ impl Runtime {
                 "up",
             ],
         )?;
+        let _ = self.run_ip(
+            "disable namespace uplink IPv6",
+            &[
+                "netns",
+                "exec",
+                id,
+                "/usr/sbin/sysctl",
+                "-w",
+                "net.ipv6.conf.uplink0.disable_ipv6=1",
+            ],
+        );
         self.run_ip(
             "route namespace egress",
             &[
@@ -2000,6 +2022,8 @@ mod tests {
         let script = plan.root_firewall_script();
         let mut expected = format!(
             "add table inet {filter}\n\
+             add chain inet {filter} prerouting {{ type filter hook prerouting priority -150; policy accept; }}\n\
+             add rule inet {filter} prerouting iifname \"{iface}\" fib daddr type local drop\n\
              add chain inet {filter} input {{ type filter hook input priority -10; policy accept; }}\n\
              add chain inet {filter} forward {{ type filter hook forward priority -10; policy accept; }}\n\
              add rule inet {filter} input iifname \"{iface}\" drop\n\

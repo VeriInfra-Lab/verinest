@@ -3,18 +3,19 @@
 from __future__ import annotations
 
 import base64
+from collections import deque
 from dataclasses import dataclass, field
 import hashlib
+import http.client
 import json
 import math
 import random
+import ssl
 import struct
 import threading
 import time
 from typing import Any, Callable, Iterable, TypeVar
-import urllib.error
 import urllib.parse
-import urllib.request
 
 T = TypeVar("T")
 
@@ -1129,16 +1130,22 @@ class WindowSequenceManager:
         with self._lock:
             return self._next_sequence
 
-    def set_window(self, window: int) -> int:
+    def set_window(self, window: int, next_sequence: int | None = None) -> int:
         if window <= 0:
             raise VeriNestProtocolError(f"request window must be positive, got {window}")
+        if next_sequence is not None and (
+            isinstance(next_sequence, bool) or not isinstance(next_sequence, int) or next_sequence <= 0
+        ):
+            raise VeriNestProtocolError(f"next_sequence must be positive, got {next_sequence!r}")
         with self._lock:
             observed_floor = self._observed_max.get(window, 0) + 1
+            server_floor = next_sequence if next_sequence is not None else 1
+            floor = max(1, observed_floor, server_floor)
             if self._window != window:
                 self._window = window
-                self._next_sequence = max(1, observed_floor)
-            elif self._next_sequence < observed_floor:
-                self._next_sequence = observed_floor
+                self._next_sequence = floor
+            elif self._next_sequence < floor:
+                self._next_sequence = floor
             return self._window
 
     def observe_operation(self, window: int, sequence: int) -> None:
@@ -1174,13 +1181,32 @@ class WindowSequenceManager:
             return window, seq
 
     def refresh_window(self, fetch_window: Callable[[], int]) -> int:
-        """Re-query server window (resets sequence to 1 if window advanced)."""
+        """Re-query server window (resets sequence to server floor if window advanced)."""
         fetched = fetch_window()
         return self.set_window(fetched)
 
 
+def _response_requests_close(resp: http.client.HTTPResponse) -> bool:
+    conn_headers = resp.headers.get_all("Connection") if resp.headers is not None else None
+    has_close = False
+    has_keep_alive = False
+    if conn_headers:
+        for val in conn_headers:
+            for tok in str(val).split(","):
+                norm = tok.strip().lower()
+                if norm == "close":
+                    has_close = True
+                elif norm == "keep-alive":
+                    has_keep_alive = True
+    if has_close:
+        return True
+    return resp.version == 10 and not has_keep_alive
+
+
 class HttpTransport:
-    """Stdlib-only HTTP/1.1 transport with safe idempotent retry classification."""
+    """Stdlib-only HTTP/1.1 keep-alive pooled transport with safe retry classification."""
+
+    _MAX_IDLE_PER_HOST = 16
 
     def __init__(
         self,
@@ -1190,18 +1216,84 @@ class HttpTransport:
         retry_config: RetryConfig | None = None,
         sleep: Callable[[float], None] = time.sleep,
         rand: Callable[[], float] = random.random,
+        max_pool_size: int = _MAX_IDLE_PER_HOST,
     ) -> None:
         normalized = base_url.rstrip("/")
         parsed = urllib.parse.urlsplit(normalized)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             raise ValueError(f"invalid VeriNest base_url: {base_url!r}")
+        if not parsed.hostname:
+            raise ValueError(f"invalid VeriNest base_url hostname: {base_url!r}")
         self.base_url = normalized
         self.timeout = timeout
         self.retry_config = retry_config or RetryConfig()
         self._sleep = sleep
         self._rand = rand
-        # Bypass ambient HTTP_PROXY/HTTPS_PROXY so local loopback deployments work cleanly.
-        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self._scheme = parsed.scheme
+        self._host = parsed.hostname
+        self._port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        self._base_path = parsed.path.rstrip("/")
+        self._max_pool_size = max(0, int(max_pool_size))
+        self._pool_lock = threading.Lock()
+        self._idle_conns: deque[http.client.HTTPConnection] = deque()
+        self._ssl_context: ssl.SSLContext | None = (
+            ssl.create_default_context() if self._scheme == "https" else None
+        )
+
+    def _checkout_conn(self, timeout: float) -> tuple[http.client.HTTPConnection, bool]:
+        with self._pool_lock:
+            if self._idle_conns:
+                conn = self._idle_conns.pop()
+                conn.timeout = timeout
+                if conn.sock is not None:
+                    try:
+                        conn.sock.settimeout(timeout)
+                    except OSError:
+                        self._close_conn(conn)
+                        return self._new_conn(timeout), False
+                return conn, True
+        return self._new_conn(timeout), False
+
+    def _new_conn(self, timeout: float) -> http.client.HTTPConnection:
+        if self._scheme == "https":
+            return http.client.HTTPSConnection(
+                self._host,
+                self._port,
+                timeout=timeout,
+                context=self._ssl_context,
+            )
+        return http.client.HTTPConnection(self._host, self._port, timeout=timeout)
+
+    def _checkin_conn(self, conn: http.client.HTTPConnection) -> None:
+        if self._max_pool_size <= 0 or conn.sock is None:
+            self._close_conn(conn)
+            return
+        with self._pool_lock:
+            if len(self._idle_conns) >= self._max_pool_size:
+                old = self._idle_conns.popleft()
+                self._close_conn(old)
+            self._idle_conns.append(conn)
+
+    @staticmethod
+    def _close_conn(conn: http.client.HTTPConnection) -> None:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        """Close all idle keep-alive connections held by this transport."""
+        with self._pool_lock:
+            conns = list(self._idle_conns)
+            self._idle_conns.clear()
+        for conn in conns:
+            self._close_conn(conn)
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def request_raw(
         self,
@@ -1214,7 +1306,7 @@ class HttpTransport:
         timeout: float | None = None,
         retry_on_retry_after_503: bool = False,
     ) -> tuple[int, dict[str, str], bytes]:
-        """Execute an HTTP request with bounded retry on retryable rejections.
+        """Execute an HTTP request over a thread-safe HTTP/1.1 keep-alive pool.
 
         Retry rules:
         - HTTP ``429`` with ``reason == "request_admission_limit"`` is always safe to
@@ -1228,54 +1320,67 @@ class HttpTransport:
         - HTTP ``429`` with ``reason == "capacity_exhausted"``, ``409``, ``401``,
           ``404``, ``400``, and ``500`` are NEVER retried automatically.
         """
-        url = self.base_url + (path if path.startswith("/") else "/" + path)
+        rel_path = path if path.startswith("/") else "/" + path
+        req_path = self._base_path + rel_path
         req_headers = dict(headers or {})
         effective_timeout = self.timeout if timeout is None else timeout
 
         attempt = 0
         while True:
-            request = urllib.request.Request(
-                url,
-                data=body,
-                headers=req_headers,
-                method=method,
-            )
+            conn, reused = self._checkout_conn(effective_timeout)
+            reused_retry = False
             try:
-                with self._opener.open(request, timeout=effective_timeout) as response:
-                    status = int(response.status)
-                    resp_headers = {k.lower(): v for k, v in response.headers.items()}
-                    data = response.read()
+                conn.request(method, req_path, body=body, headers=req_headers)
+                response = conn.getresponse()
+                status = int(response.status)
+                raw_hdrs = response.getheaders()
+                resp_headers = {k.lower(): v for k, v in raw_hdrs}
+                data = response.read()
+                if not _response_requests_close(response) and not response.isclosed():
+                    self._close_conn(conn)
+                elif not _response_requests_close(response):
+                    self._checkin_conn(conn)
+                else:
+                    self._close_conn(conn)
+            except TimeoutError as exc:
+                self._close_conn(conn)
+                raise VeriNestTimeoutError(
+                    f"HTTP timeout for {method} {path} after {effective_timeout}s"
+                ) from exc
+            except (http.client.RemoteDisconnected, http.client.BadStatusLine, ConnectionResetError, BrokenPipeError) as exc:
+                self._close_conn(conn)
+                if reused and idempotent:
+                    # Stale idle keep-alive socket closed by server before replying;
+                    # transparently re-open once for idempotent calls without burning
+                    # a retry attempt. Never silently replay non-idempotent mutations.
+                    reused_retry = True
+                    error = VeriNestUnavailableError(f"connection reset for {method} {path}: {exc}")
+                else:
+                    error = VeriNestUnavailableError(f"connection error for {method} {path}: {exc}")
+            except (http.client.HTTPException, OSError) as exc:
+                self._close_conn(conn)
+                error = VeriNestUnavailableError(f"connection error for {method} {path}: {exc}")
+            else:
+                if 200 <= status < 400:
                     return status, resp_headers, data
-            except urllib.error.HTTPError as exc:
-                status = int(exc.code)
-                raw = exc.read()
                 retry_after: float | None = None
-                if status == 503 and exc.headers is not None:
+                if status == 503:
                     raw_retry = None
-                    for hdr_name, hdr_val in exc.headers.items():
+                    for hdr_name, hdr_val in raw_hdrs:
                         if str(hdr_name).lower() == "retry-after":
                             raw_retry = hdr_val
                             break
                     retry_after = _parse_retry_after(raw_retry)
                 error = classify_http_error(
                     status,
-                    raw,
+                    data,
                     method=method,
                     path=path,
                     retry_after=retry_after,
                 )
-            except TimeoutError as exc:
-                raise VeriNestTimeoutError(
-                    f"HTTP timeout for {method} {path} after {effective_timeout}s"
-                ) from exc
-            except urllib.error.URLError as exc:
-                if isinstance(exc.reason, TimeoutError):
-                    raise VeriNestTimeoutError(
-                        f"HTTP timeout for {method} {path} after {effective_timeout}s"
-                    ) from exc
-                error = VeriNestUnavailableError(
-                    f"connection error for {method} {path}: {exc.reason}"
-                )
+
+            if reused_retry:
+                continue
 
             retry_after_503 = (
                 retry_on_retry_after_503

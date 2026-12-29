@@ -178,6 +178,16 @@ impl KeepAliveConn {
         request: &HttpRequest<'_>,
         io_timeout: Duration,
     ) -> Result<HttpResponse, HttpReadError> {
+        let (resp, _) = self.send_request_capturing(request, io_timeout, 0)?;
+        Ok(resp)
+    }
+
+    fn send_request_capturing(
+        &mut self,
+        request: &HttpRequest<'_>,
+        io_timeout: Duration,
+        max_capture: usize,
+    ) -> Result<(HttpResponse, Vec<u8>), HttpReadError> {
         let connection_value = if request.keep_alive {
             "keep-alive"
         } else {
@@ -216,9 +226,10 @@ impl KeepAliveConn {
             }
             stream.flush()?;
         }
-        read_http_response(
+        read_http_response_capturing(
             &mut self.reader,
             request.method.eq_ignore_ascii_case("HEAD"),
+            max_capture,
         )
     }
 }
@@ -310,21 +321,38 @@ fn parse_status_line(line: &str) -> Result<(u16, bool), HttpReadError> {
     Ok((status_code, version_is_1_0))
 }
 
-fn drain_exact<R: Read>(reader: &mut R, len: usize) -> Result<(), HttpReadError> {
+const MAX_ACTIVATE_RESPONSE_BODY_BYTES: usize = 4096;
+
+fn drain_exact<R: Read>(
+    reader: &mut R,
+    len: usize,
+    mut capture: Option<&mut Vec<u8>>,
+    max_capture: usize,
+) -> Result<(), HttpReadError> {
     if len > MAX_RESPONSE_BODY_BYTES {
         return Err(HttpReadError::Malformed("HTTP body exceeds limit"));
+    }
+    if max_capture > 0 && len > max_capture {
+        return Err(HttpReadError::Malformed("captured HTTP body exceeds limit"));
     }
     let mut remaining = len;
     let mut scratch = [0_u8; 8192];
     while remaining > 0 {
         let to_read = remaining.min(scratch.len());
         reader.read_exact(&mut scratch[..to_read])?;
+        if let Some(buf) = capture.as_deref_mut() {
+            buf.extend_from_slice(&scratch[..to_read]);
+        }
         remaining -= to_read;
     }
     Ok(())
 }
 
-fn drain_until_eof<R: Read>(reader: &mut R) -> Result<(), HttpReadError> {
+fn drain_until_eof<R: Read>(
+    reader: &mut R,
+    mut capture: Option<&mut Vec<u8>>,
+    max_capture: usize,
+) -> Result<(), HttpReadError> {
     let mut total = 0_usize;
     let mut scratch = [0_u8; 8192];
     loop {
@@ -336,10 +364,22 @@ fn drain_until_eof<R: Read>(reader: &mut R) -> Result<(), HttpReadError> {
             .checked_add(n)
             .filter(|&sum| sum <= MAX_RESPONSE_BODY_BYTES)
             .ok_or(HttpReadError::Malformed("HTTP EOF body exceeds limit"))?;
+        if max_capture > 0 && total > max_capture {
+            return Err(HttpReadError::Malformed(
+                "captured HTTP EOF body exceeds limit",
+            ));
+        }
+        if let Some(buf) = capture.as_deref_mut() {
+            buf.extend_from_slice(&scratch[..n]);
+        }
     }
 }
 
-fn drain_chunked_body<R: BufRead>(reader: &mut R) -> Result<(), HttpReadError> {
+fn drain_chunked_body<R: BufRead>(
+    reader: &mut R,
+    mut capture: Option<&mut Vec<u8>>,
+    max_capture: usize,
+) -> Result<(), HttpReadError> {
     let mut total = 0_usize;
     let mut line = String::new();
     let mut scratch = [0_u8; 8192];
@@ -370,10 +410,18 @@ fn drain_chunked_body<R: BufRead>(reader: &mut R) -> Result<(), HttpReadError> {
             .checked_add(chunk_size)
             .filter(|&sum| sum <= MAX_RESPONSE_BODY_BYTES)
             .ok_or(HttpReadError::Malformed("HTTP chunked body exceeds limit"))?;
+        if max_capture > 0 && total > max_capture {
+            return Err(HttpReadError::Malformed(
+                "captured HTTP chunked body exceeds limit",
+            ));
+        }
         let mut remaining = chunk_size;
         while remaining > 0 {
             let to_read = remaining.min(scratch.len());
             reader.read_exact(&mut scratch[..to_read])?;
+            if let Some(buf) = capture.as_deref_mut() {
+                buf.extend_from_slice(&scratch[..to_read]);
+            }
             remaining -= to_read;
         }
         let mut crlf = [0_u8; 2];
@@ -466,10 +514,20 @@ fn read_response_headers<R: BufRead>(
     })
 }
 
+#[cfg(test)]
 fn read_http_response<R: BufRead>(
     reader: &mut R,
     is_head: bool,
 ) -> Result<HttpResponse, HttpReadError> {
+    let (resp, _) = read_http_response_capturing(reader, is_head, 0)?;
+    Ok(resp)
+}
+
+fn read_http_response_capturing<R: BufRead>(
+    reader: &mut R,
+    is_head: bool,
+    max_capture: usize,
+) -> Result<(HttpResponse, Vec<u8>), HttpReadError> {
     let mut line = String::new();
     let mut informational_count: u8 = 0;
     loop {
@@ -503,25 +561,31 @@ fn read_http_response<R: BufRead>(
             true
         };
 
+        let mut body = Vec::new();
+        let capture = (max_capture > 0 && status_code == 200).then_some(&mut body);
+        let capture_limit = if capture.is_some() { max_capture } else { 0 };
         let no_body = is_head
             || (100..=199).contains(&status_code)
             || status_code == 204
             || status_code == 304;
         if !no_body {
             if headers.is_chunked {
-                drain_chunked_body(reader)?;
+                drain_chunked_body(reader, capture, capture_limit)?;
             } else if let Some(len) = headers.content_length {
-                drain_exact(reader, len)?;
+                drain_exact(reader, len, capture, capture_limit)?;
             } else {
-                drain_until_eof(reader)?;
+                drain_until_eof(reader, capture, capture_limit)?;
                 keep_alive = false;
             }
         }
 
-        return Ok(HttpResponse {
-            status_code,
-            keep_alive,
-        });
+        return Ok((
+            HttpResponse {
+                status_code,
+                keep_alive,
+            },
+            body,
+        ));
     }
 }
 
@@ -578,13 +642,32 @@ fn send_on_keepalive_or_reconnect(
     io_timeout: Duration,
     request: &HttpRequest<'_>,
 ) -> Result<HttpResponse, HttpReadError> {
+    let (resp, _) = send_on_keepalive_or_reconnect_capturing(
+        conn,
+        addr,
+        connect_timeout,
+        io_timeout,
+        request,
+        0,
+    )?;
+    Ok(resp)
+}
+
+fn send_on_keepalive_or_reconnect_capturing(
+    conn: &mut Option<KeepAliveConn>,
+    addr: SocketAddr,
+    connect_timeout: Duration,
+    io_timeout: Duration,
+    request: &HttpRequest<'_>,
+    max_capture: usize,
+) -> Result<(HttpResponse, Vec<u8>), HttpReadError> {
     if let Some(existing) = conn.as_mut() {
-        match existing.send_request(request, io_timeout) {
-            Ok(resp) => {
+        match existing.send_request_capturing(request, io_timeout, max_capture) {
+            Ok((resp, body)) => {
                 if !resp.keep_alive {
                     *conn = None;
                 }
-                return Ok(resp);
+                return Ok((resp, body));
             }
             Err(err) if request.idempotent && err.is_retryable_on_reused() => {
                 *conn = None;
@@ -597,11 +680,11 @@ fn send_on_keepalive_or_reconnect(
     }
 
     let mut fresh = KeepAliveConn::connect(addr, connect_timeout, io_timeout)?;
-    let resp = fresh.send_request(request, io_timeout)?;
+    let (resp, body) = fresh.send_request_capturing(request, io_timeout, max_capture)?;
     if resp.keep_alive {
         *conn = Some(fresh);
     }
-    Ok(resp)
+    Ok((resp, body))
 }
 
 fn poll_guest_health(
@@ -652,14 +735,29 @@ fn poll_guest_health(
     }
 }
 
+fn initial_connect_timeout(poll_index: u32, deadline: Instant) -> Duration {
+    let cap = if poll_index < 8 {
+        Duration::from_millis(150)
+    } else if poll_index < 16 {
+        Duration::from_millis(500)
+    } else {
+        HTTP_IO_TIMEOUT
+    };
+    deadline
+        .saturating_duration_since(Instant::now())
+        .min(cap)
+        .max(Duration::from_millis(1))
+}
+
 fn wait_for_initial_connect(
     addr: SocketAddr,
     deadline: Instant,
 ) -> Result<(KeepAliveConn, u32), ActivateGuestFailure> {
     let mut poll_index: u32 = 0;
     loop {
-        let timeout = remaining_io_timeout(deadline);
-        if let Ok(conn) = KeepAliveConn::connect(addr, timeout, timeout) {
+        let connect_timeout = initial_connect_timeout(poll_index, deadline);
+        let io_timeout = remaining_io_timeout(deadline);
+        if let Ok(conn) = KeepAliveConn::connect(addr, connect_timeout, io_timeout) {
             return Ok((conn, poll_index));
         }
         if Instant::now() >= deadline {
@@ -682,11 +780,32 @@ enum ActivateFastResult {
     Fallback { polls: u32, health_already_ok: bool },
 }
 
+fn verify_activate_response_body(body: &[u8], expected_nonce: &str) -> Result<(), &'static str> {
+    if body.is_empty() || body.len() > MAX_ACTIVATE_RESPONSE_BODY_BYTES {
+        return Err("guest /activate response body empty or oversized");
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(body)
+        .map_err(|_| "guest /activate response body is not valid JSON")?;
+    if parsed.get("status").and_then(serde_json::Value::as_str) != Some("activated") {
+        return Err("guest /activate response status is not activated");
+    }
+    if parsed
+        .get("activationNonce")
+        .and_then(serde_json::Value::as_str)
+        != Some(expected_nonce)
+    {
+        return Err("guest /activate response nonce mismatch");
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
 fn try_activate_fast_path(
     conn: &mut Option<KeepAliveConn>,
     addr: SocketAddr,
     host_header: &str,
     activate_body: &[u8],
+    expected_nonce: &str,
     deadline: Instant,
     mut poll_index: u32,
 ) -> Result<ActivateFastResult, ActivateGuestFailure> {
@@ -710,11 +829,38 @@ fn try_activate_fast_path(
     };
     loop {
         let timeout = remaining_io_timeout(deadline);
-        match send_on_keepalive_or_reconnect(conn, addr, timeout, timeout, &activate_request) {
-            Ok(resp) if resp.status_code == 200 => {
+        match send_on_keepalive_or_reconnect_capturing(
+            conn,
+            addr,
+            timeout,
+            timeout,
+            &activate_request,
+            MAX_ACTIVATE_RESPONSE_BODY_BYTES,
+        ) {
+            Ok((resp, body)) if resp.status_code == 200 => {
+                verify_activate_response_body(&body, expected_nonce).map_err(|message| {
+                    ActivateGuestFailure::Transport {
+                        stage: ActivateStage::Init,
+                        message: message.to_owned(),
+                    }
+                })?;
                 return Ok(ActivateFastResult::Activated(poll_index));
             }
-            Ok(resp) if matches!(resp.status_code, 404 | 401 | 405) => {
+            Ok((resp, _)) if matches!(resp.status_code, 429 | 503) => {
+                if Instant::now() >= deadline {
+                    return Err(ActivateGuestFailure::HttpStatus {
+                        stage: ActivateStage::Init,
+                        status: format!("{:03}", resp.status_code),
+                    });
+                }
+                let sleep_for = Duration::from_millis(activation_backoff_ms(poll_index))
+                    .min(deadline.saturating_duration_since(Instant::now()));
+                poll_index = poll_index.saturating_add(1);
+                if !sleep_for.is_zero() {
+                    thread::sleep(sleep_for);
+                }
+            }
+            Ok((resp, _)) if matches!(resp.status_code, 404 | 401 | 405) => {
                 // Legacy Go `envd` returns 404 on uninitialized unknown routes and
                 // 401 after Gen-1 init (auth middleware intercepts unknown paths).
                 // Legacy `POST /init` + `GET /files` still enforces full MMDS auth.
@@ -726,7 +872,7 @@ fn try_activate_fast_path(
                     health_already_ok: false,
                 });
             }
-            Ok(resp) => {
+            Ok((resp, _)) => {
                 return Err(ActivateGuestFailure::HttpStatus {
                     stage: ActivateStage::Init,
                     status: format!("{:03}", resp.status_code),
@@ -893,6 +1039,7 @@ fn run_guest_activation_exchange(
         addr,
         host_header,
         &activate_body,
+        &nonce,
         deadline,
         initial_polls,
     )? {
@@ -2022,5 +2169,129 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
         assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn activate_response_body_validation_is_fail_closed() {
+        assert!(
+            verify_activate_response_body(
+                br#"{"status":"activated","activationNonce":"n-123"}"#,
+                "n-123"
+            )
+            .is_ok()
+        );
+        for bad in [
+            &b""[..],
+            br"not-json",
+            br#"{"status":"pending","activationNonce":"n-123"}"#,
+            br#"{"status":"activated","activationNonce":"wrong"}"#,
+            br#"{"status":"activated"}"#,
+            br#"{"activationNonce":"n-123"}"#,
+        ] {
+            assert!(verify_activate_response_body(bad, "n-123").is_err());
+        }
+    }
+
+    #[test]
+    fn activate_retries_429_and_503_before_verifying_200_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host_header = addr.to_string();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            for status in ["429 Too Many Requests", "503 Service Unavailable"] {
+                let (line, _, _) = read_http_request_head(&mut reader);
+                assert_eq!(line, "POST /activate HTTP/1.1");
+                let resp = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
+                writer.write_all(resp.as_bytes()).unwrap();
+                writer.flush().unwrap();
+            }
+            let (line, _, body) = read_http_request_head(&mut reader);
+            assert_eq!(line, "POST /activate HTTP/1.1");
+            let payload: serde_json::Value =
+                serde_json::from_slice(body.as_deref().unwrap()).unwrap();
+            let nonce = payload["activationNonce"].as_str().unwrap();
+            let ok_body = format!(r#"{{"status":"activated","activationNonce":"{nonce}"}}"#);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{ok_body}",
+                ok_body.len()
+            );
+            writer.write_all(resp.as_bytes()).unwrap();
+            writer.flush().unwrap();
+        });
+
+        let hook_calls = Arc::new(AtomicUsize::new(0));
+        let hook_ref = Arc::clone(&hook_calls);
+        run_guest_activation_exchange(
+            addr,
+            &host_header,
+            "tok",
+            Instant::now(),
+            || Ok(br#"{"accessToken":"tok"}"#.to_vec()),
+            move || {
+                hook_ref.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .unwrap();
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn activate_rejects_mismatched_nonce_on_200_ok() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host_header = addr.to_string();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let (line, _, _) = read_http_request_head(&mut reader);
+            assert_eq!(line, "POST /activate HTTP/1.1");
+            let bad_body = r#"{"status":"activated","activationNonce":"deadbeef"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{bad_body}",
+                bad_body.len()
+            );
+            writer.write_all(resp.as_bytes()).unwrap();
+            writer.flush().unwrap();
+        });
+
+        let err = run_guest_activation_exchange(
+            addr,
+            &host_header,
+            "tok",
+            Instant::now(),
+            || Ok(br#"{"accessToken":"tok"}"#.to_vec()),
+            || {},
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ActivateGuestFailure::Transport {
+                stage: ActivateStage::Init,
+                ..
+            }
+        ));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn initial_connect_timeout_ramps_progressively_and_respects_deadline() {
+        let far = Instant::now() + Duration::from_secs(30);
+        assert!(initial_connect_timeout(0, far) <= Duration::from_millis(150));
+        assert!(initial_connect_timeout(7, far) <= Duration::from_millis(150));
+        let mid = initial_connect_timeout(8, far);
+        assert!(mid > Duration::from_millis(150) && mid <= Duration::from_millis(500));
+        let mid_end = initial_connect_timeout(15, far);
+        assert!(mid_end > Duration::from_millis(150) && mid_end <= Duration::from_millis(500));
+        let late = initial_connect_timeout(16, far);
+        assert!(late > Duration::from_millis(500) && late <= HTTP_IO_TIMEOUT);
+
+        let near = Instant::now() + Duration::from_millis(20);
+        assert!(initial_connect_timeout(0, near) <= Duration::from_millis(20));
+        assert!(initial_connect_timeout(20, near) <= Duration::from_millis(20));
     }
 }

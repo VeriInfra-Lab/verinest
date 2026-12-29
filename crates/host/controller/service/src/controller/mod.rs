@@ -51,7 +51,7 @@ mod unlaunched;
 mod workflow_tx;
 
 pub(crate) use workflow_tx::{
-    FlushStutterRequest, StutterReceipt, WorkflowBatchOutcome, receipt_input_cost,
+    ClaimTransition, FlushStutterRequest, StutterReceipt, WorkflowBatchOutcome, receipt_input_cost,
 };
 
 pub use private_build::{BuildAnchor, BuildRetryConfig};
@@ -437,11 +437,13 @@ impl ControllerJournal {
         let Some(plan) = world.operation_plan(key) else {
             return Ok(false);
         };
-        Ok(record.phase == core::Phase::Starting
-            && !record.terminal
+        Ok(!record.terminal
             && matches!(
-                operation.kind,
-                core::OperationKind::Create | core::OperationKind::Resume
+                (record.phase, operation.kind),
+                (
+                    core::Phase::Starting,
+                    core::OperationKind::Create | core::OperationKind::Resume
+                ) | (core::Phase::Pausing, core::OperationKind::Pause)
             )
             && action.identity.owner == identity::owner_id(record.owner)?
             && action.identity.sandbox == identity::sandbox_id(&self.namespace, *sandbox)?

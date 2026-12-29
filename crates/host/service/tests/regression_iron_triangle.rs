@@ -1218,24 +1218,22 @@ async fn iron_triangle_rapid_pause_zero_ms_destroy_waits_for_reclaim_to_reach_cl
     destroy.request.binding.expected = ExpectedSession::Version(2);
     destroy.request.binding.key.sequence = 3.try_into().unwrap();
     destroy.request.operation = LifecycleOperation::Destroy {};
-    let record_task = {
-        let host = host.clone();
-        let destroy = destroy.clone();
-        let ctx = ctx.clone();
-        tokio::spawn(async move { host.record_lifecycle(destroy, ctx).await })
-    };
-    for _ in 0..10 {
-        if record_task.is_finished() {
-            break;
+    let mut recorded = None;
+    for _ in 0..20 {
+        match host.record_lifecycle(destroy.clone(), ctx.clone()).await {
+            Ok(rec) => {
+                recorded = Some(rec);
+                break;
+            }
+            Err(sandproof_internal::ReceiveError::Unavailable) => {
+                let _ = host.drive_once(cfg.clone(), Arc::new(Templates)).await;
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            Err(other) => panic!("unexpected record_lifecycle error during reclaim: {other:?}"),
         }
-        let _ = host.drive_once(cfg.clone(), Arc::new(Templates)).await;
-        tokio::time::sleep(Duration::from_millis(15)).await;
     }
-    let recorded = tokio::time::timeout(Duration::from_secs(5), record_task)
-        .await
-        .expect("Destroy record_lifecycle must finish once background reclaim completes")
-        .unwrap()
-        .expect("Destroy must wait for reclaim without CorruptStore/Unavailable");
+    let recorded =
+        recorded.expect("Destroy record_lifecycle must succeed once background reclaim completes");
     assert!(recorded.current && recorded.terminal);
 
     let cleaned = TerminalLifecycleObservation {

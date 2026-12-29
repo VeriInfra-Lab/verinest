@@ -17,6 +17,7 @@ use std::{
     future::Future,
     io,
     pin::Pin,
+    sync::atomic::{AtomicBool, Ordering},
     task::{Context, Poll},
 };
 use tokio::sync::{OwnedSemaphorePermit, oneshot};
@@ -42,14 +43,122 @@ impl DataSelection<'_> {
     }
 }
 
+/// Tracks whether an outbound streaming request body finished cleanly at
+/// `Poll::Ready(None)` with no error or early drop.
+struct TrackedRequestBody {
+    inner: Body,
+    clean_eof: Arc<AtomicBool>,
+    aborted: Arc<AtomicBool>,
+    finished: bool,
+}
+
+impl TrackedRequestBody {
+    fn new(inner: Body) -> (Self, Arc<AtomicBool>, Arc<AtomicBool>) {
+        let already_empty = hyper::body::Body::is_end_stream(&inner)
+            || hyper::body::Body::size_hint(&inner).exact() == Some(0);
+        let clean_eof = Arc::new(AtomicBool::new(already_empty));
+        let aborted = Arc::new(AtomicBool::new(false));
+        (
+            Self {
+                inner,
+                clean_eof: Arc::clone(&clean_eof),
+                aborted: Arc::clone(&aborted),
+                finished: already_empty,
+            },
+            clean_eof,
+            aborted,
+        )
+    }
+}
+
+impl hyper::body::Body for TrackedRequestBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+        let frame = Pin::new(&mut self.inner).poll_frame(cx);
+        match &frame {
+            Poll::Ready(None) => {
+                self.finished = true;
+                self.clean_eof.store(true, Ordering::Release);
+            }
+            Poll::Ready(Some(Err(_))) => {
+                self.finished = true;
+                self.aborted.store(true, Ordering::Release);
+            }
+            _ => {}
+        }
+        frame
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl Drop for TrackedRequestBody {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.aborted.store(true, Ordering::Release);
+        }
+    }
+}
+
 /// Body and connection independently retain capacity. Dropping the response
-/// signals cancellation; the socket task retains capacity until the actual
-/// connection future has been dropped, including canceled caller futures.
+/// before clean EOF cancels the socket; on clean EOF with a clean request body
+/// and keep-alive-eligible response, the healthy connection is returned to the
+/// bounded streaming pool.
 struct StreamLease {
     _permit: Arc<OwnedSemaphorePermit>,
     _route: Arc<dyn Send + Sync>,
-    _stop: oneshot::Sender<()>,
+    stop: Option<oneshot::Sender<()>>,
+    sender: Option<http1::SendRequest<Body>>,
+    recycle_tx: Option<oneshot::Sender<http1::SendRequest<Body>>>,
+    poolable: bool,
+    req_clean_eof: Arc<AtomicBool>,
+    req_aborted: Arc<AtomicBool>,
 }
+
+impl StreamLease {
+    fn finish_clean(&mut self) {
+        let can_recycle = self.poolable
+            && self.req_clean_eof.load(Ordering::Acquire)
+            && !self.req_aborted.load(Ordering::Acquire);
+        if can_recycle
+            && let (Some(sender), Some(tx)) = (self.sender.take(), self.recycle_tx.take())
+        {
+            let _ = tx.send(sender);
+            // Keep `stop` un-sent by dropping it only after recycle completes:
+            // wait: dropping `stop` closes the oneshot receiver, so the task
+            // prioritizes `recycle_rx` (biased!) before observing `shutdown`.
+            self.stop.take();
+        } else {
+            self.abort();
+        }
+    }
+
+    fn abort(&mut self) {
+        self.sender.take();
+        self.recycle_tx.take();
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+    }
+}
+
+impl Drop for StreamLease {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
 struct LeasedBody {
     inner: Body,
     lease: Option<StreamLease>,
@@ -67,15 +176,27 @@ impl hyper::body::Body for LeasedBody {
             return Poll::Ready(None);
         }
         if self.deadline.as_mut().poll(cx).is_ready() {
-            self.lease.take();
+            if let Some(mut lease) = self.lease.take() {
+                lease.abort();
+            }
             return Poll::Ready(Some(Err(axum::Error::new(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "original sandbox maximum lifetime reached",
             )))));
         }
         let frame = Pin::new(&mut self.inner).poll_frame(cx);
-        if matches!(frame, Poll::Ready(None | Some(Err(_)))) {
-            self.lease.take();
+        match &frame {
+            Poll::Ready(None) => {
+                if let Some(mut lease) = self.lease.take() {
+                    lease.finish_clean();
+                }
+            }
+            Poll::Ready(Some(Err(_))) => {
+                if let Some(mut lease) = self.lease.take() {
+                    lease.abort();
+                }
+            }
+            _ => {}
         }
         frame
     }
@@ -218,16 +339,14 @@ impl InternalClient {
                 .try_into()
                 .map_err(|_| TransportError::Configuration)?,
         );
-        request.headers_mut().insert(
-            hyper::header::CONNECTION,
-            hyper::header::HeaderValue::from_static("close"),
-        );
+        request.headers_mut().remove(hyper::header::CONNECTION);
         self.stream_request(request, route_lease, max_deadline)
             .await
     }
 
     /// Shared pinned streaming transport; callers authorize their own fixed
     /// endpoint and protocol before entering. Not an arbitrary public proxy.
+    #[allow(clippy::too_many_lines)]
     pub(crate) async fn stream_request(
         &self,
         mut request: Request<Body>,
@@ -246,41 +365,108 @@ impl InternalClient {
                 .try_into()
                 .map_err(|_| TransportError::Configuration)?,
         );
-        request.headers_mut().insert(
-            hyper::header::CONNECTION,
-            hyper::header::HeaderValue::from_static("close"),
-        );
+        request.headers_mut().remove(hyper::header::CONNECTION);
         let permit = Arc::new(
             Arc::clone(&self.calls)
                 .try_acquire_owned()
                 .map_err(|_| TransportError::Overloaded)?,
         );
-        self.trim_pool_for_new_connection().await;
-        let connection_deadline = max_deadline.min(Instant::now() + self.limits.request_timeout);
-        let (mut sender, connection) = timeout_at(connection_deadline, self.data_connection())
-            .await
-            .map_err(|_| TransportError::Deadline)??;
-        let (stop, shutdown) = oneshot::channel::<()>();
-        let lease = StreamLease {
-            _permit: Arc::clone(&permit),
-            _route: Arc::clone(&route_lease),
-            _stop: stop,
+        let (mut sender, connection) = if let Some(pair) = self.checkout_stream_connection().await {
+            pair
+        } else {
+            self.trim_pool_for_new_connection().await;
+            let connection_deadline =
+                max_deadline.min(Instant::now() + self.limits.request_timeout);
+            timeout_at(connection_deadline, self.data_connection())
+                .await
+                .map_err(|_| TransportError::Deadline)??
         };
+        let (parts, body) = request.into_parts();
+        let req_already_empty = hyper::body::Body::size_hint(&body).exact() == Some(0);
+        let (tracked_body, req_clean_eof, req_aborted) = TrackedRequestBody::new(body);
+        if req_already_empty {
+            req_clean_eof.store(true, Ordering::Release);
+        }
+        let request = Request::from_parts(parts, Body::new(tracked_body));
+
+        let (stop, mut shutdown) = oneshot::channel::<()>();
+        let (recycle_tx, mut recycle_rx) = oneshot::channel::<http1::SendRequest<Body>>();
+        let pool_ref = Arc::clone(&self.stream_pool);
+        let permit_for_task = Arc::clone(&permit);
+        let route_for_task = Arc::clone(&route_lease);
         tokio::spawn(async move {
-            let _permit = permit;
-            let _route = route_lease;
-            tokio::pin!(connection);
-            tokio::select! {
-                _ = shutdown => {},
-                _ = &mut connection => {},
-                () = sleep_until(max_deadline) => {},
+            let _permit = permit_for_task;
+            let _route = route_for_task;
+            let mut connection = connection;
+            let mut conn_done = false;
+            loop {
+                tokio::select! {
+                    biased;
+                    recycled = &mut recycle_rx => {
+                        if let Ok(mut sender) = recycled
+                            && !conn_done
+                            && is_stream_connection_alive(&mut sender, &mut connection).await
+                            && pool_ref.max_size > 0
+                            && let Ok(mut guard) = pool_ref.idle.lock()
+                        {
+                            let now = Instant::now();
+                            super::StreamConnectionPool::evict_expired(
+                                &mut guard,
+                                now,
+                                pool_ref.idle_timeout,
+                            );
+                            while guard.len() >= pool_ref.max_size {
+                                guard.pop_front();
+                            }
+                            guard.push_back(super::PooledStreamConnection {
+                                sender,
+                                connection,
+                                last_used: now,
+                            });
+                        }
+                        break;
+                    }
+                    _ = &mut shutdown => break,
+                    _ = &mut connection, if !conn_done => {
+                        conn_done = true;
+                        // Keep task alive until response body drops/finishes so
+                        // hyper completes reading any buffered final chunk on
+                        // `Connection: close` responses instead of IncompleteMessage.
+                    }
+                    () = sleep_until(max_deadline) => break,
+                }
             }
-            // Connection is dropped before the original call permit.
+            // Any unrecycled/errored/timed-out/cancelled connection is dropped
+            // before releasing the call permit.
         });
-        let response = timeout_at(max_deadline, sender.send_request(request))
-            .await
-            .map_err(|_| TransportError::Deadline)?
-            .map_err(|_| TransportError::Communication)?;
+
+        let response = match timeout_at(max_deadline, sender.send_request(request)).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(_)) => {
+                let _ = stop.send(());
+                return Err(TransportError::Communication);
+            }
+            Err(_) => {
+                let _ = stop.send(());
+                return Err(TransportError::Deadline);
+            }
+        };
+        let status = response.status();
+        let reject_pool = !status.is_success();
+        let poolable =
+            !reject_pool && !super::response_requests_close(response.version(), response.headers());
+        let lease = StreamLease {
+            _permit: permit,
+            _route: route_lease,
+            stop: Some(stop),
+            sender: if poolable { Some(sender) } else { None },
+            // Keep `recycle_tx` alive until response EOF or drop so the
+            // background connection task never exits early on `Connection: close`.
+            recycle_tx: Some(recycle_tx),
+            poolable,
+            req_clean_eof,
+            req_aborted,
+        };
         Ok(response.map(|body| {
             Body::new(LeasedBody {
                 inner: Body::new(body),
@@ -290,15 +476,29 @@ impl InternalClient {
         }))
     }
 
+    async fn checkout_stream_connection(
+        &self,
+    ) -> Option<(super::StreamHttp1Sender, super::StreamHttp1Connection)> {
+        loop {
+            let entry = {
+                let mut guard = self.stream_pool.idle.lock().ok()?;
+                super::StreamConnectionPool::evict_expired(
+                    &mut guard,
+                    Instant::now(),
+                    self.stream_pool.idle_timeout,
+                );
+                guard.pop_back()
+            };
+            let mut entry = entry?;
+            if is_stream_connection_alive(&mut entry.sender, &mut entry.connection).await {
+                return Some((entry.sender, entry.connection));
+            }
+        }
+    }
+
     async fn data_connection(
         &self,
-    ) -> Result<
-        (
-            http1::SendRequest<Body>,
-            impl std::future::Future<Output = Result<(), hyper::Error>> + Send + 'static,
-        ),
-        TransportError,
-    > {
+    ) -> Result<(super::StreamHttp1Sender, super::StreamHttp1Connection), TransportError> {
         let socket = TcpStream::connect(self.endpoint.address)
             .await
             .map_err(|_| TransportError::Communication)?;
@@ -315,7 +515,7 @@ impl InternalClient {
         if stream.get_ref().1.alpn_protocol() != Some(b"http/1.1") {
             return Err(TransportError::Authentication);
         }
-        http1::Builder::new()
+        let (sender, connection) = http1::Builder::new()
             .max_headers(HTTP_MAX_HEADERS)
             .max_buf_size(HTTP_HEADER_BUFFER_BYTES)
             .handshake(TokioIo::new(WriteIdle::new(
@@ -323,6 +523,18 @@ impl InternalClient {
                 Some(self.limits.request_timeout),
             )))
             .await
-            .map_err(|_| TransportError::Communication)
+            .map_err(|_| TransportError::Communication)?;
+        Ok((sender, Box::pin(connection)))
+    }
+}
+
+async fn is_stream_connection_alive(
+    sender: &mut super::StreamHttp1Sender,
+    connection: &mut super::StreamHttp1Connection,
+) -> bool {
+    tokio::select! {
+        biased;
+        _ = connection => false,
+        res = sender.ready() => res.is_ok(),
     }
 }

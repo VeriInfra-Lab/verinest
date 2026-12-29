@@ -36,6 +36,7 @@ from verinest.ops import (  # noqa: E402
     allocate_short_alias,
     build_center_config,
     build_host_config,
+    build_redis_config,
     cleanup_short_alias,
     down_deployment,
     format_doctor_report,
@@ -1019,18 +1020,27 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
                         cfg["native"]["max_disk_bytes_global"],
                     )
 
-            # Verify envelope formula for slots=32 directly (exceeds 16 MiB center budget at ops=8).
+            # With 64 MiB MAX_BLOCK_BYTES, slots=32 at ops=8 now fits; slots=64 with ops=32 exceeds 64 MiB.
             env32 = compute_host_metadata_envelope(32, 16, max_live_sandboxes=64)
             self.assertEqual(env32["envelope_inode_count"], 13 + 85 * 32)
             self.assertGreater(env32["host_metadata_inodes"], 2048)
             self.assertGreater(env32["host_metadata_bytes"], 768 * MIB)
+            cfg32 = build_host_config(
+                state_dir=root / "st-32-budget",
+                capture_layout_parent=root / "cap-32-budget",
+                deployment_id="dep-env",
+                center_id="ctr-env",
+                max_active=32,
+            )
+            self.assertEqual(cfg32["native"]["max_active_global"], 32)
             with self.assertRaises(OpsError):
                 build_host_config(
-                    state_dir=root / "st-32-budget",
-                    capture_layout_parent=root / "cap-32-budget",
+                    state_dir=root / "st-64-over",
+                    capture_layout_parent=root / "cap-64-over",
                     deployment_id="dep-env",
                     center_id="ctr-env",
-                    max_active=32,
+                    max_active=64,
+                    operations_per_sandbox=32,
                 )
 
             # Artificially lowering host_metadata_inodes or host_metadata_bytes must fail closed.
@@ -1161,6 +1171,40 @@ class DoctorLoopDirectIoTests(unittest.TestCase):
         ext4_chk = next(c for c in report_ext4.checks if c.name == "xfs_prjquota")
         self.assertEqual(ext4_chk.status, "warn")
         self.assertFalse(any(c.name == "loop_direct_io" for c in report_ext4.checks))
+
+    def test_redis_config_memory_bytes_matches_center_config(self):
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="vn") as tmp:
+            tmp_path = Path(tmp)
+            tpl_dir = tmp_path / "tpl"
+            tpl_dir.mkdir(mode=0o755)
+            (tpl_dir / "vmlinux").write_bytes(b"K" * 1024)
+            (tpl_dir / "rootfs.ext4").write_bytes(b"R" * 4096)
+
+            state_dir = tmp_path / "state"
+            alias_root = tmp_path / "a"
+            init_deployment(
+                state_dir,
+                template_dir=tpl_dir,
+                alias_root=alias_root,
+                firecracker=Path("/usr/bin/firecracker"),
+                prefer_bind_mount=False,
+            )
+
+            center_cfg = json.loads(
+                (state_dir / "center" / "control" / "center.json").read_text(encoding="utf-8")
+            )
+            center_mem = int(center_cfg["redis"]["memory_bytes"])
+            self.assertEqual(center_mem, 272 * MIB)
+
+            rendered_default = build_redis_config(
+                state_dir / "redis",
+                port=6379,
+                password="secret",
+            )
+            self.assertIn(f"\nmaxmemory {center_mem}\n", rendered_default)
+
+            redis_conf = (state_dir / "redis" / "redis.conf").read_text(encoding="utf-8")
+            self.assertIn(f"\nmaxmemory {center_mem}\n", redis_conf)
 
 
 if __name__ == "__main__":

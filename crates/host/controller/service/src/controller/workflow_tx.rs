@@ -6,18 +6,69 @@
 //! standalone journal methods.
 
 use super::{
-    ControllerJournal, HostEvidence, HostSlotContext, admission, apply_in_tx, bounded, capacity,
-    check_action_claimable, claim_exact_in_tx, claim_next_in_tx, complete_in_tx, transaction,
+    ControllerJournal, HostEvidence, HostSlotContext, admission, apply_in_tx, bounded,
+    check_action_claimable, claim_exact_in_tx, claim_next_in_tx, complete_in_tx,
+    select_claimable_in_conn, transaction,
 };
 use crate::{CrashInjector, CrashPoint, JournalError};
+use rusqlite::{OptionalExtension, params};
 use sandbox_controller_core as core;
 use sandproof_protocol::{WorkAction, WorkOutcome, WorkReceipt};
 use serde::{Serialize, de::DeserializeOwned};
 
-/// One in-flight stuttering command receipt paired with its already-persisted
-/// `SQLite` `outbox.id` and `WorkAction`.
+const MAX_COALESCED_BATCH_STEPS: u64 = 16;
+
+/// Crate-internal mirror of `stuttering::WorkflowBatchTransitionDecision` so
+/// `workflow_tx` stays decoupled from the private `application::coordinator` module.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClaimTransition {
+    CoalesceNextStutter,
+    CommitNextBarrier,
+    FlushCurrentBatch,
+    StopBlocked,
+}
+
+pub(crate) type ClaimTransitionFn = fn(
+    &core::Command,
+    core::Phase,
+    bool,
+    Option<core::capture::CaptureCommit>,
+    bool,
+    bool,
+    bool,
+    u64,
+    u64,
+) -> ClaimTransition;
+
+/// Configured per-transaction input and byte budgets, or `u64::MAX` / `0` when unbounded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(clippy::struct_field_names)]
+pub(crate) struct TransactionInputBudget {
+    pub max_inputs: u64,
+    pub max_bytes: u64,
+    pub max_single_input_bytes: u64,
+}
+
+impl TransactionInputBudget {
+    /// Effective input count bound that satisfies both `max_inputs` and the
+    /// conservative `max_bytes / max_single_input_bytes` byte bound used by
+    /// `tx_has_input_room`.
+    #[must_use]
+    pub(crate) fn effective_max_inputs(self) -> u64 {
+        match self.max_bytes.checked_div(self.max_single_input_bytes) {
+            Some(bound) => self.max_inputs.min(bound),
+            None => self.max_inputs,
+        }
+    }
+}
+
+pub(crate) type PreviewStutterAction = (Option<i64>, WorkAction<core::EffectId>, bool);
+
+/// One in-flight stuttering command receipt paired with its `SQLite` `outbox.id`
+/// (`Some(id)` when already persisted, `None` when speculatively previewed from
+/// `sim_world` after an intervening simulated `Apply`) and `WorkAction`.
 pub(crate) struct StutterReceipt<E> {
-    pub outbox_id: i64,
+    pub outbox_id: Option<i64>,
     pub action: WorkAction<core::EffectId>,
     pub receipt: WorkReceipt<E>,
 }
@@ -31,6 +82,7 @@ pub(crate) struct FlushStutterRequest<'a, E> {
     pub publish_running_ms: Option<i64>,
     pub slot_release_ctx: Option<HostSlotContext>,
     pub allow_claim_next: bool,
+    pub claim_transition: ClaimTransitionFn,
 }
 
 /// Outcome of a single `flush_stutter_batch_and_advance` call.
@@ -126,22 +178,152 @@ fn tx_has_input_room(
     inputs_ok && bytes_ok
 }
 
+fn is_late_terminal_activation_obsolete<E>(
+    tx: &transaction::WorldTransaction<'_>,
+    sandbox: core::SandboxId,
+    receipt: &WorkReceipt<E>,
+) -> Result<bool, JournalError> {
+    let world = tx.world();
+    if !world
+        .sandbox_record(sandbox)
+        .is_some_and(|record| record.terminal && matches!(record.phase, core::Phase::Revoking))
+    {
+        return Ok(false);
+    }
+    let attempt = i64::try_from(receipt.identity.attempt).map_err(|_| JournalError::Conflict)?;
+    let action_json: Option<Vec<u8>> = tx
+        .query_row(
+            "SELECT action_json FROM outbox WHERE sandbox_id=?1 AND logical_action_id=?2 AND attempt=?3",
+            params![
+                receipt.identity.sandbox.as_str(),
+                receipt.identity.logical_action.as_str(),
+                attempt
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(json) = action_json else {
+        return Ok(false);
+    };
+    let action: WorkAction<core::EffectId> = serde_json::from_slice(&json)?;
+    Ok(matches!(
+        action.command.command(),
+        core::Command::ActivateVm { sandbox: s, .. } if *s == sandbox
+    ))
+}
+
+fn claim_matching_ready_in_tx(
+    transaction: &transaction::WorldTransaction<'_>,
+    namespace: &str,
+    active_host_epoch: Option<&crate::capture::HostEpochObservation>,
+    expected_action: &WorkAction<core::EffectId>,
+) -> Result<Option<WorkAction<core::EffectId>>, JournalError> {
+    let rows = {
+        let mut query = transaction.prepare(
+            "SELECT id, action_json FROM outbox WHERE sandbox_id=?1 AND dispatch_state='ready' ORDER BY id",
+        )?;
+        query
+            .query_map([expected_action.identity.sandbox.as_str()], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    let mut matched: Option<(i64, WorkAction<core::EffectId>)> = None;
+    for (id, json) in rows {
+        let action: WorkAction<core::EffectId> = serde_json::from_slice(&json)?;
+        action.identity.validate_version()?;
+        let same_binding = action.identity.protocol_version
+            == expected_action.identity.protocol_version
+            && action.identity.owner == expected_action.identity.owner
+            && action.identity.sandbox == expected_action.identity.sandbox
+            && action.identity.operation == expected_action.identity.operation
+            && action.identity.epoch == expected_action.identity.epoch
+            && action.identity.generation == expected_action.identity.generation
+            && action.identity.attempt == expected_action.identity.attempt
+            && action.identity.resource == expected_action.identity.resource
+            && action.command == expected_action.command;
+        if same_binding {
+            if matched.is_some() {
+                return Ok(None);
+            }
+            matched = Some((id, action));
+        }
+    }
+    let Some((outbox_id, action)) = matched else {
+        return Ok(None);
+    };
+    let world = transaction.world();
+    let Some(input) =
+        check_action_claimable(transaction, active_host_epoch, &world, &action, true)?
+    else {
+        return Ok(None);
+    };
+    super::storage::apply(transaction, namespace, input)?;
+    let changed = transaction.execute(
+        "UPDATE outbox SET dispatch_state='dispatched' WHERE id=?1 AND dispatch_state='ready'",
+        [outbox_id],
+    )?;
+    if changed != 1 {
+        return Err(JournalError::Conflict);
+    }
+    Ok(Some(action))
+}
+
+fn capture_commit_for_world(
+    world: &core::World,
+    sandbox: core::SandboxId,
+) -> Option<core::capture::CaptureCommit> {
+    let record = world.sandbox_record(sandbox)?;
+    let operation = record.current_operation?;
+    let plan = world.operation_plan(core::OperationKey {
+        sandbox,
+        operation: operation.id,
+    })?;
+    plan.capture.map(core::capture::CaptureHandoff::commit)
+}
+
 impl ControllerJournal {
-    /// Configured `max_transaction_inputs` limit, or `u64::MAX` when unbounded.
+    /// Configured per-transaction input/byte budget, or unbounded defaults.
     /// # Errors
     /// Rejects changed writers or corrupt maintenance metadata.
-    pub(crate) fn max_transaction_inputs_limit(&self) -> Result<u64, JournalError> {
+    pub(crate) fn transaction_input_budget(&self) -> Result<TransactionInputBudget, JournalError> {
         self.committed_world
             .ensure_ready(&self.journal.connection)?;
-        Ok(capacity::config(&self.journal.connection)?
-            .map_or(u64::MAX, |cap| cap.max_transaction_inputs))
+        let policy = super::checkpoint::config(&self.journal.connection)?;
+        Ok(match policy {
+            Some(cfg) => match cfg.capacity {
+                Some(cap) => TransactionInputBudget {
+                    max_inputs: cap.max_transaction_inputs,
+                    max_bytes: cap.max_transaction_bytes,
+                    max_single_input_bytes: cfg.max_input_bytes,
+                },
+                None => TransactionInputBudget {
+                    max_inputs: u64::MAX,
+                    max_bytes: u64::MAX,
+                    max_single_input_bytes: 0,
+                },
+            },
+            None => TransactionInputBudget {
+                max_inputs: u64::MAX,
+                max_bytes: u64::MAX,
+                max_single_input_bytes: 0,
+            },
+        })
     }
 
-    /// Read-only lookup of the next claimable ALREADY-PERSISTED `'ready'`
-    /// `outbox` action for `sandbox` under `simulated_world`.
+    /// Read-only lookup of the next claimable `'ready'` action for `sandbox`
+    /// under `simulated_world`.
     ///
-    /// Never allocates speculative `SQLite` IDs and never mutates the database.
-    /// Returns `(outbox_id, action, has_branch_freeze)`.
+    /// First checks already-persisted `'ready'` `outbox` rows. If none matches
+    /// and `simulated_world` has a newly derived `Ready` `CleanupVm` /
+    /// `CleanupSlot` effect (created by an intervening simulated `Apply` in
+    /// the current coalesced batch), synthesizes its `WorkAction` with
+    /// `outbox_id = None` and a placeholder `logical_action` — never allocating
+    /// speculative `SQLite` IDs or mutating the database. Startup/restore
+    /// commands (`ConfigureNetwork`, `ApplyFilePolicy`) are intentionally
+    /// excluded because `lifecycle_restore_action_work` looks up committed
+    /// `inner.journal.world()` effects and restore requires exact `outbox`
+    /// ordering (`PrepareVm -> ConfigureNetwork -> ActivateVm -> ApplyFilePolicy`).
     /// # Errors
     /// Rejects corrupt storage or unreadable lifecycle records.
     pub(crate) fn preview_ready_stutter_action(
@@ -149,7 +331,8 @@ impl ControllerJournal {
         sandbox: core::SandboxId,
         simulated_world: &core::World,
         excluded_outbox_ids: &[i64],
-    ) -> Result<Option<(i64, WorkAction<core::EffectId>, bool)>, JournalError> {
+        excluded_commands: &[core::EffectId],
+    ) -> Result<Option<PreviewStutterAction>, JournalError> {
         self.committed_world
             .ensure_ready(&self.journal.connection)?;
         let has_branch_freeze = self
@@ -173,7 +356,9 @@ impl ControllerJournal {
             }
             let action: WorkAction<core::EffectId> = serde_json::from_slice(&json)?;
             action.identity.validate_version()?;
-            if action.command.command().sandbox() != sandbox {
+            if action.command.command().sandbox() != sandbox
+                || excluded_commands.contains(&action.command)
+            {
                 continue;
             }
             if check_action_claimable(
@@ -185,7 +370,83 @@ impl ControllerJournal {
             )?
             .is_some()
             {
-                return Ok(Some((id, action, has_branch_freeze)));
+                return Ok(Some((Some(id), action, has_branch_freeze)));
+            }
+        }
+        self.preview_speculative_stutter_action(
+            &tx,
+            sandbox,
+            simulated_world,
+            excluded_commands,
+            has_branch_freeze,
+        )
+    }
+
+    fn preview_speculative_stutter_action(
+        &self,
+        tx: &rusqlite::Connection,
+        sandbox: core::SandboxId,
+        simulated_world: &core::World,
+        excluded_commands: &[core::EffectId],
+        has_branch_freeze: bool,
+    ) -> Result<Option<PreviewStutterAction>, JournalError> {
+        // Speculatively preview a newly derived idempotent effect in `simulated_world`
+        // so sequential post-Apply stuttering commands (e.g., CleanupVm -> CleanupSlot)
+        // execute and commit inside ONE fused SQLite transaction.
+        let Some(record) = simulated_world.sandbox_record(sandbox) else {
+            return Ok(None);
+        };
+        let Some(operation) = record.current_operation else {
+            return Ok(None);
+        };
+        for effect in simulated_world.effect_ids() {
+            if effect.command().sandbox() != sandbox || excluded_commands.contains(effect) {
+                continue;
+            }
+            if simulated_world.effect_status(effect) != Some(core::EffectStatus::Committed) {
+                continue;
+            }
+            if !matches!(
+                effect.command(),
+                core::Command::CleanupVm { .. } | core::Command::CleanupSlot { .. }
+            ) {
+                continue;
+            }
+            let generation = match effect.command() {
+                core::Command::CleanupVm { generation, .. }
+                | core::Command::CleanupSlot { generation, .. } => *generation,
+                _ => record.generation,
+            };
+            let action = WorkAction {
+                identity: sandproof_protocol::ActionIdentity {
+                    protocol_version: sandproof_protocol::PROTOCOL_VERSION,
+                    owner: super::identity::owner_id(record.owner)?,
+                    sandbox: super::identity::sandbox_id(&self.namespace, sandbox)?,
+                    operation: super::identity::operation_id(
+                        &self.namespace,
+                        core::OperationKey {
+                            sandbox,
+                            operation: operation.id,
+                        },
+                    )?,
+                    epoch: effect.command().epoch().unwrap_or(record.epoch),
+                    generation,
+                    logical_action: sandproof_protocol::LogicalActionId::try_from("speculative-0")?,
+                    attempt: effect.attempt,
+                    resource: super::identity::resource(&self.namespace, effect.command())?,
+                },
+                command: effect.clone(),
+            };
+            if check_action_claimable(
+                tx,
+                self.active_host_epoch.as_ref(),
+                simulated_world,
+                &action,
+                false,
+            )?
+            .is_some()
+            {
+                return Ok(Some((None, action, has_branch_freeze)));
             }
         }
         Ok(None)
@@ -232,15 +493,25 @@ impl ControllerJournal {
         let mut stop_after_commit = false;
 
         if let Some(receipt) = request.preceding_receipt {
-            let (_, changed) = complete_in_tx(&tx, &self.namespace, receipt)?;
-            if changed {
-                let (c, b) = current_tx_input_usage(&tx)?;
-                tx_inputs = c;
-                tx_bytes = b;
-                progressed = true;
-            }
-            if !matches!(receipt.outcome, WorkOutcome::ObservedSuccess(_)) {
-                stop_after_commit = true;
+            match complete_in_tx(&tx, &self.namespace, receipt) {
+                Ok((_, changed)) => {
+                    if changed {
+                        let (c, b) = current_tx_input_usage(&tx)?;
+                        tx_inputs = c;
+                        tx_bytes = b;
+                        progressed = true;
+                    }
+                    if !matches!(receipt.outcome, WorkOutcome::ObservedSuccess(_)) {
+                        stop_after_commit = true;
+                    }
+                }
+                Err(JournalError::ObsoleteReceipt)
+                    if is_late_terminal_activation_obsolete(&tx, request.sandbox, receipt)? =>
+                {
+                    // F-1.3: idempotently discard a late ActivateVm receipt
+                    // during terminal Revoking and continue advancing Revoking.
+                }
+                Err(error) => return Err(error),
             }
         }
 
@@ -307,17 +578,37 @@ impl ControllerJournal {
                     stop_after_commit = true;
                     break;
                 }
-                if !claim_exact_in_tx(
-                    &tx,
-                    &self.namespace,
-                    self.active_host_epoch.as_ref(),
-                    item.outbox_id,
-                    &item.action,
-                )? {
-                    stop_after_commit = true;
-                    break;
-                }
-                let (_, changed) = complete_in_tx(&tx, &self.namespace, &item.receipt)?;
+                let rebound_receipt: Option<WorkReceipt<E>> =
+                    if let Some(outbox_id) = item.outbox_id {
+                        if !claim_exact_in_tx(
+                            &tx,
+                            &self.namespace,
+                            self.active_host_epoch.as_ref(),
+                            outbox_id,
+                            &item.action,
+                        )? {
+                            stop_after_commit = true;
+                            break;
+                        }
+                        None
+                    } else {
+                        let Some(claimed) = claim_matching_ready_in_tx(
+                            &tx,
+                            &self.namespace,
+                            self.active_host_epoch.as_ref(),
+                            &item.action,
+                        )?
+                        else {
+                            stop_after_commit = true;
+                            break;
+                        };
+                        let mut rebound: WorkReceipt<E> =
+                            serde_json::from_slice(&serde_json::to_vec(&item.receipt)?)?;
+                        rebound.identity = claimed.identity;
+                        Some(rebound)
+                    };
+                let receipt_to_complete = rebound_receipt.as_ref().unwrap_or(&item.receipt);
+                let (_, changed) = complete_in_tx(&tx, &self.namespace, receipt_to_complete)?;
                 let (c, b) = current_tx_input_usage(&tx)?;
                 tx_inputs = c;
                 tx_bytes = b;
@@ -433,16 +724,22 @@ impl ControllerJournal {
                     progressed = true;
                 }
                 core::workflow::WorkflowStep::Claim => {
-                    if !request.allow_claim_next
-                        || !tx_has_input_room(
-                            tx_inputs,
-                            tx_bytes,
-                            1,
-                            max_inputs,
-                            max_bytes,
-                            max_single_input_bytes,
-                        )
-                    {
+                    let has_input_room = tx_has_input_room(
+                        tx_inputs,
+                        tx_bytes,
+                        1,
+                        max_inputs,
+                        max_bytes,
+                        max_single_input_bytes,
+                    );
+                    let peeked = select_claimable_in_conn(
+                        &tx,
+                        self.active_host_epoch.as_ref(),
+                        &world,
+                        Some(request.sandbox),
+                        false,
+                    )?;
+                    let Some((_, next_action, _)) = peeked else {
                         let committed = if progressed {
                             crashes.hit(CrashPoint::BeforeCommit)?;
                             tx.commit()?;
@@ -451,10 +748,86 @@ impl ControllerJournal {
                         } else {
                             false
                         };
-                        return Ok(WorkflowBatchOutcome::FlushedMidBatch {
+                        return Ok(WorkflowBatchOutcome::Blocked {
                             progressed,
                             committed,
                         });
+                    };
+                    let Some(row) = world.sandbox_record(request.sandbox) else {
+                        let committed = if progressed {
+                            crashes.hit(CrashPoint::BeforeCommit)?;
+                            tx.commit()?;
+                            crashes.hit(CrashPoint::AfterCommit)?;
+                            true
+                        } else {
+                            false
+                        };
+                        return Ok(WorkflowBatchOutcome::Blocked {
+                            progressed,
+                            committed,
+                        });
+                    };
+                    let decision = (request.claim_transition)(
+                        next_action.command.command(),
+                        row.phase,
+                        row.terminal,
+                        capture_commit_for_world(&world, request.sandbox),
+                        request.allow_claim_next,
+                        has_input_room,
+                        progressed,
+                        request.batch.len() as u64,
+                        MAX_COALESCED_BATCH_STEPS,
+                    );
+                    match decision {
+                        ClaimTransition::CoalesceNextStutter
+                            if progressed
+                                && !matches!(
+                                    next_action.command.command(),
+                                    core::Command::FreezeVm { .. }
+                                ) =>
+                        {
+                            // Yield back to the stuttering batch executor so newly derived
+                            // post-Paused / idempotent steps (e.g., CleanupVm -> CleanupSlot)
+                            // execute and coalesce into one commit while pre-commit FreezeVm
+                            // always commits Dispatched before execution.
+                            crashes.hit(CrashPoint::BeforeCommit)?;
+                            tx.commit()?;
+                            crashes.hit(CrashPoint::AfterCommit)?;
+                            return Ok(WorkflowBatchOutcome::FlushedMidBatch {
+                                progressed: true,
+                                committed: true,
+                            });
+                        }
+                        ClaimTransition::FlushCurrentBatch => {
+                            let committed = if progressed {
+                                crashes.hit(CrashPoint::BeforeCommit)?;
+                                tx.commit()?;
+                                crashes.hit(CrashPoint::AfterCommit)?;
+                                true
+                            } else {
+                                false
+                            };
+                            return Ok(WorkflowBatchOutcome::FlushedMidBatch {
+                                progressed,
+                                committed,
+                            });
+                        }
+                        ClaimTransition::StopBlocked => {
+                            let committed = if progressed {
+                                crashes.hit(CrashPoint::BeforeCommit)?;
+                                tx.commit()?;
+                                crashes.hit(CrashPoint::AfterCommit)?;
+                                true
+                            } else {
+                                false
+                            };
+                            return Ok(WorkflowBatchOutcome::Blocked {
+                                progressed,
+                                committed,
+                            });
+                        }
+                        ClaimTransition::CommitNextBarrier
+                        | ClaimTransition::CoalesceNextStutter => {}
                     }
                     let Some(action) = claim_next_in_tx(
                         &tx,

@@ -279,7 +279,7 @@ impl CenterState {
         if !(1..=256).contains(&bounds.max_nodes)
             || !(1..=4096).contains(&bounds.max_sandboxes)
             || nodes.len() > usize::from(bounds.max_nodes)
-            || bounds.required_block_bytes() > 16 * 1024 * 1024
+            || bounds.required_block_bytes() > 64 * 1024 * 1024
             || nodes.iter().any(|node| {
                 node.retention_slots == 0 || node.retention_slots > bounds.max_sandboxes
             })

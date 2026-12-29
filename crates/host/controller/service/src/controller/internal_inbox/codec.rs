@@ -30,7 +30,7 @@ pub(super) fn load(connection: &Connection) -> Result<Option<Inbox>, JournalErro
     )?;
     let length = u64::try_from(length).map_err(|_| JournalError::CorruptStore)?;
     let reserve = u64::try_from(reserve).map_err(|_| JournalError::CorruptStore)?;
-    if length > reserve || reserve > cap.max_sql_value_bytes || reserve > 16 * 1024 * 1024 {
+    if length > reserve || reserve > cap.max_sql_value_bytes || reserve > 64 * 1024 * 1024 {
         return Err(JournalError::CorruptStore);
     }
     let (bytes, digest): (Vec<u8>, Vec<u8>) = connection.query_row(

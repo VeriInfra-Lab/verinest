@@ -239,12 +239,24 @@ impl<H: HostPort, T: TemplateProvider>
         if let Some(observation) = observation {
             match authority.accept_lifecycle_resume_observation(&observation) {
                 Ok(()) => {
+                    self.notify_session_state_changed(session);
                     let (current, phase) = authority.public_lifecycle_intent(owner, session)?;
                     if let CurrentResumeReadiness::Observed { facts } = observation.readiness {
-                        if current != *intent
-                            || phase != SessionPhase::Running
-                            || self.now()? >= facts.end_at_ms
-                        {
+                        let intent_matches = current == *intent;
+                        let now_ms = if intent_matches && phase == SessionPhase::Running {
+                            self.now()?
+                        } else {
+                            0
+                        };
+                        if matches!(
+                            crate::lifecycle_policy::decide_query_projection_running(
+                                intent_matches,
+                                crate::lifecycle_dispatch::lifecycle_phase_kind(phase),
+                                now_ms,
+                                facts.end_at_ms,
+                            ),
+                            crate::lifecycle_policy::QueryProjectionDecision::ReturnBusy
+                        ) {
                             return Err(PortError::Busy);
                         }
                         return Ok(sandproof_protocol::lifecycle::PublicSessionView {

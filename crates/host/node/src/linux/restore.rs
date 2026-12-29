@@ -359,14 +359,19 @@ fn prewarm_handoff_from_claimed(
 fn load_restore_with_prewarm<T>(
     pool: &super::prewarm_pool::PrewarmPool,
     load: impl FnOnce(
+        Option<String>,
         &dyn Fn() -> Option<sandbox_runtime::PrewarmedNetworkHandoff>,
     ) -> Result<T, sandbox_runtime::RuntimeError>,
 ) -> NodeResult<(T, bool)> {
     let claimed_guard =
         std::cell::RefCell::new(super::prewarm_pool::ClaimedPrewarmShellGuard::new(pool));
     let prewarmed = std::cell::Cell::new(false);
+    let planned_shell_id = pool.peek_ready_shell_id();
+    let claim_id = planned_shell_id.clone();
     let claim = || {
-        let shell = pool.claim_prewarm_shell();
+        let shell = claim_id
+            .as_deref()
+            .and_then(|id| pool.claim_prewarm_shell_by_id(id));
         let handoff = shell.as_ref().map(prewarm_handoff_from_claimed);
         if handoff.is_some() {
             prewarmed.set(true);
@@ -374,7 +379,7 @@ fn load_restore_with_prewarm<T>(
         claimed_guard.borrow_mut().set(shell);
         handoff
     };
-    let result = load(&claim);
+    let result = load(planned_shell_id, &claim);
     drop(claimed_guard);
     Ok((result?, prewarmed.get()))
 }
@@ -797,21 +802,23 @@ impl LinuxWorker {
                 },
             )?;
             let started = std::time::Instant::now();
-            let (loaded, prewarmed) = load_restore_with_prewarm(&self.prewarm_pool, |claim| {
-                context.runtime.load_paused_snapshot_with_lazy_handoff(
-                    &context.name,
-                    stored.bundle(),
-                    &context.profile.layout,
-                    context.manifest,
-                    *context.work_digest.as_bytes(),
-                    sandbox_runtime::SnapshotRestoreOptions {
-                        timeout: context.profile.api_timeout,
-                        track_dirty_pages: self.config.enable_memory_diff,
-                        protected_boot_plan: context.protected_boot_plan,
-                    },
-                    claim,
-                )
-            })?;
+            let (loaded, prewarmed) =
+                load_restore_with_prewarm(&self.prewarm_pool, |prewarm_shell_id, claim| {
+                    context.runtime.load_paused_snapshot_with_prewarm_intent(
+                        &context.name,
+                        stored.bundle(),
+                        &context.profile.layout,
+                        context.manifest,
+                        *context.work_digest.as_bytes(),
+                        sandbox_runtime::SnapshotRestoreOptions {
+                            timeout: context.profile.api_timeout,
+                            track_dirty_pages: self.config.enable_memory_diff,
+                            protected_boot_plan: context.protected_boot_plan,
+                        },
+                        prewarm_shell_id,
+                        claim,
+                    )
+                })?;
             if sandbox_runtime::timing_log_enabled() {
                 eprintln!(
                     "[sandproof-timing] stage=restore_prepare prewarmed={prewarmed} elapsed_ms={:.3}",
@@ -1133,15 +1140,16 @@ mod restore_perf_tests {
                 .is_err()
         );
 
-        let (ok_val, prewarmed_ok) = load_restore_with_prewarm(&pool, |claim| {
-            assert!(claim().is_none());
-            Ok(42_u32)
-        })
-        .unwrap();
+        let (ok_val, prewarmed_ok) =
+            load_restore_with_prewarm(&pool, |_planned_shell_id, claim| {
+                assert!(claim().is_none());
+                Ok(42_u32)
+            })
+            .unwrap();
         assert_eq!(ok_val, 42);
         assert!(!prewarmed_ok);
 
-        let err = load_restore_with_prewarm(&pool, |_claim| -> Result<(), _> {
+        let err = load_restore_with_prewarm(&pool, |_planned_shell_id, _claim| -> Result<(), _> {
             Err(sandbox_runtime::RuntimeError::InvalidConfiguration(
                 "simulated restore failure",
             ))

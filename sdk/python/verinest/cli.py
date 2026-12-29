@@ -131,6 +131,30 @@ def _add_deployment_init_args(subparser: argparse.ArgumentParser) -> None:
         default=None,
         help=f"Maximum concurrent data transfers per VM (>= 2, default: {DEFAULT_MAX_TRANSFERS_PER_VM})",
     )
+    subparser.add_argument(
+        "--result-retention-ms",
+        type=int,
+        default=None,
+        help="Terminal result retention duration in milliseconds (default: 300000)",
+    )
+    subparser.add_argument(
+        "--max-options-bytes",
+        type=int,
+        default=None,
+        help="Maximum create options payload bytes (1..=65536, default: 4096)",
+    )
+    subparser.add_argument(
+        "--max-templates",
+        type=int,
+        default=None,
+        help="Maximum template registry capacity (1..=1024, default: 2)",
+    )
+    subparser.add_argument(
+        "--max-timeout-secs",
+        type=int,
+        default=None,
+        help="Maximum sandbox timeout in seconds (>= 300, default: 300)",
+    )
     subparser.add_argument("--vcpu", type=int, default=None, help="vCPU count per VM (default: 1)")
     subparser.add_argument("--memory-mib", type=int, default=None, help="Guest RAM in MiB (default: 512)")
     subparser.add_argument("--project-id", type=int, default=None, help="XFS project quota ID")
@@ -190,6 +214,14 @@ def _collect_init_kwargs(args: argparse.Namespace) -> dict[str, Any]:
         kwargs["operations_per_sandbox"] = args.operations_per_sandbox
     if args.max_transfers_per_vm is not None:
         kwargs["max_transfers_per_vm"] = args.max_transfers_per_vm
+    if args.result_retention_ms is not None:
+        kwargs["result_retention_ms"] = args.result_retention_ms
+    if args.max_options_bytes is not None:
+        kwargs["max_options_bytes"] = args.max_options_bytes
+    if args.max_templates is not None:
+        kwargs["max_templates"] = args.max_templates
+    if args.max_timeout_secs is not None:
+        kwargs["max_timeout_secs"] = args.max_timeout_secs
     if args.vcpu is not None:
         kwargs["vcpu_count"] = args.vcpu
     if args.memory_mib is not None:

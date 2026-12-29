@@ -93,12 +93,9 @@ impl<H: ControllerHost> ControllerApplication<H> {
         Ok(())
     }
 
-    /// A finite scan of native responsibility; never a second authoritative
-    /// queue. The boolean selects a reserved termination/cleanup work budget.
-    /// # Errors
-    /// Fenced or invalid authority refuses the complete scan.
-    pub fn pending_workflows(&self) -> Result<Vec<(core::SandboxId, bool)>, ApplicationError> {
-        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+    fn workflow_cleanup_scan(
+        inner: &Inner<H>,
+    ) -> Result<Vec<(core::SandboxId, bool)>, ApplicationError> {
         let world = inner.journal.world().map_err(map_journal)?;
         let reclaimed = world
             .sandbox_records()
@@ -131,11 +128,37 @@ impl<H: ControllerHost> ControllerApplication<H> {
                     is_reclaimed,
                     is_pending_release,
                 );
-                (!inner.active_sandboxes.contains(sandbox)
-                    && (!is_reclaimed || is_pending_release)
-                    && record.phase != core::Phase::Running)
+                ((!is_reclaimed || is_pending_release) && record.phase != core::Phase::Running)
                     .then_some((*sandbox, is_cleanup))
             })
+            .collect())
+    }
+
+    /// A finite scan of native responsibility; never a second authoritative
+    /// queue. The boolean selects a reserved termination/cleanup work budget.
+    /// # Errors
+    /// Fenced or invalid authority refuses the complete scan.
+    pub fn pending_workflows(&self) -> Result<Vec<(core::SandboxId, bool)>, ApplicationError> {
+        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        Ok(Self::workflow_cleanup_scan(&inner)?
+            .into_iter()
+            .filter(|(sandbox, _)| !inner.active_sandboxes.contains(sandbox))
+            .collect())
+    }
+
+    /// All sandboxes with pending terminal cleanup or fast-committed `Paused`
+    /// reclaim/slot-release work, including sandboxes currently executing
+    /// inside `active_sandboxes`. Used so concurrent `Resume` scheduling defers
+    /// cleanly instead of spinning against `acquire_sandbox`.
+    /// # Errors
+    /// Fenced or invalid authority refuses the complete scan.
+    pub fn cleanup_sandboxes(
+        &self,
+    ) -> Result<std::collections::BTreeSet<core::SandboxId>, ApplicationError> {
+        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        Ok(Self::workflow_cleanup_scan(&inner)?
+            .into_iter()
+            .filter_map(|(sandbox, is_cleanup)| is_cleanup.then_some(sandbox))
             .collect())
     }
 
@@ -362,8 +385,9 @@ impl<H: ControllerHost> ControllerApplication<H> {
                     let world = inner.journal.world().map_err(map_journal)?;
                     let max_tx_inputs = inner
                         .journal
-                        .max_transaction_inputs_limit()
-                        .map_err(map_journal)?;
+                        .transaction_input_budget()
+                        .map_err(map_journal)?
+                        .effective_max_inputs();
                     let (phase, terminal) = world
                         .sandbox_record(sandbox)
                         .map_or((core::Phase::Destroyed, true), |r| (r.phase, r.terminal));
@@ -449,6 +473,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
 
                 let mut batch: Vec<StutterReceipt<H::Evidence>> = Vec::new();
                 let mut excluded_outbox_ids: Vec<i64> = Vec::new();
+                let mut excluded_commands: Vec<core::EffectId> = Vec::new();
                 let mut sim_hit_complete = false;
 
                 if allow_accumulate {
@@ -492,6 +517,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                                             sandbox,
                                             &sim_world,
                                             &excluded_outbox_ids,
+                                            &excluded_commands,
                                         )
                                         .map_err(map_journal)?
                                 };
@@ -536,31 +562,34 @@ impl<H: ControllerHost> ControllerApplication<H> {
                                 }
                                 // Execute ready stuttering command outside `inner.mutex` and with
                                 // no SQLite transaction open.
-                                let exec_result =
-                                    match self.execute_capture_action(host.as_ref(), &action) {
-                                        Ok(result) => result,
-                                        Err(error) => {
-                                            // Discard uncommitted stuttering batch on host error,
-                                            // while preserving any already-received barrier receipt.
-                                            batch.clear();
-                                            if let Some(receipt) = preceding_receipt_ref.take() {
-                                                self.flush_preceding_barrier_receipt(
-                                                    sandbox,
-                                                    &receipt,
-                                                    &mut sqlite_commits,
-                                                    &mut progressed,
-                                                )?;
-                                            }
-                                            if self.prepare_original_continue_if_ended(
+                                let exec_result = match self.execute_capture_action_in_world(
+                                    host.as_ref(),
+                                    &action,
+                                    Some(&sim_world),
+                                ) {
+                                    Ok(result) => result,
+                                    Err(error) => {
+                                        // Discard uncommitted stuttering batch on host error,
+                                        // while preserving any already-received barrier receipt.
+                                        batch.clear();
+                                        if let Some(receipt) = preceding_receipt_ref.take() {
+                                            self.flush_preceding_barrier_receipt(
                                                 sandbox,
-                                                host.as_ref(),
-                                            )? {
-                                                progressed = true;
-                                                break;
-                                            }
-                                            return Err(error);
+                                                &receipt,
+                                                &mut sqlite_commits,
+                                                &mut progressed,
+                                            )?;
                                         }
-                                    };
+                                        if self.prepare_original_continue_if_ended(
+                                            sandbox,
+                                            host.as_ref(),
+                                        )? {
+                                            progressed = true;
+                                            break;
+                                        }
+                                        return Err(error);
+                                    }
+                                };
                                 let Ok(stutter_receipt) = exec_result else {
                                     // Transport error: discard uncommitted batch so failed
                                     // stuttering commands are never committed, while preserving
@@ -592,12 +621,15 @@ impl<H: ControllerHost> ControllerApplication<H> {
                                         &sim_world,
                                         &action,
                                         &stutter_receipt,
-                                        outbox_id,
+                                        outbox_id.unwrap_or(0),
                                     )
                                 } else {
                                     None
                                 };
-                                excluded_outbox_ids.push(outbox_id);
+                                if let Some(id) = outbox_id {
+                                    excluded_outbox_ids.push(id);
+                                }
+                                excluded_commands.push(action.command.clone());
                                 batch.push(StutterReceipt {
                                     outbox_id,
                                     action,
@@ -647,6 +679,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                                 publish_running_ms: pub_ms,
                                 slot_release_ctx,
                                 allow_claim_next: allow_accumulate,
+                                claim_transition: decide_claim_transition,
                             },
                             &mut NeverCrash,
                         )
@@ -850,7 +883,23 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 continue;
             };
             let receipt = match resolution.route {
-                super::crash_dispatch::CrashDispatchRoute::ObserveOnly => observed,
+                super::crash_dispatch::CrashDispatchRoute::ObserveOnly => {
+                    if observed.is_none()
+                        && sandbox_terminal
+                        && phase == core::Phase::Revoking
+                        && matches!(
+                            action.command.command(),
+                            core::Command::PrepareVm {
+                                source: Some(_),
+                                ..
+                            }
+                        )
+                    {
+                        self.reclaim_terminal_restore_prepare(host, &action)?
+                    } else {
+                        observed
+                    }
+                }
                 super::crash_dispatch::CrashDispatchRoute::SafeResumeAction => {
                     match action.command.command() {
                         core::Command::InstallFence {
@@ -975,6 +1024,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                     publish_running_ms: None,
                     slot_release_ctx: None,
                     allow_claim_next: false,
+                    claim_transition: decide_claim_transition,
                 },
                 &mut NeverCrash,
             )
@@ -1239,6 +1289,43 @@ impl<H: ControllerHost> ControllerApplication<H> {
             );
         }
         Ok(true)
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+fn decide_claim_transition(
+    command: &core::Command,
+    phase: core::Phase,
+    sandbox_terminal: bool,
+    capture_commit: Option<core::capture::CaptureCommit>,
+    allow_claim_next: bool,
+    has_input_room: bool,
+    progressed: bool,
+    batch_len: u64,
+    max_batch_steps: u64,
+) -> crate::controller::ClaimTransition {
+    let class =
+        stuttering::classify_command_barrier(command, phase, sandbox_terminal, capture_commit);
+    match stuttering::decide_workflow_batch_transition(
+        class,
+        allow_claim_next,
+        has_input_room,
+        progressed,
+        batch_len,
+        max_batch_steps,
+    ) {
+        stuttering::WorkflowBatchTransitionDecision::CoalesceNextStutter => {
+            crate::controller::ClaimTransition::CoalesceNextStutter
+        }
+        stuttering::WorkflowBatchTransitionDecision::CommitNextBarrier => {
+            crate::controller::ClaimTransition::CommitNextBarrier
+        }
+        stuttering::WorkflowBatchTransitionDecision::FlushCurrentBatch => {
+            crate::controller::ClaimTransition::FlushCurrentBatch
+        }
+        stuttering::WorkflowBatchTransitionDecision::StopBlocked => {
+            crate::controller::ClaimTransition::StopBlocked
+        }
     }
 }
 

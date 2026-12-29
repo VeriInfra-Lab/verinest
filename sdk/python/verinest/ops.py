@@ -44,7 +44,7 @@ DEFAULT_UID_BASE = 3200000
 DEFAULT_CENTER_UID = 64001
 DEFAULT_REDIS_UID = 64002
 DEFAULT_REDIS_OPERATION_TIMEOUT_MS = 5000
-MAX_PREWARM_POOL_SIZE = 32
+MAX_PREWARM_POOL_SIZE = 64
 DEFAULT_OPERATIONS_PER_SANDBOX = 8
 MIN_OPERATIONS_PER_SANDBOX = 8
 MAX_OPERATIONS_PER_SANDBOX = 128
@@ -58,7 +58,8 @@ RENEWAL_CONFIRMATION_BODY_BYTES = 8192
 TERMINAL_RESULT_BODY_BYTES = 8192
 RETENTION_LANE_BYTES = RESULT_CONFIRMATION_BODY_BYTES + 1024
 HOST_METADATA_BYTES = 768 * 1024 * 1024
-LIFECYCLE_16MIB_LIMIT = 16 * 1024 * 1024
+MAX_BLOCK_BYTES = 64 * 1024 * 1024
+LIFECYCLE_16MIB_LIMIT = MAX_BLOCK_BYTES
 MIB = 1024 * 1024
 GIB = 1024 * 1024 * 1024
 
@@ -1224,7 +1225,7 @@ def build_redis_config(
     *,
     port: int,
     password: str,
-    memory_bytes: int = 128 * MIB,
+    memory_bytes: int = MAX_BLOCK_BYTES * 4 + 16 * MIB,
     log_file: Path | None = None,
 ) -> str:
     """Render a durable loopback ``redis.conf`` matching ``deploy/redis.example.conf``."""
@@ -1659,7 +1660,7 @@ def _enforce_lifecycle_16mib_budget(
         max_profile_bytes=max_profile_bytes,
         max_manifest_bytes=max_manifest_bytes,
     )
-    if c_bytes > LIFECYCLE_16MIB_LIMIT or h_bytes > LIFECYCLE_16MIB_LIMIT:
+    if c_bytes > MAX_BLOCK_BYTES or h_bytes > MAX_BLOCK_BYTES:
         max_ops = max_supported_operations_per_sandbox(
             inbox_sessions=inbox_sessions,
             max_options_bytes=max_options_bytes,
@@ -1671,7 +1672,7 @@ def _enforce_lifecycle_16mib_budget(
         )
         raise OpsError(
             f"operations_per_sandbox={operations_per_sandbox} with inbox_sessions={inbox_sessions} "
-            f"exceeds the 16 MiB ({LIFECYCLE_16MIB_LIMIT} bytes) authority/inbox budget: "
+            f"exceeds the 64 MiB ({MAX_BLOCK_BYTES} bytes) authority/inbox budget: "
             f"center_required_bytes={c_bytes}, host_inbox_required_bytes={h_bytes}; "
             f"maximum supported operations_per_sandbox for inbox_sessions={inbox_sessions} is {max_ops}"
         )
@@ -1710,10 +1711,26 @@ def build_host_config(
     enable_memory_diff: bool | None = None,
     operations_per_sandbox: int = DEFAULT_OPERATIONS_PER_SANDBOX,
     max_transfers_per_vm: int = DEFAULT_MAX_TRANSFERS_PER_VM,
+    max_options_bytes: int = 4096,
+    max_templates: int | None = None,
+    max_timeout_secs: int = 300,
 ) -> dict[str, Any]:
     """Generate a complete ``host.json`` matching ``crates/host/server/src/linux/host_entry/configuration.rs``."""
     effective_ops_per_sandbox = _validate_operations_per_sandbox(operations_per_sandbox)
     effective_max_transfers_per_vm = _validate_max_transfers_per_vm(max_transfers_per_vm)
+    effective_max_options_bytes = int(max_options_bytes)
+    if effective_max_options_bytes < 1 or effective_max_options_bytes > OPTIONS_BYTES:
+        raise ValueError(
+            f"max_options_bytes must be in 1..={OPTIONS_BYTES}, got {effective_max_options_bytes}"
+        )
+    effective_max_timeout_secs = int(max_timeout_secs)
+    if effective_max_timeout_secs < 300:
+        raise ValueError(f"max_timeout_secs must be >= 300, got {effective_max_timeout_secs}")
+    effective_max_templates = 2 if max_templates is None else int(max_templates)
+    if effective_max_templates < 1 or effective_max_templates > 1024:
+        raise ValueError(
+            f"max_templates must be in 1..=1024, got {effective_max_templates}"
+        )
     if max_active <= 0:
         raise ValueError(f"max_active (--slots) must be positive, got {max_active}")
     effective_retention = max(max_active, 4) if retention_slots is None else int(retention_slots)
@@ -1724,6 +1741,8 @@ def build_host_config(
     _enforce_lifecycle_16mib_budget(
         inbox_sessions=effective_retention,
         operations_per_sandbox=effective_ops_per_sandbox,
+        max_options_bytes=effective_max_options_bytes,
+        max_templates_per_node=effective_max_templates,
     )
     if vcpu_count <= 0:
         raise ValueError(f"vcpu_count must be positive, got {vcpu_count}")
@@ -2012,10 +2031,10 @@ def build_host_config(
             "max_disk_bytes_global": max_disk_global,
             "max_disk_bytes_per_tenant": rootfs_budget_bytes,
             "cleanup_reserve_bytes": cleanup_reserve,
-            "max_timeout_secs": 300,
-            "max_lifetime_secs": 3600,
+            "max_timeout_secs": effective_max_timeout_secs,
+            "max_lifetime_secs": max(3600, effective_max_timeout_secs),
             "startup_timeout_secs": 300,
-            "default_timeout_secs": 300,
+            "default_timeout_secs": min(300, effective_max_timeout_secs),
             "public_ipv4_enabled": public_ipv4_enabled,
             "expiry_scan_seconds": 1,
             "data_transfer": data_transfer,
@@ -2043,7 +2062,7 @@ def build_host_config(
             "host_epoch": None,
             "max_sessions": effective_retention,
             "max_operations_per_session": effective_ops_per_sandbox,
-            "max_options_bytes": 4096,
+            "max_options_bytes": effective_max_options_bytes,
             "max_profile_bytes": 4096,
             "max_manifest_bytes": 32768,
         },
@@ -2128,6 +2147,8 @@ def build_center_config(
     redis_username: str = "default",
     redis_operation_timeout_ms: int = DEFAULT_REDIS_OPERATION_TIMEOUT_MS,
     domain: str = "verinest.local",
+    result_retention_ms: int = 300000,
+    max_templates: int | None = None,
 ) -> dict[str, Any]:
     """Generate a complete ``center.json`` matching ``crates/center/service/src/deployment.rs``."""
     if len(api_key) < 32 or not all(33 <= ord(ch) <= 126 for ch in api_key):
@@ -2224,8 +2245,8 @@ def build_center_config(
             "address": redis_address,
             "username": redis_username,
             "password": redis_password,
-            "max_block_bytes": 16 * MIB,
-            "memory_bytes": 128 * MIB,
+            "max_block_bytes": MAX_BLOCK_BYTES,
+            "memory_bytes": MAX_BLOCK_BYTES * 4 + 16 * MIB,
             "operation_timeout_ms": int(redis_operation_timeout_ms),
             "writer_root": str(center_root / "writer"),
         },
@@ -2241,7 +2262,7 @@ def build_center_config(
             "max_sandboxes": retention_slots,
             "operations_per_sandbox": inbox["max_operations_per_session"],
             "max_options_bytes": inbox["max_options_bytes"],
-            "result_retention_ms": 300000,
+            "result_retention_ms": int(result_retention_ms),
             "platform": platform_limit,
         },
         "tenants": [{"tenant": "1", "limit": tenant_limit}],
@@ -2270,8 +2291,12 @@ def build_center_config(
         ],
         "template_registry": {
             "root": str(center_root / "registry"),
-            "max_templates_global": 2,
-            "max_templates_per_tenant": 2,
+            "max_templates_global": (
+                2 if max_templates is None else max(2, int(max_templates))
+            ),
+            "max_templates_per_tenant": (
+                2 if max_templates is None else max(2, int(max_templates))
+            ),
             "max_artifact_bytes_global": max_artifact_global,
             "max_artifact_bytes_per_tenant": max_artifact_per_tenant,
             "validation_timeout_secs": 300,
@@ -2944,6 +2969,10 @@ def init_deployment(
     prewarm_template: bool | None = None,
     operations_per_sandbox: int = DEFAULT_OPERATIONS_PER_SANDBOX,
     max_transfers_per_vm: int = DEFAULT_MAX_TRANSFERS_PER_VM,
+    result_retention_ms: int = 300000,
+    max_options_bytes: int = 4096,
+    max_templates: int | None = None,
+    max_timeout_secs: int = 300,
 ) -> dict[str, Any]:
     """Initialize a private VeriNest local deployment directory, mTLS certs, staged assets, and configs."""
     effective_ops = _validate_operations_per_sandbox(operations_per_sandbox)
@@ -2958,6 +2987,8 @@ def init_deployment(
     _enforce_lifecycle_16mib_budget(
         inbox_sessions=effective_retention,
         operations_per_sandbox=effective_ops,
+        max_options_bytes=int(max_options_bytes),
+        max_templates_per_node=2 if max_templates is None else int(max_templates),
     )
     root = Path(state_dir).resolve(strict=False)
     is_root = os.geteuid() == 0
@@ -3189,6 +3220,9 @@ def init_deployment(
         enable_memory_diff=enable_memory_diff,
         operations_per_sandbox=operations_per_sandbox,
         max_transfers_per_vm=max_transfers_per_vm,
+        max_options_bytes=max_options_bytes,
+        max_templates=max_templates,
+        max_timeout_secs=max_timeout_secs,
     )
     center_cfg = build_center_config(
         state_dir=root,
@@ -3197,11 +3231,14 @@ def init_deployment(
         redis_password=redis_password,
         public_bind=public_bind,
         redis_address=f"127.0.0.1:{resolved_redis_port}",
+        result_retention_ms=result_retention_ms,
+        max_templates=max_templates,
     )
     redis_conf = build_redis_config(
         root / "redis",
         port=resolved_redis_port,
         password=redis_password,
+        memory_bytes=center_cfg["redis"]["memory_bytes"],
         log_file=logs_dir / "redis.log",
     )
 

@@ -44,10 +44,10 @@ pub use linux::{
     TemplateBundleInspection, TemplateSnapshotManifest, UnloadedRestoreCleanup,
     VerifiedTemplateBundle, VmState, WORKCHECKPOINT_LEGACY_KERNEL_BYTES,
     WORKCHECKPOINT_LEGACY_KERNEL_SHA256, WorkcheckpointKernel, accepts_jail_witness_record,
-    check_trusted_path, check_trusted_path_for_owner, decide_jailer_launch_limits,
-    decide_mmds_auth_config, inspect_template_snapshot_bundle,
+    check_trusted_path, check_trusted_path_for_owner, clear_in_process_drained_cgroups_for_test,
+    decide_jailer_launch_limits, decide_mmds_auth_config, inspect_template_snapshot_bundle,
     open_and_inspect_template_snapshot_bundle, open_and_inspect_template_snapshot_bundle_cached,
-    timing_log_enabled,
+    read_unlaunched_prepare_intent_prewarm_shell_id, timing_log_enabled,
 };
 #[cfg(all(target_os = "linux", feature = "experimental-uffd-balloon"))]
 pub use linux::{balloon, uffd};

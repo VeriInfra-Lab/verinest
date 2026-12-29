@@ -303,16 +303,21 @@ class Sandbox:
         return parsed if isinstance(parsed, list) else [parsed]
 
     def health(self, *, timeout: float | None = None) -> bool:
-        """Check guest envd liveness via ``GET /health``."""
+        """Check guest envd liveness via ``GET /health``; returns ``False`` on 4xx/5xx."""
         token = self._ensure_data_token()
         headers = self.client._data_headers(token)
-        status, resp_headers, _ = self.client.transport.request_raw(
-            "GET",
-            "/health",
-            headers=headers,
-            idempotent=True,
-            timeout=timeout,
-        )
+        try:
+            status, resp_headers, _ = self.client.transport.request_raw(
+                "GET",
+                "/health",
+                headers=headers,
+                idempotent=True,
+                timeout=timeout,
+            )
+        except VeriNestError as exc:
+            if exc.status_code is not None and 400 <= exc.status_code < 600:
+                return False
+            raise
         if status in (200, 204):
             self._sync_data_response_headers(resp_headers)
             return True
@@ -815,7 +820,9 @@ class VeriNestClient:
                 "owner request window is exhausted (window=null); cannot issue new mutations",
                 body=data,
             )
-        return self.window_manager.set_window(int(window))
+        raw_next_seq = data.get("next_sequence")
+        next_seq = int(raw_next_seq) if isinstance(raw_next_seq, int) and not isinstance(raw_next_seq, bool) else None
+        return self.window_manager.set_window(int(window), next_sequence=next_seq)
 
     def _allocate_key(self) -> tuple[int, int]:
         return self.window_manager.allocate(self.request_window)
@@ -907,7 +914,7 @@ class VeriNestClient:
             expected_statuses=(201,),
         )
         sandbox_id = str(session["sandboxID"])
-        sb = Sandbox(
+        return Sandbox(
             self,
             sandbox_id=sandbox_id,
             template_id=str(session.get("templateID", template)),
@@ -920,14 +927,6 @@ class VeriNestClient:
             auto_resume=resolved_idle_policy.auto_resume if resolved_idle_policy is not None else False,
             idle_policy=resolved_idle_policy,
         )
-        # Synchronize authoritative lifecycle version when available.
-        try:
-            view = self.status(sandbox_id)
-            sb.current_version = view.current_version
-            sb.phase = view.phase
-        except (VeriNestNotFoundError, VeriNestUnsupportedError):
-            pass
-        return sb
 
     def create_lifecycle(
         self,
@@ -1075,6 +1074,8 @@ class VeriNestClient:
                     phase=view.phase,
                 )
 
+        lifecycle = detail.get("lifecycle") if isinstance(detail, dict) else None
+        auto_resume_flag = bool(lifecycle.get("auto_resume", False)) if isinstance(lifecycle, dict) else False
         sb = Sandbox(
             self,
             sandbox_id=str(detail.get("sandboxID", sandbox_id)),
@@ -1084,6 +1085,7 @@ class VeriNestClient:
             envd_access_token=detail.get("envdAccessToken"),
             domain=str(detail.get("domain", "")),
             phase=str(detail.get("state", "running")),
+            auto_resume=auto_resume_flag,
         )
         if not is_branch:
             try:
@@ -1339,6 +1341,9 @@ class VeriNestClient:
             sb.envd_version = str(detail.get("envdVersion", ""))
             sb.template_id = str(detail.get("templateID", ""))
             sb.client_id = str(detail.get("clientID", ""))
+            lifecycle = detail.get("lifecycle")
+            if isinstance(lifecycle, dict) and "auto_resume" in lifecycle:
+                sb.auto_resume = bool(lifecycle["auto_resume"])
         except VeriNestNotFoundError:
             pass
         return sb

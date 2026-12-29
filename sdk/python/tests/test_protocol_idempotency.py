@@ -1181,6 +1181,38 @@ class ProtocolAndClientTests(unittest.TestCase):
         self.assertEqual(res, "recovered")
         self.assertEqual(sleeps, [0.05, 0.075])
 
+    def test_reused_keepalive_never_retries_non_idempotent_post(self) -> None:
+        import http.client
+        from unittest import mock
+        from verinest.protocol import HttpTransport
+
+        transport = HttpTransport("http://127.0.0.1:19999", timeout=2.0, retry_config=RetryConfig(max_retries=2))
+        fake_conn = mock.MagicMock()
+        fake_conn.request.side_effect = http.client.RemoteDisconnected("closed")
+
+        # 1. Non-idempotent POST on a reused socket MUST raise immediately (1 attempt only).
+        with mock.patch.object(transport, "_checkout_conn", return_value=(fake_conn, True)) as checkout:
+            with self.assertRaises(VeriNestUnavailableError):
+                transport.request_raw("POST", "/mutate", body=b"{}", idempotent=False)
+            self.assertEqual(checkout.call_count, 1)
+
+        # 2. Idempotent GET on a reused socket transparently retries once on a fresh socket.
+        ok_resp = mock.MagicMock()
+        ok_resp.status = 200
+        ok_resp.getheaders.return_value = [("Content-Type", "application/json"), ("Content-Length", "2")]
+        ok_resp.read.return_value = b"{}"
+        ok_resp.isclosed.return_value = True
+        fresh_conn = mock.MagicMock()
+        fresh_conn.getresponse.return_value = ok_resp
+        with mock.patch.object(
+            transport,
+            "_checkout_conn",
+            side_effect=[(fake_conn, True), (fresh_conn, False)],
+        ) as checkout:
+            status, _, data = transport.request_raw("GET", "/health", idempotent=True)
+            self.assertEqual((status, data), (200, b"{}"))
+            self.assertEqual(checkout.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

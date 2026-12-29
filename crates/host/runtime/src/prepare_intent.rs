@@ -161,6 +161,65 @@ impl PrepareIntent {
     }
 }
 
+/// Read and strictly validate `prewarm_shell_id` from an unlaunched
+/// `.claims/<resource_id>/prepare-intent.json` (where `record.json` is absent).
+///
+/// Fails closed on any `record.json` metadata error other than `NotFound`, on
+/// symlinks, non-regular files, wrong owner/mode/nlink, oversized payloads, or
+/// schema/context validation errors.
+///
+/// # Errors
+/// Returns `RuntimeError` if `record.json` metadata cannot be checked, if the
+/// prepare-intent file fails trust checks, or if decoding/validation fails.
+pub fn read_unlaunched_prepare_intent_prewarm_shell_id(
+    claim_dir: &std::path::Path,
+    expected_resource_id: &str,
+) -> Result<Option<String>, RuntimeError> {
+    use rustix::fs::{Mode, OFlags};
+    use std::io::Read as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    match std::fs::symlink_metadata(claim_dir.join("record.json")) {
+        Ok(_) => return Ok(None),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    let intent_path = claim_dir.join(PREPARE_INTENT_FILE);
+    let fd = match rustix::fs::open(
+        &intent_path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(err) => return Err(super::errno_to_io(err).into()),
+    };
+    let file = std::fs::File::from(fd);
+    let meta = file.metadata()?;
+    let expected_uid = rustix::process::geteuid().as_raw();
+    if !meta.is_file()
+        || meta.uid() != expected_uid
+        || (meta.mode() & 0o077) != 0
+        || meta.nlink() != 1
+        || meta.len() == 0
+        || meta.len() > 64 * 1024
+    {
+        return Err(RuntimeError::IdentityMismatch(
+            "prepare intent file trust metadata",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(64 * 1024 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > 64 * 1024 {
+        return Err(RuntimeError::IdentityMismatch(
+            "prepare intent exceeds 64 KiB budget",
+        ));
+    }
+    let intent: PrepareIntent = serde_json::from_slice(&bytes)?;
+    intent.validate_for_claim(expected_resource_id, intent.host_slot, intent.private_netns)?;
+    Ok(intent.prewarm_shell_id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

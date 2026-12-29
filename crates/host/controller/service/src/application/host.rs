@@ -567,6 +567,24 @@ pub trait DataRelay {
     fn data_gate_drained(&self, _context: &HostSlotContext) -> Result<bool, ApplicationError> {
         Ok(false)
     }
+
+    /// Optionally open a multiplexed data-relay stream for this exact target.
+    /// Returns `Ok(None)` when the host uses per-connection relay spawning.
+    /// # Errors
+    /// Refuses changed identity, closed gates, or unavailable relay-mux.
+    #[cfg(unix)]
+    fn connect_data_relay_mux(
+        &self,
+        _sandbox: core::SandboxId,
+        _vm: core::VmId,
+        _generation: core::Generation,
+        _control: bool,
+    ) -> Result<Option<std::os::unix::net::UnixStream>, ApplicationError> {
+        Ok(None)
+    }
+
+    /// Tear down any host-owned relay-mux state for `sandbox` on revocation.
+    fn teardown_data_relay_mux(&self, _sandbox: core::SandboxId) {}
 }
 
 /// Observe deployment storage and network readiness before admission.

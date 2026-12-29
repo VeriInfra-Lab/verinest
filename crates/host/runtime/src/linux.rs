@@ -26,6 +26,7 @@ mod api_response;
 mod boot_plan;
 #[path = "cgroup.rs"]
 mod cgroup;
+pub use cgroup::clear_in_process_drained_cgroups_for_test;
 #[path = "cpu_domain.rs"]
 mod cpu_domain;
 use crate::child_process;
@@ -80,6 +81,7 @@ pub use helper_gate::{
 };
 pub use jail::{JailObservation, accepts_jail_witness_record};
 pub use observation::{RuntimeObservationConfig, RuntimePhysicalObserver};
+pub use prepare_intent::read_unlaunched_prepare_intent_prewarm_shell_id;
 pub use retirement::RetirementManifest;
 pub use snapshot::{
     CapturedFullSnapshot, FullCaptureApiContext, FullCaptureLimits, FullCaptureRequestEnd,
@@ -1755,9 +1757,9 @@ impl Runtime {
                 "claim directory permissions",
             ));
         }
-        if path_present(&claim.join("record.json"))?
-            || path_present(&claim.join(".staging-record.json"))?
-        {
+        // Only `record.json` authorizes LAUNCH_GATE_SCRIPT to exec jailer;
+        // `.staging-record.json` alone means the launch gate was never released.
+        if path_present(&claim.join("record.json"))? {
             return Err(RuntimeError::InvalidConfiguration(
                 "launch has a process record; use exact process reconciliation",
             ));
@@ -1786,6 +1788,23 @@ impl Runtime {
         self.cleanup_jail(id, 0, true)?;
         self.reclaim_unlaunched_network(id, &claim)?;
         self.cleanup_cgroup(id, true)?;
+        // Idempotently remove any stale `.staging-record.json` left by a crash
+        // before `record.json` rename/gate-release.
+        let staging_record = claim.join(".staging-record.json");
+        match fs::symlink_metadata(&staging_record) {
+            Ok(meta) if meta.is_file() => match fs::remove_file(&staging_record) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            },
+            Ok(_) => {
+                return Err(RuntimeError::IdentityMismatch(
+                    "staging record is not a regular file",
+                ));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
         Ok(())
     }
 
@@ -2546,15 +2565,22 @@ fn copy_private_kernel_with(
     if FileStamp::from_metadata(&original) != FileStamp::from_metadata(&input.metadata()?) {
         return Err(RuntimeError::IdentityMismatch("kernel length changed"));
     }
-    // Jailer has already dropped Firecracker's credentials. Do not inherit the
-    // root-owned cache's 0400 mode; only this instance may read its kernel copy.
+    // When running as root for a non-root jail, keep the kernel copy owned by
+    // `root:vm_gid` mode `0o440` so Firecracker can read it while `Pause` can
+    // safely reuse the `FileStamp`-keyed SHA-256 cache (non-writable by guest).
+    // Unprivileged unit tests and `uid == 0` fixtures keep `user_id:group_id 0o400`.
+    let (target_uid, target_mode) = if rustix::process::geteuid().as_raw() == 0 && user_id != 0 {
+        (0, 0o440)
+    } else {
+        (user_id, 0o400)
+    };
     rustix::fs::fchown(
         &output,
-        Some(Uid::from_raw(user_id)),
+        Some(Uid::from_raw(target_uid)),
         Some(Gid::from_raw(group_id)),
     )
     .map_err(errno_to_io)?;
-    output.set_permissions(fs::Permissions::from_mode(0o400))?;
+    output.set_permissions(fs::Permissions::from_mode(target_mode))?;
     output.sync_all()?;
     let copied = output.metadata()?;
     let current = fs::symlink_metadata(destination)?;
@@ -2566,9 +2592,9 @@ fn copy_private_kernel_with(
         || copied.nlink() != 1
         || current.len() != original.len()
         || copied.len() != original.len()
-        || current.uid() != user_id
+        || current.uid() != target_uid
         || current.gid() != group_id
-        || current.mode() & 0o7777 != 0o400
+        || current.mode() & 0o7777 != target_mode
     {
         return Err(RuntimeError::IdentityMismatch("private kernel replaced"));
     }

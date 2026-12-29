@@ -58,6 +58,27 @@ pub trait LifecyclePort: Send + Sync + 'static {
         session: SessionId,
         request: PublicResumeRequest,
     ) -> Result<PublicAcceptance, PortError>;
+    /// Single non-blocking attempt for async permit-releasing resume retry.
+    /// Defaults to `resume_lifecycle` for adapters that do not implement lazy
+    /// reclaim retry directly.
+    /// # Errors
+    /// Propagates the same errors as `resume_lifecycle`.
+    fn resume_lifecycle_once(
+        &self,
+        owner: &str,
+        session: SessionId,
+        request: PublicResumeRequest,
+    ) -> Result<PublicAcceptance, PortError> {
+        self.resume_lifecycle(owner, session, request)
+    }
+    /// Returns `true` when `QuotaExceeded` on resume is plausibly transient
+    /// lazy-reclaim lag after a recent unload and should be retried while
+    /// releasing the `RequestClass::Ordinary` permit.
+    fn is_resume_quota_retryable(&self, _owner: &str, _session: &SessionId) -> bool {
+        false
+    }
+    /// Hint the background observer to refresh node capacity promptly.
+    fn request_observer_refresh(&self) {}
     /// # Errors
     /// Missing/foreign sessions share `NotFound`; unknown authority fails closed.
     fn query_lifecycle(
@@ -268,14 +289,68 @@ async fn resume<P: LifecyclePort>(
     Path(session): Path<String>,
     request: Result<Json<PublicResumeRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<PublicAcceptance>), ApiFailure> {
+    const RESUME_CAPACITY_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(8);
+    const INITIAL_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
+    const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_millis(200);
+
     let owner = authenticate(&state, &headers)?;
     let session = SessionId::try_from(session.as_str()).map_err(|_| PortError::NotFound)?;
     let Json(request) = request.map_err(|_| ApiFailure::BadRequest)?;
-    let result = blocking(state.admission, RequestClass::Ordinary, move || {
-        state.port.resume_lifecycle(&owner, session, request)
-    })
-    .await?;
-    Ok((StatusCode::ACCEPTED, Json(result)))
+    let mut deadline: Option<tokio::time::Instant> = None;
+    let mut backoff = INITIAL_BACKOFF;
+    loop {
+        let notify = state.port.lifecycle_session_notify(&session);
+        let notified = notify.map(|n| {
+            let mut fut = Box::pin(n.notified_owned());
+            fut.as_mut().enable();
+            fut
+        });
+        let port = Arc::clone(&state.port);
+        let owner_c = owner.clone();
+        let session_c = session.clone();
+        let request_c = request.clone();
+        let attempt = blocking(
+            Arc::clone(&state.admission),
+            RequestClass::Ordinary,
+            move || port.resume_lifecycle_once(&owner_c, session_c, request_c),
+        )
+        .await;
+        match attempt {
+            Ok(result) => return Ok((StatusCode::ACCEPTED, Json(result))),
+            Err(ApiFailure::Port(PortError::QuotaExceeded)) => {
+                // `blocking` has already dropped the RequestClass::Ordinary permit here.
+                let port = Arc::clone(&state.port);
+                let owner_c = owner.clone();
+                let session_c = session.clone();
+                let retryable = blocking(
+                    Arc::clone(&state.admission),
+                    RequestClass::Ordinary,
+                    move || Ok(port.is_resume_quota_retryable(&owner_c, &session_c)),
+                )
+                .await
+                .unwrap_or(false);
+                if !retryable {
+                    return Err(ApiFailure::Port(PortError::QuotaExceeded));
+                }
+                let dl = *deadline.get_or_insert_with(|| {
+                    tokio::time::Instant::now() + RESUME_CAPACITY_RETRY_WINDOW
+                });
+                let now = tokio::time::Instant::now();
+                if now >= dl {
+                    return Err(ApiFailure::Port(PortError::QuotaExceeded));
+                }
+                state.port.request_observer_refresh();
+                let sleep_for = (dl - now).min(backoff);
+                if let Some(notified) = notified {
+                    let _ = tokio::time::timeout(sleep_for, notified).await;
+                } else {
+                    tokio::time::sleep(sleep_for).await;
+                }
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 async fn destroy<P: LifecyclePort>(
@@ -358,7 +433,10 @@ mod long_poll_tests {
 
     impl LifecyclePort for LongPollPort {
         fn request_window(&self, _owner: &str) -> Result<PublicRequestWindow, PortError> {
-            Ok(PublicRequestWindow { window: None })
+            Ok(PublicRequestWindow {
+                window: None,
+                next_sequence: None,
+            })
         }
         fn destroy_lifecycle(
             &self,

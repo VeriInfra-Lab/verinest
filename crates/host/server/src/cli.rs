@@ -14,6 +14,8 @@ pub(crate) enum Command {
     PrewarmTemplate(PathBuf),
     RetireCheckpointCache(PathBuf, PathBuf),
     Relay,
+    #[cfg(unix)]
+    RelayMux(PathBuf),
     #[cfg(target_os = "linux")]
     RelayBranch(BranchRelayPort),
     ContractVersions,
@@ -28,6 +30,16 @@ pub(crate) fn parse(
     let command = arguments.next().ok_or("a host command is required")?;
     let result = match command.to_str() {
         Some("relay") => Command::Relay,
+        #[cfg(unix)]
+        Some("relay-mux") => {
+            let raw = arguments.next().ok_or("relay-mux socket path missing")?;
+            let path = PathBuf::from(&raw);
+            let raw_str = raw.to_str().ok_or("relay-mux socket path is not UTF-8")?;
+            if !path.is_absolute() || raw_str.len() > 100 || raw_str.contains('\0') {
+                return Err("relay-mux requires an absolute UTF-8 socket path <= 100 bytes");
+            }
+            Command::RelayMux(path)
+        }
         #[cfg(target_os = "linux")]
         Some("relay-branch") => {
             let raw = arguments.next().ok_or("branch relay port missing")?;
@@ -125,6 +137,19 @@ mod tests {
             assert!(parse(arguments(&[command, "--config", "/private/config"])).is_ok());
         }
         assert_eq!(parse(arguments(&["relay"])).unwrap(), Command::Relay);
+        #[cfg(unix)]
+        {
+            let sock = "/run/sandproof-rmux/v1.sock";
+            assert_eq!(
+                parse(arguments(&["relay-mux", sock])),
+                Ok(Command::RelayMux(PathBuf::from(sock)))
+            );
+            assert!(parse(arguments(&["relay-mux"])).is_err());
+            assert!(parse(arguments(&["relay-mux", "relative.sock"])).is_err());
+            assert!(parse(arguments(&["relay-mux", sock, "extra"])).is_err());
+            let too_long = format!("/run/sandproof-rmux/{}.sock", "a".repeat(90));
+            assert!(parse(arguments(&["relay-mux", &too_long])).is_err());
+        }
         assert_eq!(
             parse(arguments(&["contract-versions"])).unwrap(),
             Command::ContractVersions

@@ -29,6 +29,17 @@ pub(crate) enum StutterBatchFlushDecision {
     FlushAndCommitBarrier,
 }
 
+/// Pure transition decision at `WorkflowStep::Claim` inside
+/// `flush_stutter_batch_and_advance`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub(crate) enum WorkflowBatchTransitionDecision {
+    CoalesceNextStutter,
+    CommitNextBarrier,
+    FlushCurrentBatch,
+    StopBlocked,
+}
+
 /// Classify a command's barrier requirement from the current durable sandbox
 /// state (`phase`, `sandbox_terminal`, and optional `capture_commit`).
 #[allow(clippy::too_many_lines)]
@@ -42,7 +53,7 @@ pub(crate) fn classify_command_barrier(
         core::Command::InstallFence {
             terminal: false, ..
         } => {
-            if !sandbox_terminal && matches!(phase, core::Phase::Starting) {
+            if !sandbox_terminal && matches!(phase, core::Phase::Starting | core::Phase::Pausing) {
                 CommandBarrierClass::CoalesceStutteringStep
             } else if sandbox_terminal && matches!(phase, core::Phase::Revoking) {
                 CommandBarrierClass::MustCommitBeforeExecute
@@ -181,6 +192,51 @@ pub(crate) fn decide_stutter_batch_flush(
             StutterBatchFlushDecision::AccumulateInBatch
         }
         Some(_) | None => StutterBatchFlushDecision::FlushAndCommitBarrier,
+    }
+}
+
+/// Decide whether a `WorkflowStep::Claim` inside `flush_stutter_batch_and_advance`
+/// should yield to coalesce the next stuttering step, commit the next barrier,
+/// flush the current batch, or stop blocked.
+#[allow(clippy::fn_params_excessive_bools)]
+pub(crate) fn decide_workflow_batch_transition(
+    next_barrier_class: CommandBarrierClass,
+    allow_claim_next: bool,
+    has_input_room: bool,
+    progressed: bool,
+    batch_len: u64,
+    max_batch_steps: u64,
+) -> WorkflowBatchTransitionDecision {
+    match next_barrier_class {
+        CommandBarrierClass::RejectInvalid => WorkflowBatchTransitionDecision::StopBlocked,
+        CommandBarrierClass::CoalesceStutteringStep
+        | CommandBarrierClass::MustCommitBeforeExecute => {
+            if !allow_claim_next {
+                if progressed {
+                    WorkflowBatchTransitionDecision::FlushCurrentBatch
+                } else {
+                    WorkflowBatchTransitionDecision::StopBlocked
+                }
+            } else if !has_input_room {
+                WorkflowBatchTransitionDecision::FlushCurrentBatch
+            } else {
+                match next_barrier_class {
+                    CommandBarrierClass::CoalesceStutteringStep => {
+                        if batch_len < max_batch_steps {
+                            WorkflowBatchTransitionDecision::CoalesceNextStutter
+                        } else {
+                            WorkflowBatchTransitionDecision::FlushCurrentBatch
+                        }
+                    }
+                    CommandBarrierClass::MustCommitBeforeExecute => {
+                        WorkflowBatchTransitionDecision::CommitNextBarrier
+                    }
+                    CommandBarrierClass::RejectInvalid => {
+                        WorkflowBatchTransitionDecision::StopBlocked
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -348,7 +404,7 @@ mod tests {
             Command::InstallFence {
                 terminal: false, ..
             } => {
-                if !terminal && phase == core::Phase::Starting {
+                if !terminal && matches!(phase, core::Phase::Starting | core::Phase::Pausing) {
                     CommandBarrierClass::CoalesceStutteringStep
                 } else if terminal && phase == core::Phase::Revoking {
                     CommandBarrierClass::MustCommitBeforeExecute
@@ -504,6 +560,66 @@ mod tests {
                     should_poll_capture_ends(phase, terminal),
                     !terminal && phase == core::Phase::Pausing
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn decide_workflow_batch_transition_exhaustive() {
+        let barriers = [
+            CommandBarrierClass::RejectInvalid,
+            CommandBarrierClass::CoalesceStutteringStep,
+            CommandBarrierClass::MustCommitBeforeExecute,
+        ];
+        for barrier in barriers {
+            for allow_claim_next in [false, true] {
+                for has_input_room in [false, true] {
+                    for progressed in [false, true] {
+                        for (batch_len, max_batch_steps) in [(0_u64, 4_u64), (3, 4), (4, 4), (5, 4)]
+                        {
+                            let expected = match barrier {
+                                CommandBarrierClass::RejectInvalid => {
+                                    WorkflowBatchTransitionDecision::StopBlocked
+                                }
+                                CommandBarrierClass::CoalesceStutteringStep
+                                | CommandBarrierClass::MustCommitBeforeExecute => {
+                                    if !allow_claim_next {
+                                        if progressed {
+                                            WorkflowBatchTransitionDecision::FlushCurrentBatch
+                                        } else {
+                                            WorkflowBatchTransitionDecision::StopBlocked
+                                        }
+                                    } else if !has_input_room {
+                                        WorkflowBatchTransitionDecision::FlushCurrentBatch
+                                    } else if matches!(
+                                        barrier,
+                                        CommandBarrierClass::CoalesceStutteringStep
+                                    ) {
+                                        if batch_len < max_batch_steps {
+                                            WorkflowBatchTransitionDecision::CoalesceNextStutter
+                                        } else {
+                                            WorkflowBatchTransitionDecision::FlushCurrentBatch
+                                        }
+                                    } else {
+                                        WorkflowBatchTransitionDecision::CommitNextBarrier
+                                    }
+                                }
+                            };
+                            assert_eq!(
+                                decide_workflow_batch_transition(
+                                    barrier,
+                                    allow_claim_next,
+                                    has_input_room,
+                                    progressed,
+                                    batch_len,
+                                    max_batch_steps,
+                                ),
+                                expected,
+                                "barrier={barrier:?} allow={allow_claim_next} room={has_input_room} prog={progressed} len={batch_len}/{max_batch_steps}"
+                            );
+                        }
+                    }
+                }
             }
         }
     }

@@ -358,24 +358,50 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                 .last()
                 .ok_or(PortError::OutcomeUnknown)?
                 .intent();
-            if current != intent || record.phase() == SessionPhase::Terminating {
-                return Err(PortError::OutcomeUnknown);
-            }
-            if record.phase() == SessionPhase::Running
-                && let Some(session) = self
-                    .session_attempt(
-                        intent.request.binding.key.owner.as_str(),
-                        intent.request.binding.session.as_protocol_id().as_str(),
-                    )
-                    .inspect_err(|error| {
-                        diagnostics::emit(
-                            DiagnosticStage::SessionProjection,
-                            DiagnosticFailure::Port(*error),
-                        );
-                    })?
-            {
-                time_left(deadline)?;
-                return Ok(session);
+            let intent_matches = current == intent;
+            let is_terminating = record.terminating();
+            let phase = lifecycle_phase_kind(record.phase());
+            let (has_running_facts, now_ms, end_at_ms, post_deadline_ok) =
+                if intent_matches && !is_terminating && record.phase() == SessionPhase::Running {
+                    let facts = record.current_running();
+                    let now_ms = self.now()?;
+                    let end_at_ms = facts.map_or(0, |f| f.end_at_ms);
+                    let post_deadline_ok = time_left(deadline).is_ok();
+                    (facts.is_some(), now_ms, end_at_ms, post_deadline_ok)
+                } else {
+                    (false, 0, 0, true)
+                };
+            match decide_wait_running_step(
+                intent_matches,
+                is_terminating,
+                record.phase() == SessionPhase::Running,
+                phase,
+                has_running_facts,
+                now_ms,
+                end_at_ms,
+                post_deadline_ok,
+            ) {
+                WaitRunningDecision::RunningReady => {
+                    if let Some(session) = self
+                        .session_attempt(
+                            intent.request.binding.key.owner.as_str(),
+                            intent.request.binding.session.as_protocol_id().as_str(),
+                        )
+                        .inspect_err(|error| {
+                            diagnostics::emit(
+                                DiagnosticStage::SessionProjection,
+                                DiagnosticFailure::Port(*error),
+                            );
+                        })?
+                    {
+                        time_left(deadline)?;
+                        return Ok(session);
+                    }
+                }
+                WaitRunningDecision::RetryPoll => {}
+                WaitRunningDecision::TimedOut | WaitRunningDecision::FailClosedUnknown => {
+                    return Err(PortError::OutcomeUnknown);
+                }
             }
             self.poll_pause(deadline);
         }
@@ -585,10 +611,15 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                     let _lease = lease;
                     let mut completed = 0;
                     while let Some(intent) = pending.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        // Use bounded Host event long-poll (capped by `safe_long_poll_wait_ms`)
+                        // when active pending items fit inside the dispatch worker budget,
+                        // eliminating 15 ms `wait_ms=0` spin polling without starving queued items.
+                        let wait_on_host =
+                            pending.len() <= 4 && self.lifecycle_observation_policy.is_some();
                         completed += usize::from(self.reconcile_lifecycle_intent_with_wait(
                             intent,
                             self.reply_deadline()?,
-                            false,
+                            wait_on_host,
                         )?);
                     }
                     Ok::<usize, PortError>(completed)
@@ -904,7 +935,9 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             .map_err(|_| CurrentObservationError::Shared(PortError::OutcomeUnknown))?
             .confirm_lifecycle_renewal(&ack);
         match saved {
-            Ok(()) => {}
+            Ok(()) => {
+                self.notify_session_state_changed(session);
+            }
             Err(AuthorityError::Decision(
                 DecisionError::Stale | DecisionError::Conflict | DecisionError::NotFound,
             )) => return Err(CurrentObservationError::Superseded),
@@ -1560,18 +1593,19 @@ mod long_poll_tests {
     }
 
     #[test]
-    fn background_reconcile_uses_zero_wait_caches_recorded_intent_and_evicts_on_failure() {
+    fn background_reconcile_uses_bounded_long_poll_caches_recorded_intent_and_evicts_on_failure() {
         let (app, host, intent) = setup_app();
 
-        // 1) First background reconcile records intent once and observes with wait_ms == 0.
+        // 1) First background reconcile records intent once and observes with bounded wait_ms.
+        // With health_window_ms=2000, max_clock_skew_ms=100, reply_timeout=5s -> 500ms.
         assert_eq!(app.reconcile_lifecycle_once().unwrap(), 0);
         assert_eq!(host.record_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(*host.create_waits.lock().unwrap(), vec![0]);
+        assert_eq!(*host.create_waits.lock().unwrap(), vec![500]);
 
-        // 2) Second background reconcile skips redundant record_lifecycle RPC and keeps wait_ms == 0.
+        // 2) Second background reconcile skips redundant record_lifecycle RPC and keeps bounded wait_ms.
         assert_eq!(app.reconcile_lifecycle_once().unwrap(), 0);
         assert_eq!(host.record_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(*host.create_waits.lock().unwrap(), vec![0, 0]);
+        assert_eq!(*host.create_waits.lock().unwrap(), vec![500, 500]);
 
         // 3) Host observation failure evicts the cached intent so the next attempt re-records.
         host.observe_fail.store(true, Ordering::SeqCst);
@@ -1627,6 +1661,33 @@ mod long_poll_tests {
             app.lifecycle_session_notifiers_len(),
             1,
             "dead weak entry for s2 must be pruned"
+        );
+    }
+
+    #[tokio::test]
+    async fn wake_observer_and_wake_lifecycle_do_not_wake_session_waiters() {
+        let (app, _host, intent) = setup_app();
+        let s1 = intent.request.binding.session;
+        let n1 = app.lifecycle_session_notify(&s1);
+        let waiter = n1.notified();
+        tokio::pin!(waiter);
+        waiter.as_mut().enable();
+
+        app.wake_observer();
+        app.wake_lifecycle();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), waiter.as_mut())
+                .await
+                .is_err(),
+            "wake_observer/wake_lifecycle must not broadcast to session long-poll waiters"
+        );
+
+        app.notify_session_state_changed(&s1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), waiter)
+                .await
+                .is_ok(),
+            "targeted notify_session_state_changed must wake matching session waiter"
         );
     }
 }

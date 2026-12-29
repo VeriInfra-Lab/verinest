@@ -761,3 +761,234 @@ async fn branch_control_authenticates_the_exact_plan_and_checks_its_status() {
     assert!(fixture.client.branch_control(&release).await.is_err());
     fixture.stop().await;
 }
+
+#[tokio::test]
+async fn streaming_keep_alive_reuses_clean_eof_and_rearms_request_timeout_on_next_request() {
+    use sandproof_internal::{CertificatePin, ProtectedHttp, ProtectedServer};
+    use std::convert::Infallible;
+    use tokio::sync::watch;
+
+    struct TwoPhaseHandler {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl ProtectedHttp for TwoPhaseHandler {
+        async fn respond(
+            &self,
+            _peer: CertificatePin,
+            _request: Request<hyper::body::Incoming>,
+            streaming: watch::Sender<bool>,
+        ) -> Result<hyper::Response<Body>, Infallible> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                // Request 1: streaming response that outlives request_timeout (200ms).
+                let _ = streaming.send(true);
+                tokio::time::sleep(Duration::from_millis(320)).await;
+                Ok(hyper::Response::builder()
+                    .status(StatusCode::OK)
+                    .body(Body::from("stream-ok"))
+                    .unwrap())
+            } else {
+                // Request 2: non-streaming request that stalls past request_timeout (200ms).
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                Ok(hyper::Response::builder()
+                    .status(StatusCode::OK)
+                    .body(Body::from("should-have-timed-out"))
+                    .unwrap())
+            }
+        }
+    }
+
+    let certs = tls::certificates();
+    let limits = Limits::new(4, Duration::from_millis(200), Duration::from_millis(200)).unwrap();
+    let server = ProtectedServer::new(
+        ServerTls::new(
+            certs.host.material(),
+            vec![certs.ca.der().clone()],
+            vec![certs.center.pin()],
+        )
+        .unwrap(),
+        limits,
+        TwoPhaseHandler {
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move { server.serve(listener, stop_rx).await });
+
+    let endpoint = RegisteredEndpoint::new(addr, "host.test".into(), wire::node("host-a")).unwrap();
+    let client = InternalClient::new(
+        ClientTls::new(
+            certs.center.material(),
+            vec![certs.ca.der().clone()],
+            vec![certs.host.pin()],
+        )
+        .unwrap(),
+        endpoint,
+        limits,
+    );
+
+    // Request 1 succeeds even though duration (320ms) > request_timeout (200ms)
+    // because streaming suspended req_deadline.
+    let resp1 = client
+        .stream_data(&identity(), data_request(), Arc::new(()), max_deadline())
+        .await
+        .expect("streaming request 1 should succeed past short request_timeout");
+    assert_eq!(resp1.status(), StatusCode::OK);
+    let body1 = resp1.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(body1, Bytes::from_static(b"stream-ok"));
+
+    // Give the background recycle task a moment to check the connection into stream_pool.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        client.pooled_stream_connections(),
+        1,
+        "clean EOF keep-alive streaming connection should be pooled"
+    );
+
+    // Request 2 reuses the pooled connection, does NOT set streaming=true, and stalls.
+    // The server MUST have re-armed request_timeout (200ms) and cut the request off.
+    let started = std::time::Instant::now();
+    let req2 = client
+        .stream_data(&identity(), data_request(), Arc::new(()), max_deadline())
+        .await;
+    assert!(
+        req2.is_err(),
+        "non-streaming request 2 after streaming must hit re-armed request_timeout"
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "request 2 should time out near 200ms, not hang for 600ms"
+    );
+
+    let _ = stop_tx.send(());
+    let _ = task.await;
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn streaming_keep_alive_closes_dirty_and_rejected_streams() {
+    use sandproof_internal::{CertificatePin, ProtectedHttp, ProtectedServer};
+    use std::convert::Infallible;
+    use tokio::sync::watch;
+
+    struct ModeHandler {
+        mode: Arc<std::sync::atomic::AtomicU8>,
+    }
+
+    impl ProtectedHttp for ModeHandler {
+        async fn respond(
+            &self,
+            _peer: CertificatePin,
+            _request: Request<hyper::body::Incoming>,
+            streaming: watch::Sender<bool>,
+        ) -> Result<hyper::Response<Body>, Infallible> {
+            let _ = streaming.send(true);
+            let mode = self.mode.load(std::sync::atomic::Ordering::SeqCst);
+            let resp = match mode {
+                // 0: chunked response body (client drops early before EOF)
+                0 => {
+                    let (tx, rx) = mpsc::channel(2);
+                    let _ = tx.send(Ok(Frame::data(Bytes::from_static(b"first")))).await;
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        drop(tx);
+                    });
+                    hyper::Response::builder()
+                        .status(StatusCode::OK)
+                        .body(Body::new(Frames(rx)))
+                        .unwrap()
+                }
+                // 1: Connection: close
+                1 => hyper::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(hyper::header::CONNECTION, "close")
+                    .body(Body::from("bye"))
+                    .unwrap(),
+                // 2: 401
+                2 => hyper::Response::builder()
+                    .status(StatusCode::UNAUTHORIZED)
+                    .body(Body::empty())
+                    .unwrap(),
+                // 3: 413
+                3 => hyper::Response::builder()
+                    .status(StatusCode::PAYLOAD_TOO_LARGE)
+                    .body(Body::empty())
+                    .unwrap(),
+                // 4: 429
+                _ => hyper::Response::builder()
+                    .status(StatusCode::TOO_MANY_REQUESTS)
+                    .body(Body::empty())
+                    .unwrap(),
+            };
+            Ok(resp)
+        }
+    }
+
+    let certs = tls::certificates();
+    let limits = Limits::new(4, Duration::from_secs(2), Duration::from_secs(2)).unwrap();
+    let mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let server = ProtectedServer::new(
+        ServerTls::new(
+            certs.host.material(),
+            vec![certs.ca.der().clone()],
+            vec![certs.center.pin()],
+        )
+        .unwrap(),
+        limits,
+        ModeHandler {
+            mode: Arc::clone(&mode),
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move { server.serve(listener, stop_rx).await });
+
+    let endpoint = RegisteredEndpoint::new(addr, "host.test".into(), wire::node("host-a")).unwrap();
+    let client = InternalClient::new(
+        ClientTls::new(
+            certs.center.material(),
+            vec![certs.ca.der().clone()],
+            vec![certs.host.pin()],
+        )
+        .unwrap(),
+        endpoint,
+        limits,
+    );
+
+    // Case 0: drop body before EOF -> must NOT pool.
+    mode.store(0, std::sync::atomic::Ordering::SeqCst);
+    let resp0 = client
+        .stream_data(&identity(), data_request(), Arc::new(()), max_deadline())
+        .await
+        .unwrap();
+    drop(resp0);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        client.pooled_stream_connections(),
+        0,
+        "dropped incomplete stream must close"
+    );
+
+    // Cases 1..=4: Connection: close, 401, 413, 429 -> must NOT pool even after reading body to EOF.
+    for case in 1u8..=4u8 {
+        mode.store(case, std::sync::atomic::Ordering::SeqCst);
+        let resp = client
+            .stream_data(&identity(), data_request(), Arc::new(()), max_deadline())
+            .await
+            .unwrap();
+        let _ = resp.into_body().collect().await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            client.pooled_stream_connections(),
+            0,
+            "case {case} must never return connection to stream pool"
+        );
+    }
+
+    let _ = stop_tx.send(());
+    let _ = task.await;
+}

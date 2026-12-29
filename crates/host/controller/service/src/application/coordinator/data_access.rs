@@ -268,16 +268,11 @@ fn verify_egress_allowlist(
 }
 
 impl<H: ControllerHost> ControllerApplication<H> {
-    /// Recheck authority at the exact durable relay-launch boundary. The
-    /// process remains gated until its host route-cell identity is committed.
-    /// # Errors
-    /// Revoked, expired or changed permits cannot spawn a relay.
-    pub fn spawn_data_relay(
+    fn verify_relay_permit_authority(
         &self,
+        inner: &Inner<H>,
         permit: &DataPermit,
-        control: bool,
-    ) -> Result<TrackedRelayChild, ApplicationError> {
-        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+    ) -> Result<(), ApplicationError> {
         let revoked = *permit.revocation.borrow();
         if revoked {
             return Err(ApplicationError::NotFound);
@@ -328,7 +323,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         ) {
             return Err(ApplicationError::NotFound);
         }
-        data_credentials::verify_target(&inner, permit.sandbox, permit.target.generation)?;
+        data_credentials::verify_target(inner, permit.sandbox, permit.target.generation)?;
         let actor = core::Actor::Tenant(record.owner);
         inner
             .journal
@@ -363,6 +358,20 @@ impl<H: ControllerHost> ControllerApplication<H> {
         if let core::NetworkPolicy::StaticAllowlist(endpoints) = &record.policy {
             verify_egress_allowlist(&world, permit.sandbox, permit.target.vm, slot, endpoints)?;
         }
+        Ok(())
+    }
+
+    /// Recheck authority at the exact durable relay-launch boundary. The
+    /// process remains gated until its host route-cell identity is committed.
+    /// # Errors
+    /// Revoked, expired or changed permits cannot spawn a relay.
+    pub fn spawn_data_relay(
+        &self,
+        permit: &DataPermit,
+        control: bool,
+    ) -> Result<TrackedRelayChild, ApplicationError> {
+        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        self.verify_relay_permit_authority(&inner, permit)?;
         let reaper = RelayReaper::new()?;
         inner
             .host
@@ -373,6 +382,26 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 control,
             )
             .map(|child| reaper.attach(child))
+    }
+
+    /// Recheck the exact same authority as `spawn_data_relay` before delegating
+    /// to an optional host-side multiplexed relay socket.
+    /// # Errors
+    /// Revoked, expired or changed permits cannot open a relay-mux stream.
+    #[cfg(unix)]
+    pub fn connect_data_relay_mux(
+        &self,
+        permit: &DataPermit,
+        control: bool,
+    ) -> Result<Option<std::os::unix::net::UnixStream>, ApplicationError> {
+        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        self.verify_relay_permit_authority(&inner, permit)?;
+        inner.host.connect_data_relay_mux(
+            permit.sandbox,
+            permit.target.vm,
+            permit.target.generation,
+            control,
+        )
     }
 
     fn data_target(
@@ -474,5 +503,13 @@ impl<H: ControllerHost> DataAccessPort for ControllerApplication<H> {
         control: bool,
     ) -> Result<TrackedRelayChild, ApplicationError> {
         Self::spawn_data_relay(self, permit, control)
+    }
+    #[cfg(unix)]
+    fn connect_data_relay_mux(
+        &self,
+        permit: &DataPermit,
+        control: bool,
+    ) -> Result<Option<std::os::unix::net::UnixStream>, ApplicationError> {
+        Self::connect_data_relay_mux(self, permit, control)
     }
 }

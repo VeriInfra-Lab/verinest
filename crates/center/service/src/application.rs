@@ -239,9 +239,11 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             .len()
     }
 
+    /// Wake the background lifecycle/observer loop without broadcasting a
+    /// state-change wakeup to long-polling client sessions. Committed session
+    /// transitions must call `notify_session_state_changed(session)` directly.
     pub fn wake_lifecycle(&self) {
         self.lifecycle_wakeup.notify_one();
-        self.notify_lifecycle_state_changed();
     }
 
     /// Wake only the background observer/reconcile loop without broadcasting
@@ -460,6 +462,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                 DiagnosticFailure::Port(*error),
             );
         })?;
+        self.notify_session_state_changed(&request.request.binding.session);
         self.wake_lifecycle();
         self.wait_current_session(&request)
     }
@@ -492,6 +495,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                 .renew_current(&tenant, &sandbox, duration, true, now)
                 .map_err(authority_error)?
         };
+        self.notify_session_state_changed(&request.request.binding.session);
         self.wake_lifecycle();
         self.wait_current_session_before(&request, deadline)
     }
@@ -507,6 +511,9 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                 .map_err(|_| PortError::Busy)?
                 .destroy_current(&tenant, &sandbox)
                 .map_err(authority_error)?;
+            self.notify_session_state_changed(
+                &sandproof_protocol::lifecycle::SessionId::from_protocol_id(sandbox),
+            );
             self.wake_lifecycle();
             return Ok(());
         }
@@ -529,6 +536,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                 )
                 .map_err(authority_error)?
         };
+        self.notify_session_state_changed(&request.request.binding.session);
         self.wake_lifecycle();
         self.wait_current_session_before(&request, deadline)
             .map(|_| ())
@@ -558,6 +566,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                 .destroy_current(&tenant, &sandbox)
                 .map_err(authority_error)?
         };
+        self.notify_session_state_changed(&request.request.binding.session);
         self.wake_lifecycle();
         self.wait_current_terminal(&request)
     }
@@ -664,6 +673,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                 .map_err(|_| PortError::Busy)?
                 .apply_close_ack(&ack, self.now()?)
                 .map_err(authority_error)?;
+            self.notify_session_state_changed(&request.terminal.request.request.binding.session);
         }
         Ok(())
     }

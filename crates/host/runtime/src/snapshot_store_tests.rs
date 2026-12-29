@@ -1664,7 +1664,8 @@ fn targeted_stage_sync_before_publish_syncs_copied_artifacts_manifest_and_dir() 
         Some(rustix::io::Errno::BADF.raw_os_error())
     );
 
-    // An O_PATH copied artifact FD fails entry.file.sync_data() with EBADF.
+    // An O_PATH copied artifact FD skips redundant sync_all when already synced,
+    // and fails with EBADF when deferred (`synced == false`).
     let artifact_name = stage.copied[0].measurement.artifact.relative_path();
     stage.copied[0].file = File::from(
         openat(
@@ -1675,10 +1676,14 @@ fn targeted_stage_sync_before_publish_syncs_copied_artifacts_manifest_and_dir() 
         )
         .unwrap(),
     );
+    if stage.copied[0].synced {
+        sync_stage_before_publish(&stage.directory, &manifest, &stage.copied).unwrap();
+    }
+    stage.copied[0].synced = false;
     let RuntimeError::Io(err) =
         sync_stage_before_publish(&stage.directory, &manifest, &stage.copied).unwrap_err()
     else {
-        panic!("expected EBADF from targeted artifact sync_data");
+        panic!("expected EBADF from targeted artifact sync_all");
     };
     assert_eq!(
         err.raw_os_error(),

@@ -998,7 +998,6 @@ impl RuntimeHelperGuard {
         args: &[&str],
         retain_waiting_gate: bool,
     ) -> Result<PreparedTrackedChild, RuntimeError> {
-        sync_parent(stage)?;
         let mut command = if retain_waiting_gate {
             self.gated_capture_command(program, args)?
         } else {
@@ -1268,7 +1267,6 @@ fn read_marker(
         return Err(RuntimeError::IdentityMismatch("helper marker gate binding"));
     }
     record.process.validate_fields()?;
-    sync_parent(path)?;
     Ok(Some(OwnedMarker {
         record,
         device: metadata.dev(),

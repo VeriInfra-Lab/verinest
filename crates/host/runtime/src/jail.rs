@@ -604,13 +604,15 @@ impl Runtime {
         owned_directory(&claim, owner, true)?;
         let jail = self.jail_path(id);
         let parent = jail.parent().ok_or(RuntimeError::InvalidId)?;
-        match fs::DirBuilder::new().mode(0o700).create(parent) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        let parent_created = match fs::DirBuilder::new().mode(0o700).create(parent) {
+            Ok(()) => true,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
             Err(error) => return Err(error.into()),
-        }
+        };
         let parent_identity = owned_directory(parent, owner, false)?;
-        File::open(&self.config.chroot_base)?.sync_all()?;
+        if parent_created {
+            File::open(&self.config.chroot_base)?.sync_all()?;
+        }
         // Never adopt or attach an intent to a pre-existing resource.
         if path_present(&jail)? {
             return Err(RuntimeError::AlreadyClaimed);
@@ -804,9 +806,9 @@ impl Runtime {
                 return Ok((JailObservation::Unregistered, None));
             };
             let claim = self.jail_claim_dir(id);
-            if path_present(&claim.join("record.json"))?
-                || path_present(&claim.join(".staging-record.json"))?
-            {
+            // Only `record.json` authorizes LAUNCH_GATE_SCRIPT to exec jailer;
+            // `.staging-record.json` alone indicates an unlaunched crash.
+            if path_present(&claim.join("record.json"))? {
                 return Err(RuntimeError::IdentityMismatch(
                     "unlaunched jail has a process record",
                 ));
@@ -922,9 +924,7 @@ impl Runtime {
     ) -> Result<(Option<JailRecord>, Option<UnlaunchedJailRecord>), RuntimeError> {
         validate_id(id)?;
         let claim = self.jail_claim_dir(id);
-        if path_present(&claim.join("record.json"))?
-            || path_present(&claim.join(".staging-record.json"))?
-        {
+        if path_present(&claim.join("record.json"))? {
             return Err(RuntimeError::IdentityMismatch(
                 "unlaunched jail has a process record",
             ));
@@ -996,9 +996,7 @@ impl Runtime {
         before_delete: impl FnOnce(),
     ) -> Result<(), RuntimeError> {
         let claim = self.jail_claim_dir(id);
-        if path_present(&claim.join("record.json"))?
-            || path_present(&claim.join(".staging-record.json"))?
-        {
+        if path_present(&claim.join("record.json"))? {
             return Err(RuntimeError::IdentityMismatch(
                 "unlaunched jail has a process record",
             ));
@@ -1111,9 +1109,7 @@ impl Runtime {
         }
         if unlaunched {
             let claim_path = self.jail_claim_dir(id);
-            if path_present(&claim_path.join("record.json"))?
-                || path_present(&claim_path.join(".staging-record.json"))?
-            {
+            if path_present(&claim_path.join("record.json"))? {
                 return Err(RuntimeError::IdentityMismatch(
                     "unlaunched jail has a process record",
                 ));
@@ -1398,9 +1394,13 @@ mod tests {
                     .open(runtime.jail_claim_dir(ID).join(".staging-record.json"))
                     .unwrap();
                 std::io::Write::write_all(&mut f, b"{\"resource_id\":").unwrap();
-                assert!(runtime.observe_jail_for_owner(ID, owner).is_err());
-                assert!(runtime.cleanup_jail(ID, owner, true).is_err());
-                fs::remove_file(runtime.jail_claim_dir(ID).join(".staging-record.json")).unwrap();
+                // H-1: `.staging-record.json` without `record.json` means
+                // LAUNCH_GATE_SCRIPT never received "release\n", so it must
+                // classify as unlaunched intent instead of failing boot.
+                assert!(matches!(
+                    runtime.observe_jail_for_owner(ID, owner).unwrap(),
+                    JailObservation::UnlaunchedIntent { .. }
+                ));
             }
 
             assert!(matches!(
@@ -1666,21 +1666,35 @@ mod tests {
         let _jail_record = runtime.reserve_jail(ID, owner, &intent).unwrap();
         let staging_record = runtime.jail_claim_dir(ID).join(".staging-record.json");
         fs::write(&staging_record, b"{}").unwrap();
+        // H-1: `.staging-record.json` alone means LAUNCH_GATE_SCRIPT never
+        // received "release\n", so inspection sees UnlaunchedIntent and
+        // unlaunched cleanup succeeds.
         assert!(matches!(
-            runtime.cleanup_jail(ID, owner, true),
+            runtime.observe_jail_for_owner(ID, owner).unwrap(),
+            JailObservation::UnlaunchedIntent { .. }
+        ));
+        let (obs, pid_fd) = runtime.inspect_jail(ID, owner).unwrap();
+        assert!(matches!(obs, JailObservation::UnlaunchedIntent { .. }));
+        assert!(pid_fd.is_none());
+        runtime.cleanup_jail(ID, owner, true).unwrap();
+        assert!(!runtime.jail_path(ID).exists());
+
+        // Adding a committed `record.json` MUST still block unlaunched cleanup.
+        let (_temp2, runtime2, owner2) = fixture();
+        let intent2 = write_prepare_intent_fixture(&runtime2, ID, owner2);
+        let jail_record2 = runtime2.reserve_jail(ID, owner2, &intent2).unwrap();
+        write_process_record_fixture(&runtime2, ID, Some(jail_record2));
+        assert!(matches!(
+            runtime2.cleanup_jail(ID, owner2, true),
             Err(RuntimeError::IdentityMismatch(
                 "unlaunched jail has a process record"
             ))
         ));
-        assert!(runtime.jail_path(ID).exists());
+        assert!(runtime2.jail_path(ID).exists());
+        let (obs2, _) = runtime2.inspect_jail(ID, owner2).unwrap();
+        assert!(!matches!(obs2, JailObservation::UnlaunchedIntent { .. }));
         assert!(matches!(
-            runtime.inspect_jail(ID, owner),
-            Err(RuntimeError::IdentityMismatch(
-                "unlaunched jail has a process record"
-            ))
-        ));
-        assert!(matches!(
-            runtime.cleanup_unlaunched_intent_jail(ID, owner, || {}),
+            runtime2.cleanup_unlaunched_intent_jail(ID, owner2, || {}),
             Err(RuntimeError::IdentityMismatch(
                 "unlaunched jail has a process record"
             ))
