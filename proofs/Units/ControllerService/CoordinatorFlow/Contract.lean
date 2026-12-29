@@ -230,4 +230,21 @@ def HostSlotRequiresLaunchOptionsIff : Prop :=
         durable_phase = sandbox_controller_core.maintenance.slots.HostSlotPhase.Releasing) ∧
        observed_phase = some sandbox_controller_core.maintenance.slots.HostSlotPhase.Occupied)
 
+/-- Exact bidirectional characterization of `classify_pending_workflow_cleanup`: a pending
+workflow is classified into the high-priority cleanup/reclaim lane iff it is terminal, OR it is
+a non-terminal `Paused` sandbox with no active VM and a durable snapshot whose resources are
+either not yet reclaimed (`is_reclaimed = false`) or still pending host-slot release
+(`is_pending_release = true`). -/
+@[qedup.spec id := "classify_pending_workflow_cleanup_iff", root := "sandproof_controller_service::application::coordinator::execution::classify_pending_workflow_cleanup"]
+def ClassifyPendingWorkflowCleanupIff : Prop :=
+  ∀ (terminal : Bool) (phase : Phase)
+    (has_current_vm has_durable_snapshot is_reclaimed is_pending_release : Bool),
+    classify_pending_workflow_cleanup terminal phase has_current_vm has_durable_snapshot
+        is_reclaimed is_pending_release = ok true ↔
+      (terminal = true ∨
+       (phase = Phase.Paused ∧
+        has_current_vm = false ∧
+        has_durable_snapshot = true ∧
+        (is_reclaimed = false ∨ is_pending_release = true)))
+
 end Proofs.Units.ControllerService.CoordinatorFlow

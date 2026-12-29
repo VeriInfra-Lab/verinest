@@ -369,12 +369,15 @@ async fn coordinate(
 ) -> Result<(), &'static str> {
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    application.mark_observer_active();
     let wakeup = Arc::clone(application.lifecycle_wakeup());
     let mut last_refresh: Option<tokio::time::Instant> = None;
     let mut fast_until: Option<tokio::time::Instant> = None;
     while !*shutdown.borrow() {
         let now = tokio::time::Instant::now();
-        let do_refresh = should_refresh_observation(last_refresh, now, interval);
+        let forced = application.take_force_observation_refresh()
+            && should_refresh_observation(last_refresh, now, FAST_RECONCILE_INTERVAL);
+        let do_refresh = forced || should_refresh_observation(last_refresh, now, interval);
         if do_refresh {
             last_refresh = Some(now);
         }
@@ -395,7 +398,7 @@ async fn coordinate(
             Some(&wakeup),
             move || {
                 let pending = if do_refresh {
-                    app.lifecycle_background_round_has_pending(|| {
+                    let pending = app.lifecycle_background_round_has_pending(|| {
                         observation::refresh(
                             &app,
                             &observation.authority,
@@ -403,7 +406,11 @@ async fn coordinate(
                             observation.policy,
                             &observation.handle,
                         )
-                    })
+                    });
+                    if forced {
+                        app.notify_lifecycle_state_changed();
+                    }
+                    pending
                 } else {
                     app.lifecycle_background_round_has_pending(|| Ok(()))
                 };

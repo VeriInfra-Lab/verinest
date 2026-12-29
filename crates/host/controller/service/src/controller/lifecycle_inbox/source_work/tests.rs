@@ -1187,15 +1187,27 @@ fn full_unloaded_survives_slot_reuse_before_first_center_result_and_manager_rest
     finish_full_component(&mut journal, &accepted);
     let local = source.work.anchor.local;
     let released = journal.host_slot_context(local.sandbox).unwrap().unwrap();
-    assert!(
-        journal
-            .lifecycle_unloaded(&unload(), &v3::context(), 10)
-            .unwrap()
-            .is_none()
-    );
+    let saved = journal
+        .lifecycle_capture_record(local.sandbox)
+        .unwrap()
+        .unwrap();
+    assert!(journal.host_slot_inventory().unwrap().contains(&(
+        released,
+        sandbox_controller_core::maintenance::slots::HostSlotPhase::Occupied
+    )));
+    let early = journal
+        .lifecycle_unloaded(&unload(), &v3::context(), 10)
+        .unwrap()
+        .expect("PR-6 fast-commit must return Unloaded before release_host_slot");
+    assert_eq!(Some(early.manifest_digest), saved.captured_manifest());
+    assert_eq!(Some(early.material_bytes), saved.captured_material_bytes());
     journal
         .release_host_slot(released, |_| Ok(()), &mut NeverCrash)
         .unwrap();
+    assert!(journal.host_slot_inventory().unwrap().contains(&(
+        released,
+        sandbox_controller_core::maintenance::slots::HostSlotPhase::Free
+    )));
     let usage = journal.retained_resource_usage().unwrap();
     assert_eq!((usage.instances, usage.cpu, usage.memory_bytes), (0, 0, 0));
     assert_eq!(usage.disk_bytes, 4096);
@@ -1203,6 +1215,7 @@ fn full_unloaded_survives_slot_reuse_before_first_center_result_and_manager_rest
         .lifecycle_unloaded(&unload(), &v3::context(), 10)
         .unwrap()
         .unwrap();
+    assert_eq!(original, early);
     drop(journal);
     let host = v3::fixture::complete_fixture::host(
         &path,
@@ -3179,4 +3192,59 @@ fn late_checkpoint_restore_start_loses_the_original_destination_after_durable_de
         journal.require_checkpoint_reader_destination(&identity, &context, 100),
         Err(JournalError::Conflict)
     ));
+}
+
+#[test]
+fn lifecycle_unloaded_stays_none_for_genuine_blockers() {
+    // Blocker 1: missing snapshot / before CommitSnapshot / before StopVm.
+    let dir_sealed = tempfile::tempdir().unwrap();
+    let (journal_sealed, _state, sealed_source) = sealed_before_end(&dir_sealed.path().join("db"));
+    assert!(
+        journal_sealed
+            .lifecycle_unloaded(sealed_source.work.request(), &v3::context(), 10)
+            .unwrap()
+            .is_none(),
+        "before CommitSnapshot and StopVm must return None"
+    );
+    drop(journal_sealed);
+
+    // Blocker 2 & 3: wrong/expired lifetime deadline and terminal sandbox.
+    let dir_paused = tempfile::tempdir().unwrap();
+    let (mut journal, source) = unloaded_resume_source(&dir_paused.path().join("db"));
+    let deadline = source.work.anchor.native.lifetime.unwrap().deadline_ms;
+    assert!(
+        journal
+            .lifecycle_unloaded(source.work.request(), &v3::context(), 10)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        journal
+            .lifecycle_unloaded(source.work.request(), &v3::context(), deadline)
+            .unwrap()
+            .is_none(),
+        "expired lifetime deadline must return None"
+    );
+    assert!(
+        journal
+            .lifecycle_unloaded(source.work.request(), &v3::context(), -1)
+            .unwrap()
+            .is_none(),
+        "negative timestamp must return None"
+    );
+    let mut destroy = unload();
+    destroy.accepted_version = 3;
+    destroy.request.binding.expected = ExpectedSession::Version(2);
+    destroy.request.binding.key.sequence = 3.try_into().unwrap();
+    destroy.request.operation = LifecycleOperation::Destroy {};
+    journal
+        .record_lifecycle_intent(&destroy, &v3::context(), &mut NeverCrash)
+        .unwrap();
+    assert!(
+        journal
+            .lifecycle_unloaded(source.work.request(), &v3::context(), 10)
+            .unwrap()
+            .is_none(),
+        "terminal sandbox must return None"
+    );
 }

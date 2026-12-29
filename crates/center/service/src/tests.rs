@@ -2179,3 +2179,264 @@ fn resolve_data_route_or_wake_target_rejects_old_token_when_auto_resume_disabled
         Err(PortError::NotFound)
     );
 }
+
+fn setup_unloaded_with_zero_exec_slots(
+    unload_at_ms: u64,
+) -> (
+    Fixture,
+    SessionId,
+    sandproof_protocol::lifecycle::PublicResumeRequest,
+    sandproof_protocol::lifecycle::OperationKey,
+) {
+    let f = fixture();
+    let owner: TenantId = "1".try_into().unwrap();
+    f.clock.0.store(unload_at_ms, Ordering::SeqCst);
+    let created = f.app.create("1", command()).unwrap();
+    let sid: SessionId = created.sandbox_id.as_str().try_into().unwrap();
+    let prior = f
+        .app
+        .snapshot()
+        .unwrap()
+        .lifecycle_session(&owner, &sid)
+        .unwrap()
+        .last_running()
+        .unwrap()
+        .clone();
+    let req = {
+        let mut guard = f.app.authority.lock().unwrap();
+        let (unloaded, u_intent) = apply_unload_observation_to_state(
+            &guard.state,
+            &owner,
+            &sid,
+            1,
+            &prior,
+            unload_at_ms,
+            5,
+        );
+        let node = u_intent.request.binding.node.clone();
+        let mut zero_free = resources(8);
+        zero_free.instances = 0;
+        let refreshed = unloaded
+            .refresh_node_capacity(&node, unload_at_ms + 120_000, zero_free, Some(0))
+            .unwrap();
+        guard.state = refreshed;
+        let key = guard.state.next_sdk_operation_key(&owner).unwrap();
+        let req = sandproof_protocol::lifecycle::PublicResumeRequest {
+            window: key.window,
+            sequence: key.sequence,
+            expected_version: u_intent.accepted_version,
+        };
+        (req, key)
+    };
+    (f, sid, req.0, req.1)
+}
+
+fn run_resume_with_retry(
+    f: &Fixture,
+    sid: &SessionId,
+    req: &sandproof_protocol::lifecycle::PublicResumeRequest,
+    key: &sandproof_protocol::lifecycle::OperationKey,
+) -> Result<sandproof_protocol::lifecycle::PublicAcceptance, PortError> {
+    let owner: TenantId = "1".try_into().unwrap();
+    f.app.resume_lifecycle_with_retry(
+        &owner,
+        sid,
+        || {
+            let now = f.clock.0.load(Ordering::SeqCst);
+            let mut guard = f.app.authority.lock().unwrap();
+            let (next, intent) = guard
+                .state
+                .accept_lifecycle(
+                    &owner,
+                    &LifecycleSubmission::Resume {
+                        key: key.clone(),
+                        session: sid.clone(),
+                        expected_version: req.expected_version,
+                    },
+                    now,
+                )
+                .map_err(|error| {
+                    crate::application::authority_error(
+                        sandproof_center_store::authority::AuthorityError::from(error),
+                    )
+                })?;
+            guard.state = next;
+            Ok(intent)
+        },
+        || f.app.snapshot(),
+    )
+}
+
+#[test]
+fn resume_lifecycle_fails_fast_without_observer_active() {
+    let (f, sid, req, key) = setup_unloaded_with_zero_exec_slots(1_000);
+    assert!(!f.app.observer_active());
+    let started = std::time::Instant::now();
+    assert_eq!(
+        run_resume_with_retry(&f, &sid, &req, &key),
+        Err(PortError::QuotaExceeded)
+    );
+    assert!(started.elapsed() < Duration::from_millis(200));
+}
+
+#[test]
+fn resume_lifecycle_fails_fast_on_stale_unload_even_with_observer_active() {
+    let (f, sid, req, key) = setup_unloaded_with_zero_exec_slots(1_000);
+    f.app.mark_observer_active();
+    // Advance clock past RECENT_UNLOAD_GRACE_MS (60_000 ms).
+    f.clock.0.store(62_000, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    assert_eq!(
+        run_resume_with_retry(&f, &sid, &req, &key),
+        Err(PortError::QuotaExceeded)
+    );
+    assert!(started.elapsed() < Duration::from_millis(200));
+}
+
+#[test]
+fn resume_lifecycle_retries_recently_unloaded_session_until_capacity_refreshes() {
+    let (f, sid, req, key) = setup_unloaded_with_zero_exec_slots(1_000);
+    f.app.mark_observer_active();
+    let app = Arc::clone(&f.app);
+    let owner: TenantId = "1".try_into().unwrap();
+    let sid_clone = sid.clone();
+    let refresher = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(40));
+        let mut guard = app.authority.lock().unwrap();
+        let node = guard
+            .state
+            .lifecycle_session(&owner, &sid_clone)
+            .unwrap()
+            .operations()
+            .last()
+            .unwrap()
+            .intent()
+            .request
+            .binding
+            .node
+            .clone();
+        let mut one_free = resources(8);
+        one_free.instances = 1;
+        guard.state = guard
+            .state
+            .refresh_node_capacity(&node, 61_000, one_free, Some(1))
+            .unwrap();
+        drop(guard);
+        app.notify_lifecycle_state_changed();
+    });
+    let accepted = run_resume_with_retry(&f, &sid, &req, &key).unwrap();
+    refresher.join().unwrap();
+    assert_eq!(accepted.accepted_version, 3);
+    assert!(f.app.take_force_observation_refresh());
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn resume_lifecycle_fails_fast_when_another_session_occupies_slot() {
+    let f = fixture();
+    let owner: TenantId = "1".try_into().unwrap();
+    let deployment_id: sandproof_protocol::DeploymentId = "deployment".try_into().unwrap();
+    let identity = NodeIdentity {
+        deployment_id: deployment_id.clone(),
+        node_id: "host".try_into().unwrap(),
+        node_generation: 1.try_into().unwrap(),
+    };
+    let center = CenterIdentity {
+        deployment: deployment_id.clone(),
+        center: "center".try_into().unwrap(),
+    };
+    let bounds = Bounds {
+        max_nodes: 1,
+        max_templates_per_node: 1,
+        max_sandboxes: 2,
+        operations_per_sandbox: 8,
+        max_options_bytes: 4096,
+        result_retention_ms: RESULT_RETENTION_MS,
+        platform: resources(2),
+    };
+    let tpl = template();
+    let mut node_limit = resources(1);
+    node_limit.disk_bytes = resources(2).disk_bytes;
+    f.app.authority.lock().unwrap().state = CenterState::new(
+        deployment_id,
+        bounds,
+        vec![NodeRegistration {
+            retention_slots: 2,
+            role: sandproof_center_core::NodeRole::Runtime,
+            identity: identity.clone(),
+            limit: node_limit,
+            mode: NodeMode::Accepting,
+            healthy_until_ms: u64::MAX,
+            free: node_limit,
+            free_execution_slots: Some(1),
+            templates: vec![AvailableTemplate {
+                revision: tpl.revision,
+                digest: tpl.digest,
+            }],
+            protocol_version: 2,
+        }],
+        vec![TenantBudget {
+            tenant: owner.clone(),
+            limit: resources(2),
+        }],
+        center,
+        vec![LifecycleWindow {
+            owner: owner.clone(),
+            window: 9.try_into().unwrap(),
+        }],
+    )
+    .unwrap();
+    f.clock.0.store(1_000, Ordering::SeqCst);
+    let first = f.app.create("1", command()).unwrap();
+    let sid: SessionId = first.sandbox_id.as_str().try_into().unwrap();
+    let prior = f
+        .app
+        .snapshot()
+        .unwrap()
+        .lifecycle_session(&owner, &sid)
+        .unwrap()
+        .last_running()
+        .unwrap()
+        .clone();
+    {
+        let mut guard = f.app.authority.lock().unwrap();
+        let (unloaded, _) =
+            apply_unload_observation_to_state(&guard.state, &owner, &sid, 1, &prior, 1_000, 5);
+        guard.state = unloaded;
+    }
+    let _second = f.app.create("1", command()).unwrap();
+    let (req, key) = {
+        let mut guard = f.app.authority.lock().unwrap();
+        let mut zero_free = resources(1);
+        zero_free.instances = 0;
+        zero_free.cpu = 0;
+        zero_free.memory_bytes = 0;
+        guard.state = guard
+            .state
+            .refresh_node_capacity(&identity, 61_000, zero_free, Some(0))
+            .unwrap();
+        let expected_version = guard
+            .state
+            .lifecycle_session(&owner, &sid)
+            .unwrap()
+            .current_version()
+            .unwrap();
+        let key = guard.state.next_sdk_operation_key(&owner).unwrap();
+        (
+            sandproof_protocol::lifecycle::PublicResumeRequest {
+                window: key.window,
+                sequence: key.sequence,
+                expected_version,
+            },
+            key,
+        )
+    };
+    f.app.mark_observer_active();
+    f.clock.0.store(1_500, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    assert_eq!(
+        run_resume_with_retry(&f, &sid, &req, &key),
+        Err(PortError::QuotaExceeded)
+    );
+    assert!(started.elapsed() < Duration::from_millis(200));
+}

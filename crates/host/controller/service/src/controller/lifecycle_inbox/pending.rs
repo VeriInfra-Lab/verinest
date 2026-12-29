@@ -148,11 +148,24 @@ pub(crate) fn unload_completed_locally(
         && !has_non_free_host_slot
 }
 
+/// Pure fast-commit guard deciding whether a recorded `Unload` has already
+/// committed its execution unload (`Paused`, no live VM, durable snapshot present),
+/// allowing foreground `Unload` polling to stop while background reclaim drains.
+#[must_use]
+pub(crate) fn unload_execution_committed_locally(
+    terminal: bool,
+    phase: core::Phase,
+    has_current_vm: bool,
+    has_durable_snapshot: bool,
+) -> bool {
+    !terminal && matches!(phase, core::Phase::Paused) && !has_current_vm && has_durable_snapshot
+}
+
 impl ControllerJournal {
     /// Bounded current Unload intents from the original durable inbox.
-    /// Already-completed Unloads (local `Paused`, all VMs/slots reclaimed,
-    /// workflow complete, and host slot `Free`) are excluded so idle paused
-    /// sandboxes do not trigger continuous scheduler polling.
+    /// Fast-committed Unloads (local `Paused`, no live VM, durable snapshot
+    /// present) are excluded so foreground `Unload` polling stops while
+    /// background reclaim drains.
     /// # Errors
     /// Missing/foreign protected registration or corrupted state refuses.
     pub fn lifecycle_pending_unloads(
@@ -167,10 +180,6 @@ impl ControllerJournal {
         if &inbox.config.node != node {
             return Err(JournalError::Conflict);
         }
-        let host_slots = match super::super::bounded::config(&tx)? {
-            Some(host) => super::super::bounded::validate_contexts(&tx, &world, &host)?,
-            None => Vec::new(),
-        };
         let mut pending = Vec::new();
         for s in &inbox.sessions {
             if s.terminal {
@@ -195,40 +204,11 @@ impl ControllerJournal {
                 if row.owner != local.owner {
                     return Err(JournalError::CorruptStore);
                 }
-                let resources = world.resource_index(local.sandbox);
-                let all_vms_reclaimed = resources.vms.iter().all(|vm| {
-                    world
-                        .vm_record(*vm)
-                        .is_some_and(|v| v.status == core::VmStatus::Reclaimed)
-                });
-                let all_slots_reclaimed = resources.slots.iter().all(|slot| {
-                    world
-                        .slot_record(*slot)
-                        .is_some_and(|sl| sl.reclaimed && !sl.active)
-                });
-                let workflow_complete = matches!(
-                    core::workflow::next_step(&world, local.sandbox),
-                    core::workflow::WorkflowStep::Complete
-                );
-                let has_non_free_host_slot = host_slots.iter().any(|context| {
-                    context.binding.sandbox == local.sandbox
-                        && world
-                            .maintenance_state()
-                            .and_then(|state| state.host_slot(context.position))
-                            .is_none_or(|slot| {
-                                slot.phase != core::maintenance::slots::HostSlotPhase::Free
-                            })
-                });
-                if unload_completed_locally(
+                if unload_execution_committed_locally(
                     row.terminal,
                     row.phase,
                     row.current_vm.is_some(),
-                    row.net_slot.is_some(),
                     row.durable_snapshot.is_some(),
-                    all_vms_reclaimed,
-                    all_slots_reclaimed,
-                    workflow_complete,
-                    has_non_free_host_slot,
                 ) {
                     continue;
                 }
@@ -297,5 +277,43 @@ impl ControllerJournal {
         self.committed_world.check_identity(&tx)?;
         tx.commit()?;
         Ok(pending)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unload_execution_committed_locally_exhaustive() {
+        let phases = [
+            core::Phase::Starting,
+            core::Phase::Running,
+            core::Phase::Pausing,
+            core::Phase::Paused,
+            core::Phase::Revoking,
+            core::Phase::Destroyed,
+        ];
+        for terminal in [false, true] {
+            for phase in phases {
+                for has_current_vm in [false, true] {
+                    for has_durable_snapshot in [false, true] {
+                        let expected = !terminal
+                            && phase == core::Phase::Paused
+                            && !has_current_vm
+                            && has_durable_snapshot;
+                        assert_eq!(
+                            unload_execution_committed_locally(
+                                terminal,
+                                phase,
+                                has_current_vm,
+                                has_durable_snapshot,
+                            ),
+                            expected
+                        );
+                    }
+                }
+            }
+        }
     }
 }

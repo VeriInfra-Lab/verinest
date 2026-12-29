@@ -905,22 +905,94 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
             .as_protocol_id()
             .as_str()
             .to_owned();
+        let is_destroy = matches!(
+            intent.request.operation,
+            sandproof_protocol::lifecycle::LifecycleOperation::Destroy {}
+        );
+        let deadline =
+            is_destroy.then(|| tokio::time::Instant::now() + std::time::Duration::from_secs(10));
+        let session_notify = is_destroy.then(|| self.session_notify(&session));
+        loop {
+            let mut session_notified = session_notify
+                .as_ref()
+                .map(|notify| Box::pin(notify.notified()));
+            let mut global_notified =
+                is_destroy.then(|| Box::pin(self.session_notifier.global.notified()));
+            if let Some(fut) = session_notified.as_mut() {
+                fut.as_mut().enable();
+            }
+            if let Some(fut) = global_notified.as_mut() {
+                fut.as_mut().enable();
+            }
+            match self
+                .record_lifecycle_once(intent.clone(), context.clone())
+                .await
+            {
+                Ok((recorded, changed)) => {
+                    if changed {
+                        self.notify_session_changed(&session);
+                        self.wake_driver();
+                    }
+                    return Ok(recorded);
+                }
+                Err((mapped, true)) if is_destroy => {
+                    if !matches!(mapped, ReceiveError::Capacity) {
+                        self.wake_driver();
+                    }
+                    let Some(deadline) = deadline else {
+                        return Err(mapped);
+                    };
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        return Err(mapped);
+                    }
+                    let slice = (deadline - now).min(LONG_POLL_RECHECK_SLICE);
+                    let _ = tokio::time::timeout(slice, async {
+                        match (session_notified, global_notified) {
+                            (Some(s), Some(g)) => tokio::select! {
+                                () = s => {},
+                                () = g => {},
+                            },
+                            _ => std::future::pending::<()>().await,
+                        }
+                    })
+                    .await;
+                }
+                Err((mapped, _)) => return Err(mapped),
+            }
+        }
+    }
+}
+
+impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
+    async fn record_lifecycle_once(
+        &self,
+        intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+    ) -> Result<(sandproof_protocol::lifecycle::RecordedLifecycleIntent, bool), (ReceiveError, bool)>
+    {
         let permit = Arc::clone(&self.control)
             .try_acquire_owned()
-            .map_err(|_| ReceiveError::Capacity)?;
+            .map_err(|_| (ReceiveError::Capacity, true))?;
         let app = Arc::clone(&self.application);
-        let (recorded, changed) = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let prior = app
                 .lifecycle_work_state_for_recorded(&intent, &intent.request.binding.node)
                 .ok();
-            let state =
-                app.record_lifecycle_intent(&intent, &context)
-                    .map_err(|error| match error {
+            let state = app
+                .record_lifecycle_intent(&intent, &context)
+                .map_err(|error| {
+                    let mapped = match error {
                         JournalError::Conflict => ReceiveError::Conflict,
                         JournalError::MaintenanceCapacity => ReceiveError::Capacity,
                         _ => ReceiveError::Unavailable,
-                    })?;
+                    };
+                    // `guard_destroy` is the sole source of `JournalError::UnresolvedAction`
+                    // in `record_lifecycle_intent` (reclaim/release pending on a fast-committed
+                    // `Paused` sandbox); the caller retries `Destroy` within its bounded window.
+                    (mapped, matches!(error, JournalError::UnresolvedAction))
+                })?;
             let mut renew_applied = false;
             if state.current
                 && !state.terminal
@@ -930,12 +1002,15 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
                 )
             {
                 app.apply_lifecycle_renew(&intent, &context)
-                    .map_err(|error| match error {
-                        ApplicationError::Invalid
-                        | ApplicationError::NotFound
-                        | ApplicationError::Conflict => ReceiveError::Conflict,
-                        ApplicationError::Busy => ReceiveError::Capacity,
-                        _ => ReceiveError::Unavailable,
+                    .map_err(|error| {
+                        let mapped = match error {
+                            ApplicationError::Invalid
+                            | ApplicationError::NotFound
+                            | ApplicationError::Conflict => ReceiveError::Conflict,
+                            ApplicationError::Busy => ReceiveError::Capacity,
+                            _ => ReceiveError::Unavailable,
+                        };
+                        (mapped, false)
                     })?;
                 renew_applied = true;
             }
@@ -951,12 +1026,7 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
             ))
         })
         .await
-        .map_err(|_| ReceiveError::Unavailable)??;
-        if changed {
-            self.notify_session_changed(&session);
-            self.wake_driver();
-        }
-        Ok(recorded)
+        .map_err(|_| (ReceiveError::Unavailable, false))?
     }
 }
 

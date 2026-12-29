@@ -105,6 +105,22 @@ NotFound（HTTP 404）。这些都是本次拒绝，不表示历史请求从未�
 5. 提交前普通失败保留原唯一 live/frozen 状态。恢复原运行前必须先解决提交未知，持久撤销本次 capture 的恢复资格，并使旧捕获工作结束/失效，保证迟到结果不会成为恢复来源。原 VMM 再运行后，该旧捕获只能被清理。不能套用“失败就 kill”的通用补偿。
 6. 提交后失败保留已接管责任的材料，继续原卸载或获授权的终止；不无条件擦除它。destroy/寿命到期明确允许丢弃用户状态，但仍须关闭未来执行、保留已产生资源的收尾责任。
 
+#### 执行已卸载与物理槽位已回收的分界（PR-6 目标合同）
+
+为避免在暂停热路径上同步阻塞物理资源回收，合同明确区分两个独立状态（证明与 Rust 实现待集成 `qedup sync` 并在 `ning` `slot-1` 完成内核编译验收）：
+
+| 状态层级 | 判定条件 | 允许的语义与限制 |
+| --- | --- | --- |
+| **Execution unloaded**（执行已卸载） | `row_ready_for_unloaded` 成立（`!terminal`、`phase = Paused`、`current_vm = none`、操作身份与 `durable_snapshot` 匹配、`may_stop_original` 成立），且捕获完成、存在材料字节、`StopVm` 成功、寿命匹配且未过期（`unloaded_fast_commit_ready`）。对应 `UnloadedFacts`、`Paused RSS = 0.0 MiB`、耐久快照已提交、`unload_execution_committed_locally = true`。 | 可先提交执行层 `Unloaded`（无需等待 `ConfirmRelease`）；若回收尚未结束，则 `unload_completed_locally = false`，仍由后台高优先级回收通道继续推进。 |
+| **Physical slot reclaimed**（物理槽位已回收） | `CleanupVm`、`CleanupSlot`、`BeginRelease`、`ConfirmRelease` 全部完成，`HostSlotPhase::Free`，所有 VM 与网络槽位已回收且工作流达到 `WorkflowStep::Complete`（`unload_completed_locally = true`）。 | 物理槽位才可安全复用或参与终局销毁关闭（`released_execution` 仍须核对完整 `HostReleaseWitness`）。 |
+
+并发与排序约束：
+
+- 待回收的已暂停沙箱通过 `classify_pending_workflow_cleanup` 归入高优先级清理类，驱动 `decide_scheduler_tick` 优先选择 `DrainReleasingSlot`。
+- 同一沙箱尚有待完成清理时，`decide_resume_candidate_scheduling` 返回 `DeferForCleanup` 延迟该沙箱的 `Resume`；不同沙箱且无待清理时立即返回 `DispatchResume`，在 `slots >= 2` 宿主上保持跨沙箱并行。
+- 只要 `host_slot_releasing = true` 或 `paused_reclaim_pending = true`，`permits_destroy_recording` 严格拒绝新 `Destroy` 记录，避免 `released_execution` 触发 `CorruptStore`。
+- 后台回收沿抽象阶段推进度量 `CleanupVm (4) → CleanupSlot (3) → BeginRelease (2) → ConfirmRelease (1) → Reclaimed (0)` 严格递减收敛（该度量定义于抽象阶段归纳类型，与 `core::workflow::next_step` 精化关系独立）；崩溃重启后，已提交的 `CleanupVm`/`CleanupSlot` 由 `reconcile_dispatched_post_commit_action` 恢复为 `ResumePostCommitUnload`，`BeginRelease`/`ConfirmRelease` 沿 `audit_host_slot_context_pair` 合法 WAL 滞后对继续收尾。
+
 完整材料是逻辑全量、自包含文件集，允许固定文件系统在独立 inode 间共享 CoW 块，
 不建立依赖父保存点的应用层增量链。捕获到 store、bundle 到恢复 jail 的 state/RAM/磁盘
 均沿已核对 FD 的同文件系统整文件克隆；禁止 hardlink，克隆不支持或配额/I/O 错误时

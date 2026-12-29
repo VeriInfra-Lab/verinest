@@ -235,4 +235,16 @@ theorem host_slot_requires_launch_options_iff_ok :
   | none => simp [startup_inventory.host_slot_requires_launch_options]
   | some obs => cases obs <;> simp [startup_inventory.host_slot_requires_launch_options]
 
+@[qedup.proof of := ClassifyPendingWorkflowCleanupIff]
+theorem classify_pending_workflow_cleanup_iff_ok : ClassifyPendingWorkflowCleanupIff := by
+  intro terminal phase has_current_vm has_durable_snapshot is_reclaimed is_pending_release
+  unfold classify_pending_workflow_cleanup
+  cases terminal
+  · cases phase
+    case Paused =>
+      cases has_current_vm <;> cases has_durable_snapshot <;>
+        cases is_reclaimed <;> cases is_pending_release <;> simp
+    all_goals simp
+  · simp
+
 end Proofs.Units.ControllerService.CoordinatorFlow

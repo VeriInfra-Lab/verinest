@@ -3,6 +3,7 @@ import Proofs.Models.LifecycleKernel
 import Proofs.Properties.PauseContinueSafety
 import Proofs.Properties.ResumeLineageSafety
 import Proofs.Properties.MaterialRetentionSafety
+import Proofs.Properties.FastCommitLazyReclaim.FastCommitLazyReclaim
 import Proofs.Properties.CrossServiceLiveness.CrossServiceLiveness
 import Proofs.Properties.HostRuntimeSafety
 import Proofs.Properties.Mode2BranchdIsolationSafety
@@ -22,6 +23,7 @@ import Proofs.Units.ControllerCore.WorkflowEffects.Proof.WorkflowEffects
 import Proofs.Units.ControllerService.CoordinatorFlow.Proof.CoordinatorFlow
 import Proofs.Units.ControllerService.CrashDispatch.Proof.CrashDispatch
 import Proofs.Units.ControllerService.DeltaBoxGuard.Proof.DeltaBoxGuard
+import Proofs.Units.ControllerService.FullCapture.Proof.FullCapture
 import Proofs.Units.ControllerService.LifecycleInbox.Proof.LifecycleInbox
 import Proofs.Units.ControllerService.StartupInventory.Proof.StartupInventory
 import Proofs.Units.HostNode.Inventory.Proof.Inventory
@@ -72,6 +74,7 @@ open Proofs.Models.LifecycleKernel
 open Proofs.Properties.PauseContinueSafety
 open Proofs.Properties.ResumeLineageSafety
 open Proofs.Properties.MaterialRetentionSafety
+open Proofs.Properties.FastCommitLazyReclaim
 open Proofs.Properties.CrossServiceLiveness
 open Proofs.Properties.HostRuntimeSafety
 open Proofs.Properties.Mode2BranchdIsolationSafety
@@ -91,6 +94,7 @@ open Proofs.Units.ControllerCore.WorkflowEffects
 open Proofs.Units.ControllerService.CoordinatorFlow
 open Proofs.Units.ControllerService.CrashDispatch
 open Proofs.Units.ControllerService.DeltaBoxGuard
+open Proofs.Units.ControllerService.FullCapture
 open Proofs.Units.ControllerService.LifecycleInbox
 open Proofs.Units.ControllerService.StartupInventory
 open Proofs.Units.HostNode.Inventory
@@ -654,7 +658,10 @@ native retirement readiness, full-capture reservation, and local access/checkpoi
     "unit:controller_service::lifecycle_inbox#decide_lifecycle_local_access_classified",
     "unit:controller_service::lifecycle_inbox#decide_checkpoint_route_classified",
     "unit:controller_service::lifecycle_inbox#decide_lifecycle_capacity_slots_exact",
-    "unit:controller_service::lifecycle_inbox#unload_completed_locally_iff"
+    "unit:controller_service::lifecycle_inbox#unload_completed_locally_iff",
+    "unit:controller_service::full_capture#unloaded_fast_commit_ready_iff",
+    "unit:controller_service::lifecycle_inbox#unload_execution_committed_locally_iff",
+    "unit:controller_service::lifecycle_inbox#permits_destroy_recording_iff"
   ],
   stack := "pure_lean"]
 def V9ControllerLifecycleInboxSafety : Prop :=
@@ -673,7 +680,10 @@ def V9ControllerLifecycleInboxSafety : Prop :=
   DecideLifecycleLocalAccessClassified ∧
   DecideCheckpointRouteClassified ∧
   DecideLifecycleCapacitySlotsExact ∧
-  UnloadCompletedLocallyIff
+  UnloadCompletedLocallyIff ∧
+  UnloadedFastCommitReadyIff ∧
+  UnloadExecutionCommittedLocallyIff ∧
+  PermitsDestroyRecordingIff
 
 @[qedup.proof of := V9ControllerLifecycleInboxSafety]
 theorem v9_controller_lifecycle_inbox_safety_ok : V9ControllerLifecycleInboxSafety :=
@@ -692,7 +702,10 @@ theorem v9_controller_lifecycle_inbox_safety_ok : V9ControllerLifecycleInboxSafe
    decide_lifecycle_local_access_classified_ok,
    decide_checkpoint_route_classified_ok,
    decide_lifecycle_capacity_slots_exact_ok,
-   unload_completed_locally_iff_ok⟩
+   unload_completed_locally_iff_ok,
+   unloaded_fast_commit_ready_iff_ok,
+   unload_execution_committed_locally_iff_ok,
+   permits_destroy_recording_iff_ok⟩
 
 /-- V6 `sandbox-runtime` template-snapshot restore ordering state machine (H11: intent before
 load, loaded persisted before activate, strict monotonicity) (`L3:KernelProved`, 0 external axioms). -/
@@ -736,7 +749,8 @@ and recovery identity guards (`L3:KernelProved`, 0 external axioms). -/
     "unit:controller_service::coordinator_flow#matches_reclaim_target_iff",
     "unit:controller_service::coordinator_flow#permits_workflow_resource_reclaimed_iff",
     "unit:controller_service::coordinator_flow#reconcile_dispatched_post_commit_action_exhaustive",
-    "unit:controller_service::coordinator_flow#host_slot_requires_launch_options_iff"
+    "unit:controller_service::coordinator_flow#host_slot_requires_launch_options_iff",
+    "unit:controller_service::coordinator_flow#classify_pending_workflow_cleanup_iff"
   ],
   stack := "pure_lean"]
 def V9ControllerCoordinatorFlowSafety : Prop :=
@@ -749,7 +763,8 @@ def V9ControllerCoordinatorFlowSafety : Prop :=
   MatchesReclaimTargetIff ∧
   PermitsWorkflowResourceReclaimedIff ∧
   ReconcileDispatchedPostCommitActionExhaustive ∧
-  HostSlotRequiresLaunchOptionsIff
+  HostSlotRequiresLaunchOptionsIff ∧
+  ClassifyPendingWorkflowCleanupIff
 
 @[qedup.proof of := V9ControllerCoordinatorFlowSafety]
 theorem v9_controller_coordinator_flow_safety_ok : V9ControllerCoordinatorFlowSafety :=
@@ -762,7 +777,8 @@ theorem v9_controller_coordinator_flow_safety_ok : V9ControllerCoordinatorFlowSa
    matches_reclaim_target_iff_ok,
    permits_workflow_resource_reclaimed_iff_ok,
    reconcile_dispatched_post_commit_action_exhaustive_ok,
-   host_slot_requires_launch_options_iff_ok⟩
+   host_slot_requires_launch_options_iff_ok,
+   classify_pending_workflow_cleanup_iff_ok⟩
 
 /-- Cold-start host-slot inventory completeness across `sandproof-controller-service`
 (`startup_inventory`) and `sandproof-node` (`linux::inventory`), proving exact admission
@@ -906,7 +922,8 @@ and maintenance non-self-wake invariants (`L3:KernelProved`, 0 external axioms).
     "unit:host_service::scheduler#scheduler_progress",
     "unit:host_service::scheduler#scheduler_drain_priority_and_non_starvation",
     "unit:host_service::scheduler#decide_worker_wake_exhaustive",
-    "unit:host_service::scheduler#maintenance_never_self_wakes"
+    "unit:host_service::scheduler#maintenance_never_self_wakes",
+    "unit:host_service::scheduler#decide_resume_candidate_scheduling_classified"
   ],
   stack := "pure_lean"]
 def V9HostSchedulerSafety : Prop :=
@@ -919,7 +936,8 @@ def V9HostSchedulerSafety : Prop :=
   SchedulerProgress ∧
   SchedulerDrainPriorityAndNonStarvation ∧
   DecideWorkerWakeExhaustive ∧
-  MaintenanceNeverSelfWakes
+  MaintenanceNeverSelfWakes ∧
+  DecideResumeCandidateSchedulingClassified
 
 @[qedup.proof of := V9HostSchedulerSafety]
 theorem v9_host_scheduler_safety_ok : V9HostSchedulerSafety :=
@@ -932,7 +950,8 @@ theorem v9_host_scheduler_safety_ok : V9HostSchedulerSafety :=
    scheduler_progress_ok,
    scheduler_drain_priority_and_non_starvation_ok,
    decide_worker_wake_exhaustive_ok,
-   maintenance_never_self_wakes_ok⟩
+   maintenance_never_self_wakes_ok,
+   decide_resume_candidate_scheduling_classified_ok⟩
 
 /-- `sandproof-node` fresh-empty prewarmed slot pool & template fast-create eligibility
 invariants (`L3:KernelProved`, 0 external axioms). -/
@@ -1256,11 +1275,29 @@ theorem v9_idle_auto_pause_and_auto_resume_safety_ok : V9IdleAutoPauseAndAutoRes
    unloading_waits_before_resume_ok,
    session_phase_to_auto_resume_kind_exhaustive_ok⟩
 
+/-- PR-6 Fast-Commit / Lazy-Reclaim Pause bundle uniting `FastCommitLazyReclaimMaster` and
+`CrossServiceFastCommitUnloadConvergence` (`L3:KernelProved`, 0 external axioms). -/
+@[qedup.property id := "v9_fast_commit_lazy_reclaim_bundle",
+  uses := [
+    "prop:fast_commit_lazy_reclaim::fast_commit_lazy_reclaim#fast_commit_lazy_reclaim_master",
+    "prop:cross_service_liveness::cross_service_liveness#cross_service_fast_commit_unload_convergence"
+  ],
+  stack := "pure_lean"]
+def V9FastCommitLazyReclaimBundle : Prop :=
+  FastCommitLazyReclaimMaster ∧
+  CrossServiceFastCommitUnloadConvergence
+
+@[qedup.proof of := V9FastCommitLazyReclaimBundle]
+theorem v9_fast_commit_lazy_reclaim_bundle_ok : V9FastCommitLazyReclaimBundle :=
+  ⟨fast_commit_lazy_reclaim_master_ok,
+   cross_service_fast_commit_unload_convergence_ok⟩
+
 /-- Safety Class 1: Crash-Safe Lifecycle Persistence (`L3:KernelProved`, 0 external axioms).
 Assembles `LifecycleKernel` (`LC-G1..G4`, bounded transition-state liveness & convergence),
-M1–M3 counterexample rejections, `SystemRefinement`, `CrossServiceLiveness`, and all
-verified center/protocol/controller/runtime/host lifecycle persistence modules (31 `uses`
-entries, within Lean 4.31's 32-element literal limit; each property conjoined once). -/
+M1–M3 counterexample rejections, `SystemRefinement`, `CrossServiceLiveness`,
+`FastCommitLazyReclaim`, and all verified center/protocol/controller/runtime/host lifecycle
+persistence modules (32 `uses` entries, within Lean 4.31's 32-element literal limit; each
+property conjoined once). -/
 @[qedup.property id := "v9_crash_safe_lifecycle_persistence",
   uses := [
     "model:lifecycle_kernel#lc_bounded_convergence_step",
@@ -1293,7 +1330,8 @@ entries, within Lean 4.31's 32-element literal limit; each property conjoined on
     "prop:system_composition_v9#v9_runtime_retirement_safety",
     "prop:system_composition_v9#v9_host_scheduler_safety",
     "prop:system_composition_v9#v9_host_prewarm_pool_safety",
-    "prop:system_composition_v9#v9_idle_auto_pause_and_auto_resume_safety"
+    "prop:system_composition_v9#v9_idle_auto_pause_and_auto_resume_safety",
+    "prop:system_composition_v9#v9_fast_commit_lazy_reclaim_bundle"
   ],
   stack := "pure_lean"]
 def V9CrashSafeLifecyclePersistence : Prop :=
@@ -1329,7 +1367,8 @@ def V9CrashSafeLifecyclePersistence : Prop :=
   V9RuntimeRetirementSafety ∧
   V9HostSchedulerSafety ∧
   V9HostPrewarmPoolSafety ∧
-  V9IdleAutoPauseAndAutoResumeSafety
+  V9IdleAutoPauseAndAutoResumeSafety ∧
+  V9FastCommitLazyReclaimBundle
 
 @[qedup.proof of := V9CrashSafeLifecyclePersistence]
 theorem v9_crash_safe_lifecycle_persistence_ok : V9CrashSafeLifecyclePersistence :=
@@ -1365,7 +1404,8 @@ theorem v9_crash_safe_lifecycle_persistence_ok : V9CrashSafeLifecyclePersistence
    v9_runtime_retirement_safety_ok,
    v9_host_scheduler_safety_ok,
    v9_host_prewarm_pool_safety_ok,
-   v9_idle_auto_pause_and_auto_resume_safety_ok⟩
+   v9_idle_auto_pause_and_auto_resume_safety_ok,
+   v9_fast_commit_lazy_reclaim_bundle_ok⟩
 
 /-- Safety Class 2: Isolation and Access Containment (`L3:KernelProved`, 0 external axioms).
 Assembles multi-tenant `AccessGate` (14 unique specs) + canonical `StateMachine.AuthorizedIff`,

@@ -57,6 +57,43 @@ impl<H: ControllerHost> ControllerApplication<H> {
         self.advance_lifecycle_resume(&permit.resume, node, compute, Some(permit))
     }
 
+    fn paused_reclaim_pending_for_resume(
+        &self,
+        intent: &AcceptedLifecycleIntent,
+        context: &sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+    ) -> Result<Option<core::SandboxId>, ApplicationError> {
+        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let state = inner
+            .journal
+            .lifecycle_work_state(intent, context)
+            .map_err(map_journal)?;
+        if state.local_operation.is_some() {
+            return Ok(None);
+        }
+        let Some(local) = state.local else {
+            return Ok(None);
+        };
+        let world = inner.journal.world().map_err(map_journal)?;
+        let paused_non_terminal = world
+            .sandbox_record(local.sandbox)
+            .is_some_and(|row| row.phase == core::Phase::Paused && !row.terminal);
+        if !paused_non_terminal {
+            return Ok(None);
+        }
+        let resources_reclaimed =
+            super::execution::runtime_resources_reclaimed(&world, local.sandbox);
+        let has_non_free_slot = inner
+            .journal
+            .host_slot_inventory()
+            .map_err(map_journal)?
+            .into_iter()
+            .any(|(c, p)| {
+                c.binding.sandbox == local.sandbox
+                    && p != core::maintenance::slots::HostSlotPhase::Free
+            });
+        Ok((!resources_reclaimed || has_non_free_slot).then_some(local.sandbox))
+    }
+
     fn advance_lifecycle_resume(
         &self,
         intent: &AcceptedLifecycleIntent,
@@ -74,6 +111,15 @@ impl<H: ControllerHost> ControllerApplication<H> {
         let Some(_session) = self.acquire_lifecycle_session(intent, &context)? else {
             return Ok(false);
         };
+        if let Some(target_sandbox) = self.paused_reclaim_pending_for_resume(intent, &context)? {
+            self.advance_current_workflow(target_sandbox)?;
+            if self
+                .paused_reclaim_pending_for_resume(intent, &context)?
+                .is_some()
+            {
+                return Ok(false);
+            }
+        }
         let sandbox = {
             let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
             let now_ms = self.clock.now_ms()?;

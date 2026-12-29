@@ -373,6 +373,30 @@ def UnloadCompletedLocallyIff : Prop :=
        workflow_complete = true ∧
        has_non_free_host_slot = false)
 
+/-- Exact bidirectional characterization of `unload_execution_committed_locally`: an `Unload`
+execution has committed locally (decoupled from background physical slot reclamation) iff the
+sandbox is non-terminal `Paused` with no live VM and holds a durable snapshot. -/
+@[qedup.spec id := "unload_execution_committed_locally_iff", root := "sandproof_controller_service::controller::lifecycle_inbox::pending::unload_execution_committed_locally"]
+def UnloadExecutionCommittedLocallyIff : Prop :=
+  ∀ (terminal : Bool) (phase : Phase) (has_current_vm has_durable_snapshot : Bool),
+    unload_execution_committed_locally terminal phase has_current_vm has_durable_snapshot =
+        ok true ↔
+      (terminal = false ∧
+       phase = Phase.Paused ∧
+       has_current_vm = false ∧
+       has_durable_snapshot = true)
+
+/-- Exact bidirectional characterization of `permits_destroy_recording`: recording a new
+`Destroy` intent is permitted iff neither a host slot release is in flight nor a fast-committed
+paused reclaim is still pending. -/
+@[qedup.spec id := "permits_destroy_recording_iff", root := "sandproof_controller_service::controller::lifecycle_inbox::recording::permits_destroy_recording"]
+def PermitsDestroyRecordingIff : Prop :=
+  ∀ (host_slot_releasing paused_reclaim_pending : Bool),
+    controller.lifecycle_inbox.recording.permits_destroy_recording
+        host_slot_releasing paused_reclaim_pending = ok true ↔
+      (host_slot_releasing = false ∧
+       paused_reclaim_pending = false)
+
 /-- Exact bidirectional characterization of `available_resource`: bounds a reported resource
 component by its remaining global limit (`limit - used`, saturating at `0`) and the
 host-observed availability `avail`, yielding `min (limit.val - used.val) avail.val`. -/

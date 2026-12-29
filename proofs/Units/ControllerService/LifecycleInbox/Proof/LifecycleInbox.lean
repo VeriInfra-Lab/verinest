@@ -978,6 +978,23 @@ theorem unload_completed_locally_iff_ok : UnloadCompletedLocallyIff := by
       cases has_non_free_host_slot <;> simp
   all_goals simp
 
+@[qedup.proof of := UnloadExecutionCommittedLocallyIff]
+theorem unload_execution_committed_locally_iff_ok : UnloadExecutionCommittedLocallyIff := by
+  intro terminal phase has_current_vm has_durable_snapshot
+  unfold unload_execution_committed_locally
+  cases terminal
+  swap; · simp
+  cases phase
+  case Paused =>
+    cases has_current_vm <;> cases has_durable_snapshot <;> simp
+  all_goals simp
+
+@[qedup.proof of := PermitsDestroyRecordingIff]
+theorem permits_destroy_recording_iff_ok : PermitsDestroyRecordingIff := by
+  intro host_slot_releasing paused_reclaim_pending
+  unfold controller.lifecycle_inbox.recording.permits_destroy_recording
+  cases host_slot_releasing <;> cases paused_reclaim_pending <;> simp
+
 @[qedup.proof of := AvailableResourceExact]
 theorem available_resource_exact_ok : AvailableResourceExact := by
   intro limit used avail

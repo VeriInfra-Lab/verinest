@@ -1986,6 +1986,7 @@ fn reconcile_dispatched_post_commit_action_exhaustive_matrix() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn mid_pause_dispatched_cleanup_vm_crash_reopens_and_completes_unload() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("controller.db");
@@ -2016,11 +2017,20 @@ fn mid_pause_dispatched_cleanup_vm_crash_reopens_and_completes_unload() {
         .unwrap();
         unload = prepare_crash_unload(&app, &base_state, &create);
 
-        // Simulate SIGKILL right after CleanupVm is claimed (Dispatched) and before
-        // jailer chroot / netns cleanup finishes.
-        let progressed = app
-            .advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
-            .unwrap();
+        // Under PR-6 fast-commit, `advance_recorded_lifecycle_unload` returns `Ok(true)`
+        // once `PublicationInput::Paused` is applied; background reclaim then runs
+        // `advance_current_workflow`, where SIGKILL hits after `CleanupVm` is Dispatched.
+        let sandbox = app
+            .lifecycle_work_state(&create, &context)
+            .unwrap()
+            .local
+            .unwrap()
+            .sandbox;
+        assert!(
+            app.advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
+                .unwrap()
+        );
+        let progressed = app.advance_current_workflow(sandbox).unwrap();
         assert!(!progressed, "CleanupVm crash must leave turn incomplete");
         assert!(
             !capture_state.lock().unwrap().physical_vm_cleaned,
@@ -2035,6 +2045,12 @@ fn mid_pause_dispatched_cleanup_vm_crash_reopens_and_completes_unload() {
         Arc::clone(&capture_state),
         false,
     );
+    let sandbox = reopened
+        .lifecycle_work_state(&create, &context)
+        .unwrap()
+        .local
+        .unwrap()
+        .sandbox;
     {
         let inner = reopened.inner.lock().unwrap();
         let uncertain = inner.journal.uncertain_actions().unwrap();
@@ -2045,9 +2061,7 @@ fn mid_pause_dispatched_cleanup_vm_crash_reopens_and_completes_unload() {
         ));
     }
 
-    let progressed = reopened
-        .advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
-        .unwrap();
+    let progressed = reopened.advance_current_workflow(sandbox).unwrap();
     assert!(
         progressed,
         "reopened host must recover dispatched CleanupVm"
@@ -2152,12 +2166,31 @@ fn mid_pause_dispatched_post_commit_stop_vm_crash_reopens_and_completes_unload()
         ));
     }
 
+    let sandbox = reopened
+        .lifecycle_work_state(&create, &context)
+        .unwrap()
+        .local
+        .unwrap()
+        .sandbox;
     let progressed = reopened
         .advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
         .unwrap();
     assert!(
         progressed,
-        "reopened host must recover post-commit dispatched StopVm"
+        "reopened host must recover post-commit dispatched StopVm and fast-commit Paused"
+    );
+    assert!(
+        reopened
+            .observe_lifecycle_unloaded(&unload, &context)
+            .unwrap()
+            .outcome
+            .unloaded()
+            .is_some(),
+        "fast-commit Unload must already be observable right after StopVm recovery"
+    );
+    assert!(
+        reopened.advance_current_workflow(sandbox).unwrap(),
+        "background reclaim must finish CleanupVm -> CleanupSlot -> ConfirmRelease"
     );
 
     {
@@ -2346,6 +2379,7 @@ fn terminal_destroy_dispatched_cleanup_vm_and_cleanup_slot_reopen_and_release_sl
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn mid_pause_crash_between_begin_host_slot_release_and_physical_release_reopens_and_frees_slot() {
     use core::maintenance::slots::HostSlotPhase;
 
@@ -2378,11 +2412,20 @@ fn mid_pause_crash_between_begin_host_slot_release_and_physical_release_reopens_
         .unwrap();
         unload = prepare_crash_unload(&app, &base_state, &create);
 
-        // Simulate SIGKILL right after durable `begin_host_slot_release` commits
-        // `HostSlotPhase::Releasing` and before physical `release_lifecycle_host_slot` runs.
-        let err = app
-            .advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
-            .unwrap_err();
+        // Under PR-6 fast-commit, `advance_recorded_lifecycle_unload` returns `Ok(true)`
+        // once `PublicationInput::Paused` is applied; SIGKILL then hits inside background
+        // `advance_current_workflow` right after `begin_host_slot_release` commits Releasing.
+        let sandbox = app
+            .lifecycle_work_state(&create, &context)
+            .unwrap()
+            .local
+            .unwrap()
+            .sandbox;
+        assert!(
+            app.advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
+                .unwrap()
+        );
+        let err = app.advance_current_workflow(sandbox).unwrap_err();
         assert_eq!(err, ApplicationError::Busy);
         assert!(
             !capture_state.lock().unwrap().lifecycle_slot_released,
@@ -2397,6 +2440,12 @@ fn mid_pause_crash_between_begin_host_slot_release_and_physical_release_reopens_
         Arc::clone(&capture_state),
         false,
     );
+    let sandbox = reopened
+        .lifecycle_work_state(&create, &context)
+        .unwrap()
+        .local
+        .unwrap()
+        .sandbox;
     {
         let inner = reopened.inner.lock().unwrap();
         let inventory = inner.journal.host_slot_inventory().unwrap();
@@ -2410,18 +2459,20 @@ fn mid_pause_crash_between_begin_host_slot_release_and_physical_release_reopens_
             "startup inventory must supply launch options for (durable=Releasing, physical=Occupied)"
         );
     }
-    assert_eq!(
+    assert!(
         reopened
             .lifecycle_pending_unloads(&unload.request.binding.node)
             .unwrap()
-            .len(),
-        1,
-        "incomplete Releasing host slot must remain pending across restart"
+            .is_empty(),
+        "fast-committed execution unload is already skipped by lifecycle_pending_unloads"
+    );
+    assert_eq!(
+        reopened.pending_workflows().unwrap(),
+        vec![(sandbox, true)],
+        "incomplete Releasing host slot must remain in cleanup pending_workflows across restart"
     );
 
-    let progressed = reopened
-        .advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
-        .unwrap();
+    let progressed = reopened.advance_current_workflow(sandbox).unwrap();
     assert!(
         progressed,
         "reopened host must complete idempotent physical release and ConfirmRelease"
@@ -3011,9 +3062,11 @@ fn b8_nonterminal_paused_pending_release_classifies_as_cleanup_workflow() {
         sandbox = state.local.unwrap().sandbox;
         unload = prepare_crash_unload(&app, &base_state, &create);
 
-        let err = app
-            .advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
-            .unwrap_err();
+        assert!(
+            app.advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
+                .unwrap()
+        );
+        let err = app.advance_current_workflow(sandbox).unwrap_err();
         assert_eq!(err, ApplicationError::Busy);
     }
 
@@ -3044,9 +3097,7 @@ fn b8_nonterminal_paused_pending_release_classifies_as_cleanup_workflow() {
 
     // Once the host slot is released to Free, an already-released idle Paused sandbox
     // MUST return empty pending_workflows (scheduler sleeps).
-    let progressed = reopened
-        .advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
-        .unwrap();
+    let progressed = reopened.advance_current_workflow(sandbox).unwrap();
     assert!(progressed);
     assert!(
         reopened.pending_workflows().unwrap().is_empty(),

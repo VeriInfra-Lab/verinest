@@ -12,7 +12,10 @@ use sandproof_protocol::internal::NodeIdentity;
 use sandproof_protocol::{SandboxId, TenantId};
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Instant,
 };
 
@@ -70,6 +73,8 @@ pub struct CenterApplication<A: AuthorityPort, H: HostPort, T: TemplateProvider>
     lifecycle_state_notify: Arc<tokio::sync::Notify>,
     lifecycle_session_notifiers: Arc<Mutex<HashMap<String, Weak<tokio::sync::Notify>>>>,
     recorded_lifecycle_intents: Mutex<HashSet<RecordedIntentKey>>,
+    observer_active: Arc<AtomicBool>,
+    force_observation_refresh: Arc<AtomicBool>,
     branch_wakeup: Arc<tokio::sync::Notify>,
     checkpoint_wakeup: Arc<tokio::sync::Notify>,
     material_wakeup: Arc<tokio::sync::Notify>,
@@ -103,6 +108,8 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             lifecycle_state_notify: Arc::new(tokio::sync::Notify::new()),
             lifecycle_session_notifiers: Arc::new(Mutex::new(HashMap::new())),
             recorded_lifecycle_intents: Mutex::new(HashSet::new()),
+            observer_active: Arc::new(AtomicBool::new(false)),
+            force_observation_refresh: Arc::new(AtomicBool::new(false)),
             branch_wakeup: Arc::new(tokio::sync::Notify::new()),
             checkpoint_wakeup: Arc::new(tokio::sync::Notify::new()),
             material_wakeup: Arc::new(tokio::sync::Notify::new()),
@@ -235,6 +242,53 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
     pub fn wake_lifecycle(&self) {
         self.lifecycle_wakeup.notify_one();
         self.notify_lifecycle_state_changed();
+    }
+
+    /// Wake only the background observer/reconcile loop without broadcasting
+    /// a state-change wakeup to long-polling client sessions.
+    pub fn wake_observer(&self) {
+        self.lifecycle_wakeup.notify_one();
+    }
+
+    #[must_use]
+    pub(crate) fn lifecycle_state_seq(&self) -> u64 {
+        self.lifecycle_state_changed.0.lock().map_or(0, |seq| *seq)
+    }
+
+    pub(crate) fn wait_for_lifecycle_state_change(
+        &self,
+        seen_seq: u64,
+        timeout: std::time::Duration,
+    ) {
+        if timeout.is_zero() {
+            return;
+        }
+        let Ok(guard) = self.lifecycle_state_changed.0.lock() else {
+            return;
+        };
+        if *guard != seen_seq {
+            return;
+        }
+        let _ = self.lifecycle_state_changed.1.wait_timeout(guard, timeout);
+    }
+
+    pub fn mark_observer_active(&self) {
+        self.observer_active.store(true, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn observer_active(&self) -> bool {
+        self.observer_active.load(Ordering::Acquire)
+    }
+
+    pub fn request_observation_refresh(&self) {
+        self.force_observation_refresh
+            .store(true, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn take_force_observation_refresh(&self) -> bool {
+        self.force_observation_refresh.swap(false, Ordering::AcqRel)
     }
 
     pub fn wake_branches(&self) {

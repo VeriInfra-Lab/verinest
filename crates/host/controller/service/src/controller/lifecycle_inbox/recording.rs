@@ -31,6 +31,8 @@ pub(super) enum RecordOutcome {
 
 pub(super) trait RecordEffects: InboxLoadEffects + InboxSaveEffects {
     fn releasing(&mut self, local: InternalLocalBinding) -> bool;
+    fn paused_reclaim_pending(&mut self, local: InternalLocalBinding)
+    -> Result<bool, JournalError>;
     fn terminate_local(&mut self, local: InternalLocalBinding) -> Result<(), JournalError>;
     fn current_operation(&mut self, sandbox: core::SandboxId) -> Option<core::OperationId>;
 }
@@ -94,6 +96,18 @@ pub(super) fn record_transaction_using<
     Ok(state)
 }
 
+/// Pure Destroy recording gate: refuses recording `Destroy` while the host
+/// slot is `Releasing` or a fast-committed `Paused` sandbox still has pending
+/// physical reclaim (`CleanupVm -> CleanupSlot -> BeginRelease -> ConfirmRelease`),
+/// preventing `released_execution` from seeing `CorruptStore`.
+#[must_use]
+pub(crate) fn permits_destroy_recording(
+    host_slot_releasing: bool,
+    paused_reclaim_pending: bool,
+) -> bool {
+    !host_slot_releasing && !paused_reclaim_pending
+}
+
 fn guard_destroy<E: RecordEffects>(
     effects: &mut E,
     inbox: &Inbox,
@@ -102,9 +116,12 @@ fn guard_destroy<E: RecordEffects>(
     if matches!(intent.request.operation, LifecycleOperation::Destroy {})
         && let Some(index) = inbox.session_index(&intent.request.binding.session)
         && let Some(local) = inbox.sessions[index].local
-        && effects.releasing(local)
     {
-        return Err(JournalError::UnresolvedAction);
+        let releasing = effects.releasing(local);
+        let reclaim_pending = effects.paused_reclaim_pending(local)?;
+        if !permits_destroy_recording(releasing, reclaim_pending) {
+            return Err(JournalError::UnresolvedAction);
+        }
     }
     Ok(())
 }
@@ -272,6 +289,65 @@ impl<D: RecordCodec> RecordEffects for StandardRecord<'_, '_, D> {
             })
         })
     }
+    fn paused_reclaim_pending(
+        &mut self,
+        local: InternalLocalBinding,
+    ) -> Result<bool, JournalError> {
+        let world = self.tx.world();
+        let Some(row) = world.sandbox_record(local.sandbox) else {
+            return Ok(false);
+        };
+        if row.owner != local.owner {
+            return Err(JournalError::CorruptStore);
+        }
+        let committed = super::pending::unload_execution_committed_locally(
+            row.terminal,
+            row.phase,
+            row.current_vm.is_some(),
+            row.durable_snapshot.is_some(),
+        );
+        if !committed {
+            return Ok(false);
+        }
+        let resources = world.resource_index(local.sandbox);
+        let all_vms_reclaimed = resources.vms.iter().all(|vm| {
+            world
+                .vm_record(*vm)
+                .is_some_and(|v| v.status == core::VmStatus::Reclaimed)
+        });
+        let all_slots_reclaimed = resources.slots.iter().all(|slot| {
+            world
+                .slot_record(*slot)
+                .is_some_and(|sl| sl.reclaimed && !sl.active)
+        });
+        let workflow_complete = matches!(
+            core::workflow::next_step(&world, local.sandbox),
+            core::workflow::WorkflowStep::Complete
+        );
+        let host_slots = match super::super::bounded::config(&self.tx)? {
+            Some(host) => super::super::bounded::validate_contexts(&self.tx, &world, &host)?,
+            None => Vec::new(),
+        };
+        let has_non_free_host_slot = host_slots.iter().any(|context| {
+            context.binding.sandbox == local.sandbox
+                && world
+                    .maintenance_state()
+                    .and_then(|state| state.host_slot(context.position))
+                    .is_none_or(|slot| slot.phase != core::maintenance::slots::HostSlotPhase::Free)
+        });
+        let completed = super::pending::unload_completed_locally(
+            row.terminal,
+            row.phase,
+            row.current_vm.is_some(),
+            row.net_slot.is_some(),
+            row.durable_snapshot.is_some(),
+            all_vms_reclaimed,
+            all_slots_reclaimed,
+            workflow_complete,
+            has_non_free_host_slot,
+        );
+        Ok(committed && !completed)
+    }
     fn terminate_local(&mut self, local: InternalLocalBinding) -> Result<(), JournalError> {
         super::super::internal_inbox::terminate_local(&self.tx, self.namespace, local)
     }
@@ -394,5 +470,18 @@ fn unload_branch_scope(
             source_incarnation, ..
         } => Some((&intent.request.binding, source_incarnation)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permits_destroy_recording_exhaustive() {
+        assert!(permits_destroy_recording(false, false));
+        assert!(!permits_destroy_recording(true, false));
+        assert!(!permits_destroy_recording(false, true));
+        assert!(!permits_destroy_recording(true, true));
     }
 }

@@ -311,13 +311,17 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
         let started = timing_log_enabled().then(Instant::now);
         let result = (|| {
             let owner = tenant_id(owner)?;
-            let intent = self
-                .authority
-                .lock()
-                .map_err(|_| PortError::OutcomeUnknown)?
-                .accept_public_resume(&owner, session, request, || self.now())?;
-            self.wake_lifecycle();
-            Ok(acceptance(intent))
+            self.resume_lifecycle_with_retry(
+                &owner,
+                session,
+                || {
+                    self.authority
+                        .lock()
+                        .map_err(|_| PortError::OutcomeUnknown)?
+                        .accept_public_resume(&owner, session, request, || self.now())
+                },
+                || self.snapshot(),
+            )
         })();
         log_timing("resume_lifecycle", started, result.is_ok());
         result
@@ -749,6 +753,109 @@ impl<H: HostPort, T: TemplateProvider> LifecyclePort for CenterPort<SharedBusine
         self.application()
             .query_promote(owner, &session, &promote_key)
     }
+}
+
+impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H, T> {
+    pub(crate) fn resume_lifecycle_with_retry<F, S>(
+        &self,
+        owner: &sandproof_protocol::TenantId,
+        session: &SessionId,
+        mut attempt_accept: F,
+        snapshot_state: S,
+    ) -> Result<PublicAcceptance, PortError>
+    where
+        F: FnMut() -> Result<AcceptedLifecycleIntent, PortError>,
+        S: Fn() -> Result<sandproof_center_core::CenterState, PortError>,
+    {
+        const RECENT_UNLOAD_GRACE_MS: u64 = 60_000;
+        const RESUME_CAPACITY_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(8);
+        const INITIAL_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
+        const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_millis(200);
+
+        let mut deadline: Option<Instant> = None;
+        let mut backoff = INITIAL_BACKOFF;
+        loop {
+            let seen_seq = self.lifecycle_state_seq();
+            match attempt_accept() {
+                Ok(intent) => {
+                    self.wake_lifecycle();
+                    return Ok(acceptance(intent));
+                }
+                Err(PortError::QuotaExceeded) if self.observer_active() => {
+                    let now_ms = self.now()?;
+                    // Single unlocked snapshot (avoids double Redis fetch under the outer
+                    // authority mutex): retry ONLY when the session was recently unloaded
+                    // and its target node currently reports zero free execution slots
+                    // while having configured capacity (i.e. stale observation lag after
+                    // PR-6 fast-commit unload). Genuinely full hosts fail fast in 0 ms.
+                    let should_retry = snapshot_state().is_ok_and(|state| {
+                        should_retry_resume_after_quota_exceeded(
+                            &state,
+                            owner,
+                            session,
+                            now_ms,
+                            RECENT_UNLOAD_GRACE_MS,
+                        )
+                    });
+                    if !should_retry {
+                        return Err(PortError::QuotaExceeded);
+                    }
+                    let dl = *deadline
+                        .get_or_insert_with(|| Instant::now() + RESUME_CAPACITY_RETRY_WINDOW);
+                    let now = Instant::now();
+                    if now >= dl {
+                        return Err(PortError::QuotaExceeded);
+                    }
+                    self.request_observation_refresh();
+                    self.wake_observer();
+                    self.wait_for_lifecycle_state_change(seen_seq, (dl - now).min(backoff));
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+pub(crate) fn should_retry_resume_after_quota_exceeded(
+    state: &sandproof_center_core::CenterState,
+    owner: &sandproof_protocol::TenantId,
+    session: &SessionId,
+    now_ms: u64,
+    grace_ms: u64,
+) -> bool {
+    let Some(record) = state.lifecycle_session(owner, session) else {
+        return false;
+    };
+    if record.phase() != SessionPhase::Unloaded || record.terminating() {
+        return false;
+    }
+    let Some(last) = record.operations().last() else {
+        return false;
+    };
+    if !matches!(
+        last.intent().request.operation,
+        LifecycleOperation::Unload { .. }
+    ) {
+        return false;
+    }
+    let Some(accepted_ms) = last.acceptance_time().sampled_at_ms() else {
+        return false;
+    };
+    if now_ms < accepted_ms || now_ms.saturating_sub(accepted_ms) > grace_ms {
+        return false;
+    }
+    let target_node = &last.intent().request.binding.node;
+    state
+        .reserved(None, Some(target_node))
+        .is_some_and(|reserved| {
+            state.nodes().iter().any(|node| {
+                &node.identity == target_node
+                    && node.limit.instances > 0
+                    && reserved.instances < node.limit.instances
+                    && node.effective_free_execution_slots() == 0
+            })
+        })
 }
 
 fn acceptance(intent: AcceptedLifecycleIntent) -> PublicAcceptance {

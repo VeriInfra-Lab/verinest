@@ -4,8 +4,10 @@ import Proofs.Units.CenterService.LifecycleDispatch.Proof.LifecycleDispatch
 import Proofs.Units.CenterCore.LifecycleState.Proof.LifecycleState
 import Proofs.Units.CenterCore.Transitions.Proof.Transitions
 import Proofs.Units.CenterCore.Leaf.Proof.Leaf
+import Proofs.Units.ControllerService.FullCapture.Proof.FullCapture
 import Proofs.Units.HostService.IdlePolicy.Proof.IdlePolicy
 import Proofs.Units.CenterService.AutoResume.Proof.AutoResume
+import Proofs.Properties.FastCommitLazyReclaim.FastCommitLazyReclaim
 
 /-!
 # V9 Cross-Service Liveness & Consistency (`Center ↔ Host`)
@@ -37,8 +39,10 @@ open Proofs.Units.CenterService.LifecycleDispatch
 open Proofs.Units.CenterCore.LifecycleState
 open Proofs.Units.CenterCore.Transitions
 open Proofs.Units.CenterCore.Leaf
+open Proofs.Units.ControllerService.FullCapture
 open Proofs.Units.HostService.IdlePolicy
 open Proofs.Units.CenterService.AutoResume
+open Proofs.Properties.FastCommitLazyReclaim
 
 private abbrev HostCapSlots :=
   Extracted.SandproofControllerService.controller.lifecycle_inbox.audit.LifecycleCapacitySlots
@@ -1881,7 +1885,84 @@ theorem rolling_idle_cycle_preserves_destroy_slot_and_monotonicity_ok :
     · intro _; exact ⟨rfl, hLink⟩
     · intro hTrue; rw [hNotDes] at hTrue; cases hTrue
 
-/-! ## 5. Combined Master Theorem (`CrossServiceLivenessMaster`) -/
+/-! ## 5. Fast-Commit / Lazy-Reclaim Cross-Service Unload Convergence (PR-6) -/
+
+/-- **Cross-Service Fast-Commit Unload Convergence (PR-6)**: ties host
+`unloaded_fast_commit_ready` (`LC-G1..G3` + local execution commit before `ConfirmRelease`)
+and `unload_execution_committed_locally` to center `decide_reconcile_unload_observation`
+(`AcceptUnloaded`), center lifetime & clock-domain validity (`unload_outcome_lifetime_valid`,
+`permits_unload_record_clock_domain`), and `FastCommitLazyReclaimMaster` (disjointness,
+`DrainReleasingSlot` priority, cross-sandbox `Resume` parallelism, `Destroy` blocking, and
+bounded `Nat`-ranked background reclaim convergence to `Reclaimed`). -/
+@[qedup.property id := "cross_service_fast_commit_unload_convergence",
+  uses := [
+    "unit:controller_service::full_capture#unloaded_fast_commit_ready_iff",
+    "unit:controller_service::lifecycle_inbox#unload_execution_committed_locally_iff",
+    "unit:controller_service::lifecycle_inbox#unload_completed_locally_iff",
+    "unit:center_service::lifecycle_dispatch#decide_reconcile_unload_observation_iff",
+    "unit:center_core::transitions#unload_outcome_lifetime_valid_exact",
+    "unit:center_core::lifecycle_state#permits_unload_record_clock_domain_exact",
+    "prop:fast_commit_lazy_reclaim::fast_commit_lazy_reclaim#fast_commit_lazy_reclaim_master"
+  ],
+  stack := "pure_lean"]
+def CrossServiceFastCommitUnloadConvergence : Prop :=
+  (∀ (row : Extracted.SandproofControllerService.sandbox_controller_core.model.SandboxRecord)
+     (op : Extracted.SandproofControllerService.sandbox_controller_core.ids.OperationId)
+     (plan : Extracted.SandproofControllerService.sandbox_controller_core.model.OperationPlan)
+     (capture_completed has_material_bytes stop_vm_succeeded lifetime_matches within_deadline : Bool),
+    Extracted.SandproofControllerService.controller.lifecycle_inbox.source_work.full.unloaded.unloaded_fast_commit_ready
+        row op plan capture_completed has_material_bytes stop_vm_succeeded
+        lifetime_matches within_deadline = ok true →
+      Extracted.SandproofControllerService.controller.lifecycle_inbox.source_work.full.unloaded.row_ready_for_unloaded
+          row op plan = ok true ∧
+      Extracted.SandproofControllerService.controller.lifecycle_inbox.pending.unload_execution_committed_locally
+          row.terminal row.phase row.current_vm.isSome row.durable_snapshot.isSome = ok true ∧
+      capture_completed = true ∧
+      has_material_bytes = true ∧
+      stop_vm_succeeded = true ∧
+      lifetime_matches = true ∧
+      within_deadline = true) ∧
+  (∀ (st : CrossServiceUnloadState),
+    st.host_ok = true →
+    st.matches_request = true →
+    st.has_unloaded = true →
+    st.has_continued = false →
+    st.deadline_ok = true →
+    st.unloaded_facts.started_at_ms = st.ps →
+    st.unloaded_facts.end_at_ms = st.pe →
+    st.unloaded_facts.max_end_at_ms = st.pm →
+    st.unloaded_facts.startup_deadline_ms = st.psd →
+    st.accepted_ms.val ≤ st.now_ms.val →
+    st.now_ms.val < st.pe.val →
+    svcReconcileUnload st.host_ok st.matches_request st.has_unloaded st.has_continued
+        st.deadline_ok = ok .AcceptUnloaded ∧
+    centerUnloadLtValid (.Unloaded st.unloaded_facts) st.ps st.pe st.pm st.psd
+        st.accepted_ms st.now_ms = ok true ∧
+    centerUnloadClock (.Unloaded st.unloaded_facts) st.ps st.pe st.pm st.psd
+        st.accepted_ms st.now_ms = ok (.Ok ())) ∧
+  FastCommitLazyReclaimMaster
+
+@[qedup.proof of := CrossServiceFastCommitUnloadConvergence]
+theorem cross_service_fast_commit_unload_convergence_ok :
+    CrossServiceFastCommitUnloadConvergence := by
+  refine ⟨?_, ?_, fast_commit_lazy_reclaim_master_ok⟩
+  · intro row op plan capture_completed has_material_bytes stop_vm_succeeded
+      lifetime_matches within_deadline hFast
+    have hSafe := fast_commit_unloaded_safety_ok row op plan capture_completed
+      has_material_bytes stop_vm_succeeded lifetime_matches within_deadline hFast
+    rcases hSafe with ⟨hRow, _, _, _, _, _, _, hCapDone, hMat, hStop, hLt, hDl, hCommitted⟩
+    exact ⟨hRow, hCommitted, hCapDone, hMat, hStop, hLt, hDl⟩
+  · intro st hHost hMatch hUnl hNoCont hDl hS hE hM hD hAcc hEnd
+    refine ⟨?_, ?_, ?_⟩
+    · exact (decide_reconcile_unload_observation_iff_ok st.host_ok st.matches_request
+        st.has_unloaded st.has_continued st.deadline_ok).2.1.mpr
+        ⟨hHost, hMatch, hUnl, hNoCont, hDl⟩
+    · exact ((unload_outcome_lifetime_valid_exact_ok st.ps st.pe st.pm st.psd
+        st.accepted_ms st.now_ms).2.1 st.unloaded_facts).mpr ⟨hS, hE, hM, hD⟩
+    · exact ((permits_unload_record_clock_domain_exact_ok st.ps st.pe st.pm st.psd
+        st.accepted_ms st.now_ms).2.1 st.unloaded_facts).mpr ⟨hS, hE, hM, hD, hAcc, hEnd⟩
+
+/-! ## 6. Combined Master Theorem (`CrossServiceLivenessMaster`) -/
 
 /-- Combined PR-4 `Center ↔ Host` cross-service liveness & consistency master theorem uniting
 capacity round-trip consistency (via real extracted `available_resource` +

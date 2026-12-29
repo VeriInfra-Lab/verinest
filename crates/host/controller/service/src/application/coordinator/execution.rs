@@ -121,10 +121,14 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .filter_map(|(sandbox, record)| {
                 let is_reclaimed = reclaimed.contains(sandbox);
                 let is_pending_release = pending_release.contains(sandbox);
-                let is_cleanup = record.terminal
-                    || (matches!(record.phase, core::Phase::Paused)
-                        && is_reclaimed
-                        && is_pending_release);
+                let is_cleanup = classify_pending_workflow_cleanup(
+                    record.terminal,
+                    record.phase,
+                    record.current_vm.is_some(),
+                    record.durable_snapshot.is_some(),
+                    is_reclaimed,
+                    is_pending_release,
+                );
                 (!inner.active_sandboxes.contains(sandbox)
                     && (!is_reclaimed || is_pending_release)
                     && record.phase != core::Phase::Running)
@@ -344,10 +348,17 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 let world = inner.journal.world().map_err(map_journal)?;
                 match core::workflow::next_step(&world, sandbox) {
                     core::workflow::WorkflowStep::Apply(input) => {
+                        let is_paused_pub = matches!(
+                            input.as_ref(),
+                            core::ControllerInput::Publication(core::PublicationInput::Paused(..))
+                        );
                         inner
                             .journal
                             .apply(*input, &mut NeverCrash)
                             .map_err(map_journal)?;
+                        if is_paused_pub {
+                            return Ok(true);
+                        }
                         progressed = true;
                         continue;
                     }
@@ -916,6 +927,26 @@ pub(crate) fn permits_workflow_resource_reclaimed(
         && all_slots_closed_and_reclaimed
 }
 
+/// Pure workflow cleanup-priority classifier: returns `true` for terminal
+/// sandboxes or fast-committed `Paused` sandboxes (`current_vm == None`,
+/// `durable_snapshot.is_some()`) that still need physical reclaim or host-slot release.
+#[must_use]
+#[allow(clippy::fn_params_excessive_bools, clippy::too_many_arguments)]
+pub(crate) fn classify_pending_workflow_cleanup(
+    terminal: bool,
+    phase: core::Phase,
+    has_current_vm: bool,
+    has_durable_snapshot: bool,
+    is_reclaimed: bool,
+    is_pending_release: bool,
+) -> bool {
+    terminal
+        || (matches!(phase, core::Phase::Paused)
+            && !has_current_vm
+            && has_durable_snapshot
+            && (!is_reclaimed || is_pending_release))
+}
+
 pub(super) fn runtime_resources_reclaimed(world: &core::World, sandbox: core::SandboxId) -> bool {
     let in_reclaimed_set = super::recovery::reclaimed_sandboxes(world).contains(&sandbox);
     let row = world.sandbox_record(sandbox);
@@ -942,4 +973,49 @@ pub(super) fn runtime_resources_reclaimed(world: &core::World, sandbox: core::Sa
         all_vms_reclaimed,
         all_slots_closed_and_reclaimed,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_pending_workflow_cleanup_exhaustive() {
+        let phases = [
+            core::Phase::Starting,
+            core::Phase::Running,
+            core::Phase::Pausing,
+            core::Phase::Paused,
+            core::Phase::Revoking,
+            core::Phase::Destroyed,
+        ];
+        for terminal in [false, true] {
+            for phase in phases {
+                for has_current_vm in [false, true] {
+                    for has_durable_snapshot in [false, true] {
+                        for is_reclaimed in [false, true] {
+                            for is_pending_release in [false, true] {
+                                let expected = terminal
+                                    || (phase == core::Phase::Paused
+                                        && !has_current_vm
+                                        && has_durable_snapshot
+                                        && (!is_reclaimed || is_pending_release));
+                                assert_eq!(
+                                    classify_pending_workflow_cleanup(
+                                        terminal,
+                                        phase,
+                                        has_current_vm,
+                                        has_durable_snapshot,
+                                        is_reclaimed,
+                                        is_pending_release,
+                                    ),
+                                    expected
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

@@ -22,7 +22,7 @@ use sandproof_controller_service::{
         CaptureRequestEndObservation, CaptureRequestEndOutcome, CaptureWorkerBinding,
         CommittedCaptureExpectation, FullCaptureLaunchPermit, FullCaptureResult,
         FullCaptureWorkRequest, OriginalContinueExitObservation, OriginalContinueWorkRequest,
-        PauseWorkRequest, PreparedFullCapture, RawSourceObservation,
+        PauseWorkRequest, PreparedFullCapture, RawSourceObservation, RestoreActivationPermit,
         RestoreCandidateExitObservation, RestoreWorkRequest, SourceObservationRequirement,
         SourceProcessIdentity,
     },
@@ -143,6 +143,7 @@ struct MatrixState {
     physical_slot_closed: bool,
     physical_slot_phase: Option<HostSlotPhase>,
     fail_prepare_for_abort: bool,
+    block_cleanup_for: Option<core::SandboxId>,
     user_payload_bytes: Vec<u8>,
     sealed_payload_bytes: Option<Vec<u8>>,
     committed_payload_bytes: Option<Vec<u8>>,
@@ -388,6 +389,11 @@ impl WorkExecution for MatrixHost {
         {
             return Err(WorkerTransportError::ConnectionLost);
         }
+        if st.block_cleanup_for == Some(action.command.command().sandbox())
+            && matches!(action.command.command(), core::Command::CleanupVm { .. })
+        {
+            return Err(WorkerTransportError::ConnectionLost);
+        }
         if st.take_before(cut) {
             return Err(WorkerTransportError::ConnectionLost);
         }
@@ -396,6 +402,16 @@ impl WorkExecution for MatrixHost {
             return Err(WorkerTransportError::ReplyLost);
         }
         Ok(Self::receipt(action, None))
+    }
+
+    fn execute_lifecycle_restore_action(
+        &self,
+        action: &WorkAction<core::EffectId>,
+        _work: &RestoreWorkRequest,
+        _activation: Option<&RestoreActivationPermit>,
+    ) -> Result<WorkReceipt<Self::Evidence>, WorkerTransportError> {
+        let source = self.base.0.lock().unwrap().source.clone();
+        Ok(Self::receipt(action, source))
     }
 
     fn execute(
@@ -488,6 +504,15 @@ impl WorkRecovery for MatrixHost {
         }
         st.is_command_observed(command)
             .then(|| Self::receipt(action, None))
+    }
+
+    fn observe_lifecycle_restore_action(
+        &self,
+        action: &WorkAction<core::EffectId>,
+        _work: &RestoreWorkRequest,
+    ) -> Option<WorkReceipt<Self::Evidence>> {
+        let source = self.base.0.lock().unwrap().source.clone();
+        Some(Self::receipt(action, source))
     }
 
     fn observe(&self, action: &WorkAction<core::EffectId>) -> Option<WorkReceipt<Self::Evidence>> {
@@ -763,9 +788,20 @@ fn open_app(
     provision: bool,
     terminal_mode: bool,
 ) -> ControllerApplication<MatrixHost> {
+    open_app_with_slots(db, base, matrix, provision, terminal_mode, 64)
+}
+
+fn open_app_with_slots(
+    db: &Path,
+    base: Arc<Mutex<State>>,
+    matrix: Arc<Mutex<MatrixState>>,
+    provision: bool,
+    terminal_mode: bool,
+    slots: u64,
+) -> ControllerApplication<MatrixHost> {
     let reserve = local::CLEANUP_BYTES + 1000;
     let host_cfg =
-        local::fixture::complete_fixture::host(db, NAMESPACE, 64, 2 * 1024 * 1024, reserve);
+        local::fixture::complete_fixture::host(db, NAMESPACE, slots, 2 * 1024 * 1024, reserve);
     let mut journal =
         ControllerJournal::open_complete(db, NAMESPACE, host_cfg, local::maintenance(), 0).unwrap();
     if provision {
@@ -776,8 +812,8 @@ fn open_app(
     let app_config = ApplicationConfig {
         public_ipv4_enabled: false,
         limits: sandproof_controller_service::AdmissionLimits {
-            max_active_global: 64,
-            max_active_per_tenant: 64,
+            max_active_global: slots,
+            max_active_per_tenant: slots,
             max_disk_bytes_global: reserve + 2 * 1024 * 1024,
             max_disk_bytes_per_tenant: 2 * 1024 * 1024,
             cleanup_reserve_bytes: reserve,
@@ -810,9 +846,18 @@ fn verify_cold_start_inventory_contract(
     physical_slot_phase: Option<HostSlotPhase>,
     cut: CutPoint,
 ) {
+    verify_cold_start_inventory_contract_with_slots(db, physical_slot_phase, cut, 64);
+}
+
+fn verify_cold_start_inventory_contract_with_slots(
+    db: &Path,
+    physical_slot_phase: Option<HostSlotPhase>,
+    cut: CutPoint,
+    slots: u64,
+) {
     let reserve = local::CLEANUP_BYTES + 1000;
     let host_cfg =
-        local::fixture::complete_fixture::host(db, NAMESPACE, 64, 2 * 1024 * 1024, reserve);
+        local::fixture::complete_fixture::host(db, NAMESPACE, slots, 2 * 1024 * 1024, reserve);
     let journal =
         ControllerJournal::open_complete(db, NAMESPACE, host_cfg, local::maintenance(), 0).unwrap();
     let durable = journal.host_slot_inventory().unwrap();
@@ -1005,6 +1050,7 @@ fn create_path_before_and_after_execute_cuts_converge_without_leaks() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines, reason = "pause-path crash matrix loop")]
 fn pause_unload_path_before_and_after_execute_cuts_preserve_data_and_free_slot() {
     let mut cuts = Vec::new();
     for cmd in [
@@ -1043,6 +1089,20 @@ fn pause_unload_path_before_and_after_execute_cuts_preserve_data_and_free_slot()
             .unwrap();
             unload = prepare_unload(&app, &base, &create);
             let _ = app.advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node);
+            // Under PR-6 fast-commit, advance_recorded_lifecycle_unload may return
+            // right after PublicationInput::Paused; advance background reclaim so
+            // post-commit cleanup/release cuts actually fire.
+            if !matrix.lock().unwrap().cut_fired
+                && let Ok(work) = app.lifecycle_work_state(&unload, &context)
+                && let Some(local_binding) = work.local
+            {
+                for _ in 0..4 {
+                    if matrix.lock().unwrap().cut_fired {
+                        break;
+                    }
+                    let _ = app.advance_current_workflow(local_binding.sandbox);
+                }
+            }
         }
         assert!(
             matrix.lock().unwrap().cut_fired,
@@ -1060,6 +1120,17 @@ fn pause_unload_path_before_and_after_execute_cuts_preserve_data_and_free_slot()
                 break;
             }
         }
+        // Drain any background CleanupVm -> CleanupSlot -> ConfirmRelease deferred after fast-commit.
+        if let Ok(work) = reopened.lifecycle_work_state(&unload, &context)
+            && let Some(local_binding) = work.local
+        {
+            for _ in 0..8 {
+                if reopened.pending_workflows().unwrap().is_empty() {
+                    break;
+                }
+                let _ = reopened.advance_current_workflow(local_binding.sandbox);
+            }
+        }
         let obs = reopened
             .observe_lifecycle_unloaded(&unload, &context)
             .unwrap();
@@ -1068,7 +1139,17 @@ fn pause_unload_path_before_and_after_execute_cuts_preserve_data_and_free_slot()
             st.user_payload_bytes, PAYLOAD,
             "{cut:?}: source payload must never be corrupted"
         );
-        if obs.outcome.unloaded().is_some() {
+        if let Some(facts) = obs.outcome.unloaded() {
+            assert_eq!(
+                facts.manifest_digest,
+                ContentDigest::from_sha256(MANIFEST_DIGEST),
+                "{cut:?}: Unloaded manifest digest must match committed snapshot"
+            );
+            assert_eq!(
+                facts.material_bytes,
+                PAYLOAD.len() as u64,
+                "{cut:?}: Unloaded material bytes must match committed payload"
+            );
             assert_eq!(
                 st.committed_payload_bytes.as_deref(),
                 Some(PAYLOAD),
@@ -1081,6 +1162,9 @@ fn pause_unload_path_before_and_after_execute_cuts_preserve_data_and_free_slot()
                     .is_empty(),
                 "{cut:?}: completed Unload must not stay pending"
             );
+            drop(st);
+            drop(reopened);
+            assert_all_slots_free_and_settled(&db, 64, &format!("{cut:?}"));
         }
     }
 }
@@ -1249,4 +1333,308 @@ fn abort_prepare_and_terminal_destroy_cuts_converge_with_zero_leaked_resources()
             "{cut:?}: zero occupied host slots after Destroy recovery"
         );
     }
+}
+
+fn assert_all_slots_free_and_settled(db: &Path, slots: u64, label: &str) {
+    let reserve = local::CLEANUP_BYTES + 1000;
+    let host_cfg =
+        local::fixture::complete_fixture::host(db, NAMESPACE, slots, 2 * 1024 * 1024, reserve);
+    let journal =
+        ControllerJournal::open_complete(db, NAMESPACE, host_cfg, local::maintenance(), 0).unwrap();
+    assert!(
+        journal.uncertain_actions().unwrap().is_empty(),
+        "{label}: zero uncertain actions expected after recovery"
+    );
+    assert!(
+        journal
+            .host_slot_inventory()
+            .unwrap()
+            .iter()
+            .all(|(_, p)| *p == HostSlotPhase::Free),
+        "{label}: all physical host slots must converge to Free"
+    );
+}
+
+#[test]
+fn fast_commit_unloaded_crash_before_cleanup_and_release_converges_without_leaks() {
+    let cut = CutPoint::BeforeCommand(CommandCut::PostCommitCleanupVm);
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("controller.db");
+    let base = base_state();
+    let matrix = Arc::new(Mutex::new(MatrixState::new(cut)));
+    let create = local::request();
+    let context = local::context();
+    let unload;
+    let sandbox_id;
+    {
+        let app = open_app_with_slots(&db, Arc::clone(&base), Arc::clone(&matrix), true, false, 4);
+        app.record_lifecycle_intent(&create, &context).unwrap();
+        app.establish_lifecycle_host_epoch().unwrap();
+        let created = app
+            .advance_lifecycle_create_with_verification(
+                &create,
+                &context,
+                Some(local::fixture::template()),
+                local::fixture::compute(),
+                None,
+            )
+            .unwrap();
+        sandbox_id = created.local.unwrap().sandbox;
+        unload = prepare_unload(&app, &base, &create);
+        assert!(
+            app.advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
+                .unwrap()
+        );
+        let early_obs = app.observe_lifecycle_unloaded(&unload, &context).unwrap();
+        let early = early_obs
+            .outcome
+            .unloaded()
+            .expect("PR-6 fast-commit must return Unloaded immediately after Paused publication");
+        assert_eq!(
+            early.manifest_digest,
+            ContentDigest::from_sha256(MANIFEST_DIGEST)
+        );
+        assert_eq!(early.material_bytes, PAYLOAD.len() as u64);
+        assert!(
+            app.lifecycle_pending_unloads(&unload.request.binding.node)
+                .unwrap()
+                .is_empty(),
+            "fast-committed Unload must not remain pending"
+        );
+        // Trigger crash cut on CleanupVm right after UnloadedFacts is returned.
+        let _ = app.advance_current_workflow(sandbox_id);
+    }
+    assert!(
+        matrix.lock().unwrap().cut_fired,
+        "CleanupVm crash cut must fire after fast-commit Unloaded"
+    );
+    let physical_phase = matrix.lock().unwrap().physical_slot_phase;
+    verify_cold_start_inventory_contract_with_slots(&db, physical_phase, cut, 4);
+
+    let reopened =
+        open_app_with_slots(&db, Arc::clone(&base), Arc::clone(&matrix), false, false, 4);
+    let persisted_obs = reopened
+        .observe_lifecycle_unloaded(&unload, &context)
+        .unwrap();
+    let persisted = persisted_obs
+        .outcome
+        .unloaded()
+        .expect("reopened store must retain fast-committed Unloaded facts");
+    assert_eq!(
+        persisted.manifest_digest,
+        ContentDigest::from_sha256(MANIFEST_DIGEST)
+    );
+    assert_eq!(persisted.material_bytes, PAYLOAD.len() as u64);
+    let _ = reopened.recover_on_startup();
+    for _ in 0..8 {
+        if reopened.pending_workflows().unwrap().is_empty() {
+            break;
+        }
+        let _ = reopened.advance_current_workflow(sandbox_id);
+    }
+    assert!(reopened.pending_workflows().unwrap().is_empty());
+    assert_eq!(
+        matrix.lock().unwrap().committed_payload_bytes.as_deref(),
+        Some(PAYLOAD)
+    );
+    drop(reopened);
+    assert_all_slots_free_and_settled(&db, 4, "fast-commit-0ms-crash");
+}
+
+#[test]
+fn cross_sandbox_create_succeeds_while_paused_sandbox_has_pending_reclaim() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("controller.db");
+    let base = base_state();
+    let matrix = Arc::new(Mutex::new(MatrixState {
+        user_payload_bytes: PAYLOAD.to_vec(),
+        ..MatrixState::default()
+    }));
+    let context = local::context();
+    let create_a = local::request();
+    let app = open_app_with_slots(&db, Arc::clone(&base), Arc::clone(&matrix), true, false, 4);
+    app.record_lifecycle_intent(&create_a, &context).unwrap();
+    app.establish_lifecycle_host_epoch().unwrap();
+    let sandbox_a = app
+        .advance_lifecycle_create_with_verification(
+            &create_a,
+            &context,
+            Some(local::fixture::template()),
+            local::fixture::compute(),
+            None,
+        )
+        .unwrap()
+        .local
+        .unwrap()
+        .sandbox;
+
+    matrix.lock().unwrap().block_cleanup_for = Some(sandbox_a);
+    let unload_a = prepare_unload(&app, &base, &create_a);
+    assert!(
+        app.advance_recorded_lifecycle_unload(&unload_a, &unload_a.request.binding.node)
+            .unwrap()
+    );
+    let _ = app.advance_current_workflow(sandbox_a);
+    assert!(
+        app.observe_lifecycle_unloaded(&unload_a, &context)
+            .unwrap()
+            .outcome
+            .unloaded()
+            .is_some(),
+        "sandbox A must report Unloaded while its physical CleanupVm is still blocked"
+    );
+
+    // Sandbox B must be created and reach Running immediately while A's reclaim is pending.
+    let mut create_b = create_a.clone();
+    create_b.request.binding.session = "session-b".try_into().unwrap();
+    create_b.request.binding.key.sequence = 3.try_into().unwrap();
+    create_b.retention.slot = 2;
+    app.record_lifecycle_intent(&create_b, &context).unwrap();
+    let sandbox_b = app
+        .advance_lifecycle_create_with_verification(
+            &create_b,
+            &context,
+            Some(local::fixture::template()),
+            local::fixture::compute(),
+            None,
+        )
+        .unwrap()
+        .local
+        .unwrap()
+        .sandbox;
+    assert_ne!(sandbox_a, sandbox_b);
+
+    // Unblock sandbox A's physical reclaim and verify A's slot frees cleanly.
+    matrix.lock().unwrap().block_cleanup_for = None;
+    for _ in 0..8 {
+        if app.pending_workflows().unwrap().is_empty() {
+            break;
+        }
+        let _ = app.advance_current_workflow(sandbox_a);
+    }
+    drop(app);
+    let reserve = local::CLEANUP_BYTES + 1000;
+    let host_cfg =
+        local::fixture::complete_fixture::host(&db, NAMESPACE, 4, 2 * 1024 * 1024, reserve);
+    let journal =
+        ControllerJournal::open_complete(&db, NAMESPACE, host_cfg, local::maintenance(), 0)
+            .unwrap();
+    let world = journal.world().unwrap();
+    assert_eq!(
+        world.sandbox_record(sandbox_a).unwrap().phase,
+        core::Phase::Paused
+    );
+    assert_eq!(
+        world.sandbox_record(sandbox_b).unwrap().phase,
+        core::Phase::Running
+    );
+    let inventory = journal.host_slot_inventory().unwrap();
+    assert!(
+        inventory
+            .iter()
+            .any(|(ctx, phase)| ctx.binding.sandbox == sandbox_a && *phase == HostSlotPhase::Free),
+        "sandbox A host slot must converge to Free"
+    );
+    assert!(
+        inventory
+            .iter()
+            .any(|(ctx, phase)| ctx.binding.sandbox == sandbox_b
+                && *phase == HostSlotPhase::Occupied),
+        "sandbox B host slot must remain Occupied and Running"
+    );
+}
+
+#[test]
+fn rapid_pause_then_immediate_resume_on_multi_slot_drains_reclaim_without_collision() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("controller.db");
+    let base = base_state();
+    let matrix = Arc::new(Mutex::new(MatrixState::new(CutPoint::BeforeCommand(
+        CommandCut::PostCommitCleanupVm,
+    ))));
+    let context = local::context();
+    let create = local::request();
+    let app = open_app_with_slots(&db, Arc::clone(&base), Arc::clone(&matrix), true, false, 4);
+    app.record_lifecycle_intent(&create, &context).unwrap();
+    app.establish_lifecycle_host_epoch().unwrap();
+    let sandbox = app
+        .advance_lifecycle_create_with_verification(
+            &create,
+            &context,
+            Some(local::fixture::template()),
+            local::fixture::compute(),
+            None,
+        )
+        .unwrap()
+        .local
+        .unwrap()
+        .sandbox;
+
+    let unload = prepare_unload(&app, &base, &create);
+    assert!(
+        app.advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
+            .unwrap()
+    );
+    assert!(
+        app.observe_lifecycle_unloaded(&unload, &context)
+            .unwrap()
+            .outcome
+            .unloaded()
+            .is_some(),
+        "PR-6 fast-commit must return Unloaded immediately before CleanupVm"
+    );
+
+    // 0ms after fast-commit Unloaded, record and advance Resume.
+    let mut resume = create;
+    resume.accepted_version = 3;
+    resume.request.binding.expected = ExpectedSession::Version(2);
+    resume.request.binding.key.sequence = 3.try_into().unwrap();
+    resume.request.operation = LifecycleOperation::Resume {
+        source_incarnation: 101.try_into().unwrap(),
+        capture: 1.try_into().unwrap(),
+        manifest_digest: ContentDigest::from_sha256(MANIFEST_DIGEST),
+        target_incarnation: 102.try_into().unwrap(),
+    };
+    app.record_lifecycle_intent(&resume, &context).unwrap();
+    for _ in 0..8 {
+        let _ = app.advance_recorded_lifecycle_resume(
+            &resume,
+            &resume.request.binding.node,
+            local::fixture::compute(),
+        );
+        if app
+            .lifecycle_pending_resumes(&resume.request.binding.node)
+            .unwrap()
+            .is_empty()
+        {
+            break;
+        }
+    }
+    assert!(
+        app.lifecycle_pending_resumes(&resume.request.binding.node)
+            .unwrap()
+            .is_empty(),
+        "rapid Resume after fast-commit Pause must drain reclaim and complete"
+    );
+    drop(app);
+    let reserve = local::CLEANUP_BYTES + 1000;
+    let host_cfg =
+        local::fixture::complete_fixture::host(&db, NAMESPACE, 4, 2 * 1024 * 1024, reserve);
+    let journal =
+        ControllerJournal::open_complete(&db, NAMESPACE, host_cfg, local::maintenance(), 0)
+            .unwrap();
+    let world = journal.world().unwrap();
+    let row = world.sandbox_record(sandbox).unwrap();
+    assert_eq!(row.phase, core::Phase::Running);
+    assert_eq!(row.generation, 2);
+    assert!(journal.uncertain_actions().unwrap().is_empty());
+    let occupied: Vec<_> = journal
+        .host_slot_inventory()
+        .unwrap()
+        .into_iter()
+        .filter(|(_, phase)| *phase != HostSlotPhase::Free)
+        .collect();
+    assert_eq!(occupied.len(), 1);
+    assert_eq!(occupied[0].0.binding.sandbox, sandbox);
+    assert_eq!(occupied[0].1, HostSlotPhase::Occupied);
 }
