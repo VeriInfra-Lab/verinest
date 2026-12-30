@@ -226,6 +226,19 @@ impl TemplateBundleDigestCache {
     }
 }
 
+/// Verify that all five template bundle inspection checks passed for the
+/// current request's `(vcpu_count, memory_mib, kernel_sha256, rootfs_sha256)`.
+#[must_use]
+pub(crate) const fn bundle_inspection_matches_request(
+    inspection: &TemplateBundleInspection,
+) -> bool {
+    inspection.vcpus_match
+        && inspection.memory_match
+        && inspection.kernel_digest_match
+        && inspection.rootfs_digest_match
+        && inspection.stamps_valid
+}
+
 /// Deterministic collision-free cache subdirectory key for a template geometry
 /// and image digest tuple `(vcpu_count, memory_mib, kernel_sha256, rootfs_sha256)`.
 #[must_use]
@@ -1794,12 +1807,7 @@ impl Runtime {
     ) -> Result<LoadedSnapshotObservation, RuntimeError> {
         let creator = TemplateSnapshotCreate::new(spec.clone())?;
         validate_verified_bundle_for_launch(bundle)?;
-        if !bundle.inspection.vcpus_match
-            || !bundle.inspection.memory_match
-            || !bundle.inspection.kernel_digest_match
-            || !bundle.inspection.rootfs_digest_match
-            || !bundle.inspection.stamps_valid
-        {
+        if !bundle_inspection_matches_request(&bundle.inspection) {
             return Err(invalid(
                 "verified template bundle inspection does not match request template",
             ));
@@ -3827,5 +3835,39 @@ mod tests {
             ),
             Some(root_tmp.path().to_path_buf())
         );
+
+        // Same-spec different-rootfs & 4c/2048M vs 4c/8G mismatch MUST reject launch.
+        let matching = TemplateBundleInspection {
+            vcpus_match: true,
+            memory_match: true,
+            kernel_digest_match: true,
+            rootfs_digest_match: true,
+            stamps_valid: true,
+        };
+        assert!(bundle_inspection_matches_request(&matching));
+        for mismatch in [
+            TemplateBundleInspection {
+                rootfs_digest_match: false,
+                ..matching
+            },
+            TemplateBundleInspection {
+                kernel_digest_match: false,
+                ..matching
+            },
+            TemplateBundleInspection {
+                memory_match: false,
+                ..matching
+            },
+            TemplateBundleInspection {
+                vcpus_match: false,
+                ..matching
+            },
+            TemplateBundleInspection {
+                stamps_valid: false,
+                ..matching
+            },
+        ] {
+            assert!(!bundle_inspection_matches_request(&mismatch));
+        }
     }
 }

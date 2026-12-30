@@ -357,6 +357,10 @@ impl CaptureWorkerJob {
 
     fn execute(&self, job_digest: ContentDigest) -> NodeResult<CaptureWorkerSuccess> {
         self.validate_job()?;
+        // Defer background Merkle leaf persistence to the long-lived parent
+        // process so a short-lived capture-worker never kills the writer thread
+        // mid-write or emits stderr warnings that fail strict reply checks.
+        sandbox_runtime::snapshot_store::set_merkle_leaf_persist_deferred(true);
         let provider = ProtectedHostEpochSource::at(self.bootstrap_path.clone())?;
         let inputs = crate::host_epoch::Inputs {
             namespace: &self.namespace,

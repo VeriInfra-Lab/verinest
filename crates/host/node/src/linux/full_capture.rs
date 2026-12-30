@@ -76,6 +76,48 @@ pub(super) fn check_measured_source(
     Ok(())
 }
 
+/// Derive per-sandbox capture `(memory_bytes, disk_bytes)` from the sandbox's
+/// own `secret.template` spec, treating `profile` limits strictly as host
+/// safety ceilings.
+pub(super) fn resolve_capture_budget(
+    template_memory_mib: u32,
+    template_disk_bytes: u64,
+    profile_memory_max: u64,
+    profile_disk_bytes: u64,
+) -> NodeResult<(u64, u64)> {
+    let memory_bytes = u64::from(template_memory_mib)
+        .checked_mul(1_048_576)
+        .ok_or("original template memory overflow")?;
+    if memory_bytes == 0
+        || memory_bytes > profile_memory_max
+        || template_disk_bytes == 0
+        || template_disk_bytes > profile_disk_bytes
+    {
+        return Err("original template exceeds protected Full copy/read caps".into());
+    }
+    Ok((memory_bytes, template_disk_bytes))
+}
+
+/// Derive per-sandbox capture `(api_timeout_ms, worker_timeout_ms)` scaled
+/// proportionally with VM memory and host retention slots, bounded by the
+/// protected host safety ceiling in `profile`.
+pub(super) fn derive_capture_timeouts_ms(
+    template_memory_mib: u32,
+    retention_slots: u64,
+    profile_api_timeout_ms: u64,
+    profile_worker_timeout_ms: u64,
+) -> (u64, u64) {
+    let mem_bonus_ms = u64::from(template_memory_mib / 1024).saturating_mul(2_000);
+    let slot_bonus_ms = (retention_slots / 8).saturating_mul(1_000);
+    let base_api = 30_000_u64
+        .saturating_add(mem_bonus_ms)
+        .saturating_add(slot_bonus_ms);
+    let api_ms = base_api.min(profile_api_timeout_ms).max(1_000);
+    let base_worker = api_ms.saturating_add(15_000).saturating_add(mem_bonus_ms);
+    let worker_ms = base_worker.min(profile_worker_timeout_ms).max(api_ms);
+    (api_ms, worker_ms)
+}
+
 struct ExpectedColdWork {
     context: sandproof_controller_service::HostSlotContext,
     runtime: Runtime,
@@ -205,21 +247,26 @@ impl LinuxWorker {
             tool,
             original.host_bootstrap.policy,
         )?;
-        let memory_bytes = u64::from(template.resources.memory_mib) * 1_048_576;
-        if memory_bytes == 0
-            || memory_bytes > profile.memory_max
-            || template.rootfs.size_bytes > profile.disk_bytes
-        {
-            return Err("original template exceeds protected Full copy/read caps".into());
-        }
+        let (memory_bytes, disk_bytes) = resolve_capture_budget(
+            template.resources.memory_mib,
+            template.rootfs.size_bytes,
+            profile.memory_max,
+            profile.disk_bytes,
+        )?;
+        let (api_timeout_ms, worker_timeout_ms) = derive_capture_timeouts_ms(
+            template.resources.memory_mib,
+            self.config.bounded_host.maintenance.max_host_slots,
+            u64::try_from(profile.api_timeout.as_millis())?,
+            u64::try_from(profile.worker_timeout.as_millis())?,
+        );
         let request = FullCaptureWorkRequest {
             pause: pause.clone(),
             compatibility,
             state_bytes: profile.state_bytes,
             memory_bytes,
-            disk_bytes: profile.disk_bytes,
-            api_timeout_ms: u64::try_from(profile.api_timeout.as_millis())?,
-            worker_timeout_ms: u64::try_from(profile.worker_timeout.as_millis())?,
+            disk_bytes,
+            api_timeout_ms,
+            worker_timeout_ms,
         };
         if !request.valid() {
             return Err("independent Full request is invalid".into());
@@ -494,6 +541,10 @@ impl LinuxWorker {
                 return Err("worker completion differs from actual published material".into());
             }
             self.require_full_action(&job.action, &job.full)?;
+            // Enqueue best-effort Merkle leaf persistence on the long-lived
+            // parent process's background worker (capture-worker defers it so
+            // it is never killed on worker exit and never writes to stderr).
+            sandbox_runtime::snapshot_store::enqueue_bundle_merkle_leaves(stored.bundle());
             Ok(stored)
         })
     }

@@ -116,6 +116,22 @@ fn valid_omissions_keep_lifetime_defaults_and_prebuilt_only_capability() {
 }
 
 #[test]
+fn template_seal_timeout_scales_with_memory_and_capacity_within_bounds() {
+    use super::super::host_entry::scaled_template_seal_timeout;
+    use std::time::Duration;
+    assert_eq!(scaled_template_seal_timeout(512, 0), Duration::from_secs(60));
+    assert_eq!(
+        scaled_template_seal_timeout(4096, 64),
+        Duration::from_secs(60 + 20 + 16)
+    );
+    assert!(scaled_template_seal_timeout(8192, 64) > scaled_template_seal_timeout(512, 8));
+    assert_eq!(
+        scaled_template_seal_timeout(65536, 4096),
+        Duration::from_secs(300)
+    );
+}
+
+#[test]
 fn full_capacity_requires_explicit_console_and_linked_controller_reserve() {
     let value = full_capacity_settings();
     assert!(check(value.clone()).is_ok());

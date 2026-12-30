@@ -259,10 +259,13 @@ fn executable_cache_hits_only_when_allowed_and_invalidates_on_change() {
     let (digest, stamp1) =
         measure_cached_in(&mut File::open(&path).unwrap(), 1024, true, owner, &cache).unwrap();
     assert_eq!(digest, expected);
-    assert_eq!(cache.lock().unwrap().get(&stamp1), Some(&expected));
+    assert_eq!(
+        cache.lock().unwrap().get(&stamp1.immutable_key()),
+        Some(&expected)
+    );
 
     let sentinel = [0xAA_u8; 32];
-    cache.lock().unwrap().insert(stamp1.clone(), sentinel);
+    cache.lock().unwrap().insert(stamp1.immutable_key(), sentinel);
     let (hit, hit_stamp) =
         measure_cached_in(&mut File::open(&path).unwrap(), 1024, true, owner, &cache).unwrap();
     assert_eq!(hit, sentinel);
@@ -289,7 +292,10 @@ fn executable_cache_hits_only_when_allowed_and_invalidates_on_change() {
         measure_cached_in(&mut File::open(&path).unwrap(), 1024, true, owner, &cache).unwrap();
     assert_ne!(stamp2, stamp1);
     assert_eq!(after, expected_updated);
-    assert_eq!(cache.lock().unwrap().get(&stamp2), Some(&expected_updated));
+    assert_eq!(
+        cache.lock().unwrap().get(&stamp2.immutable_key()),
+        Some(&expected_updated)
+    );
 }
 
 #[test]
@@ -320,10 +326,13 @@ fn readonly_0440_caches_while_owner_writable_0644_does_not_when_strict() {
     )
     .unwrap();
     assert_eq!(digest, ro_expected);
-    assert_eq!(cache.lock().unwrap().get(&stamp), Some(&ro_expected));
+    assert_eq!(
+        cache.lock().unwrap().get(&stamp.immutable_key()),
+        Some(&ro_expected)
+    );
 
     let sentinel = [0x55_u8; 32];
-    cache.lock().unwrap().insert(stamp.clone(), sentinel);
+    cache.lock().unwrap().insert(stamp.immutable_key(), sentinel);
     let (hit, _) = measure_cached_in(
         &mut File::open(&ro_path).unwrap(),
         1024,
@@ -373,63 +382,86 @@ fn digest_reads_file_larger_than_buffer_cap_accurately() {
 }
 
 #[test]
-fn hardlinked_readonly_0440_kernel_allowed_and_hint_mismatch_fails_closed() {
+fn hardlinked_readonly_kernel_allows_0440_and_0444_ignores_nlink_ctime_and_fails_closed() {
     let root = tempfile::tempdir().unwrap();
-    let src = root.path().join("vmlinux-base");
-    let link = root.path().join("vmlinux-linked");
-    let payload = b"vmlinux-hardlink-shared-bytes";
-    let expected = <[u8; 32]>::from(Sha256::digest(payload));
-    {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o440)
-            .open(&src)
-            .unwrap();
-        f.write_all(payload).unwrap();
-    }
-    fs::set_permissions(&src, fs::Permissions::from_mode(0o440)).unwrap();
-    fs::hard_link(&src, &link).unwrap();
-    let meta = link.metadata().unwrap();
-    assert_eq!(meta.nlink(), 2);
-    let owner = meta.uid();
-    assert!(kernel_nlink_allowed(&meta, owner));
-
-    // Cache accepts hardlinked 0o440 read-only file.
-    let cache = Mutex::new(HashMap::new());
-    let (digest, stamp) =
-        measure_cached_in(&mut File::open(&link).unwrap(), 1024, false, owner, &cache).unwrap();
-    assert_eq!(digest, expected);
-    assert_eq!(cache.lock().unwrap().get(&stamp), Some(&expected));
-
-    // Matching FileStamp hint reuses digest without reading (sentinel proves hit when uid==0).
-    let wrong_stamp = FileStamp::from_metadata(&src.metadata().unwrap());
-    assert_eq!(stamp, wrong_stamp);
-
-    // Mismatched FileStamp hint MUST fall back to full SHA-256 hash when owner == 0.
-    let other_path = write_file(root.path(), b"different kernel");
-    let other_stamp = FileStamp::from_metadata(&other_path.metadata().unwrap());
-    assert_ne!(other_stamp, stamp);
-    // Verify private_metadata allows nlink >= 1 strictly for owner=0 mode=0o440.
-    if owner == 0 {
-        let mut f = File::open(&link).unwrap();
-        let (recomputed, _) =
-            measure_cached_readonly_kernel_with_hint(&mut f, 1024, Some((&other_stamp, &[0x99; 32])))
+    for mode in [0o440_u32, 0o444_u32] {
+        let src = root.path().join(format!("vmlinux-base-{mode:o}"));
+        let link = root.path().join(format!("vmlinux-linked-{mode:o}"));
+        let extra = root.path().join(format!("vmlinux-extra-{mode:o}"));
+        let payload = format!("vmlinux-hardlink-shared-{mode:o}");
+        let expected = <[u8; 32]>::from(Sha256::digest(payload.as_bytes()));
+        {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(mode)
+                .open(&src)
                 .unwrap();
-        assert_eq!(recomputed, expected);
+            f.write_all(payload.as_bytes()).unwrap();
+        }
+        fs::set_permissions(&src, fs::Permissions::from_mode(mode)).unwrap();
+        fs::hard_link(&src, &link).unwrap();
+        let meta = link.metadata().unwrap();
+        assert_eq!(meta.nlink(), 2);
+        let owner = meta.uid();
+        assert!(kernel_nlink_allowed(&meta, owner));
+
+        // Cache accepts hardlinked 0o440 / 0o444 read-only files.
+        let cache = Mutex::new(HashMap::new());
+        let (digest, stamp_before) =
+            measure_cached_in(&mut File::open(&link).unwrap(), 1024, false, owner, &cache).unwrap();
+        assert_eq!(digest, expected);
+        assert_eq!(
+            cache.lock().unwrap().get(&stamp_before.immutable_key()),
+            Some(&expected)
+        );
+
+        // Concurrent link(2) changes st_nlink (2 -> 3) and st_ctime, but
+        // immutable content identity MUST stay equal so hint reuse still hits!
+        fs::hard_link(&src, &extra).unwrap();
+        let stamp_after = FileStamp::from_metadata(&link.metadata().unwrap());
+        assert_ne!(stamp_after, stamp_before, "link(2) mutates nlink/ctime");
+        assert!(stamp_after.matches_immutable_content(&stamp_before));
+
+        // Hint hit runs unconditionally on both root and non-root hosts.
         let sentinel = [0x44; 32];
-        let mut f2 = File::open(&link).unwrap();
-        let (reused, _) =
-            measure_cached_readonly_kernel_with_hint(&mut f2, 1024, Some((&stamp, &sentinel)))
-                .unwrap();
+        let mut f_hit = File::open(&link).unwrap();
+        let (reused, _) = measure_cached_readonly_kernel_with_hint_for_owner(
+            &mut f_hit,
+            1024,
+            owner,
+            Some((&stamp_before, &sentinel)),
+            &Mutex::new(HashMap::new()),
+        )
+        .unwrap();
         assert_eq!(reused, sentinel);
-        assert!(private_metadata(&meta, 0, meta.gid(), 0o440, 1024).is_ok());
+
+        // Mismatched immutable stamp hint ALWAYS fails closed and re-hashes full bytes.
+        let other_path = write_file(root.path(), format!("different kernel {mode:o}").as_bytes());
+        let other_stamp = FileStamp::from_metadata(&other_path.metadata().unwrap());
+        assert!(!other_stamp.matches_immutable_content(&stamp_after));
+        let mut f_miss = File::open(&link).unwrap();
+        let (recomputed, _) = measure_cached_readonly_kernel_with_hint_for_owner(
+            &mut f_miss,
+            1024,
+            owner,
+            Some((&other_stamp, &[0x99; 32])),
+            &Mutex::new(HashMap::new()),
+        )
+        .unwrap();
+        assert_eq!(recomputed, expected);
+
+        if owner == 0 {
+            assert!(private_metadata(&meta, 0, meta.gid(), mode, 1024).is_ok());
+        }
     }
-    // Non-0440 file with nlink == 2 is still rejected.
+
+    // Non-0440/0444 file with nlink == 2 is still rejected.
     let rw_src = root.path().join("rw-base");
     let rw_link = root.path().join("rw-link");
     fs::write(&rw_src, b"rw").unwrap();
     fs::set_permissions(&rw_src, fs::Permissions::from_mode(0o600)).unwrap();
     fs::hard_link(&rw_src, &rw_link).unwrap();
-    assert!(!kernel_nlink_allowed(&rw_link.metadata().unwrap(), owner));
+    let rw_meta = rw_link.metadata().unwrap();
+    assert!(!kernel_nlink_allowed(&rw_meta, rw_meta.uid()));
 }

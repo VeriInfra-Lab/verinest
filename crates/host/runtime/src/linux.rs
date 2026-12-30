@@ -2554,14 +2554,17 @@ fn copy_private_kernel_with(
     if !original.is_file() {
         return Err(RuntimeError::InvalidConfiguration("kernel is not a file"));
     }
-    // Fast path: when source is already a read-only `root:vm_gid 0o440` kernel
+    // Fast path: when source is already an immutable read-only kernel
+    // (`0:0 0o444` shared host image across ALL slots, or `0:vm_gid 0o440`)
     // on the same filesystem for a non-root jail, hardlink it directly so all
-    // VMs share the identical inode `FileStamp` and avoid 45 MiB copy + rehash.
+    // VMs share the identical inode content identity without copying/rehashing.
+    let source_mode = original.mode() & 0o7777;
+    let shareable_readonly = original.uid() == 0
+        && ((original.gid() == 0 && source_mode == 0o444)
+            || (original.gid() == group_id && source_mode == 0o440));
     if rustix::process::geteuid().as_raw() == 0
         && user_id != 0
-        && original.uid() == 0
-        && original.gid() == group_id
-        && original.mode() & 0o7777 == 0o440
+        && shareable_readonly
         && fs::hard_link(source, destination).is_ok()
     {
         let linked = File::from(
@@ -2585,8 +2588,8 @@ fn copy_private_kernel_with(
             || linked_meta.ino() != original.ino()
             || current.len() != original.len()
             || current.uid() != 0
-            || current.gid() != group_id
-            || current.mode() & 0o7777 != 0o440
+            || current.gid() != original.gid()
+            || current.mode() & 0o7777 != source_mode
         {
             return Err(RuntimeError::IdentityMismatch("hardlinked kernel replaced"));
         }
