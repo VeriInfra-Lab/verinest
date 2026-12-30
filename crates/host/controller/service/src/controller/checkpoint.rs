@@ -501,6 +501,15 @@ pub(super) fn prepare_write(
     world: &core::World,
     committed: &super::transaction::CommittedWorld,
 ) -> Result<(), JournalError> {
+    prepare_write_with_hook(connection, world, committed, &mut || {})
+}
+
+pub(super) fn prepare_write_with_hook(
+    connection: &mut Connection,
+    world: &core::World,
+    committed: &super::transaction::CommittedWorld,
+    before_housekeeping_write: &mut impl FnMut(),
+) -> Result<(), JournalError> {
     let policy = committed.static_config(connection)?.maintenance.clone();
     let cap = policy
         .capacity
@@ -522,7 +531,13 @@ pub(super) fn prepare_write(
     let (count, bytes) = if let Some(tail) = cached_tail {
         (tail.count, tail.bytes)
     } else {
-        drain_covered(connection, &policy, world, committed)?;
+        drain_covered_with_hook(
+            connection,
+            &policy,
+            world,
+            committed,
+            before_housekeeping_write,
+        )?;
         let (cut, floor): (u64, u64) = connection.query_row(
             "SELECT input_cut,deleted_through FROM controller_checkpoint,controller_checkpoint_gc WHERE controller_checkpoint.id=1 AND controller_checkpoint_gc.id=1",
             [],
@@ -551,6 +566,7 @@ pub(super) fn prepare_write(
             .checked_add(cap.max_transaction_bytes)
             .is_none_or(|n| n > policy.max_tail_bytes)
     {
+        before_housekeeping_write();
         committed.invalidate(); // also covers an error/failed rollback before COMMIT
         let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         committed.check_identity(&tx)?;
@@ -560,8 +576,15 @@ pub(super) fn prepare_write(
         }
         write_checkpoint(&tx, world, &policy)?;
         committed.invalidate();
+        super::capacity::note_wal_hdr_restart(committed.wal_checkpoint_state());
         commit_housekeeping(tx)?;
-        drain_covered(connection, &policy, world, committed)?;
+        drain_covered_with_hook(
+            connection,
+            &policy,
+            world,
+            committed,
+            before_housekeeping_write,
+        )?;
         super::capacity::passive_checkpoint_if_needed(
             connection,
             cap,
@@ -571,11 +594,12 @@ pub(super) fn prepare_write(
     Ok(())
 }
 
-fn drain_covered(
+fn drain_covered_with_hook(
     connection: &mut Connection,
     policy: &MaintenanceConfig,
     world: &core::World,
     committed: &super::transaction::CommittedWorld,
+    before_housekeeping_write: &mut impl FnMut(),
 ) -> Result<bool, JournalError> {
     let mut drained = false;
     loop {
@@ -586,6 +610,7 @@ fn drain_covered(
         if floor == cut {
             return Ok(drained);
         }
+        before_housekeeping_write();
         committed.invalidate(); // also covers an error/failed rollback before COMMIT
         let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         committed.check_identity(&tx)?;
@@ -606,6 +631,7 @@ fn drain_covered(
             [sql(through)?],
         )?;
         committed.invalidate();
+        super::capacity::note_wal_hdr_restart(committed.wal_checkpoint_state());
         commit_housekeeping(tx)?;
         drained = true;
     }

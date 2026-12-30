@@ -351,11 +351,21 @@ pub(super) fn truncate_wal(connection: &Connection) -> Result<(), JournalError> 
 }
 
 /// WAL checkpoint tracking state so `PASSIVE` checkpoints trigger on new bytes
-/// written since the last completed checkpoint instead of a sticky `-wal` `st_size`.
+/// written since the last completed checkpoint instead of a sticky `-wal` `st_size`,
+/// and `wal_hdr_restarts` tracks writer-initiated operations that rewrite the
+/// shared-memory `WalIndexHdr` (e.g., `PRAGMA wal_checkpoint(TRUNCATE)` or
+/// `finish_commit`) without necessarily changing `connection.total_changes()`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct WalCheckpointState {
     pub(super) bytes_since_checkpoint: u64,
     pub(super) last_wal_size: u64,
+    pub(super) wal_hdr_restarts: u64,
+}
+
+pub(super) fn note_wal_hdr_restart(state: &Cell<WalCheckpointState>) {
+    let mut cur = state.get();
+    cur.wal_hdr_restarts = cur.wal_hdr_restarts.wrapping_add(1);
+    state.set(cur);
 }
 
 fn wal_file_len(path: Option<&str>) -> u64 {
@@ -418,6 +428,7 @@ pub(super) fn passive_checkpoint_if_needed(
         state.set(WalCheckpointState {
             bytes_since_checkpoint: 0,
             last_wal_size: after_wal_size,
+            wal_hdr_restarts: cur.wal_hdr_restarts,
         });
         return Ok(());
     }
@@ -433,6 +444,7 @@ pub(super) fn passive_checkpoint_if_needed(
     state.set(WalCheckpointState {
         bytes_since_checkpoint: threshold / 2,
         last_wal_size: after_wal_size,
+        wal_hdr_restarts: cur.wal_hdr_restarts,
     });
     Ok(())
 }
@@ -464,6 +476,11 @@ pub(super) fn checkpoint_wal_idle(
             })
             .unwrap_or(false);
         if should_truncate {
+            // `PRAGMA wal_checkpoint(TRUNCATE)` invokes SQLite `walRestartHdr`,
+            // which updates `WalIndexHdr` in SHM and bumps peer `PRAGMA data_version`
+            // without changing `connection.total_changes()`. Record the restart so
+            // `ExclusiveJournalGuard` advances `published_commit_gen` cleanly.
+            note_wal_hdr_restart(state);
             let _ = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
@@ -472,14 +489,18 @@ pub(super) fn checkpoint_wal_idle(
                 ))
             });
         }
+        let wal_hdr_restarts = state.get().wal_hdr_restarts;
         state.set(WalCheckpointState {
             bytes_since_checkpoint: 0,
             last_wal_size: wal_file_len(connection.path()),
+            wal_hdr_restarts,
         });
     } else if restart.0 == 0 {
+        let wal_hdr_restarts = state.get().wal_hdr_restarts;
         state.set(WalCheckpointState {
             bytes_since_checkpoint: 0,
             last_wal_size: wal_file_len(connection.path()),
+            wal_hdr_restarts,
         });
     }
     Ok(())
@@ -2427,6 +2448,7 @@ mod tests {
         state.set(WalCheckpointState {
             bytes_since_checkpoint: 2 * 1024 * 1024,
             last_wal_size: wal_file_len(conn.path()),
+            wal_hdr_restarts: 0,
         });
         passive_checkpoint_if_needed(&conn, &cap, &state).unwrap();
         assert_eq!(

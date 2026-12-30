@@ -1544,3 +1544,431 @@ fn group_commit_business_conflict_after_rolled_back_mutation_fails_closed_never_
         "readers must be poisoned after CorruptStore validation error"
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn wal_read_service_maintain_restart_and_concurrent_commits_never_false_poison_and_detect_tamper() {
+    use sandproof_protocol::lifecycle::{
+        LifecycleWindowClose, TerminalLifecycleObservation, TerminalStatus,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("controller.db");
+    let state = Arc::new(Mutex::new(State {
+        epoch: TestEpoch::Matching,
+        source: Some(SourceProcessIdentity {
+            pid: 1234,
+            start_time_ticks: 5678,
+            boot_id: "fixture-boot".into(),
+        }),
+        ..State::default()
+    }));
+    let app = Arc::new(open_sized_app(&db, state, 8, true));
+    app.establish_lifecycle_host_epoch().unwrap();
+
+    let ctx = fixture::context();
+    let create = make_create_intent(1, "redis-repro-sess", "account-alpha");
+    app.record_lifecycle_intent(&create, &ctx).unwrap();
+    let work = app
+        .advance_lifecycle_create_with_verification(
+            &create,
+            &ctx,
+            Some(fixture::fixture::template()),
+            fixture::fixture::compute(),
+            None,
+        )
+        .unwrap();
+    let local = work.local.expect("sandbox admitted and running");
+
+    for _ in 0..8 {
+        let obs = app.observe_lifecycle_create(&create, &ctx).unwrap();
+        assert!(matches!(obs.readiness, crate::CreateReadiness::Observed(_)));
+    }
+
+    let done = Arc::new(AtomicBool::new(false));
+    let start_barrier = Arc::new(Barrier::new(7));
+
+    let writer_app = Arc::clone(&app);
+    let writer_ctx = ctx.clone();
+    let writer_done = Arc::clone(&done);
+    let writer_barrier = Arc::clone(&start_barrier);
+    let writer = std::thread::spawn(move || {
+        writer_barrier.wait();
+        for round in 0_u64..80 {
+            writer_app.maintain().expect("idle maintain must succeed");
+            let peer_session = format!("peer-churn-{round}");
+            let mut peer = make_create_intent(2, &peer_session, "account-alpha");
+            peer.request.binding.key.window = (round + 10).try_into().unwrap();
+            peer.retention.window = (round + 1).try_into().unwrap();
+            writer_app
+                .record_lifecycle_intent(&peer, &writer_ctx)
+                .expect("record peer create must succeed");
+            let mut peer_destroy = peer.clone();
+            peer_destroy.accepted_version = 2;
+            peer_destroy.request.binding.expected = ExpectedSession::Version(1);
+            peer_destroy.request.binding.key.sequence = 2.try_into().unwrap();
+            peer_destroy.request.operation = LifecycleOperation::Destroy {};
+            writer_app
+                .record_lifecycle_intent(&peer_destroy, &writer_ctx)
+                .expect("record peer destroy must succeed");
+            let term = TerminalLifecycleObservation {
+                request: peer_destroy,
+                status: TerminalStatus::Cleaned,
+            };
+            writer_app
+                .confirm_lifecycle_terminal(&term, &writer_ctx)
+                .expect("confirm peer terminal must succeed");
+            writer_app
+                .close_lifecycle_window(&LifecycleWindowClose { terminal: term }, &writer_ctx)
+                .expect("close peer window must succeed");
+        }
+        writer_done.store(true, Ordering::Release);
+    });
+
+    let mut readers = Vec::new();
+    for _ in 0..6 {
+        let reader_app = Arc::clone(&app);
+        let reader_ctx = ctx.clone();
+        let reader_create = create.clone();
+        let reader_done = Arc::clone(&done);
+        let reader_barrier = Arc::clone(&start_barrier);
+        readers.push(std::thread::spawn(move || {
+            reader_barrier.wait();
+            let mut reads = 0_usize;
+            while !reader_done.load(Ordering::Acquire) || reads < 40 {
+                let obs = reader_app
+                    .observe_lifecycle_create(&reader_create, &reader_ctx)
+                    .expect("concurrent observe_lifecycle_create across maintain+commit must never CorruptStore");
+                assert!(matches!(obs.readiness, crate::CreateReadiness::Observed(_)));
+                let cred = reader_app
+                    .readers
+                    .check_original_observation_credential(local.sandbox, 1, true)
+                    .expect("concurrent credential read across maintain+commit must never CorruptStore");
+                assert!(cred.is_some());
+                reads += 1;
+            }
+        }));
+    }
+
+    writer.join().unwrap();
+    for r in readers {
+        r.join().unwrap();
+    }
+
+    app.maintain().unwrap();
+    let mut destroy = create.clone();
+    destroy.accepted_version = 2;
+    destroy.request.binding.expected = ExpectedSession::Version(1);
+    destroy.request.binding.key.sequence = 2.try_into().unwrap();
+    destroy.request.operation = LifecycleOperation::Destroy {};
+    app.record_lifecycle_intent(&destroy, &ctx).unwrap();
+    app.advance_current_workflow(local.sandbox).unwrap();
+    assert!(app.lifecycle_destroy_cleaned(&destroy, &ctx).unwrap());
+    let term = TerminalLifecycleObservation {
+        request: destroy,
+        status: TerminalStatus::Cleaned,
+    };
+    app.confirm_lifecycle_terminal(&term, &ctx).unwrap();
+    app.close_lifecycle_window(&LifecycleWindowClose { terminal: term }, &ctx)
+        .unwrap();
+
+    // Warm every connection in the WAL read pool at the final committed
+    // generation so all pooled handles hold `last_writer_gen == Some(G_final)`.
+    for _ in 0..16 {
+        let _ = app
+            .readers
+            .check_original_observation_credential(local.sandbox, 1, true)
+            .expect("idle post-close reads must remain healthy");
+    }
+
+    // Real external tamper while idle MUST still fail closed with `CorruptStore`.
+    {
+        let external = rusqlite::Connection::open(&db).unwrap();
+        external
+            .execute(
+                "UPDATE controller_meta SET version = version + 1 WHERE id = 1",
+                [],
+            )
+            .unwrap();
+    }
+    let err = app
+        .readers
+        .check_original_observation_credential(local.sandbox, 1, true)
+        .unwrap_err();
+    assert!(
+        matches!(err, JournalError::CorruptStore),
+        "real external tamper must still trigger CorruptStore, got {err:?}"
+    );
+    assert!(matches!(
+        app.readers.projection(),
+        Err(JournalError::CorruptStore)
+    ));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn wal_read_service_checkpoint_rotation_housekeeping_overlap_never_false_poisons() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("controller.db");
+    let state = Arc::new(Mutex::new(State {
+        epoch: TestEpoch::Matching,
+        source: Some(SourceProcessIdentity {
+            pid: 1234,
+            start_time_ticks: 5678,
+            boot_id: "fixture-boot".into(),
+        }),
+        ..State::default()
+    }));
+    let mut maint = fixture::maintenance();
+    maint.max_tail_inputs = 20;
+    maint.prune_batch_rows = 4;
+    let cap = maint.capacity.as_mut().unwrap();
+    cap.max_transaction_inputs = 4;
+    cap.max_transaction_bytes = 32_768;
+    let reserve = fixture::CLEANUP_BYTES + 1000;
+    let host_cfg = complete_fixture::host(&db, NS, 64, 2 * 1024 * 1024, reserve);
+    let mut journal = ControllerJournal::open_complete(&db, NS, host_cfg, maint, 0).unwrap();
+    journal
+        .initialize_lifecycle_inbox(fixture::config(), fixture::source_limits(), &mut NeverCrash)
+        .unwrap();
+    let mut limits = fixture::limits();
+    limits.cleanup_reserve_bytes = reserve;
+    limits.max_disk_bytes_global = reserve + 2 * 1024 * 1024;
+    limits.max_disk_bytes_per_tenant = 2 * 1024 * 1024;
+    let app = Arc::new(
+        ControllerApplication::new(
+            journal,
+            TestHost(state),
+            ApplicationConfig {
+                public_ipv4_enabled: false,
+                limits,
+                disk_bytes: 4096,
+                file_policy_digest: core::PolicyDigest(1),
+                cpu_count: 1,
+                memory_mb: 128,
+                disk_size_mb: 1,
+                envd_version: "0.1.0".into(),
+                domain: "localhost".into(),
+            },
+        )
+        .with_clock(Arc::new(TestClock(AtomicI64::new(10)))),
+    );
+    app.establish_lifecycle_host_epoch().unwrap();
+
+    let ctx = fixture::context();
+    let create = make_create_intent(1, "ckpt-rot-sess", "account-alpha");
+    app.record_lifecycle_intent(&create, &ctx).unwrap();
+    let work = app
+        .advance_lifecycle_create_with_verification(
+            &create,
+            &ctx,
+            Some(fixture::fixture::template()),
+            fixture::fixture::compute(),
+            None,
+        )
+        .unwrap();
+    let local = work.local.expect("sandbox admitted and running");
+
+    let done = Arc::new(AtomicBool::new(false));
+    let barrier = Arc::new(Barrier::new(5));
+
+    let writer_app = Arc::clone(&app);
+    let writer_ctx = ctx.clone();
+    let writer_done = Arc::clone(&done);
+    let writer_barrier = Arc::clone(&barrier);
+    let writer = std::thread::spawn(move || {
+        writer_barrier.wait();
+        for round in 0_u64..12 {
+            let mut peer = make_create_intent(2, &format!("rot-peer-{round}"), "account-alpha");
+            peer.request.binding.key.window = (round + 10).try_into().unwrap();
+            peer.retention.window = (round + 1).try_into().unwrap();
+            writer_app
+                .record_lifecycle_intent(&peer, &writer_ctx)
+                .unwrap();
+            let admitted = writer_app
+                .advance_lifecycle_create_with_verification(
+                    &peer,
+                    &writer_ctx,
+                    Some(fixture::fixture::template()),
+                    fixture::fixture::compute(),
+                    None,
+                )
+                .unwrap();
+            let peer_local = admitted.local.unwrap();
+            let mut peer_destroy = peer.clone();
+            peer_destroy.accepted_version = 2;
+            peer_destroy.request.binding.expected = ExpectedSession::Version(1);
+            peer_destroy.request.binding.key.sequence = 2.try_into().unwrap();
+            peer_destroy.request.operation = LifecycleOperation::Destroy {};
+            writer_app
+                .record_lifecycle_intent(&peer_destroy, &writer_ctx)
+                .unwrap();
+            writer_app
+                .advance_current_workflow(peer_local.sandbox)
+                .unwrap();
+            let term = sandproof_protocol::lifecycle::TerminalLifecycleObservation {
+                request: peer_destroy,
+                status: sandproof_protocol::lifecycle::TerminalStatus::Cleaned,
+            };
+            writer_app
+                .confirm_lifecycle_terminal(&term, &writer_ctx)
+                .unwrap();
+            writer_app
+                .close_lifecycle_window(
+                    &sandproof_protocol::lifecycle::LifecycleWindowClose { terminal: term },
+                    &writer_ctx,
+                )
+                .unwrap();
+            writer_app.maintain().unwrap();
+        }
+        writer_done.store(true, Ordering::Release);
+    });
+
+    let mut readers = Vec::new();
+    for _ in 0..4 {
+        let reader_app = Arc::clone(&app);
+        let reader_ctx = ctx.clone();
+        let reader_create = create.clone();
+        let reader_done = Arc::clone(&done);
+        let reader_barrier = Arc::clone(&barrier);
+        readers.push(std::thread::spawn(move || {
+            reader_barrier.wait();
+            let mut reads = 0_usize;
+            while !reader_done.load(Ordering::Acquire) || reads < 40 {
+                let obs = reader_app
+                    .observe_lifecycle_create(&reader_create, &reader_ctx)
+                    .expect("checkpoint rotation housekeeping must never false-poison readers");
+                assert!(matches!(obs.readiness, crate::CreateReadiness::Observed(_)));
+                let cred = reader_app
+                    .readers
+                    .check_original_observation_credential(local.sandbox, 1, true)
+                    .expect("credential read across checkpoint rotation must never CorruptStore");
+                assert!(cred.is_some());
+                reads += 1;
+            }
+        }));
+    }
+
+    writer.join().unwrap();
+    for r in readers {
+        r.join().unwrap();
+    }
+
+    let progress = {
+        let inner = app.lock_exclusive().unwrap();
+        inner.journal.checkpoint_progress().unwrap().unwrap()
+    };
+    assert!(
+        progress.input_cut > 0 && progress.deleted_through > 0,
+        "expected checkpoint rotation & pruning during test, got {progress:?}"
+    );
+
+    for _ in 0..16 {
+        let cred = app
+            .readers
+            .check_original_observation_credential(local.sandbox, 1, true)
+            .expect("idle post-rotation reads must remain healthy");
+        assert!(cred.is_some());
+    }
+
+    {
+        let external = rusqlite::Connection::open(&db).unwrap();
+        external
+            .execute(
+                "UPDATE controller_meta SET version = version + 1 WHERE id = 1",
+                [],
+            )
+            .unwrap();
+    }
+    let err = app
+        .readers
+        .check_original_observation_credential(local.sandbox, 1, true)
+        .unwrap_err();
+    assert!(
+        matches!(err, JournalError::CorruptStore),
+        "external tamper after checkpoint rotation must still trigger CorruptStore, got {err:?}"
+    );
+}
+
+#[test]
+fn wal_read_service_idle_truncate_checkpoint_never_false_poisons_and_keeps_tamper_detection() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("controller.db");
+    let state = Arc::new(Mutex::new(State {
+        epoch: TestEpoch::Matching,
+        source: Some(SourceProcessIdentity {
+            pid: 1234,
+            start_time_ticks: 5678,
+            boot_id: "fixture-boot".into(),
+        }),
+        ..State::default()
+    }));
+    let app = Arc::new(open_sized_app(&db, state, 4, true));
+    app.establish_lifecycle_host_epoch().unwrap();
+
+    let ctx = fixture::context();
+    let create = make_create_intent(1, "truncate-sess", "account-alpha");
+    app.record_lifecycle_intent(&create, &ctx).unwrap();
+    let work = app
+        .advance_lifecycle_create_with_verification(
+            &create,
+            &ctx,
+            Some(fixture::fixture::template()),
+            fixture::fixture::compute(),
+            None,
+        )
+        .unwrap();
+    let local = work.local.expect("sandbox admitted and running");
+
+    // Warm all 4 pooled WAL read connections at the current `writer_commit_gen`.
+    for _ in 0..8 {
+        let obs = app.observe_lifecycle_create(&create, &ctx).unwrap();
+        assert!(matches!(obs.readiness, crate::CreateReadiness::Observed(_)));
+    }
+
+    // Trigger `PRAGMA wal_checkpoint(TRUNCATE)` on our own writer inside
+    // `ExclusiveJournalGuard` with 0 SQL row changes (exact mechanism of
+    // `checkpoint_wal_idle()` when `-wal` reaches `max_wal_bytes / 2`).
+    let commits_before = app.writer.physical_commit_count();
+    {
+        let mut inner = app.lock_exclusive().unwrap();
+        inner.journal.truncate_wal_tracked_for_test().unwrap();
+    }
+    assert_eq!(
+        app.writer.physical_commit_count(),
+        commits_before,
+        "idle TRUNCATE checkpoint must not inflate physical_commit_count"
+    );
+
+    // Every subsequent pooled read must stay healthy (0 false-positive CorruptStore).
+    for _ in 0..16 {
+        let obs = app
+            .observe_lifecycle_create(&create, &ctx)
+            .expect("idle TRUNCATE checkpoint must never false-poison WalReadService");
+        assert!(matches!(obs.readiness, crate::CreateReadiness::Observed(_)));
+        let cred = app
+            .readers
+            .check_original_observation_credential(local.sandbox, 1, true)
+            .expect("credential read after idle TRUNCATE must stay healthy");
+        assert!(cred.is_some());
+    }
+
+    // External tamper MUST still be detected immediately via `PRAGMA data_version`.
+    {
+        let external = rusqlite::Connection::open(&db).unwrap();
+        external
+            .execute(
+                "UPDATE controller_data_credentials SET digest = ?1",
+                [[0xAB_u8; 32].as_slice()],
+            )
+            .unwrap();
+    }
+    let err = app
+        .readers
+        .check_original_observation_credential(local.sandbox, 1, true)
+        .unwrap_err();
+    assert!(
+        matches!(err, JournalError::CorruptStore),
+        "external tamper after TRUNCATE must still trigger CorruptStore, got {err:?}"
+    );
+}
