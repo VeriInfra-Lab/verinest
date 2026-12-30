@@ -271,7 +271,7 @@ fn branch_restore_uses_published_fork_member_and_leaves_sibling_authorized_after
     };
     assert_eq!(route(&authority, 0), Err(PortError::Busy));
     assert_eq!(route(&authority, 1), Ok(placement.targets[1].clone()));
-    proxy.lose_after(3);
+    proxy.lose_after(0);
     assert_eq!(
         authority.checkpoint_restore_dispatch(&plan.host, &accepted.operation),
         Err(PortError::OutcomeUnknown)
@@ -308,7 +308,7 @@ fn branch_restore_uses_published_fork_member_and_leaves_sibling_authorized_after
         .unwrap();
     assert_eq!(connect(0), Err(PortError::Busy));
     assert_eq!(connect(1), Ok(sibling.clone()));
-    proxy.lose_after(1);
+    proxy.lose_after(0);
     assert_eq!(
         authority.checkpoint_restore_activation_dispatch(&plan.host, &accepted.operation, NOW),
         Err(PortError::OutcomeUnknown)
@@ -346,7 +346,7 @@ fn branch_restore_uses_published_fork_member_and_leaves_sibling_authorized_after
         Err(PortError::Conflict)
     );
     assert_eq!(connect(0), Err(PortError::Busy));
-    proxy.lose_after(1);
+    proxy.lose_after(0);
     assert_eq!(
         authority.publish_checkpoint_restore_activation(&plan.host, &receipt, NOW),
         Err(PortError::OutcomeUnknown)
@@ -1260,7 +1260,7 @@ async fn public_checkpoint_close_replays_the_original_revocation_after_lost_repl
             .is_ok()
     );
 
-    proxy.lose_after(1);
+    proxy.lose_after(0);
     assert_eq!(
         send_public(&router, "POST", endpoint, OWNER_KEY, Some(&input))
             .await

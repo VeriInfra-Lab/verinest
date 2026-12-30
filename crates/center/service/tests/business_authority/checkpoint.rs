@@ -488,8 +488,8 @@ fn original_key_replays_before_quota_and_only_exact_adoption_publishes() {
         NOW + 20,
     )
     .unwrap();
-    // Every call freshly confirms Redis, but the duplicate does not replace the outcome.
-    assert_ne!(fixture.revision(), revision);
+    // Every call freshly confirms Redis via read-only READ_CONFIRM, and the duplicate does not replace the outcome.
+    assert_eq!(fixture.revision(), revision);
     assert_eq!(query(&owner, NOW + 20).unwrap(), original);
     let saved = authority
         .query_checkpoint(&owner, &checkpoint, NOW + 20)
@@ -528,9 +528,9 @@ fn unconfirmed_accept_either_preserves_absence_or_replays_reserved_original() {
         let key = operation(&owner, &request);
         let before = fixture.durable_block().1;
         if commit {
-            proxy.lose_after(1);
+            proxy.lose_after(0);
         } else {
-            proxy.refuse_after(1);
+            proxy.refuse_after(0);
         }
         assert_eq!(
             authority.accept_checkpoint_operation(&owner, &request, proposal.clone(), NOW),
@@ -590,7 +590,7 @@ fn claimed_plan_survives_redis_and_authority_restart_without_redispatch() {
         .accept_checkpoint_operation(&owner, &request, proposal, NOW)
         .unwrap()
         .operation;
-    proxy.lose_after(1);
+    proxy.lose_after(0);
     assert_eq!(
         authority.claim_checkpoint_dispatch(&operation),
         Err(PortError::OutcomeUnknown)
@@ -781,7 +781,7 @@ fn restore_requires_reconfirmed_decision_before_activation_and_keeps_old_route_f
     receipt.disposition = HostDisposition::Prepared {
         candidates: candidates.clone(),
     };
-    proxy.lose_after(1);
+    proxy.lose_after(0);
     assert_eq!(
         authority.observe_checkpoint_operation(&host, &receipt, NOW),
         Err(PortError::OutcomeUnknown)
@@ -1270,7 +1270,7 @@ fn retirement_preserves_physical_chain_and_releases_only_confirmed_storage() {
         retirement: permit.clone(),
         released_bytes: 30,
     };
-    proxy.lose_after(1);
+    proxy.lose_after(0);
     assert_eq!(
         authority.confirm_checkpoint_material_retirement(&permit.host, &receipt),
         Err(PortError::OutcomeUnknown)
@@ -1483,7 +1483,7 @@ fn fork_evidence_requires_all_ordered_candidates_and_the_actual_carrier() {
     receipt.disposition = HostDisposition::ForkRouted {
         routes: routes.clone(),
     };
-    proxy.lose_after(1);
+    proxy.lose_after(0);
     assert_eq!(
         authority.observe_checkpoint_operation(&host, &receipt, NOW),
         Err(PortError::OutcomeUnknown)

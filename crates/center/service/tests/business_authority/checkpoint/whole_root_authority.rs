@@ -187,17 +187,23 @@ fn exact_memcg_descriptor_and_read_only_base_are_required() {
                 .is_err()
         );
     }
-    let mut wrong_kernel = material;
-    wrong_kernel.template =
+    // A different registered kernel digest is allowed once registered in the
+    // catalog, while presenting an unregistered/mismatched descriptor digest
+    // against `state` must fail closed.
+    let mut alt_kernel = material;
+    alt_kernel.template =
         ContentDigest::from_sha256(descriptor("base", None).canonical_digest().unwrap());
-    assert!(matches!(
-        envelope().metadata.with_standard_whole_root_checkpoints(
-            limits(),
-            revision.clone(),
-            wrong_kernel
-        ),
-        Err(PortError::Invalid)
-    ));
+    assert!(
+        state
+            .metadata
+            .clone()
+            .with_standard_whole_root_checkpoints(limits(), revision.clone(), alt_kernel)
+            .is_err()
+    );
+    envelope()
+        .metadata
+        .with_standard_whole_root_checkpoints(limits(), revision.clone(), alt_kernel)
+        .unwrap();
     state
         .metadata
         .with_standard_whole_root_checkpoints(limits(), revision, material)
@@ -235,7 +241,7 @@ impl CheckpointSaveHost for Host<'_> {
         let (sends, observations) = self.calls.get();
         self.calls.set((sends, observations + 1));
         if let Some(proxy) = self.lose_publication_reply.take() {
-            proxy.lose_after(1);
+            proxy.lose_after(0);
         }
         Ok(Some(self.receipt(request)))
     }

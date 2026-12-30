@@ -418,7 +418,7 @@ fn assert_ready_instance_projection(
         )
         .unwrap();
     assert_eq!(detail.info.template_id, immutable);
-    assert_eq!(fixture.revision().parse::<u64>().unwrap() - before, 1);
+    assert_eq!(fixture.revision().parse::<u64>().unwrap() - before, 0);
     assert_eq!(
         app.get(
             "9",

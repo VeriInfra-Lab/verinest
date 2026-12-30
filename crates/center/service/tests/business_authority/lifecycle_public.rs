@@ -285,7 +285,7 @@ fn unknown_public_commit_fences_query_then_recovers_original_key_and_deadline() 
     let business = setup(&fixture, &proxy);
     let owner = "8".try_into().unwrap();
     let request = request();
-    proxy.lose_after(1);
+    proxy.lose_after(0);
     assert_eq!(
         business.accept_public_create(&owner, &request, policy(), || Ok(100)),
         Err(PortError::OutcomeUnknown)

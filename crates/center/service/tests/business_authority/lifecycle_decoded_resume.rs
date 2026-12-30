@@ -201,7 +201,7 @@ fn reject_changed_intents(
         assert_reaffirm_only(engine, &block);
         lifecycle_public::assert_same_business_state(&authority.snapshot().unwrap(), &before);
         let after = durable_block(engine);
-        assert_eq!(after.0, block.0 + 2); // reject confirmation + explicit snapshot
+        assert_eq!(after.0, block.0); // read-only READ_CONFIRM on reject + snapshot
         assert_eq!(after.1, block.1);
     }
 }
@@ -212,8 +212,8 @@ pub(super) fn durable_block(engine: &Engine) -> (u64, Vec<u8>) {
 
 fn assert_reaffirm_only(engine: &Engine, before: &(u64, Vec<u8>)) {
     let after = durable_block(engine);
-    // Original reaffirm durably advances ONE revision with unchanged bytes.
-    assert_eq!(after.0, before.0 + 1);
+    // Read-only READ_CONFIRM validates without bumping revision or mutating bytes.
+    assert_eq!(after.0, before.0);
     assert_eq!(after.1, before.1);
 }
 
@@ -251,11 +251,11 @@ async fn original_mtls_decoded_resume_can_commit_only_while_its_full_intent_is_c
         let accepted_block = durable_block(&engine);
         assert_eq!(
             accepted_block.0,
-            block.0 + if terminate_after_decode { 1 } else { 2 }
+            block.0 + u64::from(!terminate_after_decode)
         );
         let after = authority.snapshot().unwrap();
         let confirmed_block = durable_block(&engine);
-        assert_eq!(confirmed_block.0, accepted_block.0 + 1);
+        assert_eq!(confirmed_block.0, accepted_block.0);
         assert_eq!(confirmed_block.1, accepted_block.1);
         let record = after
             .center
@@ -302,7 +302,7 @@ async fn original_mtls_decoded_resume_can_commit_only_while_its_full_intent_is_c
             assert_reaffirm_only(&engine, &reopened_block);
             lifecycle_public::assert_same_business_state(&reopened.snapshot().unwrap(), &after);
             let final_block = durable_block(&engine);
-            assert_eq!(final_block.0, reopened_block.0 + 2);
+            assert_eq!(final_block.0, reopened_block.0);
             assert_eq!(final_block.1, block.1);
         } else {
             assert_eq!(outcome, Ok(()));

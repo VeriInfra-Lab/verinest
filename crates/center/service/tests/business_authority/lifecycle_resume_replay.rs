@@ -67,9 +67,9 @@ async fn concurrent_same_full_resume_uses_one_redis_acceptance_even_after_commit
         );
         let body = serde_json::to_value(&input).unwrap();
         if lose_commit_reply {
-            // Keep the preceding read reaffirmation. Lose the reply to the
-            // actual Resume CAS after Redis has applied it.
-            proxy.lose_after(1);
+            // Read-only READ_CONFIRM succeeds; lose the reply to the actual
+            // Resume CAS after Redis has applied it.
+            proxy.lose_after(0);
         }
         let ready = Barrier::new(2);
         let (left, right) = tokio::join!(
@@ -82,7 +82,7 @@ async fn concurrent_same_full_resume_uses_one_redis_acceptance_even_after_commit
             for unknown in [left, right] {
                 assert_eq!(unknown.status(), StatusCode::INTERNAL_SERVER_ERROR);
             }
-            assert_eq!(committed.0, baseline_block.0 + 2);
+            assert_eq!(committed.0, baseline_block.0 + 1);
             assert_eq!(
                 authority.query_public_lifecycle(&owner, &session),
                 Err(PortError::OutcomeUnknown)

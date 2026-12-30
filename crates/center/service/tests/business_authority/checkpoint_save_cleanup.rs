@@ -52,7 +52,7 @@ impl CheckpointSaveHost for CleanupHost<'_> {
         }
         assert_eq!(self.original.borrow().as_ref(), Some(dispatch));
         if let Some(proxy) = self.lose_commit_reply.take() {
-            proxy.lose_after(1);
+            proxy.lose_after(0);
         }
         if self.source_exited.get() {
             return Ok(Some(SaveOutcome::SourceExited(Box::new(

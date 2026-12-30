@@ -129,7 +129,7 @@ async fn durable_checkpoint_http_reads_the_original_redis_acceptance_and_adoptio
     let submit_path = "/sandproof/lifecycle/checkpoint-operations";
     let operation_path = "/sandproof/lifecycle/operations/1/1";
 
-    proxy.lose_after(1);
+    proxy.lose_after(0);
     let lost = send_public(&router, "POST", submit_path, OWNER_KEY, Some(&value)).await;
     assert_eq!(lost.status(), StatusCode::INTERNAL_SERVER_ERROR);
     let fenced = send_public(&router, "GET", operation_path, OWNER_KEY, None).await;
@@ -370,8 +370,8 @@ async fn observe_original_recovery(
     let absent = send_public(router, "GET", &path, OWNER_KEY, None).await;
     assert_eq!(absent.status(), StatusCode::NOT_FOUND);
 
-    // Drop the reply after the initial Redis reaffirmation, at the CAS.
-    proxy.lose_after(1);
+    // Drop the CAS reply (preceding checks use read-only READ_CONFIRM).
+    proxy.lose_after(0);
     let lost = send_public(router, "POST", submit, OWNER_KEY, Some(body)).await;
     assert_eq!(lost.status(), StatusCode::INTERNAL_SERVER_ERROR);
     let unknown: serde_json::Value = read_public(lost).await;

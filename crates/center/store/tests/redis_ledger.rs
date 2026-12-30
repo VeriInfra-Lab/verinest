@@ -246,12 +246,12 @@ fn atomic_commit_conflict_and_reaffirm_keep_original_binding() {
     assert_eq!(recovered.state(), observed.state());
     // Steady-state read_confirm must perform 0 writes and reuse cached health check.
     let before_writes = ledger.write_count();
-    let before_hc = ledger.health_check_count();
-    let before_rc = ledger.read_confirm_count();
+    let before_health_checks = ledger.health_check_count();
+    let before_read_confirms = ledger.read_confirm_count();
     ledger.read_confirm(&recovered.into_observed()).unwrap();
     assert_eq!(ledger.write_count(), before_writes);
-    assert_eq!(ledger.health_check_count(), before_hc);
-    assert_eq!(ledger.read_confirm_count(), before_rc + 1);
+    assert_eq!(ledger.health_check_count(), before_health_checks);
+    assert_eq!(ledger.read_confirm_count(), before_read_confirms + 1);
     let keys: Vec<String> = redis::cmd("KEYS")
         .arg("*")
         .query(&mut connect(fixture.address))

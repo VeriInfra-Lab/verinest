@@ -1413,7 +1413,7 @@ fn whole_root_ledger_scenario(scenario: WholeRootLedgerScenario) {
         ),
         (
             "/checkpoint_save/registered_whole_roots/0/material/writer_runtime",
-            json!(old_material.writer_runtime),
+            json!(digest(0)),
         ),
         ("/templates/templates/1/owner", json!(2)),
     ] {
