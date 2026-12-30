@@ -553,6 +553,109 @@ class S4SdkContractTests(unittest.TestCase):
                         call()
                 self.assertEqual(attempts["n"], 1)
 
+    def test_generic_409_refreshes_rotated_window_with_explicit_version_and_stops_when_unchanged(self):
+        # 1. Generic empty-body HTTP 409 (matches real sandproof-center DecisionError::Stale)
+        #    with rotated server window retries ONCE using the fresh window and SAME expected_version.
+        client = VeriNestClient("http://127.0.0.1:3000", "k" * 32)
+        client.window_manager.set_window(1)
+        submitted: list[dict[str, int]] = []
+
+        def fake_req_window() -> int:
+            client.window_manager.set_window(2)
+            return 2
+
+        def fake_resume(method, path, **kw):
+            submitted.append(dict(kw["json_body"]))
+            if len(submitted) == 1:
+                raise VeriNestConflictError(
+                    "HTTP 409 for POST /sandproof/lifecycle/sessions/sb-2/resume (Conflict)",
+                    status_code=409,
+                    reason=None,
+                    body={"code": 409, "message": "Conflict"},
+                )
+            return 202, {}, {
+                "session": "sb-2",
+                "key": {"deployment": "d", "owner": "1", "window": 2, "sequence": 1},
+                "accepted_version": 4,
+            }
+
+        with (
+            mock.patch.object(client, "request_window", side_effect=fake_req_window) as rw_spy,
+            mock.patch.object(client.transport, "request_json", side_effect=fake_resume),
+        ):
+            sb = client.resume("sb-2", expected_version=3, wait=False)
+        self.assertEqual(sb.current_version, 4)
+        self.assertEqual(rw_spy.call_count, 1)
+        self.assertEqual(
+            submitted,
+            [
+                {"window": 1, "sequence": 1, "expected_version": 3},
+                {"window": 2, "sequence": 1, "expected_version": 3},
+            ],
+        )
+
+        # 2. Same window + explicit expected_version -> MUST re-raise without retrying.
+        client2 = VeriNestClient("http://127.0.0.1:3000", "k" * 32)
+        client2.window_manager.set_window(5)
+        attempts = {"n": 0}
+
+        def fail_generic(method, path, **kw):
+            attempts["n"] += 1
+            raise VeriNestConflictError(
+                "HTTP 409 (Conflict)",
+                status_code=409,
+                reason=None,
+                body={"code": 409, "message": "Conflict"},
+            )
+
+        with (
+            mock.patch.object(client2, "request_window", return_value=5),
+            mock.patch.object(client2.transport, "request_json", side_effect=fail_generic),
+        ):
+            with self.assertRaises(VeriNestConflictError):
+                client2.resume("sb-2", expected_version=3, wait=False)
+        self.assertEqual(attempts["n"], 1)
+
+        # 3. Same window + expected_version=None: retries ONCE only if status.current_version changed.
+        client3 = VeriNestClient("http://127.0.0.1:3000", "k" * 32)
+        client3.window_manager.set_window(5)
+        status_seq = iter([2, 3])
+        seen_versions: list[int] = []
+
+        def fake_status_adv(sid, **kw):
+            return SessionStatus.from_dict(
+                {
+                    "session": sid,
+                    "operation": {"deployment": "d", "owner": "1", "window": 5, "sequence": 1},
+                    "current_version": next(status_seq),
+                    "phase": "unloaded",
+                }
+            )
+
+        def fake_resume_adv(method, path, **kw):
+            seen_versions.append(kw["json_body"]["expected_version"])
+            if len(seen_versions) == 1:
+                raise VeriNestConflictError(
+                    "HTTP 409 (Conflict)",
+                    status_code=409,
+                    reason=None,
+                    body={"code": 409, "message": "Conflict"},
+                )
+            return 202, {}, {
+                "session": "sb-3",
+                "key": {"deployment": "d", "owner": "1", "window": 5, "sequence": 2},
+                "accepted_version": 4,
+            }
+
+        with (
+            mock.patch.object(client3, "request_window", return_value=5),
+            mock.patch.object(client3, "status", side_effect=fake_status_adv),
+            mock.patch.object(client3.transport, "request_json", side_effect=fake_resume_adv),
+        ):
+            sb3 = client3.resume("sb-3", expected_version=None, wait=False)
+        self.assertEqual(sb3.current_version, 4)
+        self.assertEqual(seen_versions, [2, 3])
+
     def test_public_session_view_auto_resume_preserved_on_connect(self):
         # Default False when omitted
         v_default = SessionStatus.from_dict(

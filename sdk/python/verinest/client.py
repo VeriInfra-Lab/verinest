@@ -816,6 +816,51 @@ class VeriNestClient:
         text = cls._conflict_server_text(exc)
         return any(tok in text for tok in ("auto_pause", "auto-pause", "unloaded", "paused"))
 
+    def _submit_with_409_retry(
+        self,
+        submit: Callable[[int, int, int | None], Any],
+        *,
+        target_version: int | None,
+        sandbox_id: str | None,
+        explicit_version: bool,
+    ) -> Any:
+        """Submit a lifecycle mutation with safe single-retry handling for HTTP 409."""
+        used_window, used_seq = self._allocate_key()
+        try:
+            return submit(used_window, used_seq, target_version)
+        except VeriNestConflictError as exc:
+            if self._is_altered_replay_conflict(exc):
+                raise
+            if self._is_sequence_window_conflict(exc):
+                self.window_manager.refresh_window(self.request_window)
+                retry_window, retry_seq = self._allocate_key()
+                return submit(retry_window, retry_seq, target_version)
+            if sandbox_id is not None and self._is_auto_pause_or_version_conflict(exc):
+                self.window_manager.refresh_window(self.request_window)
+                synced_version = self.status(sandbox_id).current_version
+                retry_window, retry_seq = self._allocate_key()
+                return submit(retry_window, retry_seq, synced_version)
+            # sandproof-center maps DecisionError::Stale (incl. rotated request_window)
+            # to a generic HTTP 409 with no reason/body tokens. Probe read-only
+            # request_window(); if the server rotated the window, retrying once with
+            # the same expected_version is safe against altered replay.
+            try:
+                fresh_window = self.request_window()
+            except VeriNestError:
+                raise exc from None
+            if fresh_window != used_window:
+                retry_window, retry_seq = self._allocate_key()
+                return submit(retry_window, retry_seq, target_version)
+            if sandbox_id is not None and not explicit_version:
+                try:
+                    synced_version = self.status(sandbox_id).current_version
+                except VeriNestError:
+                    raise exc from None
+                if synced_version != target_version:
+                    retry_window, retry_seq = self._allocate_key()
+                    return submit(retry_window, retry_seq, synced_version)
+            raise
+
     def _mgmt_headers(self) -> dict[str, str]:
         if not self.api_key:
             raise VeriNestAuthError(
@@ -1075,8 +1120,7 @@ class VeriNestClient:
                     f"idle_policy must be IdlePolicy or dict, got {type(idle_policy).__name__}"
                 )
 
-        def _submit_create() -> Any:
-            window, sequence = self._allocate_key()
+        def _submit_create(window: int, sequence: int, _ver: int | None) -> Any:
             payload: dict[str, Any] = {
                 "window": window,
                 "sequence": sequence,
@@ -1094,15 +1138,12 @@ class VeriNestClient:
             )
             return accepted_raw
 
-        try:
-            accepted_raw = _submit_create()
-        except VeriNestConflictError as exc:
-            if self._is_altered_replay_conflict(exc):
-                raise
-            if not self._is_sequence_window_conflict(exc):
-                raise
-            self.window_manager.refresh_window(self.request_window)
-            accepted_raw = _submit_create()
+        accepted_raw = self._submit_with_409_retry(
+            _submit_create,
+            target_version=None,
+            sandbox_id=None,
+            explicit_version=True,
+        )
         accepted = PublicAcceptance.from_dict(accepted_raw)
         sb = Sandbox(
             self,
@@ -1345,8 +1386,7 @@ class VeriNestClient:
         seg = _path_segment(sandbox_id, "sandbox_id")
         version = self._resolve_expected_version(sandbox_id, expected_version)
 
-        def _submit_unload(target_version: int) -> Any:
-            window, sequence = self._allocate_key()
+        def _submit_unload(window: int, sequence: int, target_version: int | None) -> Any:
             body = {
                 "window": window,
                 "sequence": sequence,
@@ -1362,20 +1402,12 @@ class VeriNestClient:
             )
             return raw
 
-        try:
-            accepted_raw = _submit_unload(version)
-        except VeriNestConflictError as exc:
-            if self._is_altered_replay_conflict(exc):
-                raise
-            if self._is_sequence_window_conflict(exc):
-                self.window_manager.refresh_window(self.request_window)
-                accepted_raw = _submit_unload(version)
-            elif expected_version is None or self._is_auto_pause_or_version_conflict(exc):
-                self.window_manager.refresh_window(self.request_window)
-                synced_version = self.status(sandbox_id).current_version
-                accepted_raw = _submit_unload(synced_version)
-            else:
-                raise
+        accepted_raw = self._submit_with_409_retry(
+            _submit_unload,
+            target_version=version,
+            sandbox_id=sandbox_id,
+            explicit_version=expected_version is not None,
+        )
         accepted = PublicAcceptance.from_dict(accepted_raw)
         if not wait:
             return SessionStatus(
@@ -1435,8 +1467,7 @@ class VeriNestClient:
         seg = _path_segment(sandbox_id, "sandbox_id")
         version = self._resolve_expected_version(sandbox_id, expected_version)
 
-        def _submit_resume(target_version: int) -> Any:
-            window, sequence = self._allocate_key()
+        def _submit_resume(window: int, sequence: int, target_version: int | None) -> Any:
             body = {
                 "window": window,
                 "sequence": sequence,
@@ -1452,20 +1483,12 @@ class VeriNestClient:
             )
             return raw
 
-        try:
-            accepted_raw = _submit_resume(version)
-        except VeriNestConflictError as exc:
-            if self._is_altered_replay_conflict(exc):
-                raise
-            if self._is_sequence_window_conflict(exc):
-                self.window_manager.refresh_window(self.request_window)
-                accepted_raw = _submit_resume(version)
-            elif expected_version is None or self._is_auto_pause_or_version_conflict(exc):
-                self.window_manager.refresh_window(self.request_window)
-                synced_version = self.status(sandbox_id).current_version
-                accepted_raw = _submit_resume(synced_version)
-            else:
-                raise
+        accepted_raw = self._submit_with_409_retry(
+            _submit_resume,
+            target_version=version,
+            sandbox_id=sandbox_id,
+            explicit_version=expected_version is not None,
+        )
         accepted = PublicAcceptance.from_dict(accepted_raw)
         if not wait:
             return Sandbox(
@@ -1550,8 +1573,7 @@ class VeriNestClient:
                     f"idle_policy must be IdlePolicy or dict, got {type(idle_policy).__name__}"
                 )
 
-        def _submit_fork(parent_ver: int | None) -> Any:
-            window, sequence = self._allocate_key()
+        def _submit_fork(window: int, sequence: int, parent_ver: int | None) -> Any:
             payload: dict[str, Any] = {
                 "window": window,
                 "sequence": sequence,
@@ -1593,20 +1615,12 @@ class VeriNestClient:
             )
             return raw
 
-        try:
-            accepted_raw = _submit_fork(expected_parent_version)
-        except VeriNestConflictError as exc:
-            if self._is_altered_replay_conflict(exc):
-                raise
-            if self._is_sequence_window_conflict(exc):
-                self.window_manager.refresh_window(self.request_window)
-                accepted_raw = _submit_fork(expected_parent_version)
-            elif expected_parent_version is None or self._is_auto_pause_or_version_conflict(exc):
-                self.window_manager.refresh_window(self.request_window)
-                synced_parent_ver = self.status(parent_sandbox_id).current_version
-                accepted_raw = _submit_fork(synced_parent_ver)
-            else:
-                raise
+        accepted_raw = self._submit_with_409_retry(
+            _submit_fork,
+            target_version=expected_parent_version,
+            sandbox_id=parent_sandbox_id,
+            explicit_version=expected_parent_version is not None,
+        )
         accepted = PublicAcceptance.from_dict(accepted_raw)
         sb = Sandbox(
             self,
@@ -1696,8 +1710,7 @@ class VeriNestClient:
 
         version = self._resolve_expected_version(sandbox_id, expected_version)
 
-        def _submit_destroy(target_version: int) -> Any:
-            window, sequence = self._allocate_key()
+        def _submit_destroy(window: int, sequence: int, target_version: int | None) -> Any:
             body = {
                 "window": window,
                 "sequence": sequence,
@@ -1713,20 +1726,12 @@ class VeriNestClient:
             )
             return raw
 
-        try:
-            accepted_raw = _submit_destroy(version)
-        except VeriNestConflictError as exc:
-            if self._is_altered_replay_conflict(exc):
-                raise
-            if self._is_sequence_window_conflict(exc):
-                self.window_manager.refresh_window(self.request_window)
-                accepted_raw = _submit_destroy(version)
-            elif expected_version is None or self._is_auto_pause_or_version_conflict(exc):
-                self.window_manager.refresh_window(self.request_window)
-                synced_version = self.status(sandbox_id).current_version
-                accepted_raw = _submit_destroy(synced_version)
-            else:
-                raise
+        accepted_raw = self._submit_with_409_retry(
+            _submit_destroy,
+            target_version=version,
+            sandbox_id=sandbox_id,
+            explicit_version=expected_version is not None,
+        )
         accepted = PublicAcceptance.from_dict(accepted_raw)
         if not wait:
             return SessionStatus(
