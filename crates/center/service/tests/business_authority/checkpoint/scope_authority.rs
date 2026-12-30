@@ -204,7 +204,7 @@ fn lost_save_confirmation_and_restart_keep_original_whole_root_restore_identity(
         .claim_checkpoint_dispatch(&accepted.operation)
         .unwrap();
     assert_foreign_save_identity_rejected(&authority, &plan);
-    proxy.lose_after(1);
+    proxy.lose_after(0);
     assert_eq!(
         observe_whole_root_save(
             &authority,

@@ -139,9 +139,6 @@ pub(super) async fn publish_with_backpressure(
     bytes: Vec<u8>,
     deadline: Option<Instant>,
 ) {
-    if *shared.output_wait_cancelled.borrow() {
-        return;
-    }
     let targets = {
         let mut streams = shared
             .streams
@@ -286,6 +283,30 @@ enum SendOutcome {
     Cancelled,
 }
 
+async fn wait_for_cancellation(cancelled: Option<&mut watch::Receiver<bool>>) {
+    match cancelled {
+        Some(rx) => {
+            if *rx.borrow_and_update() {
+                return;
+            }
+            while rx.changed().await.is_ok() {
+                if *rx.borrow_and_update() {
+                    return;
+                }
+            }
+            std::future::pending::<()>().await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
+async fn wait_for_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn wait_and_send(
     target: &PublishTarget,
     shared: Option<&Arc<Shared>>,
@@ -295,32 +316,50 @@ async fn wait_and_send(
     count: u32,
     deadline: Option<Instant>,
 ) -> Result<(), SendOutcome> {
+    // Deliver immediately whenever the subscriber has capacity, even after
+    // `output_wait_cancelled` (e.g. a child ignoring SIGTERM keeps producing
+    // output for an active reader until main exit). Only blocking backpressure
+    // waits are aborted by cancellation.
+    let permit = match Arc::clone(&target.bytes).try_acquire_many_owned(count) {
+        Ok(permit) => Some(permit),
+        Err(tokio::sync::TryAcquireError::Closed) => return Err(SendOutcome::Closed),
+        Err(tokio::sync::TryAcquireError::NoPermits) => None,
+    };
+    if let Some(permit) = permit {
+        let output = CommandOutput {
+            channel,
+            bytes: chunk,
+            _bytes: permit,
+            _subscriber: Arc::clone(&target.slot),
+            _record: shared.map(Arc::clone),
+        };
+        return match target.data.try_send(output) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(SendOutcome::Closed),
+            Err(mpsc::error::TrySendError::Full(output)) => {
+                if cancelled.as_mut().is_some_and(|rx| *rx.borrow_and_update()) {
+                    return Err(SendOutcome::Cancelled);
+                }
+                let sleep_deadline = wait_for_deadline(deadline);
+                tokio::pin!(sleep_deadline);
+                let wait_cancelled = wait_for_cancellation(cancelled);
+                tokio::pin!(wait_cancelled);
+                tokio::select! {
+                    biased;
+                    () = &mut wait_cancelled => Err(SendOutcome::Cancelled),
+                    () = &mut sleep_deadline => Err(SendOutcome::TimedOut),
+                    res = target.data.send(output) => res.map_err(|_| SendOutcome::Closed),
+                }
+            }
+        };
+    }
+
     if cancelled.as_mut().is_some_and(|rx| *rx.borrow_and_update()) {
         return Err(SendOutcome::Cancelled);
     }
-    let sleep_deadline = async {
-        match deadline {
-            Some(at) => tokio::time::sleep_until(at).await,
-            None => std::future::pending().await,
-        }
-    };
+    let sleep_deadline = wait_for_deadline(deadline);
     tokio::pin!(sleep_deadline);
-    let wait_cancelled = async {
-        match cancelled {
-            Some(rx) => {
-                if *rx.borrow_and_update() {
-                    return;
-                }
-                while rx.changed().await.is_ok() {
-                    if *rx.borrow_and_update() {
-                        return;
-                    }
-                }
-                std::future::pending::<()>().await;
-            }
-            None => std::future::pending().await,
-        }
-    };
+    let wait_cancelled = wait_for_cancellation(cancelled);
     tokio::pin!(wait_cancelled);
     let permit = tokio::select! {
         biased;
@@ -597,6 +636,34 @@ mod tests {
             .unwrap();
         assert!(failed.is_empty());
         assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[tokio::test]
+    async fn output_wait_cancelled_still_delivers_non_blocking_output_for_ignored_sigterm() {
+        let slot_sem = Arc::new(Semaphore::new(1));
+        let slot = Arc::new(slot_sem.acquire_owned().await.unwrap());
+        let (tx, mut rx) = mpsc::channel(4);
+        let bytes = Arc::new(Semaphore::new(1024));
+        let (_cancel_tx, cancel_rx) = watch::channel(true);
+
+        let failed = publish_to_targets(
+            vec![PublishTarget {
+                id: 0,
+                is_primary: true,
+                data: tx,
+                bytes,
+                slot,
+                max_output_bytes: 1024,
+            }],
+            None,
+            Some(cancel_rx),
+            Channel::Stdout,
+            b"after".to_vec(),
+            Some(Instant::now() + Duration::from_secs(30)),
+        )
+        .await;
+        assert!(failed.is_empty());
+        assert_eq!(rx.recv().await.unwrap().bytes(), b"after");
     }
 
     #[tokio::test]

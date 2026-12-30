@@ -1816,7 +1816,7 @@ pub fn build_branch_command_with_user(
         cmd.arg("--").arg(&spec.cmd).args(&spec.args);
         cmd
     } else {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-uncontained-branch"))]
         {
             let root = ContainedRoot::open(&spec.root_path)?;
             let (host_cwd, _) =
@@ -1828,7 +1828,7 @@ pub fn build_branch_command_with_user(
             cmd.env("SANDBOX_ROOT", root.path());
             cmd
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-uncontained-branch")))]
         {
             return Err(BranchPathError::InvalidRoot);
         }

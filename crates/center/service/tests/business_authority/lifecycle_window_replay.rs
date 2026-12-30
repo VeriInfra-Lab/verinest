@@ -409,8 +409,8 @@ impl HostPort for CloseHost {
         let retired_through = match calls.len() {
             1 => (window.get() + 1).try_into().unwrap(),
             2 => {
-                // Let the Save pin and fresh retirement views succeed before losing the retirement CAS reply.
-                self.proxy.lose_after(2);
+                // Save pin and fresh retirement views use read-only READ_CONFIRM; lose the retirement CAS reply.
+                self.proxy.lose_after(0);
                 window
             }
             _ => panic!("retirement must not send a third close"),
@@ -502,14 +502,14 @@ async fn public_replay_after_both_window_close_cas_replies_are_lost() {
     let (pending_center, close) = before.center.begin_close(&terminal, 200).unwrap();
     let pending = before.with_center(pending_center);
     let revision = fixture.durable_block().0;
-    // The retirement scan, Save pin check and begin_close reaffirm before the ClosePending CAS.
-    proxy.lose_after(3);
+    // Retirement scan, Save pin check, and begin_close check use read-only READ_CONFIRM before the ClosePending CAS.
+    proxy.lose_after(0);
     assert_eq!(
         app.retire_terminal_history_once(),
         Err(PortError::OutcomeUnknown)
     );
     let saved = fixture.durable_block();
-    assert_eq!(saved, (revision + 4, serde_json::to_vec(&pending).unwrap()));
+    assert_eq!(saved, (revision + 1, serde_json::to_vec(&pending).unwrap()));
     assert_fenced(&app, &fixture, &public, &saved).await;
     assert!(calls.lock().unwrap().is_empty());
 
@@ -534,8 +534,8 @@ async fn public_replay_after_both_window_close_cas_replies_are_lost() {
         Err(PortError::OutcomeUnknown)
     );
     let saved = fixture.durable_block();
-    // Scan, close batch, Save pin check, fresh acknowledgement view, then retirement CAS.
-    assert_eq!(saved, (revision + 5, serde_json::to_vec(&retired).unwrap()));
+    // Scan, close batch, Save pin check, and acknowledgement view use read-only READ_CONFIRM, then 1 retirement CAS.
+    assert_eq!(saved, (revision + 1, serde_json::to_vec(&retired).unwrap()));
     assert_fenced(&app, &fixture, &public, &saved).await;
     app.recover_authority().unwrap();
     assert_eq!(app.retire_terminal_history_once(), Ok(()));

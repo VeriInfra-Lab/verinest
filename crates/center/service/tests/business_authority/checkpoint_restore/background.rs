@@ -299,9 +299,9 @@ impl LifecycleReceiver for Receiver {
                     .clone()
                     .ok_or(ReceiveError::Unavailable)?;
                 if let Some(proxy) = state.lose_restore_terminal_cas.take() {
-                    // The protected reply precedes one read reaffirmation,
+                    // The protected reply precedes read-only READ_CONFIRM,
                     // then the exact terminal CAS whose ACK must be lost.
-                    proxy.lose_after(1);
+                    proxy.lose_after(0);
                 }
                 Ok(Some(RestorePreparationReceipt {
                     dispatch: call.dispatch,
@@ -323,7 +323,7 @@ impl LifecycleReceiver for Receiver {
                     evidence()
                 };
                 if let Some(proxy) = state.lose_restore_terminal_cas.take() {
-                    proxy.lose_after(1);
+                    proxy.lose_after(0);
                 }
                 Ok(Some(RestorePreparationReceipt {
                     dispatch: call.dispatch,

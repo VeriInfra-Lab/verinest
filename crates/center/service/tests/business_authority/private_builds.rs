@@ -146,9 +146,9 @@ fn actual_private_admit_unknown_is_one_hidden_global_builder_create_and_closed_w
     let business = provision(&fixture, &proxy);
     let tenant = "8".try_into().unwrap();
     let window = business.issue_build_window(&tenant, 0).unwrap();
-    // AdvanceTime fresh+commit, then actual admission fresh+commit. Lose only
+    // AdvanceTime commits once, then actual admission commits once. Lose only
     // the final coupled commit; never invent a second sandbox after recovery.
-    proxy.lose_after(3);
+    proxy.lose_after(1);
     assert_eq!(
         business.accept_build(
             &tenant,
@@ -270,7 +270,7 @@ fn actual_private_settlement_precedes_close_and_only_exact_confirmed_retirement_
         Err(PortError::Conflict)
     );
     assert!(business.snapshot().is_ok());
-    proxy.lose_after(1);
+    proxy.lose_after(0);
     assert_eq!(
         business.settle_build(
             &tenant,
@@ -294,8 +294,8 @@ fn actual_private_settlement_precedes_close_and_only_exact_confirmed_retirement_
         retired_through: close.terminal.request.retention.window,
         terminal: close.terminal.clone(),
     };
-    // Reaffirm the Save pin view and original envelope before losing the close CAS reply.
-    proxy.lose_after(2);
+    // Save pin view and original envelope check use read-only READ_CONFIRM before the close CAS reply.
+    proxy.lose_after(0);
     assert_eq!(
         business.apply_close_ack(&acknowledgement, 200),
         Err(PortError::OutcomeUnknown)
@@ -384,7 +384,7 @@ fn capacity_refused_builder_settles_original_create_after_exact_destroy_cleanup_
         business.begin_close(&refused, 200),
         Err(PortError::Conflict)
     );
-    proxy.lose_after(1);
+    proxy.lose_after(0);
     assert_eq!(settle(), Err(PortError::OutcomeUnknown));
     assert!(business.snapshot().is_err());
     AuthorityPort::recover(&mut lifecycle).unwrap();

@@ -358,7 +358,7 @@ fn product_actors_resume_original_roster_after_host_reply_loss_and_redis_restart
     let accepted = app.resume_lifecycle("8", session, &resume).unwrap();
     assert_eq!(app.reconcile_once().unwrap(), 0);
     let closed = &branches.targets[0].sandbox;
-    proxy.lose_after(1);
+    proxy.lose_after(0);
     assert_eq!(
         authority.revoke_branch(&branches.operation.owner, closed),
         Err(PortError::OutcomeUnknown)

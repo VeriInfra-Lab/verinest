@@ -25,6 +25,7 @@ hyper-util = { version = "=0.1.21", features = ["tokio"] }
 
 [dev-dependencies]
 tokio = { version = "=1.49.0", features = ["test-util", "io-util"] }
+sandproof-guest-runtime = { path = "../runtime", features = ["test-uncontained-branch"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 sandproof-guest-core = { path = "../core" }
