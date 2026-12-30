@@ -813,7 +813,7 @@ mod relay_mux_tests {
             relay_mux_to(server_path, echo_addr, 8, Some(shutdown_rx)).await
         });
 
-        for _ in 0..100 {
+        for _ in 0..300 {
             if sock_path.exists() {
                 break;
             }
@@ -901,7 +901,7 @@ mod relay_mux_tests {
             relay_mux_to(server_path, echo_addr, 4, Some(shutdown_rx)).await
         });
 
-        for _ in 0..100 {
+        for _ in 0..300 {
             if sock_path.exists() {
                 break;
             }

@@ -295,7 +295,7 @@ pub(in crate::controller) fn validate_and_load(
 /// Fast in-memory world-consistency check for a cached, previously verified
 /// `Inbox` when no `controller_lifecycle_inbox` or `controller_source_work*`
 /// SQL rows were mutated in this transaction. Skips re-reading, JSON-parsing,
-/// and SHA-256ing unchanged inbox/source_work blobs.
+/// and SHA-256ing unchanged `inbox/source_work` blobs.
 #[expect(
     clippy::too_many_lines,
     reason = "keeps single-pass inbox validation and namespace caching localized"

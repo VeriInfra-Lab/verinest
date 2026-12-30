@@ -1065,7 +1065,6 @@ impl<H: ControllerHost> ControllerApplication<H> {
                         // Concurrent Destroy already marked this sandbox terminal;
                         // ignore the obsolete receipt idempotently and continue
                         // advancing Revoking without recording a bogus FaultRecord.
-                        continue;
                     }
                     Err(error) => return Err(map_journal(error)),
                 }

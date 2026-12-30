@@ -1411,6 +1411,7 @@ fn run_abort_prepare_cut(cut: CutPoint) {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn abort_prepare_and_terminal_destroy_cuts_converge_with_zero_leaked_resources() {
     for cut in [
         CutPoint::BeforeCommand(CommandCut::AbortPrepare),
@@ -3118,6 +3119,7 @@ fn background_reclaim_commit_count_and_dual_gen_interleaved_abort() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn workflow_tx_crash_hook_before_and_after_commit_roundtrip() {
     for target in [CrashPoint::BeforeCommit, CrashPoint::AfterCommit] {
         let dir = tempfile::tempdir().unwrap();
@@ -3191,37 +3193,34 @@ fn workflow_tx_crash_hook_before_and_after_commit_roundtrip() {
         );
         reopened.establish_lifecycle_host_epoch().unwrap();
         let _ = reopened.recover_on_startup();
-        let resolved_sandbox = match sandbox {
-            Some(id) => {
-                for _ in 0..8 {
-                    if reopened.pending_workflows().unwrap().is_empty() {
-                        break;
-                    }
-                    let _ = reopened.advance_current_workflow(id);
+        let resolved_sandbox = if let Some(id) = sandbox {
+            for _ in 0..8 {
+                if reopened.pending_workflows().unwrap().is_empty() {
+                    break;
                 }
-                id
+                let _ = reopened.advance_current_workflow(id);
             }
-            None => {
-                // `BeforeCommit` rolled back admission cleanly; replay must converge to Running.
-                assert_eq!(target, CrashPoint::BeforeCommit);
-                let work = reopened
-                    .advance_lifecycle_create_with_verification(
-                        &create,
-                        &context,
-                        Some(local::fixture::template()),
-                        local::fixture::compute(),
-                        None,
-                    )
-                    .unwrap();
-                let id = work.local.unwrap().sandbox;
-                for _ in 0..8 {
-                    if reopened.pending_workflows().unwrap().is_empty() {
-                        break;
-                    }
-                    let _ = reopened.advance_current_workflow(id);
+            id
+        } else {
+            // `BeforeCommit` rolled back admission cleanly; replay must converge to Running.
+            assert_eq!(target, CrashPoint::BeforeCommit);
+            let work = reopened
+                .advance_lifecycle_create_with_verification(
+                    &create,
+                    &context,
+                    Some(local::fixture::template()),
+                    local::fixture::compute(),
+                    None,
+                )
+                .unwrap();
+            let id = work.local.unwrap().sandbox;
+            for _ in 0..8 {
+                if reopened.pending_workflows().unwrap().is_empty() {
+                    break;
                 }
-                id
+                let _ = reopened.advance_current_workflow(id);
             }
+            id
         };
         let reserve = local::CLEANUP_BYTES + 1000;
         let host_cfg =
@@ -3246,6 +3245,7 @@ fn workflow_tx_crash_hook_before_and_after_commit_roundtrip() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn configure_network_ipv4_ungraceful_abort_cuts_converge_without_leaks() {
     for cut in [
         CutPoint::BeforeCommand(CommandCut::ConfigureNetwork),
@@ -3372,6 +3372,7 @@ fn configure_network_ipv4_ungraceful_abort_cuts_converge_without_leaks() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn paused_fast_commit_reclaim_with_queued_destroy_dual_gen_abort() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("controller.db");
