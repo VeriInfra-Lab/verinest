@@ -16,7 +16,6 @@ use std::os::unix::{
     ffi::OsStrExt,
     fs::{DirBuilderExt, MetadataExt},
 };
-use std::sync::Mutex;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2911,7 +2910,7 @@ mod tests {
                 .map(|i| ((i as u64, 1), HostSlotId(i as u64)))
                 .collect()
         };
-        let hints = Mutex::new(make_hints());
+        let hints = std::sync::Mutex::new(make_hints());
         std::thread::scope(|scope| {
             for writer_id in 0..3_u64 {
                 let (lock, slots_dir, retire_dir) = (&lock, &slots_dir, &retire_dir);
