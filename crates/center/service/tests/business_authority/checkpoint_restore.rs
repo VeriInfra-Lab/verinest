@@ -39,10 +39,12 @@ fn queued_restore(
         &authority,
         &save_host,
         plan,
-        ContentDigest::from_sha256([5; 32]),
-        ContentDigest::from_sha256([11; 32]),
-        100,
-        Vec::new(),
+        WholeRootSaveEvidence {
+            manifest: ContentDigest::from_sha256([5; 32]),
+            adoption: ContentDigest::from_sha256([11; 32]),
+            reserved_bytes: 100,
+            physical_parents: Vec::new(),
+        },
         NOW,
     )
     .unwrap();

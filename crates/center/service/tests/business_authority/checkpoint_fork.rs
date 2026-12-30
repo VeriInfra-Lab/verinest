@@ -31,10 +31,12 @@ pub(super) fn adopt(
         authority,
         &plan.host.clone(),
         plan,
-        ContentDigest::from_sha256([7; 32]),
-        ContentDigest::from_sha256([11; 32]),
-        100,
-        vec![],
+        WholeRootSaveEvidence {
+            manifest: ContentDigest::from_sha256([7; 32]),
+            adoption: ContentDigest::from_sha256([11; 32]),
+            reserved_bytes: 100,
+            physical_parents: vec![],
+        },
         NOW,
     )
     .unwrap();

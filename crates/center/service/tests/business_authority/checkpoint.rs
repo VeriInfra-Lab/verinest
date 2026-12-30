@@ -146,17 +146,27 @@ fn save_adoption_for(
     }
 }
 
-fn observe_whole_root_save(
-    authority: &SharedBusinessAuthority,
-    host: &sandproof_protocol::internal::NodeIdentity,
-    plan: sandproof_center_service::checkpoint::CheckpointPlan,
+struct WholeRootSaveEvidence {
     manifest: ContentDigest,
     adoption: ContentDigest,
     reserved_bytes: u64,
     physical_parents: Vec<sandproof_center_service::checkpoint::MaterialParent>,
+}
+
+fn observe_whole_root_save(
+    authority: &SharedBusinessAuthority,
+    host: &sandproof_protocol::internal::NodeIdentity,
+    plan: sandproof_center_service::checkpoint::CheckpointPlan,
+    evidence: WholeRootSaveEvidence,
     now_ms: u64,
 ) -> Result<(), PortError> {
-    let receipt = save_adoption_for(&plan, manifest, adoption, reserved_bytes, physical_parents);
+    let receipt = save_adoption_for(
+        &plan,
+        evidence.manifest,
+        evidence.adoption,
+        evidence.reserved_bytes,
+        evidence.physical_parents,
+    );
     authority.observe_checkpoint_save_adoption(host, plan, receipt, now_ms)
 }
 
@@ -401,10 +411,12 @@ fn original_key_replays_before_quota_and_only_exact_adoption_publishes() {
             &authority,
             &host,
             plan.clone(),
-            manifest,
-            adoption,
-            101,
-            Vec::new(),
+            WholeRootSaveEvidence {
+                manifest,
+                adoption,
+                reserved_bytes: 101,
+                physical_parents: Vec::new(),
+            },
             NOW,
         ),
         Err(PortError::Conflict)
@@ -419,10 +431,12 @@ fn original_key_replays_before_quota_and_only_exact_adoption_publishes() {
             &authority,
             &host,
             stale,
-            manifest,
-            adoption,
-            100,
-            Vec::new(),
+            WholeRootSaveEvidence {
+                manifest,
+                adoption,
+                reserved_bytes: 100,
+                physical_parents: Vec::new(),
+            },
             NOW,
         ),
         Err(PortError::Conflict)
@@ -432,10 +446,12 @@ fn original_key_replays_before_quota_and_only_exact_adoption_publishes() {
             &authority,
             &wire::node("host-other"),
             plan.clone(),
-            manifest,
-            adoption,
-            100,
-            Vec::new(),
+            WholeRootSaveEvidence {
+                manifest,
+                adoption,
+                reserved_bytes: 100,
+                physical_parents: Vec::new(),
+            },
             NOW,
         ),
         Err(PortError::Conflict)
@@ -448,10 +464,12 @@ fn original_key_replays_before_quota_and_only_exact_adoption_publishes() {
         &authority,
         &host,
         plan.clone(),
-        manifest,
-        adoption,
-        100,
-        Vec::new(),
+        WholeRootSaveEvidence {
+            manifest,
+            adoption,
+            reserved_bytes: 100,
+            physical_parents: Vec::new(),
+        },
         NOW,
     )
     .unwrap();
@@ -461,10 +479,12 @@ fn original_key_replays_before_quota_and_only_exact_adoption_publishes() {
         &authority,
         &host,
         plan,
-        manifest,
-        adoption,
-        100,
-        Vec::new(),
+        WholeRootSaveEvidence {
+            manifest,
+            adoption,
+            reserved_bytes: 100,
+            physical_parents: Vec::new(),
+        },
         NOW + 20,
     )
     .unwrap();
@@ -669,10 +689,12 @@ fn restore_requires_reconfirmed_decision_before_activation_and_keeps_old_route_f
         &authority,
         &host,
         plan,
-        ContentDigest::from_sha256([5; 32]),
-        ContentDigest::from_sha256([11; 32]),
-        100,
-        Vec::new(),
+        WholeRootSaveEvidence {
+            manifest: ContentDigest::from_sha256([5; 32]),
+            adoption: ContentDigest::from_sha256([11; 32]),
+            reserved_bytes: 100,
+            physical_parents: Vec::new(),
+        },
         NOW,
     )
     .unwrap();
@@ -927,10 +949,12 @@ fn original_save_adoption_after_destroy_publishes_and_releases_history_pin() {
         &authority,
         &host,
         plan,
-        digest(7),
-        digest(11),
-        100,
-        Vec::new(),
+        WholeRootSaveEvidence {
+            manifest: digest(7),
+            adoption: digest(11),
+            reserved_bytes: 100,
+            physical_parents: Vec::new(),
+        },
         200,
     )
     .unwrap();
@@ -1066,10 +1090,12 @@ fn adopt_small(
         authority,
         &plan.host.clone(),
         plan,
-        digest(10),
-        digest(11),
-        30,
-        parents,
+        WholeRootSaveEvidence {
+            manifest: digest(10),
+            adoption: digest(11),
+            reserved_bytes: 30,
+            physical_parents: parents,
+        },
         NOW,
     )
     .unwrap();
@@ -1625,10 +1651,12 @@ fn original_host_retirement_receipt_survives_reply_loss_and_settles_center_upper
         &authority,
         &host,
         original,
-        adopted.manifest_sha256,
-        adoption,
-        adopted.reserved_bytes,
-        vec![],
+        WholeRootSaveEvidence {
+            manifest: adopted.manifest_sha256,
+            adoption,
+            reserved_bytes: adopted.reserved_bytes,
+            physical_parents: vec![],
+        },
         NOW,
     )
     .unwrap();

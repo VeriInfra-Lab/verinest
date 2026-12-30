@@ -54,10 +54,12 @@ fn publish_save(authority: &SharedBusinessAuthority, operation: &OperationKey, n
         authority,
         &plan.host.clone(),
         plan,
-        digest(10),
-        digest(11),
-        30,
-        Vec::new(),
+        WholeRootSaveEvidence {
+            manifest: digest(10),
+            adoption: digest(11),
+            reserved_bytes: 30,
+            physical_parents: Vec::new(),
+        },
         now_ms,
     )
     .unwrap();
