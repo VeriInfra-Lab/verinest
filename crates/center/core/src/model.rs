@@ -1,12 +1,14 @@
-use sandproof_protocol::internal::lifecycle::{RESULT_CONFIRMATION_BODY_BYTES, Resources};
-use sandproof_protocol::internal::window::RETENTION_LANE_BYTES;
+use sandproof_protocol::internal::lifecycle::Resources;
 use sandproof_protocol::internal::{NodeIdentity, PositiveCounter};
 use sandproof_protocol::lifecycle::{
     CenterIdentity, CurrentReadyFacts, LifecycleOperation, RENEWAL_CONFIRMATION_BODY_BYTES,
-    RenewalConfirmation, TerminalLifecycleObservation, TerminalStatus,
+    RenewalConfirmation, TERMINAL_RESULT_BODY_BYTES, TerminalLifecycleObservation, TerminalStatus,
 };
 use sandproof_protocol::{DeploymentId, TenantId};
 use serde::{Deserialize, Serialize};
+
+/// Future permanent per-slot frontier and complete recent terminal stamp.
+pub const RETENTION_LANE_BYTES: usize = TERMINAL_RESULT_BODY_BYTES + 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecisionError {
@@ -35,38 +37,38 @@ pub struct Bounds {
     pub platform: Resources,
 }
 impl Bounds {
-    /// Conservative JSON envelope: Create options appear in both `submission`
-    /// and `intent` (at most four bytes per byte each, so `8 * max_options_bytes`
-    /// once per sandbox). Reserved at construction, including EVERY future
-    /// operation and receipt, not after admission.
+    /// Conservative JSON envelope for `CenterState` with `tenant_count` tenants:
+    /// Create options appear in both `submission` and `intent` (at most four
+    /// bytes per byte each, so `8 * max_options_bytes` once per sandbox).
+    /// Reserved at construction, including EVERY future operation, receipt,
+    /// retention lane, fork snapshot pin, and tenant lifecycle request window.
     #[must_use]
-    pub fn required_block_bytes(&self) -> usize {
-        usize::from(self.max_sandboxes)
-            .saturating_mul(
-                (self.max_options_bytes as usize)
-                    .saturating_mul(8)
-                    .saturating_add(
-                        usize::from(self.operations_per_sandbox)
-                            .saturating_mul(8192_usize.saturating_add(128)),
-                    )
-                    .saturating_add(8192)
-                    // Reserve the ENTIRE future exact terminal acknowledgement.
-                    .saturating_add(RESULT_CONFIRMATION_BODY_BYTES)
-                    // Full latest SDK checkpoint coexists with terminal ACK.
-                    .saturating_add(RENEWAL_CONFIRMATION_BODY_BYTES)
-                    // Exact completed Unload plus fixed material/lifetime facts.
-                    .saturating_add(sandproof_protocol::lifecycle::TERMINAL_RESULT_BODY_BYTES)
-                    // Actual deleted-version frontier and sampled-time maximum.
-                    .saturating_add(256),
+    pub fn required_block_bytes(&self, tenant_count: usize) -> usize {
+        let per_sandbox = (self.max_options_bytes as usize)
+            .saturating_mul(8)
+            .saturating_add(
+                usize::from(self.operations_per_sandbox)
+                    .saturating_mul(8192_usize.saturating_add(128)),
             )
-            .saturating_add(usize::from(self.max_nodes).saturating_mul(
-                4096 + usize::from(self.max_templates_per_node) * 512
-                    // Each node has at most max_sandboxes protected positions.
-                    // Recent closed stamps are future state, not free old slack.
-                    + usize::from(self.max_sandboxes).saturating_mul(RETENTION_LANE_BYTES),
-            ))
-            .saturating_add(usize::from(self.max_sandboxes).saturating_mul(256))
             .saturating_add(8192)
+            // Reserve the ENTIRE future exact terminal acknowledgement.
+            .saturating_add(TERMINAL_RESULT_BODY_BYTES)
+            // Full latest SDK checkpoint coexists with terminal ACK.
+            .saturating_add(RENEWAL_CONFIRMATION_BODY_BYTES)
+            // Exact completed Unload plus fixed material/lifetime facts.
+            .saturating_add(TERMINAL_RESULT_BODY_BYTES)
+            // Deleted-version frontier, sampled-time maximum, and fork snapshot pin.
+            .saturating_add(512);
+        let per_node = 4096_usize
+            .saturating_add(usize::from(self.max_templates_per_node).saturating_mul(512))
+            // Each node has at most max_sandboxes protected positions.
+            // Recent closed stamps are future state, not free old slack.
+            .saturating_add(usize::from(self.max_sandboxes).saturating_mul(RETENTION_LANE_BYTES));
+        usize::from(self.max_sandboxes)
+            .saturating_mul(per_sandbox)
+            .saturating_add(usize::from(self.max_nodes).saturating_mul(per_node))
+            .saturating_add(tenant_count.saturating_mul(1024))
+            .saturating_add(16_384)
     }
 }
 
@@ -111,23 +113,12 @@ pub struct NodeRegistration {
     pub free: Resources,
     /// Physical execution slots available for resuming an existing session that
     /// already owns a retention lane (`free.instances <= free_execution_slots <= limit.instances`).
-    /// Legacy/omitted payloads default to `None`, falling back to `free.instances`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub free_execution_slots: Option<u64>,
+    /// Omitted static deployment config fields default to `0` alongside `free = Resources::ZERO`.
+    #[serde(default)]
+    pub free_execution_slots: u64,
     /// Available immutable template revisions; finite registration, not aliases.
     pub templates: Vec<AvailableTemplate>,
     pub protocol_version: u16,
-}
-impl NodeRegistration {
-    /// Physical execution slots available for resuming a paused session whose
-    /// retention lane is already allocated. Falls back to `free.instances` when omitted.
-    #[must_use]
-    pub const fn effective_free_execution_slots(&self) -> u64 {
-        match self.free_execution_slots {
-            Some(slots) => slots,
-            None => self.free.instances,
-        }
-    }
 }
 /// One contiguous version gap removed by settled-cycle rolling compaction.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -281,7 +272,7 @@ impl CenterState {
         if !(1..=256).contains(&bounds.max_nodes)
             || !(1..=4096).contains(&bounds.max_sandboxes)
             || nodes.len() > usize::from(bounds.max_nodes)
-            || bounds.required_block_bytes() > 64 * 1024 * 1024
+            || bounds.required_block_bytes(tenants.len()) > 64 * 1024 * 1024
             || nodes.iter().any(|node| {
                 node.retention_slots == 0 || node.retention_slots > bounds.max_sandboxes
             })
@@ -475,10 +466,10 @@ impl CenterState {
         healthy_until_ms: u64,
         free: Resources,
     ) -> Result<Self, DecisionError> {
-        self.refresh_node_capacity(identity, healthy_until_ms, free, None)
+        self.refresh_node_capacity(identity, healthy_until_ms, free, free.instances)
     }
 
-    /// Refresh the authenticated physical/time veto together with optional
+    /// Refresh the authenticated physical/time veto together with
     /// execution-slot capacity for resuming already-retained sessions.
     /// # Errors
     /// Wrong node generations, capacity beyond the protected limit, or
@@ -488,7 +479,7 @@ impl CenterState {
         identity: &NodeIdentity,
         healthy_until_ms: u64,
         free: Resources,
-        free_execution_slots: Option<u64>,
+        free_execution_slots: u64,
     ) -> Result<Self, DecisionError> {
         if !self.is_valid() {
             return Err(DecisionError::Invalid);
@@ -500,8 +491,8 @@ impl CenterState {
             .find(|node| node.identity == *identity)
             .ok_or(DecisionError::NotFound)?;
         if !free.fits(node.limit)
-            || free_execution_slots
-                .is_some_and(|slots| slots < free.instances || slots > node.limit.instances)
+            || free_execution_slots < free.instances
+            || free_execution_slots > node.limit.instances
         {
             return Err(DecisionError::Invalid);
         }

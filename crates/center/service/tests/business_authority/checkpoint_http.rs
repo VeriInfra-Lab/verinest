@@ -54,7 +54,9 @@ async fn changing_cold_writer_rejects_new_saves_for_retained_templates_but_repla
                 Arc::clone(&application),
                 CheckpointSavePolicy {
                     writer_revision: Some(revision.try_into().unwrap()),
-                    scope: "workspace".try_into().unwrap(),
+                    scope: sandproof_protocol::checkpoint::host::WHOLE_ROOT_SCOPE
+                        .try_into()
+                        .unwrap(),
                     storage_bytes: 100.try_into().unwrap(),
                     historical_fork: None,
                     allow_restore: false,
@@ -107,7 +109,9 @@ async fn durable_checkpoint_http_reads_the_original_redis_acceptance_and_adoptio
         Arc::clone(&application),
         CheckpointSavePolicy {
             writer_revision: None,
-            scope: "workspace".try_into().unwrap(),
+            scope: sandproof_protocol::checkpoint::host::WHOLE_ROOT_SCOPE
+                .try_into()
+                .unwrap(),
             storage_bytes: 100.try_into().unwrap(),
             historical_fork: None,
             allow_restore: false,
@@ -162,7 +166,10 @@ async fn durable_checkpoint_http_reads_the_original_redis_acceptance_and_adoptio
         panic!("expected the original save plan");
     };
     assert_eq!(storage_bytes, &100);
-    assert_eq!(scope.as_str(), "workspace");
+    assert_eq!(
+        scope.as_str(),
+        sandproof_protocol::checkpoint::host::WHOLE_ROOT_SCOPE
+    );
     let checkpoint_path = format!("/sandproof/lifecycle/checkpoints/{}", checkpoint.as_str());
     let hidden = send_public(&router, "GET", &checkpoint_path, OWNER_KEY, None).await;
     assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
@@ -207,20 +214,20 @@ async fn public_delete_replays_the_redis_cutoff_and_retains_the_storage_charge()
     let saved = authority
         .accept_checkpoint_operation(&owner, &save_request, allocation, NOW)
         .unwrap();
-    let receipt = CheckpointReceipt {
-        plan: authority
-            .claim_checkpoint_dispatch(&saved.operation)
-            .unwrap(),
-        disposition: HostDisposition::Adopted {
-            manifest: ContentDigest::from_sha256([7; 32]),
-            adoption: ContentDigest::from_sha256([11; 32]),
-            reserved_bytes: 100,
-            physical_parents: Vec::new(),
-        },
-    };
-    authority
-        .observe_checkpoint_operation(&receipt.plan.host, &receipt, NOW)
+    let plan = authority
+        .claim_checkpoint_dispatch(&saved.operation)
         .unwrap();
+    observe_whole_root_save(
+        &authority,
+        &plan.host.clone(),
+        plan,
+        ContentDigest::from_sha256([7; 32]),
+        ContentDigest::from_sha256([11; 32]),
+        100,
+        Vec::new(),
+        NOW,
+    )
+    .unwrap();
 
     let (_, application, _) = templates::application(&authority, false);
     let router = router_with_admission(

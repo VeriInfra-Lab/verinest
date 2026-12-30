@@ -35,21 +35,17 @@ fn queued_restore(
         .claim_checkpoint_dispatch(&saved.operation)
         .unwrap();
     let save_host = plan.host.clone();
-    authority
-        .observe_checkpoint_operation(
-            &plan.host.clone(),
-            &CheckpointReceipt {
-                plan,
-                disposition: HostDisposition::Adopted {
-                    manifest: ContentDigest::from_sha256([5; 32]),
-                    adoption: ContentDigest::from_sha256([11; 32]),
-                    reserved_bytes: 100,
-                    physical_parents: Vec::new(),
-                },
-            },
-            NOW,
-        )
-        .unwrap();
+    observe_whole_root_save(
+        &authority,
+        &save_host,
+        plan,
+        ContentDigest::from_sha256([5; 32]),
+        ContentDigest::from_sha256([11; 32]),
+        100,
+        Vec::new(),
+        NOW,
+    )
+    .unwrap();
 
     let mut replacement = expected.execution.clone();
     replacement.generation = 2.try_into().unwrap();

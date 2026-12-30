@@ -15,9 +15,6 @@ pub(crate) const HELLO: &[u8; 4] = b"SG11";
 pub(crate) const READY: &[u8; 4] = b"SG12";
 pub(crate) const ERROR: &[u8; 4] = b"SGE1";
 const FAULT: &[u8; 4] = b"SGF1";
-// Retained for decoding the existing v2 handshake; current workers do not
-// repeat the parent's cwd preflight after pipe/PTY allocation.
-pub(crate) const CWD_MISSING: &[u8; 4] = b"SGC1";
 pub(crate) const ENVIRONMENT_NUL: &[u8; 4] = b"SGN1";
 pub(crate) const ARGUMENT_NUL: &[u8; 4] = b"SGN2";
 

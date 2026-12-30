@@ -449,17 +449,58 @@ async fn exact_retained_budget_includes_metadata_environment_entries() {
     ));
 }
 
+struct StubEffects {
+    seeds: std::sync::Mutex<Vec<[u8; 32]>>,
+    clocks: std::sync::Mutex<Vec<u64>>,
+}
+
+impl StubEffects {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            seeds: std::sync::Mutex::new(Vec::new()),
+            clocks: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+}
+
+impl sandproof_guest_service::SystemEffects for StubEffects {
+    fn reseed_urandom(&self, seed: &[u8; 32]) -> Result<(), ServiceError> {
+        self.seeds.lock().unwrap().push(*seed);
+        Ok(())
+    }
+
+    fn sync_wall_clock(
+        &self,
+        timestamp_unix_ms: u64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ServiceError>> + Send + '_>>
+    {
+        Box::pin(async move {
+            if timestamp_unix_ms == 0 {
+                return Err(ServiceError::InvalidArgument);
+            }
+            self.clocks.lock().unwrap().push(timestamp_unix_ms);
+            Ok(())
+        })
+    }
+}
+
 #[tokio::test]
 async fn entropy_seed_hex_and_timestamp_unix_ms_validation_and_backward_compat() {
     let source = Source::new("token");
-    let session = Session::new(source.clone(), limits()).unwrap();
+    let effects = StubEffects::new();
+    let session = Session::with_system_effects(
+        source.clone(),
+        limits(),
+        Arc::clone(&effects) as Arc<dyn sandproof_guest_service::SystemEffects>,
+    )
+    .unwrap();
 
     // Omitting timestampUnixMs and entropySeedHex remains valid.
     source.allow();
     session.initialize(&body("token")).await.unwrap();
     assert!(session.authorize(Some("token")).await.is_ok());
 
-    // Valid 64-char entropySeedHex and non-zero timestampUnixMs succeed.
+    // Valid 64-char entropySeedHex and non-zero timestampUnixMs invoke injected SystemEffects.
     let valid_req = serde_json::to_vec(&json!({
         "accessToken": "token",
         "timestampUnixMs": 1_700_000_000_123_u64,
@@ -467,6 +508,8 @@ async fn entropy_seed_hex_and_timestamp_unix_ms_validation_and_backward_compat()
     }))
     .unwrap();
     session.initialize(&valid_req).await.unwrap();
+    assert_eq!(effects.seeds.lock().unwrap().len(), 1);
+    assert_eq!(*effects.clocks.lock().unwrap(), vec![1_700_000_000_123]);
 
     // Bad length or non-hex entropySeedHex -> InvalidArgument.
     for bad_hex in [
@@ -511,7 +554,13 @@ async fn wall_clock_date_args_helper_and_non_zero_init_behave_cleanly() {
     );
 
     let source = Source::new("token");
-    let session = Session::new(source.clone(), limits()).unwrap();
+    let effects = StubEffects::new();
+    let session = Session::with_system_effects(
+        source.clone(),
+        limits(),
+        Arc::clone(&effects) as Arc<dyn sandproof_guest_service::SystemEffects>,
+    )
+    .unwrap();
     source.allow();
     let req = serde_json::to_vec(&json!({
         "accessToken": "token",
@@ -520,6 +569,7 @@ async fn wall_clock_date_args_helper_and_non_zero_init_behave_cleanly() {
     .unwrap();
     session.initialize(&req).await.unwrap();
     assert!(session.authorize(Some("token")).await.is_ok());
+    assert_eq!(*effects.clocks.lock().unwrap(), vec![1_700_000_000_007]);
 }
 
 #[derive(Clone)]

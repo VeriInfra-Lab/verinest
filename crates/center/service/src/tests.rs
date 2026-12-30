@@ -191,7 +191,7 @@ fn state() -> CenterState {
             mode: NodeMode::Accepting,
             healthy_until_ms: u64::MAX,
             free: resources(8),
-            free_execution_slots: None,
+            free_execution_slots: 8,
             templates: vec![AvailableTemplate {
                 revision: template().revision,
                 digest: template().digest,
@@ -2217,7 +2217,7 @@ fn setup_unloaded_with_zero_exec_slots(
         let mut zero_free = resources(8);
         zero_free.instances = 0;
         let refreshed = unloaded
-            .refresh_node_capacity(&node, unload_at_ms + 120_000, zero_free, Some(0))
+            .refresh_node_capacity(&node, unload_at_ms + 120_000, zero_free, 0)
             .unwrap();
         guard.state = refreshed;
         let key = guard.state.next_sdk_operation_key(&owner).unwrap();
@@ -2319,7 +2319,7 @@ fn resume_lifecycle_retries_recently_unloaded_session_until_capacity_refreshes()
         one_free.instances = 1;
         guard.state = guard
             .state
-            .refresh_node_capacity(&node, 61_000, one_free, Some(1))
+            .refresh_node_capacity(&node, 61_000, one_free, 1)
             .unwrap();
         drop(guard);
         app.notify_lifecycle_state_changed();
@@ -2368,7 +2368,7 @@ fn resume_lifecycle_fails_fast_when_another_session_occupies_slot() {
             mode: NodeMode::Accepting,
             healthy_until_ms: u64::MAX,
             free: node_limit,
-            free_execution_slots: Some(1),
+            free_execution_slots: 1,
             templates: vec![AvailableTemplate {
                 revision: tpl.revision,
                 digest: tpl.digest,
@@ -2413,7 +2413,7 @@ fn resume_lifecycle_fails_fast_when_another_session_occupies_slot() {
         zero_free.memory_bytes = 0;
         guard.state = guard
             .state
-            .refresh_node_capacity(&identity, 61_000, zero_free, Some(0))
+            .refresh_node_capacity(&identity, 61_000, zero_free, 0)
             .unwrap();
         let expected_version = guard
             .state
@@ -2485,7 +2485,7 @@ fn fork_lifecycle_with_retry_recovers_after_unload_and_releases_admission_permit
         zero_free.memory_bytes = 0;
         guard.state = guard
             .state
-            .refresh_node_capacity(&identity, 61_000, zero_free, Some(0))
+            .refresh_node_capacity(&identity, 61_000, zero_free, 0)
             .unwrap();
     }
     f.app.mark_observer_active();

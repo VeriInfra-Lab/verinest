@@ -1,5 +1,8 @@
 //! Registered mTLS network adapter. Public strings never choose destinations.
-use crate::HostPort;
+use crate::{
+    HostPort,
+    contracts::{MAX_LONG_POLL_WAIT_MS, cap_long_poll_wait_ms},
+};
 use sandproof_api::PortError;
 use sandproof_internal::InternalClient;
 use sandproof_protocol::internal::NodeIdentity;
@@ -17,14 +20,6 @@ pub struct RegisteredHosts {
     pub(crate) runtime: Handle,
 }
 
-fn long_poll_wait_ms(deadline: Duration) -> u64 {
-    let deadline_ms = u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX);
-    if deadline_ms <= 250 {
-        0
-    } else {
-        deadline_ms.saturating_sub(250).min(2_000)
-    }
-}
 impl RegisteredHosts {
     /// Send one original checkpoint work call to its registered host.
     ///
@@ -186,7 +181,7 @@ impl HostPort for RegisteredHosts {
         wait_ms: u64,
     ) -> Result<sandproof_protocol::lifecycle::UnloadObservation, PortError> {
         let client = self.client(&intent.request.binding.node)?;
-        let effective_wait_ms = wait_ms.min(long_poll_wait_ms(deadline));
+        let effective_wait_ms = wait_ms.min(cap_long_poll_wait_ms(deadline, MAX_LONG_POLL_WAIT_MS));
         self.runtime.block_on(async {
             tokio::time::timeout(
                 deadline,
@@ -211,7 +206,7 @@ impl HostPort for RegisteredHosts {
         wait_ms: u64,
     ) -> Result<sandproof_protocol::lifecycle::TerminalLifecycleObservation, PortError> {
         let client = self.client(&intent.request.binding.node)?;
-        let effective_wait_ms = wait_ms.min(long_poll_wait_ms(deadline));
+        let effective_wait_ms = wait_ms.min(cap_long_poll_wait_ms(deadline, MAX_LONG_POLL_WAIT_MS));
         self.runtime.block_on(async {
             tokio::time::timeout(
                 deadline,
@@ -236,7 +231,7 @@ impl HostPort for RegisteredHosts {
         wait_ms: u64,
     ) -> Result<sandproof_protocol::lifecycle::CreateObservation, PortError> {
         let client = self.client(&intent.request.binding.node)?;
-        let effective_wait_ms = wait_ms.min(long_poll_wait_ms(deadline));
+        let effective_wait_ms = wait_ms.min(cap_long_poll_wait_ms(deadline, MAX_LONG_POLL_WAIT_MS));
         self.runtime.block_on(async {
             tokio::time::timeout(
                 deadline,
@@ -290,7 +285,7 @@ impl HostPort for RegisteredHosts {
         wait_ms: u64,
     ) -> Result<sandproof_protocol::lifecycle::ResumeObservation, PortError> {
         let client = self.client(&intent.request.binding.node)?;
-        let effective_wait_ms = wait_ms.min(long_poll_wait_ms(deadline));
+        let effective_wait_ms = wait_ms.min(cap_long_poll_wait_ms(deadline, MAX_LONG_POLL_WAIT_MS));
         self.runtime.block_on(async {
             tokio::time::timeout(
                 deadline,

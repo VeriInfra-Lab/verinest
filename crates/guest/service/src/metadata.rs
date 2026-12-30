@@ -162,6 +162,7 @@ fn decode_hash(encoded: &[u8]) -> Result<[u8; 64], ServiceError> {
     let digit = |byte: u8| match byte {
         b'0'..=b'9' => Ok(byte - b'0'),
         b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
         _ => Err(ServiceError::Unavailable),
     };
     let mut decoded = [0; 64];
@@ -169,4 +170,25 @@ fn decode_hash(encoded: &[u8]) -> Result<[u8; 64], ServiceError> {
         *out = digit(pair[0])? * 16 + digit(pair[1])?;
     }
     Ok(decoded)
+}
+
+#[cfg(test)]
+mod decode_hash_tests {
+    use super::*;
+
+    #[test]
+    fn decode_hash_accepts_uppercase_lowercase_and_mixed_hex() {
+        let lower = "0123456789abcdef".repeat(8);
+        let upper = "0123456789ABCDEF".repeat(8);
+        let mixed = "0123456789AbCdEf".repeat(8);
+        let expected = decode_hash(lower.as_bytes()).unwrap();
+        assert_eq!(decode_hash(upper.as_bytes()).unwrap(), expected);
+        assert_eq!(decode_hash(mixed.as_bytes()).unwrap(), expected);
+        assert_eq!(expected[0], 0x01);
+        assert_eq!(expected[5], 0xab);
+        assert_eq!(expected[7], 0xef);
+        assert!(decode_hash(&lower.as_bytes()[..127]).is_err());
+        let bad = format!("{}zz", &lower[..126]);
+        assert!(decode_hash(bad.as_bytes()).is_err());
+    }
 }

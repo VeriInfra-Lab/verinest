@@ -209,8 +209,6 @@ fn live_survivor_does_not_pin_its_peers_history_or_retention_capacity() {
             .unwrap();
         assert_eq!(survivor_lane.retired_through(), 0);
         assert!(survivor_lane.last_retired().is_none());
-        assert!(
-            serde_json::to_vec(&snapshot).unwrap().len() < snapshot.bounds().required_block_bytes()
-        );
+        assert!(serde_json::to_vec(&snapshot).unwrap().len() < snapshot.required_authority_bytes());
     }
 }

@@ -11,11 +11,13 @@ use sandproof_controller_service::application::branching::{
     BranchTarget,
 };
 use sandproof_internal::{
-    CertificatePin, ClientTls, DataReceiver, InternalClient, InternalServer, LifecycleReceiver,
-    Limits, ProtectedHttp, ProtectedServer, ReceiveError, RegisteredEndpoint, ServerTls,
-    TransportError,
+    CacheReceiver, CertificatePin, ClientTls, DataReceiver, InternalClient, InternalServer,
+    LifecycleReceiver, Limits, ProtectedHttp, ProtectedServer, ReceiveError, RegisteredEndpoint,
+    ServerTls, TransportError,
+    cache::{CacheAvailability, CacheRequest},
+    status::{HostStatus, StatusReceiver, StatusRequest},
 };
-use sandproof_protocol::internal::{DATA_PATH_PREFIX, NodeIdentity, ProbeRequest};
+use sandproof_protocol::internal::{DATA_PATH_PREFIX, NodeIdentity, lifecycle::Resources};
 use sandproof_protocol::lifecycle::{
     AuthenticatedCenterContext, CenterIdentity, LifecycleAccessIdentity, OperationKey,
 };
@@ -60,6 +62,23 @@ impl sandproof_internal::ValidationReceiver for Streams {
         _: AuthenticatedCenterContext,
     ) -> Result<sandproof_internal::template::ValidationEvidence, ReceiveError> {
         Err(ReceiveError::Unavailable)
+    }
+}
+impl CacheReceiver for Streams {
+    async fn cache_template(&self, _: CacheRequest) -> Result<CacheAvailability, ReceiveError> {
+        Err(ReceiveError::Unavailable)
+    }
+}
+impl StatusReceiver for Streams {
+    async fn status(&self, request: StatusRequest) -> Result<HostStatus, ReceiveError> {
+        Ok(HostStatus {
+            node: request.node,
+            retention_slots: 2,
+            observed_at_ms: 1234,
+            free: Resources::ZERO,
+            free_execution_slots: 1,
+            idle_candidates: Vec::new(),
+        })
     }
 }
 impl LifecycleReceiver for Streams {
@@ -163,7 +182,7 @@ impl Fixture {
             .unwrap(),
             wire::node("host-a"),
             limits,
-            sandproof_internal::diagnostic::RejectTemplateCache::new(Streams(Arc::clone(&senders))),
+            Streams(Arc::clone(&senders)),
         )
         .with_center_peer(
             sandproof_internal::lifecycle::CenterPeerRegistration::new(
@@ -597,12 +616,7 @@ async fn command_stream_survives_management_deadline_and_keeps_bounded_socket_le
         "late guest output"
     );
     // A long stream does not make management unavailable when a slot is reserved.
-    let probe = ProbeRequest {
-        protocol_version: sandproof_protocol::internal::INTERNAL_PROTOCOL_VERSION,
-        node: wire::node("host-a"),
-        request_id: "probe-while-streaming".try_into().unwrap(),
-    };
-    f.client.probe(&probe).await.unwrap();
+    f.client.status().await.unwrap();
     let response2 = f
         .client
         .stream_data(&identity(), data_request(), Arc::new(()), max_deadline())
@@ -1009,7 +1023,7 @@ async fn sixty_four_long_streams_never_starve_control_probe() {
         .unwrap(),
         wire::node("host-a"),
         limits,
-        sandproof_internal::diagnostic::RejectTemplateCache::new(Streams(Arc::clone(&senders))),
+        Streams(Arc::clone(&senders)),
     )
     .with_center_peer(
         sandproof_internal::lifecycle::CenterPeerRegistration::new(
@@ -1055,14 +1069,9 @@ async fn sixty_four_long_streams_never_starve_control_probe() {
         Err(TransportError::Overloaded)
     ));
 
-    // Control probe must still succeed immediately with zero starvation!
-    let probe = ProbeRequest {
-        protocol_version: sandproof_protocol::internal::INTERNAL_PROTOCOL_VERSION,
-        node: wire::node("host-a"),
-        request_id: "heartbeat-during-64-streams".try_into().unwrap(),
-    };
+    // Control status RPC must still succeed immediately with zero starvation!
     client
-        .probe(&probe)
+        .status()
         .await
         .expect("control RPC must never be starved by 64 long streams");
 

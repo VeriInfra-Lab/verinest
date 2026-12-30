@@ -25,7 +25,7 @@ fn registration(name: &str) -> NodeRegistration {
         mode: NodeMode::Accepting,
         healthy_until_ms: 2000,
         free: resources(2),
-        free_execution_slots: None,
+        free_execution_slots: 2,
         templates: vec![sandproof_center_core::AvailableTemplate {
             revision: binding().template_revision,
             digest: binding().template_digest,

@@ -3,11 +3,52 @@ use super::{HostStatus, NodeObservationPolicy, NodeRegistration};
 use std::{
     fmt,
     io::Write,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 const RECORD_LIMIT: usize = 64;
-static EMITTED: AtomicUsize = AtomicUsize::new(0);
+const WINDOW_SECS: u64 = 60;
+
+struct RateWindow {
+    window_epoch: AtomicU64,
+    count: AtomicUsize,
+}
+
+impl RateWindow {
+    const fn new() -> Self {
+        Self {
+            window_epoch: AtomicU64::new(0),
+            count: AtomicUsize::new(0),
+        }
+    }
+
+    fn take(&self, now_secs: u64, limit: usize) -> Option<usize> {
+        let epoch = now_secs / WINDOW_SECS;
+        let prev = self.window_epoch.load(Ordering::Acquire);
+        if prev != epoch
+            && self
+                .window_epoch
+                .compare_exchange(prev, epoch, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            self.count.store(0, Ordering::Release);
+        }
+        self.count
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                (value < limit).then(|| value + 1)
+            })
+            .ok()
+    }
+}
+
+static EMITTED: RateWindow = RateWindow::new();
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Outcome {
@@ -78,13 +119,26 @@ impl fmt::Display for Record {
     }
 }
 
+fn write_record_in_window(
+    record: &Record,
+    window: &RateWindow,
+    now_secs: u64,
+    output: &mut impl Write,
+) {
+    let Some(previous) = window.take(now_secs, RECORD_LIMIT) else {
+        return;
+    };
+    let _ = writeln!(output, "{record} remaining={}", RECORD_LIMIT - previous - 1);
+}
+
+#[cfg(test)]
 fn write_record(record: &Record, count: &AtomicUsize, output: &mut impl Write) {
     let Ok(previous) = count.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
         (value < RECORD_LIMIT).then(|| value + 1)
     }) else {
         return;
     };
-    // At most 64 attempts per process, including broken sinks. No retry,
+    // At most 64 attempts per window, including broken sinks. No retry,
     // retained queue or diagnostic panic changes the original observation.
     let _ = writeln!(output, "{record} remaining={}", RECORD_LIMIT - previous - 1);
 }
@@ -101,7 +155,12 @@ pub(super) fn emit(
     if let Some(record) =
         Record::from_observation(index, node, status, policy, before, after, accepted)
     {
-        write_record(&record, &EMITTED, &mut std::io::stderr().lock());
+        write_record_in_window(
+            &record,
+            &EMITTED,
+            current_unix_secs(),
+            &mut std::io::stderr().lock(),
+        );
     }
 }
 
@@ -124,7 +183,7 @@ mod tests {
             mode: NodeMode::Accepting,
             healthy_until_ms: 1100,
             free: Resources::ZERO,
-            free_execution_slots: None,
+            free_execution_slots: 0,
             templates: vec![],
             protocol_version: INTERNAL_PROTOCOL_VERSION,
         }
@@ -142,7 +201,7 @@ mod tests {
             retention_slots: 2,
             observed_at_ms: 150,
             free: Resources::ZERO,
-            free_execution_slots: None,
+            free_execution_slots: 0,
             idle_candidates: Vec::new(),
         };
         assert!(
@@ -227,6 +286,23 @@ mod tests {
             String::from_utf8(recovered)
                 .unwrap()
                 .ends_with("remaining=62\n")
+        );
+
+        let window = RateWindow::new();
+        let mut first_win = vec![];
+        for _ in 0..100 {
+            write_record_in_window(&record, &window, 60, &mut first_win);
+        }
+        assert_eq!(
+            String::from_utf8(first_win).unwrap().lines().count(),
+            RECORD_LIMIT
+        );
+        let mut next_win = vec![];
+        write_record_in_window(&record, &window, 120, &mut next_win);
+        assert!(
+            String::from_utf8(next_win)
+                .unwrap()
+                .ends_with(&format!("remaining={}\n", RECORD_LIMIT - 1))
         );
     }
 }

@@ -51,8 +51,9 @@ pub(crate) fn encode<T: ControlState>(state: &T, limit: usize) -> Result<Vec<u8>
             StoreError::InvalidState
         }
     })?;
-    // Validate what the codec actually produced, not merely the input object.
-    decode::<T>(&writer.bytes, limit)?;
+    if !decode_frame_bounds_ok(writer.bytes.len(), limit) {
+        return Err(StoreError::InvalidRecord);
+    }
     Ok(writer.bytes)
 }
 
@@ -73,7 +74,7 @@ mod tests {
     use super::*;
     use serde::{Deserialize, Serialize};
 
-    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Sample {
         counter: u64,

@@ -28,8 +28,7 @@ use sandproof_controller_service::application::branching::{
     BranchResumeCleanup, BranchResumeCleanupReceipt,
 };
 use sandproof_protocol::internal::{
-    DATA_IDENTITY_BYTES, DATA_IDENTITY_HEADER, DATA_PATH_PREFIX, NodeIdentity, PROBE_BODY_BYTES,
-    PROBE_PATH, ProbeRequest, ProbeResponse,
+    DATA_IDENTITY_BYTES, DATA_IDENTITY_HEADER, DATA_PATH_PREFIX, NodeIdentity,
 };
 use sandproof_protocol::lifecycle::{AuthenticatedCenterContext, LifecycleAccessIdentity};
 use std::{convert::Infallible, sync::Arc};
@@ -719,14 +718,10 @@ async fn management_route<
     let status_request = request.uri().path() == STATUS_PATH;
     let limit = if status_request {
         STATUS_REQUEST_BYTES
-    } else if cache {
-        CACHE_REQUEST_BYTES
     } else {
-        PROBE_BODY_BYTES
+        CACHE_REQUEST_BYTES
     };
-    let status = if (!cache && !status_request && request.uri().path() != PROBE_PATH)
-        || request.uri().query().is_some()
-    {
+    let status = if (!cache && !status_request) || request.uri().query().is_some() {
         Some(StatusCode::NOT_FOUND)
     } else if request.method() != Method::POST {
         Some(StatusCode::METHOD_NOT_ALLOWED)
@@ -762,16 +757,7 @@ async fn management_route<
     if status_request {
         return node_status(&bytes, &node, &*handler).await;
     }
-    if cache {
-        return cache_template(&bytes, &node, &*handler).await;
-    }
-    let Ok(request) = serde_json::from_slice::<ProbeRequest>(&bytes) else {
-        return response(StatusCode::BAD_REQUEST, Bytes::new());
-    };
-    let Ok(answer) = ProbeResponse::for_request(&request, &node) else {
-        return response(StatusCode::CONFLICT, Bytes::new());
-    };
-    json_response(&answer, limit)
+    cache_template(&bytes, &node, &*handler).await
 }
 async fn node_status<H: StatusReceiver>(
     bytes: &[u8],
@@ -816,42 +802,17 @@ async fn cache_template<H: CacheReceiver>(
     }
 }
 
-pub trait ProofJsonResponseBuilder {
-    type Response;
-    fn empty_error() -> Self::Response;
-    fn json_ok(encoded: Vec<u8>) -> Self::Response;
-}
-
-pub struct ProofHttpJsonResponseBuilder;
-impl ProofJsonResponseBuilder for ProofHttpJsonResponseBuilder {
-    type Response = Response<Full<Bytes>>;
-    fn empty_error() -> Self::Response {
-        response(StatusCode::INTERNAL_SERVER_ERROR, Bytes::new())
-    }
-    fn json_ok(encoded: Vec<u8>) -> Self::Response {
-        let mut answer = response(StatusCode::OK, Bytes::from(encoded));
-        answer.headers_mut().insert(
-            hyper::header::CONTENT_TYPE,
-            hyper::header::HeaderValue::from_static("application/json"),
-        );
-        answer
-    }
-}
-
 fn json_response(answer: &impl serde::Serialize, limit: usize) -> Response<Full<Bytes>> {
-    proof_json_response_result::<ProofHttpJsonResponseBuilder>(
-        sandproof_controller_service::template_registry::evidence::encode_bounded(answer, limit),
-    )
-}
-
-/// The original result-selection body, separated from the library call.
-#[must_use]
-pub fn proof_json_response_result<P: ProofJsonResponseBuilder>(
-    result: Result<Vec<u8>, sandproof_controller_service::JournalError>,
-) -> P::Response {
-    match result {
-        Ok(encoded) => P::json_ok(encoded),
-        Err(_error) => P::empty_error(),
+    match sandproof_controller_service::template_registry::evidence::encode_bounded(answer, limit) {
+        Ok(encoded) => {
+            let mut answer = response(StatusCode::OK, Bytes::from(encoded));
+            answer.headers_mut().insert(
+                hyper::header::CONTENT_TYPE,
+                hyper::header::HeaderValue::from_static("application/json"),
+            );
+            answer
+        }
+        Err(_error) => response(StatusCode::INTERNAL_SERVER_ERROR, Bytes::new()),
     }
 }
 

@@ -186,11 +186,14 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                 return Ok(false);
             }
         };
-        let result = self
-            .authority
-            .lock()
-            .map_err(|_| PortError::OutcomeUnknown)?
-            .accept_lifecycle_resume_observation(&observation);
+        let result = if let Some(mut shared) = self.shared_business_authority()? {
+            shared.accept_lifecycle_resume_observation(&observation)
+        } else {
+            self.authority
+                .lock()
+                .map_err(|_| PortError::OutcomeUnknown)?
+                .accept_lifecycle_resume_observation(&observation)
+        };
         match result {
             Ok(()) => {
                 self.evict_recorded_lifecycle_intent(intent);
@@ -239,6 +242,7 @@ impl<H: HostPort, T: TemplateProvider>
         let mut authority = self
             .authority
             .lock()
+            .map(|guard| guard.clone())
             .map_err(|_| PortError::OutcomeUnknown)?;
         if let Some(observation) = observation {
             match authority.accept_lifecycle_resume_observation(&observation) {

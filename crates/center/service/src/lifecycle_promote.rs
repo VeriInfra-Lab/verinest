@@ -522,7 +522,7 @@ mod tests {
                 mode: NodeMode::Accepting,
                 healthy_until_ms: u64::MAX,
                 free: resources(4),
-                free_execution_slots: None,
+                free_execution_slots: 4,
                 templates: vec![AvailableTemplate {
                     revision: "tmpl-r1".try_into().unwrap(),
                     digest: [7; 32],

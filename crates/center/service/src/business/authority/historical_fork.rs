@@ -60,7 +60,11 @@ impl SharedBusinessAuthority {
         &self,
         operation: &OperationKey,
     ) -> Result<CheckpointPlan, PortError> {
-        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let mut authority = self
+            .0
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?;
         let current = authority.snapshot_envelope().map_err(authority_error)?;
         current
             .metadata
@@ -80,7 +84,11 @@ impl SharedBusinessAuthority {
     ) -> Result<LifecycleAccessIdentity, PortError> {
         let history = plan.historical.as_ref().ok_or(PortError::Invalid)?;
         let batch = history.batch.batch_identity();
-        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let mut authority = self
+            .0
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?;
         let current = authority.snapshot_envelope().map_err(authority_error)?;
         let record = current
             .center
@@ -118,7 +126,11 @@ impl SharedBusinessAuthority {
         else {
             return Err(PortError::Invalid);
         };
-        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let mut authority = self
+            .0
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?;
         authority.snapshot_envelope().map_err(authority_error)?;
         authority.decide(|current| {
             let operation = key(current, owner, request.window, request.sequence);
@@ -337,7 +349,11 @@ impl SharedBusinessAuthority {
         let operation = &plan.operation;
         let identity = history.batch.batch_identity();
         let targets = &history.batch.placement().targets;
-        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let mut authority = self
+            .0
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?;
         authority.snapshot_envelope().map_err(authority_error)?;
         authority
             .decide(|current| {
@@ -448,7 +464,11 @@ impl SharedBusinessAuthority {
     /// # Errors
     /// Unknown authority cannot release any material or branch reservation.
     pub(crate) fn settle_unstarted_historical_fork(&self, now_ms: u64) -> Result<(), PortError> {
-        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let mut authority = self
+            .0
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?;
         let snapshot = authority.snapshot_envelope().map_err(authority_error)?;
         if unstarted_carrier_ended(&snapshot).is_none() {
             return Ok(());
@@ -500,7 +520,11 @@ impl SharedBusinessAuthority {
     /// # Errors
     /// Unknown storage or mismatched original ownership cannot queue Destroy.
     pub fn reclaim_idle_historical_parent(&self) -> Result<(), PortError> {
-        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let mut authority = self
+            .0
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?;
         let snapshot = authority.snapshot_envelope().map_err(authority_error)?;
         if reclaim_candidate(&snapshot).is_none() {
             return Ok(());

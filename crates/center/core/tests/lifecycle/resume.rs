@@ -442,6 +442,9 @@ fn resume_rejects_incompatible_draining_node_and_insufficient_free_compute() {
     for field in ["instances", "cpu", "memory_bytes"] {
         let mut low_free_json = serde_json::to_value(&before).unwrap();
         low_free_json["nodes"][0]["free"][field] = 0.into();
+        if field == "instances" {
+            low_free_json["nodes"][0]["free_execution_slots"] = 0.into();
+        }
         let low_free: CenterState = serde_json::from_value(low_free_json).unwrap();
         assert!(low_free.is_valid());
         assert_eq!(
@@ -615,7 +618,7 @@ fn one_slot_unloaded_fixture() -> (
             mode: NodeMode::Accepting,
             healthy_until_ms: 2000,
             free: limit,
-            free_execution_slots: Some(1),
+            free_execution_slots: 1,
             templates: vec![sandproof_center_core::AvailableTemplate {
                 revision: binding().template_revision,
                 digest: binding().template_digest,
@@ -703,7 +706,7 @@ fn full_lane_one_slot_paused_host_permits_resume_and_blocks_create_or_full_exec(
         disk_bytes: 0,
     };
     let refreshed = unloaded
-        .refresh_node_capacity(&node("host-a"), 2000, paused_free, Some(1))
+        .refresh_node_capacity(&node("host-a"), 2000, paused_free, 1)
         .unwrap();
 
     // A brand-new Create must still be rejected (all retention lanes occupied).
@@ -727,7 +730,7 @@ fn full_lane_one_slot_paused_host_permits_resume_and_blocks_create_or_full_exec(
     // Negative test: when physical execution slots are exhausted (0) even with
     // ample free CPU and memory, Resume must still be rejected with Capacity.
     let physically_full = unloaded
-        .refresh_node_capacity(&node("host-a"), 2000, paused_free, Some(0))
+        .refresh_node_capacity(&node("host-a"), 2000, paused_free, 0)
         .unwrap();
     assert_eq!(
         physically_full.accept_lifecycle(&owner, &input(&unload_intent), 170),

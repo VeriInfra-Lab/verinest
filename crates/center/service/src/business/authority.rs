@@ -12,7 +12,7 @@ use sandproof_center_core::{
     CenterState, DecisionError, LifecycleOperationRecord, LifecycleSubmission,
 };
 use sandproof_center_store::{
-    authority::{AuthorityError, CenterAuthority},
+    authority::{AuthorityError, AuthorityState, BatchDecision, CenterAuthority},
     business::{BusinessEnvelope, BusinessMetadata},
 };
 use sandproof_controller_service::template_registry::{
@@ -23,7 +23,8 @@ use sandproof_protocol::lifecycle::{
     AcceptedLifecycleIntent, CreateParameters, LifecycleOperation, TerminalLifecycleObservation,
 };
 use sandproof_protocol::{ResourceId, SandboxId, TenantId, internal::NodeIdentity};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+mod batch;
 mod branch_restore;
 mod branching;
 mod checkpoint;
@@ -84,8 +85,16 @@ fn cache_has_lifecycle_users(
 
 /// Both adapters clone one handle; neither owns a business-only cache.
 #[derive(Clone)]
-pub struct SharedBusinessAuthority(pub(super) Arc<Mutex<Authority>>);
+pub struct SharedBusinessAuthority(pub(super) Arc<batch::BatchedAuthority<Envelope, Authority>>);
 impl SharedBusinessAuthority {
+    pub(super) fn decide_batch<R, F>(&self, decision: F) -> Result<R, AuthorityError>
+    where
+        R: Send + 'static,
+        F: FnOnce(&Envelope) -> Result<BatchDecision<Envelope, R>, AuthorityError> + Send + 'static,
+    {
+        self.0.decide_batch(decision)
+    }
+
     /// Persist an exact authenticated host cache fact in the original envelope.
     /// Artifact download and RPC execution happen BEFORE this method, outside
     /// the decision mutex. The original descriptor is rechecked from fresh Redis.
@@ -102,7 +111,11 @@ impl SharedBusinessAuthority {
         evidence
             .validate_for(request)
             .map_err(|_| PortError::Conflict)?;
-        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let mut authority = self
+            .0
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?;
         authority.snapshot_envelope().map_err(authority_error)?;
         authority
             .decide(|current| {
@@ -153,7 +166,11 @@ impl SharedBusinessAuthority {
         &self,
         item: &sandproof_internal::cache::CacheAvailability,
     ) -> Result<(), PortError> {
-        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let mut authority = self
+            .0
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?;
         authority.snapshot_envelope().map_err(authority_error)?;
         authority
             .decide(|current| {
@@ -203,7 +220,7 @@ impl SharedBusinessAuthority {
         healthy_until_ms: u64,
         free: sandproof_protocol::internal::lifecycle::Resources,
     ) -> Result<(), PortError> {
-        self.refresh_node_capacity(node, healthy_until_ms, free, None)
+        self.refresh_node_capacity(node, healthy_until_ms, free, free.instances)
     }
     /// Refresh the authenticated physical veto, health, and split execution-slot
     /// headroom (`free_execution_slots` for resuming retained sessions).
@@ -214,45 +231,35 @@ impl SharedBusinessAuthority {
         node: &NodeIdentity,
         healthy_until_ms: u64,
         free: sandproof_protocol::internal::lifecycle::Resources,
-        free_execution_slots: Option<u64>,
+        free_execution_slots: u64,
     ) -> Result<(), PortError> {
-        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
-        authority.snapshot_envelope().map_err(authority_error)?;
-        authority
-            .decide(|current| {
-                let center = current.center.refresh_node_capacity(
-                    node,
-                    healthy_until_ms,
-                    free,
-                    free_execution_slots,
-                )?;
-                Ok((
-                    Envelope {
-                        center,
-                        metadata: current.metadata.clone(),
-                    },
-                    (),
-                ))
-            })
-            .map_err(authority_error)
+        let node = node.clone();
+        self.decide_batch(move |current| {
+            let center = current.center.refresh_node_capacity(
+                &node,
+                healthy_until_ms,
+                free,
+                free_execution_slots,
+            )?;
+            Ok(BatchDecision::Commit(
+                Envelope {
+                    center,
+                    metadata: current.metadata.clone(),
+                },
+                (),
+            ))
+        })
+        .map_err(authority_error)
     }
     #[must_use]
     pub fn new(authority: Authority) -> Self {
-        Self(Arc::new(Mutex::new(authority)))
+        Self(Arc::new(batch::BatchedAuthority::new(authority)))
     }
     /// # Errors
     /// A shared storage fault prevents even read-only template authorization.
     pub fn snapshot(&self) -> Result<Envelope, PortError> {
         self.0
-            .lock()
-            .map_err(|_| {
-                diagnostics::emit(
-                    DiagnosticStage::AuthoritySnapshotLock,
-                    DiagnosticFailure::Authority(AuthorityError::RecoveryRequired),
-                );
-                PortError::OutcomeUnknown
-            })?
-            .snapshot_envelope()
+            .snapshot()
             .inspect_err(|error| {
                 diagnostics::emit(
                     DiagnosticStage::AuthoritySnapshot,
@@ -266,6 +273,7 @@ impl SharedBusinessAuthority {
     /// Uses the original drain decision, independently of terminal-lane retirement.
     pub fn begin_drain(&self, node: &NodeIdentity) -> Result<(), PortError> {
         self.0
+            .authority
             .lock()
             .map_err(|_| PortError::OutcomeUnknown)?
             .begin_drain(node)
@@ -279,6 +287,7 @@ impl SharedBusinessAuthority {
         response: &sandproof_protocol::lifecycle::ConfirmedLifecycleResult,
     ) -> Result<(), PortError> {
         self.0
+            .authority
             .lock()
             .map_err(|_| PortError::OutcomeUnknown)?
             .confirm_terminal(response)
@@ -314,6 +323,7 @@ impl SharedBusinessAuthority {
     ) -> Result<sandproof_protocol::lifecycle::LifecycleWindowClose, AuthorityError> {
         let mut authority = self
             .0
+            .authority
             .lock()
             .map_err(|_| AuthorityError::RecoveryRequired)?;
         require_reconciled_save_source(&mut authority, terminal, now_ms)?;
@@ -327,6 +337,7 @@ impl SharedBusinessAuthority {
     ) -> Result<(), AuthorityError> {
         let mut authority = self
             .0
+            .authority
             .lock()
             .map_err(|_| AuthorityError::RecoveryRequired)?;
         require_reconciled_save_source(&mut authority, &acknowledgement.terminal, now_ms)?;
@@ -340,7 +351,11 @@ impl SharedBusinessAuthority {
         value: Publication,
         revision: ResourceId,
     ) -> Result<(), PortError> {
-        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let mut authority = self
+            .0
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?;
         authority.snapshot_envelope().map_err(authority_error)?;
         authority
             .decide(|current| {
@@ -362,7 +377,11 @@ impl SharedBusinessAuthority {
         target: &str,
         expected: Option<&str>,
     ) -> Result<TemplateView, PortError> {
-        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let mut authority = self
+            .0
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?;
         authority.snapshot_envelope().map_err(authority_error)?;
         authority
             .decide(|current| {
@@ -382,7 +401,11 @@ impl SharedBusinessAuthority {
     /// # Errors
     /// Missing/foreign aliases are not found; deletion never removes a template.
     pub fn delete_template_alias(&self, owner: u64, name: &str) -> Result<(), PortError> {
-        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let mut authority = self
+            .0
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?;
         authority.snapshot_envelope().map_err(authority_error)?;
         authority
             .decide(|current| {
@@ -405,7 +428,11 @@ impl SharedBusinessAuthority {
         parameters: &CreateParameters,
         now_ms: u64,
     ) -> Result<AcceptedLifecycleIntent, PortError> {
-        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let mut authority = self
+            .0
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?;
         authority.snapshot_envelope().map_err(authority_error)?;
         authority
             .decide(|current| {
@@ -457,7 +484,11 @@ impl SharedBusinessAuthority {
         identity: &AcceptedLifecycleIntent,
         local: &LocalValidationBinding,
     ) -> Result<(), PortError> {
-        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let mut authority = self
+            .0
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?;
         authority.snapshot_envelope().map_err(authority_error)?;
         authority
             .decide(|current| {
@@ -528,7 +559,11 @@ impl SharedBusinessAuthority {
         certificate: Option<ValidationCertificate>,
         evidence: Option<(&ValidationRequest, &ValidationEvidence)>,
     ) -> Result<(), PortError> {
-        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let mut authority = self
+            .0
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?;
         authority.snapshot_envelope().map_err(authority_error)?;
         authority
             .decide(|current| {
@@ -626,7 +661,11 @@ impl SharedBusinessAuthority {
         candidate: &str,
         reason: PublicationFailure,
     ) -> Result<(), PortError> {
-        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let mut authority = self
+            .0
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?;
         authority.snapshot_envelope().map_err(authority_error)?;
         authority
             .decide(|current| {
@@ -702,6 +741,7 @@ impl AuthorityPort for SharedBusinessAuthority {
         observation: &sandproof_protocol::lifecycle::CreateObservation,
     ) -> Result<AcceptedLifecycleIntent, AuthorityError> {
         self.0
+            .authority
             .lock()
             .map_err(|_| AuthorityError::RecoveryRequired)?
             .accept_lifecycle_create_refusal(observation)
@@ -714,6 +754,7 @@ impl AuthorityPort for SharedBusinessAuthority {
     }
     fn expire_current(&mut self, now_ms: u64) -> Result<(), AuthorityError> {
         self.0
+            .authority
             .lock()
             .map_err(|_| AuthorityError::RecoveryRequired)?
             .terminate_expired(now_ms)
@@ -730,28 +771,26 @@ impl AuthorityPort for SharedBusinessAuthority {
         result: &sandproof_protocol::lifecycle::TerminalLifecycleObservation,
         now_ms: u64,
     ) -> Result<(), AuthorityError> {
-        let mut authority = self
-            .0
-            .lock()
-            .map_err(|_| AuthorityError::RecoveryRequired)?;
-        let current = authority.snapshot_envelope()?;
-        let center = current
-            .center
-            .accept_lifecycle_terminal_observation(result, now_ms)?;
-        let mut metadata = current.metadata.with_center(&center);
-        let settled = metadata.checkpoints.as_mut().map_or(Ok(false), |ledger| {
-            ledger
-                .settle_restore_carrier_exit(&center, result, now_ms)
-                .map(|restore| {
-                    let claimed = ledger.retain_claimed_restore_exit(&center, result);
-                    let save = ledger.retain_save_source_exit(&center, result);
-                    restore || claimed || save
-                })
-        })?;
-        if !settled && center == current.center {
-            return Ok(());
-        }
-        authority.decide(|_| Ok((Envelope { center, metadata }, ())))
+        let result = result.clone();
+        self.decide_batch(move |current| {
+            let center = current
+                .center
+                .accept_lifecycle_terminal_observation(&result, now_ms)?;
+            let mut metadata = current.metadata.with_center(&center);
+            let settled = metadata.checkpoints.as_mut().map_or(Ok(false), |ledger| {
+                ledger
+                    .settle_restore_carrier_exit(&center, &result, now_ms)
+                    .map(|restore| {
+                        let claimed = ledger.retain_claimed_restore_exit(&center, &result);
+                        let save = ledger.retain_save_source_exit(&center, &result);
+                        restore || claimed || save
+                    })
+            })?;
+            if !settled && center == current.center {
+                return Ok(BatchDecision::NoWrite(()));
+            }
+            Ok(BatchDecision::Commit(Envelope { center, metadata }, ()))
+        })
     }
 
     fn renew_current(
@@ -778,48 +817,45 @@ impl AuthorityPort for SharedBusinessAuthority {
         policy: crate::LifecyclePolicy,
         now_ms: u64,
     ) -> Result<sandproof_protocol::lifecycle::AcceptedLifecycleIntent, PortError> {
-        self.accept_sdk_create(owner, parameters, policy, || Ok(now_ms))
+        self.accept_sdk_create(owner, parameters, policy, move || Ok(now_ms))
     }
     fn lifecycle_dispatch_batch(
         &mut self,
     ) -> Result<Vec<sandproof_protocol::lifecycle::AcceptedLifecycleIntent>, AuthorityError> {
-        self.0
-            .lock()
-            .map_err(|_| AuthorityError::RecoveryRequired)?
-            .lifecycle_dispatch_batch()
+        Ok(self.0.snapshot()?.center.pending_lifecycle())
     }
     fn accept_lifecycle_create_observation(
         &mut self,
         observation: &sandproof_protocol::lifecycle::CreateObservation,
     ) -> Result<(), AuthorityError> {
-        self.0
-            .lock()
-            .map_err(|_| AuthorityError::RecoveryRequired)?
-            .accept_lifecycle_create_observation(observation)
+        let observation = observation.clone();
+        self.decide_batch(move |current| {
+            let center = current
+                .center
+                .accept_lifecycle_create_observation(&observation)?;
+            if center == current.center {
+                return Ok(BatchDecision::NoWrite(()));
+            }
+            Ok(BatchDecision::Commit(current.with_center(center), ()))
+        })
     }
     fn confirm_lifecycle_renewal(
         &mut self,
         acknowledgement: &sandproof_protocol::lifecycle::ConfirmedRenewal,
     ) -> Result<(), AuthorityError> {
         self.0
+            .authority
             .lock()
             .map_err(|_| AuthorityError::RecoveryRequired)?
             .confirm_lifecycle_renewal(acknowledgement)
     }
     fn snapshot(&mut self) -> Result<CenterState, AuthorityError> {
-        self.0
-            .lock()
-            .map_err(|_| AuthorityError::RecoveryRequired)?
-            .snapshot()
+        Ok(self.0.snapshot()?.center)
     }
     fn renewal_observation_snapshot(
         &mut self,
     ) -> Result<(CenterState, Option<crate::RenewalCheckpointView>), AuthorityError> {
-        let envelope = self
-            .0
-            .lock()
-            .map_err(|_| AuthorityError::RecoveryRequired)?
-            .snapshot_envelope()?;
+        let envelope = self.0.snapshot()?;
         let checkpoint =
             envelope
                 .metadata
@@ -832,11 +868,7 @@ impl AuthorityPort for SharedBusinessAuthority {
         Ok((envelope.center, checkpoint))
     }
     fn public_snapshot(&mut self) -> Result<crate::PublicSnapshot, AuthorityError> {
-        let value = self
-            .0
-            .lock()
-            .map_err(|_| AuthorityError::RecoveryRequired)?
-            .snapshot_envelope()?;
+        let value = self.0.snapshot()?;
         let hidden_sandboxes = value.metadata.private_sandboxes();
         let templates = value
             .metadata
@@ -863,12 +895,14 @@ impl AuthorityPort for SharedBusinessAuthority {
         response: &sandproof_protocol::lifecycle::ConfirmedLifecycleResult,
     ) -> Result<(), AuthorityError> {
         self.0
+            .authority
             .lock()
             .map_err(|_| AuthorityError::RecoveryRequired)?
             .confirm_terminal(response)
     }
     fn begin_drain(&mut self, node: &NodeIdentity) -> Result<(), AuthorityError> {
         self.0
+            .authority
             .lock()
             .map_err(|_| AuthorityError::RecoveryRequired)?
             .begin_drain(node)
@@ -885,6 +919,7 @@ impl AuthorityPort for SharedBusinessAuthority {
         now_ms: u64,
     ) -> Result<Vec<sandproof_protocol::lifecycle::LifecycleWindowClose>, AuthorityError> {
         self.0
+            .authority
             .lock()
             .map_err(|_| AuthorityError::RecoveryRequired)?
             .close_batch(now_ms)
@@ -898,6 +933,7 @@ impl AuthorityPort for SharedBusinessAuthority {
     }
     fn recover(&mut self) -> Result<(), AuthorityError> {
         self.0
+            .authority
             .lock()
             .map_err(|_| AuthorityError::RecoveryRequired)?
             .recover()

@@ -8,9 +8,12 @@ pub(super) fn pending() -> (CenterState, UnloadObservation) {
     for field in ["instances", "cpu"] {
         config["bounds"]["platform"][field] = 1.into();
         config["nodes"][0]["limit"][field] = 1.into();
+        config["nodes"][0]["free"][field] = 1.into();
     }
+    config["nodes"][0]["free_execution_slots"] = 1.into();
     config["bounds"]["platform"]["memory_bytes"] = 1024.into();
     config["nodes"][0]["limit"]["memory_bytes"] = 1024.into();
+    config["nodes"][0]["free"]["memory_bytes"] = 1024.into();
     let image: CenterState = serde_json::from_value(config).unwrap();
     let owner = "1".try_into().unwrap();
     let (creating, create) = image.accept_lifecycle(&owner, &create("1", 1), 10).unwrap();

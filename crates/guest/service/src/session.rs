@@ -154,10 +154,100 @@ struct Shared {
     init_requests: Semaphore,
 }
 
+/// OS side-effect hooks for guest activation entropy reseeding and wall-clock sync.
+/// Production uses [`StrictSystemEffects`] which strictly fails closed on any OS error;
+/// unit tests inject an explicit stub rather than relying on non-root bypasses.
+pub trait SystemEffects: Send + Sync + 'static {
+    /// Mix 256-bit host entropy into `/dev/urandom` (layer 3 of 3-layer CSPRNG defense).
+    /// # Errors
+    /// Must fail closed on any I/O error.
+    fn reseed_urandom(&self, seed: &[u8; 32]) -> Result<(), ServiceError>;
+    /// Synchronize the guest wall clock to `timestamp_unix_ms`.
+    /// # Errors
+    /// Rejects zero/unrepresentable timestamps and any OS clock error.
+    fn sync_wall_clock(
+        &self,
+        timestamp_unix_ms: u64,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), ServiceError>> + Send + '_>>;
+}
+
+/// Fail-closed production [`SystemEffects`] implementation: never inspects
+/// `/proc/self/status`, never swallows `/dev/urandom` or clock errors, and
+/// prefers `clock_settime(CLOCK_REALTIME)` over spawning external processes.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StrictSystemEffects;
+
+impl SystemEffects for StrictSystemEffects {
+    fn reseed_urandom(&self, seed: &[u8; 32]) -> Result<(), ServiceError> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/urandom")
+                .map_err(|_| ServiceError::Unavailable)?;
+            file.write_all(seed)
+                .map_err(|_| ServiceError::Unavailable)?;
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = seed;
+            Err(ServiceError::Unavailable)
+        }
+    }
+
+    fn sync_wall_clock(
+        &self,
+        timestamp_unix_ms: u64,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), ServiceError>> + Send + '_>> {
+        Box::pin(async move {
+            if timestamp_unix_ms == 0 {
+                return Err(ServiceError::InvalidArgument);
+            }
+            #[cfg(target_os = "linux")]
+            {
+                // Prefer direct `clock_settime(CLOCK_REALTIME)` syscall (no subprocess,
+                // strictly fail-closed on EPERM/EINVAL). Fall back to `date -u -s` only
+                // if the kernel returns ENOSYS (38).
+                match sandproof_guest_runtime::set_realtime_clock_unix_ms(timestamp_unix_ms) {
+                    Ok(()) => return Ok(()),
+                    Err(err) if err.raw_os_error() == Some(38) => {}
+                    Err(_) => return Err(ServiceError::Unavailable),
+                }
+                let bin = ["/usr/bin/date", "/bin/date"]
+                    .into_iter()
+                    .find(|path| std::path::Path::new(path).exists())
+                    .ok_or(ServiceError::Unavailable)?;
+                let (fractional, whole) = wall_clock_date_args(timestamp_unix_ms);
+                for arg in [&fractional, &whole] {
+                    let output = tokio::process::Command::new(bin)
+                        .args(["-u", "-s", arg])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .output()
+                        .await
+                        .map_err(|_| ServiceError::Unavailable)?;
+                    if output.status.success() {
+                        return Ok(());
+                    }
+                }
+                Err(ServiceError::Unavailable)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                Err(ServiceError::Unavailable)
+            }
+        })
+    }
+}
+
 /// One service lifetime. Restart begins uninitialized and must authenticate
 /// against MMDS again; this type never adopts old command processes or PIDs.
 pub struct Session<M> {
     metadata: Arc<M>,
+    effects: Arc<dyn SystemEffects>,
     shared: Arc<Shared>,
     limits: InitLimits,
 }
@@ -166,6 +256,7 @@ impl<M> Clone for Session<M> {
     fn clone(&self) -> Self {
         Self {
             metadata: Arc::clone(&self.metadata),
+            effects: Arc::clone(&self.effects),
             shared: Arc::clone(&self.shared),
             limits: self.limits,
         }
@@ -194,9 +285,22 @@ impl<M: MetadataSource> Session<M> {
     /// # Errors
     /// Refuses zero, inconsistent or unrepresentable initialization limits.
     pub fn new(metadata: M, limits: InitLimits) -> Result<Self, ServiceError> {
+        Self::with_system_effects(metadata, limits, Arc::new(StrictSystemEffects))
+    }
+
+    /// Construct a session with explicit [`SystemEffects`] hooks (production uses
+    /// [`Session::new`] with fail-closed [`StrictSystemEffects`]).
+    /// # Errors
+    /// Refuses zero, inconsistent or unrepresentable initialization limits.
+    pub fn with_system_effects(
+        metadata: M,
+        limits: InitLimits,
+        effects: Arc<dyn SystemEffects>,
+    ) -> Result<Self, ServiceError> {
         let limits = limits.validate()?;
         Ok(Self {
             metadata: Arc::new(metadata),
+            effects,
             shared: Arc::new(Shared {
                 current: Arc::new(RwLock::new(None)),
                 init: Mutex::new(()),
@@ -400,10 +504,10 @@ impl<M: MetadataSource> Session<M> {
             self.limits,
         )?;
         if let Some(seed) = entropy_seed.as_ref() {
-            reseed_urandom(seed)?;
+            self.effects.reseed_urandom(seed)?;
         }
         if let Some(ms) = timestamp_unix_ms {
-            sync_wall_clock(ms).await?;
+            self.effects.sync_wall_clock(ms).await?;
         }
         let outcome_token = activation_nonce.map(|_| token.0.clone());
         let last_activation_nonce = activation_nonce.map(str::to_owned);
@@ -501,56 +605,6 @@ fn decode_entropy_seed_hex(hex: &str) -> Result<[u8; 32], ServiceError> {
     Ok(seed)
 }
 
-#[cfg(target_os = "linux")]
-fn is_effective_root() -> bool {
-    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-        for line in status.lines() {
-            if let Some(rest) = line.strip_prefix("Uid:") {
-                let mut fields = rest.split_whitespace();
-                let _real = fields.next();
-                if let Some(effective) = fields.next() {
-                    return effective == "0";
-                }
-            }
-        }
-    }
-    false
-}
-
-/// Mix 256-bit host entropy into `/dev/urandom` as layer 3 of 3-layer
-/// defense-in-depth alongside Firecracker `virtio-rng` (`/entropy`) and ACPI
-/// `vmgenid`, so restored VMs never replay template CSPRNG state.
-fn reseed_urandom(seed: &[u8; 32]) -> Result<(), ServiceError> {
-    #[cfg(target_os = "linux")]
-    {
-        use std::io::Write as _;
-        match std::fs::OpenOptions::new().write(true).open("/dev/urandom") {
-            Ok(mut file) => match file.write_all(seed) {
-                Ok(()) => {}
-                Err(err)
-                    if !is_effective_root()
-                        && matches!(
-                            err.kind(),
-                            std::io::ErrorKind::PermissionDenied
-                                | std::io::ErrorKind::ReadOnlyFilesystem
-                        ) => {}
-                Err(_) => return Err(ServiceError::Unavailable),
-            },
-            Err(err)
-                if !is_effective_root()
-                    && matches!(
-                        err.kind(),
-                        std::io::ErrorKind::PermissionDenied
-                            | std::io::ErrorKind::ReadOnlyFilesystem
-                    ) => {}
-            Err(_) => return Err(ServiceError::Unavailable),
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = seed;
-    Ok(())
-}
-
 /// Format `(fractional, whole_seconds)` `@`-prefixed arguments for `date -u -s`
 /// (GNU coreutils accepts fractional seconds; `BusyBox` falls back to whole seconds).
 #[must_use]
@@ -558,35 +612,6 @@ pub fn wall_clock_date_args(timestamp_unix_ms: u64) -> (String, String) {
     let secs = timestamp_unix_ms / 1000;
     let millis = timestamp_unix_ms % 1000;
     (format!("@{secs}.{millis:03}"), format!("@{secs}"))
-}
-
-async fn sync_wall_clock(timestamp_unix_ms: u64) -> Result<(), ServiceError> {
-    if timestamp_unix_ms == 0 {
-        return Err(ServiceError::InvalidArgument);
-    }
-    #[cfg(target_os = "linux")]
-    if is_effective_root() {
-        let bin = ["/usr/bin/date", "/bin/date"]
-            .into_iter()
-            .find(|path| std::path::Path::new(path).exists())
-            .ok_or(ServiceError::Unavailable)?;
-        let (fractional, whole) = wall_clock_date_args(timestamp_unix_ms);
-        for arg in [&fractional, &whole] {
-            let output = tokio::process::Command::new(bin)
-                .args(["-u", "-s", arg])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .output()
-                .await
-                .map_err(|_| ServiceError::Unavailable)?;
-            if output.status.success() {
-                return Ok(());
-            }
-        }
-        return Err(ServiceError::Unavailable);
-    }
-    Ok(())
 }
 
 fn token_digest(token: &str, limit: usize) -> Result<[u8; 64], ServiceError> {
@@ -693,9 +718,104 @@ mod tests {
         }
     }
 
-    #[test]
-    fn reseed_urandom_succeeds_for_valid_32_byte_seed() {
-        reseed_urandom(&[0x42; 32]).unwrap();
+    struct StubSystemEffects {
+        fail_reseed: bool,
+        fail_clock: bool,
+        seeds: std::sync::Mutex<Vec<[u8; 32]>>,
+        clocks: std::sync::Mutex<Vec<u64>>,
+    }
+
+    impl StubSystemEffects {
+        fn ok() -> Arc<Self> {
+            Arc::new(Self {
+                fail_reseed: false,
+                fail_clock: false,
+                seeds: std::sync::Mutex::new(Vec::new()),
+                clocks: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl SystemEffects for StubSystemEffects {
+        fn reseed_urandom(&self, seed: &[u8; 32]) -> Result<(), ServiceError> {
+            if self.fail_reseed {
+                return Err(ServiceError::Unavailable);
+            }
+            self.seeds.lock().unwrap().push(*seed);
+            Ok(())
+        }
+
+        fn sync_wall_clock(
+            &self,
+            timestamp_unix_ms: u64,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), ServiceError>> + Send + '_>> {
+            Box::pin(async move {
+                if timestamp_unix_ms == 0 {
+                    return Err(ServiceError::InvalidArgument);
+                }
+                if self.fail_clock {
+                    return Err(ServiceError::Unavailable);
+                }
+                self.clocks.lock().unwrap().push(timestamp_unix_ms);
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn system_effects_errors_fail_closed_without_committing_session() {
+        let meta = MockMetadata::new("sbx-fail", "tmpl-a", "tok-fail");
+        let fail_reseed = Arc::new(StubSystemEffects {
+            fail_reseed: true,
+            fail_clock: false,
+            seeds: std::sync::Mutex::new(Vec::new()),
+            clocks: std::sync::Mutex::new(Vec::new()),
+        });
+        let session = Session::with_system_effects(meta, test_limits(), fail_reseed).unwrap();
+        let body = br#"{"activationNonce":"n1","accessToken":"tok-fail","entropySeedHex":"00112233445566778899aabbccddeeff00112233445566778899AABBCCDDEEFF"}"#;
+        assert_eq!(
+            session.activate(body).await.err(),
+            Some(ServiceError::Unavailable)
+        );
+        assert_eq!(
+            session.authorize(Some("tok-fail")).await.err(),
+            Some(ServiceError::Unauthenticated)
+        );
+
+        let meta = MockMetadata::new("sbx-fail2", "tmpl-a", "tok-fail2");
+        let fail_clock = Arc::new(StubSystemEffects {
+            fail_reseed: false,
+            fail_clock: true,
+            seeds: std::sync::Mutex::new(Vec::new()),
+            clocks: std::sync::Mutex::new(Vec::new()),
+        });
+        let session = Session::with_system_effects(meta, test_limits(), fail_clock).unwrap();
+        let body = br#"{"activationNonce":"n2","accessToken":"tok-fail2","timestampUnixMs":1700000000123}"#;
+        assert_eq!(
+            session.activate(body).await.err(),
+            Some(ServiceError::Unavailable)
+        );
+        assert_eq!(
+            session.authorize(Some("tok-fail2")).await.err(),
+            Some(ServiceError::Unauthenticated)
+        );
+
+        let meta = MockMetadata::new("sbx-ok", "tmpl-a", "tok-ok");
+        let ok = StubSystemEffects::ok();
+        let session = Session::with_system_effects(
+            meta,
+            test_limits(),
+            Arc::clone(&ok) as Arc<dyn SystemEffects>,
+        )
+        .unwrap();
+        let body = br#"{"activationNonce":"n3","accessToken":"tok-ok","timestampUnixMs":1700000000123,"entropySeedHex":"00112233445566778899aabbccddeeff00112233445566778899AABBCCDDEEFF"}"#;
+        session.activate(body).await.unwrap();
+        assert_eq!(ok.seeds.lock().unwrap().len(), 1);
+        assert_eq!(*ok.clocks.lock().unwrap(), vec![1_700_000_000_123]);
+        // Same-nonce replay skips system effects.
+        session.activate(body).await.unwrap();
+        assert_eq!(ok.seeds.lock().unwrap().len(), 1);
+        assert_eq!(ok.clocks.lock().unwrap().len(), 1);
     }
 
     #[test]

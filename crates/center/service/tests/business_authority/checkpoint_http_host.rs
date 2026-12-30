@@ -152,10 +152,10 @@ fn material_plan(intent: &SaveIntent) -> HostCheckpointMaterialPlan {
             writer: "original-capture-writer".try_into().unwrap(),
         },
         template_revision: intent.template_revision.clone(),
-        template: ContentDigest::from_sha256([1; 32]),
+        template: super::super::base_whole_root_material().template,
         scope: intent.scope.clone(),
-        tool: ContentDigest::from_sha256([2; 32]),
-        whole_root_material: None,
+        tool: super::super::base_whole_root_material().tool,
+        whole_root_material: Some(super::super::base_whole_root_material()),
         logical_parent: None,
         physical_parents: Vec::new(),
         files: vec![

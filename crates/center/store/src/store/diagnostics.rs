@@ -1,8 +1,8 @@
 //! Bounded failure-only metadata; never a storage decision or retry.
 use std::{
     io::Write,
-    sync::atomic::{AtomicUsize, Ordering},
-    time::Duration,
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 /// Fixed synchronous call provenance only. No request identity is accepted.
@@ -117,7 +117,49 @@ pub fn diagnostic_context() -> DiagnosticContext {
 }
 
 const LIMIT: usize = 64;
-static EMITTED: AtomicUsize = AtomicUsize::new(0);
+const WINDOW_SECS: u64 = 60;
+
+/// Rolling per-window rate limiter so diagnostics never mute permanently after
+/// the first 64 failures in a long-running center daemon.
+struct RateWindow {
+    window_epoch: AtomicU64,
+    count: AtomicUsize,
+}
+
+impl RateWindow {
+    const fn new() -> Self {
+        Self {
+            window_epoch: AtomicU64::new(0),
+            count: AtomicUsize::new(0),
+        }
+    }
+
+    fn take(&self, now_secs: u64, limit: usize) -> Option<usize> {
+        let epoch = now_secs / WINDOW_SECS;
+        let prev = self.window_epoch.load(Ordering::Acquire);
+        if prev != epoch
+            && self
+                .window_epoch
+                .compare_exchange(prev, epoch, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            self.count.store(0, Ordering::Release);
+        }
+        self.count
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                (value < limit).then(|| value + 1)
+            })
+            .ok()
+    }
+}
+
+static EMITTED: RateWindow = RateWindow::new();
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Phase {
@@ -165,6 +207,22 @@ pub(super) fn classify(error: &redis::RedisError) -> Failure {
     }
 }
 
+fn record_in_window(
+    phase: Phase,
+    failure: Failure,
+    elapsed: Duration,
+    budget: Duration,
+    window: &RateWindow,
+    now_secs: u64,
+    output: &mut impl Write,
+) {
+    let Some(previous) = window.take(now_secs, LIMIT) else {
+        return;
+    };
+    write_record_line(phase, failure, elapsed, budget, previous, output);
+}
+
+#[cfg(test)]
 fn record(
     phase: Phase,
     failure: Failure,
@@ -178,10 +236,21 @@ fn record(
     }) else {
         return;
     };
+    write_record_line(phase, failure, elapsed, budget, previous, output);
+}
+
+fn write_record_line(
+    phase: Phase,
+    failure: Failure,
+    elapsed: Duration,
+    budget: Duration,
+    previous: usize,
+    output: &mut impl Write,
+) {
     // Consume failed writes too; fixed enums/numbers only, no Redis error text,
     // command arguments, payload, address, identity, credential or path.
-    let unix_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .ok()
         .map(|value| value.as_millis());
     let pid = std::process::id();
@@ -196,12 +265,13 @@ fn record(
 }
 
 pub(super) fn emit(phase: Phase, failure: Failure, elapsed: Duration, budget: Duration) {
-    record(
+    record_in_window(
         phase,
         failure,
         elapsed,
         budget,
         &EMITTED,
+        current_unix_secs(),
         &mut std::io::stderr().lock(),
     );
 }
@@ -294,6 +364,38 @@ mod tests {
         assert!(text.lines().all(|line| line.len() < 256));
         assert!(text.ends_with("remaining=0\n"));
         assert_eq!(count.load(Ordering::Relaxed), LIMIT);
+    }
+
+    #[test]
+    fn rolling_window_resets_budget_after_window_elapsed() {
+        let window = RateWindow::new();
+        let mut bytes = vec![];
+        for _ in 0..100 {
+            record_in_window(
+                Phase::Cas,
+                Failure::BudgetExpired,
+                Duration::ZERO,
+                Duration::ZERO,
+                &window,
+                120,
+                &mut bytes,
+            );
+        }
+        assert_eq!(String::from_utf8(bytes).unwrap().lines().count(), LIMIT);
+        // Next 60-second window restores budget instead of muting permanently.
+        let mut next_bytes = vec![];
+        record_in_window(
+            Phase::Cas,
+            Failure::BudgetExpired,
+            Duration::ZERO,
+            Duration::ZERO,
+            &window,
+            180,
+            &mut next_bytes,
+        );
+        let text = String::from_utf8(next_bytes).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        assert!(text.ends_with(&format!("remaining={}\n", LIMIT - 1)));
     }
 }
 

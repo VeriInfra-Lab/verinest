@@ -166,29 +166,6 @@ pub struct OperationView {
     pub result_expires_at_ms: Option<u64>,
 }
 
-/// Enabled management operations for this immutable template revision.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CheckpointCapabilities {
-    pub checkpoint_scope: Option<ResourceId>,
-    pub restore: bool,
-    pub fork_from_target: bool,
-    pub fork_from_checkpoint: bool,
-}
-
-/// Current context for a managed target. Device configuration and current
-/// branch count are runtime facts distinct from the registered capabilities.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TargetView {
-    pub current: TargetPrecondition,
-    pub template_revision: ResourceId,
-    pub capabilities: CheckpointCapabilities,
-    pub vsock_configured: bool,
-    pub active_branches: u16,
-    pub instance_expires_at_ms: u64,
-}
-
 pub const DEFAULT_PAGE_SIZE: u16 = 32;
 pub const MAX_PAGE_SIZE: u16 = 64;
 

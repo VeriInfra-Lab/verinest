@@ -1,6 +1,7 @@
 //! Pure decision + durable commit assembly. No host RPC under this borrow.
 use crate::{ControlState, Observed, RedisLedger, StoreError};
 use sandproof_center_core::{CenterState, DecisionError, NodeRegistration};
+use std::sync::{Arc, Mutex};
 
 mod lifecycle;
 mod window;
@@ -80,6 +81,161 @@ pub(crate) fn permits_commit(
 
 pub(crate) fn recover_lifts_fence(reconnected: bool, read_ok: bool, reaffirmed: bool) -> bool {
     reconnected && read_ok && reaffirmed
+}
+
+/// Result of one pure decision folded inside [`CenterAuthority::decide_batch`].
+pub enum BatchDecision<S, R> {
+    /// State mutated (or requires durable CAS); advance accumulator and commit.
+    Commit(S, R),
+    /// Read-only / already-satisfied result confirmed by `READ_CONFIRM`; leaves
+    /// accumulator untouched and does not force a Redis write on its own.
+    NoWrite(R),
+}
+
+/// Thread-safe one-shot result slot returned alongside a [`BatchItem`].
+pub struct BatchSlot<R>(Arc<Mutex<Option<Result<R, AuthorityError>>>>);
+
+impl<R> Clone for BatchSlot<R> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<R> BatchSlot<R> {
+    fn fill(&self, value: Result<R, AuthorityError>) {
+        if let Ok(mut guard) = self.0.lock()
+            && guard.is_none()
+        {
+            *guard = Some(value);
+        }
+    }
+
+    #[must_use]
+    pub fn take(&self) -> Option<Result<R, AuthorityError>> {
+        self.0.lock().ok().and_then(|mut guard| guard.take())
+    }
+}
+
+pub type BatchCompleteFn = Box<dyn FnOnce(Result<(), AuthorityError>) + Send>;
+pub type BatchDeliveryFn = Box<dyn FnOnce() + Send>;
+type BatchApplyFn<S> = Box<dyn FnOnce(&S) -> BatchApplyOutcome<S> + Send>;
+
+/// Type-erased outcome of folding a single participant inside a batch.
+pub enum BatchApplyOutcome<S> {
+    Commit { next: S, complete: BatchCompleteFn },
+    NoWrite { complete: BatchCompleteFn },
+    Rejected { complete: BatchDeliveryFn },
+}
+
+/// Type-erased pure decision participant for [`CenterAuthority::decide_batch`].
+pub struct BatchItem<S> {
+    apply: BatchApplyFn<S>,
+    abort: Box<dyn FnOnce(AuthorityError) + Send>,
+}
+
+impl<S> BatchItem<S> {
+    pub fn new<R, F>(decision: F) -> (Self, BatchSlot<R>)
+    where
+        R: Send + 'static,
+        F: FnOnce(&S) -> Result<BatchDecision<S, R>, AuthorityError> + Send + 'static,
+    {
+        let slot = BatchSlot(Arc::new(Mutex::new(None)));
+        let apply_slot = slot.clone();
+        let abort_slot = slot.clone();
+        let item = Self {
+            apply: Box::new(move |current| match decision(current) {
+                Ok(BatchDecision::Commit(next, value)) => BatchApplyOutcome::Commit {
+                    next,
+                    complete: Box::new(move |status| {
+                        apply_slot.fill(status.map(|()| value));
+                    }),
+                },
+                Ok(BatchDecision::NoWrite(value)) => BatchApplyOutcome::NoWrite {
+                    complete: Box::new(move |status| {
+                        apply_slot.fill(status.map(|()| value));
+                    }),
+                },
+                Err(error) => BatchApplyOutcome::Rejected {
+                    complete: Box::new(move || apply_slot.fill(Err(error))),
+                },
+            }),
+            abort: Box::new(move |error| abort_slot.fill(Err(error))),
+        };
+        (item, slot)
+    }
+
+    pub fn abort_with(self, error: AuthorityError) {
+        (self.abort)(error);
+    }
+
+    #[must_use]
+    pub fn apply(self, current: &S) -> BatchApplyOutcome<S> {
+        (self.apply)(current)
+    }
+}
+
+/// Fold a batch of pure decisions against `initial`, checking `permits_commit`
+/// per participant before advancing the accumulator, then run `commit_fn` at
+/// most once if any participant mutated state. Returns completion closures to
+/// execute post-commit (outside the authority lock).
+pub fn execute_batch<S: AuthorityState + 'static>(
+    initial: Result<S, AuthorityError>,
+    max_block_bytes: usize,
+    items: Vec<BatchItem<S>>,
+    commit_fn: impl FnOnce(&S) -> Result<(), AuthorityError>,
+) -> Vec<Box<dyn FnOnce() + Send>> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let mut acc = match initial {
+        Ok(state) => state,
+        Err(error) => {
+            return items
+                .into_iter()
+                .map(|item| Box::new(move || item.abort_with(error)) as Box<dyn FnOnce() + Send>)
+                .collect();
+        }
+    };
+    let mut any_mutated = false;
+    let mut commit_completions: Vec<BatchCompleteFn> = Vec::new();
+    let mut nowrite_completions: Vec<BatchCompleteFn> = Vec::new();
+    let mut deliveries: Vec<BatchDeliveryFn> = Vec::with_capacity(items.len());
+    for item in items {
+        match item.apply(&acc) {
+            BatchApplyOutcome::Commit { next, complete } => {
+                match permits_commit(next.required_block_bytes(), max_block_bytes, true) {
+                    Ok(()) => {
+                        acc = next;
+                        any_mutated = true;
+                        commit_completions.push(complete);
+                    }
+                    Err(error) => {
+                        deliveries.push(Box::new(move || complete(Err(error))));
+                    }
+                }
+            }
+            BatchApplyOutcome::NoWrite { complete } => {
+                nowrite_completions.push(complete);
+            }
+            BatchApplyOutcome::Rejected { complete } => {
+                deliveries.push(complete);
+            }
+        }
+    }
+    if any_mutated {
+        let commit_result = commit_fn(&acc);
+        for complete in commit_completions {
+            deliveries.push(Box::new(move || complete(commit_result)));
+        }
+        for complete in nowrite_completions {
+            deliveries.push(Box::new(move || complete(commit_result)));
+        }
+    } else {
+        for complete in nowrite_completions {
+            deliveries.push(Box::new(move || complete(Ok(()))));
+        }
+    }
+    deliveries
 }
 
 pub struct CenterAuthority<S = CenterState> {
@@ -205,6 +361,29 @@ impl<S: AuthorityState> CenterAuthority<S> {
         let (next, result) = decision(current)?;
         self.commit(&next)?;
         Ok(result)
+    }
+
+    /// Confirm the observed revision once via `READ_CONFIRM`, fold a batch of
+    /// pure decisions sequentially against `&S` (free rollback on per-item `Err`
+    /// or `permits_commit` capacity rejection), and run at most ONE durable
+    /// `RedisLedger::commit` (`1 × JSON encode` + `1 × EVAL scripts::CAS` =
+    /// `1 × Redis AOF fsync`). Returns completion closures to wake callers
+    /// strictly after commit.
+    pub fn decide_batch(&mut self, items: Vec<BatchItem<S>>) -> Vec<Box<dyn FnOnce() + Send>>
+    where
+        S: 'static,
+    {
+        if items.is_empty() {
+            return Vec::new();
+        }
+        let initial = self.confirm_observed().and_then(|()| {
+            self.observed
+                .as_ref()
+                .map(|value| value.state().clone())
+                .ok_or(AuthorityError::RecoveryRequired)
+        });
+        let max_block_bytes = self.ledger.max_block_bytes();
+        execute_batch(initial, max_block_bytes, items, |next| self.commit(next))
     }
     fn commit_center(&mut self, center: CenterState) -> Result<(), AuthorityError> {
         let current = self

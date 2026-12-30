@@ -38,7 +38,7 @@ fn make_state(max_sandboxes: u16, free_instances: u64, healthy_until_ms: u64) ->
             mode: NodeMode::Accepting,
             healthy_until_ms,
             free: resources(free_instances),
-            free_execution_slots: None,
+            free_execution_slots: free_instances,
             templates: vec![sandproof_center_core::AvailableTemplate {
                 revision: binding().template_revision,
                 digest: binding().template_digest,

@@ -10,6 +10,22 @@ use sandproof_protocol::{ResourceId, SandboxId, TenantId};
 use serde::Deserialize;
 use std::time::Duration;
 
+pub(crate) const MAX_LONG_POLL_WAIT_MS: u64 = 2_000;
+const LONG_POLL_BUDGET_RESERVE_MS: u64 = 250;
+
+/// Cap a server-side long-poll wait against the remaining RPC `budget` and
+/// caller-supplied `cap_ms`, preserving [`LONG_POLL_BUDGET_RESERVE_MS`] for
+/// response framing and transport teardown.
+#[must_use]
+pub(crate) fn cap_long_poll_wait_ms(budget: Duration, cap_ms: u64) -> u64 {
+    let budget_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX);
+    if budget_ms <= LONG_POLL_BUDGET_RESERVE_MS {
+        0
+    } else {
+        cap_ms.min(budget_ms.saturating_sub(LONG_POLL_BUDGET_RESERVE_MS))
+    }
+}
+
 /// Protected engineering time policy, separate from lifecycle completion.
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,13 +71,8 @@ impl NodeObservationPolicy {
         }
         let policy_cap = (self.health_window_ms / 2)
             .min(self.health_window_ms.saturating_sub(500))
-            .min(2_000);
-        let budget_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX);
-        if budget_ms <= 250 {
-            0
-        } else {
-            policy_cap.min(budget_ms.saturating_sub(250))
-        }
+            .min(MAX_LONG_POLL_WAIT_MS);
+        cap_long_poll_wait_ms(budget, policy_cap)
     }
 }
 

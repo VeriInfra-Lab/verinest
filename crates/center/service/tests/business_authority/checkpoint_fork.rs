@@ -27,21 +27,17 @@ pub(super) fn adopt(
     let plan = authority
         .claim_checkpoint_dispatch(&accepted.operation)
         .unwrap();
-    authority
-        .observe_checkpoint_operation(
-            &plan.host,
-            &CheckpointReceipt {
-                plan: plan.clone(),
-                disposition: HostDisposition::Adopted {
-                    manifest: ContentDigest::from_sha256([7; 32]),
-                    adoption: ContentDigest::from_sha256([11; 32]),
-                    reserved_bytes: 100,
-                    physical_parents: vec![],
-                },
-            },
-            NOW,
-        )
-        .unwrap();
+    observe_whole_root_save(
+        authority,
+        &plan.host.clone(),
+        plan,
+        ContentDigest::from_sha256([7; 32]),
+        ContentDigest::from_sha256([11; 32]),
+        100,
+        vec![],
+        NOW,
+    )
+    .unwrap();
     Request {
         sequence: 2.try_into().unwrap(),
         action: Action::Fork {
@@ -1835,7 +1831,7 @@ fn check_selected_branch_resume(close_during_resume: bool) {
                 sequence: 5.try_into().unwrap(),
                 expected_version: intent.accepted_version,
             },
-            || Ok(now + 2),
+            move || Ok(now + 2),
         )
         .unwrap();
     let permit = authority

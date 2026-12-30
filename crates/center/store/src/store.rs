@@ -1,4 +1,6 @@
-use crate::{ControlState, REDIS_VERSION, Revision, StoreError, WriterLease, codec, scripts};
+use crate::{
+    ControlState, Revision, StoreError, WriterLease, codec, redis_version_supported, scripts,
+};
 use redis::{Connection, ConnectionAddr, IntoConnectionInfo, RedisConnectionInfo};
 use sandproof_protocol::DeploymentId;
 use std::{
@@ -247,7 +249,7 @@ impl<T: ControlState> RedisLedger<T> {
         let encoded = codec::encode(state, ledger.config.max_block_bytes)?;
         ledger.check_health(deadline)?;
         let revision = Revision::try_from(1).map_err(|_| StoreError::Configuration)?;
-        let committed = ledger.write(None, encoded, revision, deadline)?;
+        let committed = ledger.write(None, state.clone(), encoded, revision, deadline)?;
         Ok((ledger, committed))
     }
 
@@ -437,11 +439,8 @@ impl<T: ControlState> RedisLedger<T> {
     pub fn commit(&mut self, expected: &Observed<T>, next: &T) -> Result<Committed<T>, StoreError> {
         permits_commit_start(self.write_fenced)?;
         let deadline = self.deadline();
-        self.replace(
-            expected,
-            codec::encode(next, self.config.max_block_bytes)?,
-            deadline,
-        )
+        let encoded = codec::encode(next, self.config.max_block_bytes)?;
+        self.replace(expected, next.clone(), encoded, deadline)
     }
 
     /// Recovery must validate the current record and durably recommit its EXACT
@@ -453,7 +452,12 @@ impl<T: ControlState> RedisLedger<T> {
     /// # Errors
     /// CAS/health/capacity/identity/exhaustion or an unknown recommit outcome.
     pub(crate) fn reaffirm(&mut self, expected: &Observed<T>) -> Result<Committed<T>, StoreError> {
-        self.replace(expected, expected.encoded.clone(), self.deadline())
+        self.replace(
+            expected,
+            expected.state.clone(),
+            expected.encoded.clone(),
+            self.deadline(),
+        )
     }
 
     #[cfg(feature = "redis-tests")]
@@ -471,6 +475,7 @@ impl<T: ControlState> RedisLedger<T> {
     fn replace(
         &mut self,
         expected: &Observed<T>,
+        state: T,
         encoded: Vec<u8>,
         deadline: Instant,
     ) -> Result<Committed<T>, StoreError> {
@@ -482,17 +487,17 @@ impl<T: ControlState> RedisLedger<T> {
             .checked_next()
             .map_err(|_| StoreError::RevisionExhausted)?;
         self.check_health(deadline)?;
-        self.write(Some(expected), encoded, next, deadline)
+        self.write(Some(expected), state, encoded, next, deadline)
     }
 
     fn write(
         &mut self,
         expected: Option<&Observed<T>>,
+        state: T,
         encoded: Vec<u8>,
         revision: Revision,
         deadline: Instant,
     ) -> Result<Committed<T>, StoreError> {
-        let state = codec::decode(&encoded, self.config.max_block_bytes)?;
         let prior = expected.map_or_else(String::new, |value| value.revision.get().to_string());
         let mut command = redis::cmd("EVAL");
         command
@@ -509,7 +514,6 @@ impl<T: ControlState> RedisLedger<T> {
         let query_code = self.query::<i64>(&mut command, deadline, Phase::Cas).ok();
         let post_health_ok = if query_code == Some(0) {
             self.write_count = self.write_count.saturating_add(1);
-            self.last_healthy_at = None;
             self.check_health(deadline).is_ok()
         } else {
             false
@@ -656,7 +660,7 @@ impl<T: ControlState> RedisLedger<T> {
             .arg("persistence");
         let (info, settings, persistence): (String, BTreeMap<String, String>, String) =
             self.query_pipeline(&pipe, deadline, Phase::ServerHealth)?;
-        if info_field(&info, "redis_version") != Some(REDIS_VERSION) {
+        if !info_field(&info, "redis_version").is_some_and(redis_version_supported) {
             diagnostics::emit(
                 Phase::ServerHealth,
                 Failure::ConfigurationMismatch,
@@ -716,5 +720,36 @@ fn info_field<'a>(info: &'a str, key: &str) -> Option<&'a str> {
         None
     } else {
         Some(value)
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use crate::{MIN_REDIS_VERSION, REDIS_VERSION, parse_redis_version, redis_version_supported};
+
+    #[test]
+    fn redis_version_accepts_semver_at_or_above_7_2_16_and_rejects_older_or_malformed() {
+        assert_eq!(parse_redis_version(REDIS_VERSION), Some(MIN_REDIS_VERSION));
+        for ok in ["7.2.16", "7.2.17", "7.4.0", "8.0.0", "10.1.2"] {
+            assert!(redis_version_supported(ok), "expected {ok} to be supported");
+        }
+        for bad in [
+            "",
+            "7",
+            "7.2",
+            "7.2.15",
+            "7.1.99",
+            "6.2.16",
+            "7.2.16.1",
+            "7.2.16-rc1",
+            "07.2.16",
+            "7.02.16",
+            "abc.def.ghi",
+        ] {
+            assert!(
+                !redis_version_supported(bad),
+                "expected {bad} to be rejected"
+            );
+        }
     }
 }

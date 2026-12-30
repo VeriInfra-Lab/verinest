@@ -884,7 +884,7 @@ fn center_state(ops: u16, retention_slots: u16) -> CenterState {
             mode: NodeMode::Accepting,
             healthy_until_ms: 10_000_000,
             free: limit,
-            free_execution_slots: Some(2),
+            free_execution_slots: 2,
             templates: vec![AvailableTemplate {
                 revision: tpl.revision,
                 digest: tpl.digest,
