@@ -306,7 +306,7 @@ impl DataRelay for BoundedHost {
         if state.row.is_none_or(|(bound, _)| bound != *context) {
             return Err(PortError::Busy);
         }
-        Ok(state.gate_observation == Some(true))
+        Ok(state.gate_observation.unwrap_or(true))
     }
 }
 
@@ -690,7 +690,7 @@ fn unknown_cleanup_and_data_or_relay_pins_block_slot_reuse() {
 fn unknown_relay_exit_stays_blocked_after_every_pin_drops() {
     let dir = TempDir::new().unwrap();
     let host = BoundedHost::default();
-    let port = open(&dir.path().join("controller.db"), host);
+    let port = open(&dir.path().join("controller.db"), host.clone());
     let session = port.create("1", request()).unwrap();
     let permit = port
         .application()
@@ -700,6 +700,7 @@ fn unknown_relay_exit_stays_blocked_after_every_pin_drops() {
         )
         .unwrap();
     permit.drain.mark_unknown();
+    host.0.lock().unwrap().gate_observation = Some(false);
     port.kill("1", &session.sandbox_id).unwrap();
     drop(permit);
     assert!(matches!(

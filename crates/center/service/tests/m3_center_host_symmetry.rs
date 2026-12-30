@@ -413,8 +413,17 @@ impl SymmetryHost {
             .unwrap()
             .executed
             .iter()
-            .find(|(a, _)| a == action)
-            .map(|(a, src)| Self::make_receipt(a, src.clone()))
+            .find(|(a, _)| {
+                a == action
+                    || (a.identity.logical_action.as_str() == "speculative-0"
+                        && a.command == action.command
+                        && a.identity.sandbox == action.identity.sandbox
+                        && a.identity.operation == action.identity.operation
+                        && a.identity.epoch == action.identity.epoch
+                        && a.identity.generation == action.identity.generation
+                        && a.identity.resource == action.identity.resource)
+            })
+            .map(|(_, src)| Self::make_receipt(action, src.clone()))
     }
 
     fn next_source(&self) -> SourceProcessIdentity {
