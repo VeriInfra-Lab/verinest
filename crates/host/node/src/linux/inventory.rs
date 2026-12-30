@@ -672,7 +672,7 @@ mod tests {
             pool.has_active_sandbox_binding(&prewarm_name, &shell_dir, &bound, &bound_netns_ids);
         assert!(has_active_binding);
         assert_eq!(
-            decide_prewarm_startup_action(true, has_active_binding, false),
+            prewarm_pool::decide_prewarm_startup_action(true, has_active_binding, false),
             PrewarmStartupAction::RejectAmbiguousResource
         );
     }

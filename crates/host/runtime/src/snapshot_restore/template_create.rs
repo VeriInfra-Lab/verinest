@@ -230,7 +230,7 @@ impl TemplateBundleDigestCache {
 /// current request's `(vcpu_count, memory_mib, kernel_sha256, rootfs_sha256)`.
 #[must_use]
 pub(crate) const fn bundle_inspection_matches_request(
-    inspection: &TemplateBundleInspection,
+    inspection: TemplateBundleInspection,
 ) -> bool {
     inspection.vcpus_match
         && inspection.memory_match
@@ -1792,7 +1792,7 @@ impl Runtime {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn create_from_template_snapshot_with_bundle_inner(
         &self,
         id: &str,
@@ -1807,7 +1807,7 @@ impl Runtime {
     ) -> Result<LoadedSnapshotObservation, RuntimeError> {
         let creator = TemplateSnapshotCreate::new(spec.clone())?;
         validate_verified_bundle_for_launch(bundle)?;
-        if !bundle_inspection_matches_request(&bundle.inspection) {
+        if !bundle_inspection_matches_request(bundle.inspection) {
             return Err(invalid(
                 "verified template bundle inspection does not match request template",
             ));
@@ -3844,7 +3844,7 @@ mod tests {
             rootfs_digest_match: true,
             stamps_valid: true,
         };
-        assert!(bundle_inspection_matches_request(&matching));
+        assert!(bundle_inspection_matches_request(matching));
         for mismatch in [
             TemplateBundleInspection {
                 rootfs_digest_match: false,
@@ -3867,7 +3867,7 @@ mod tests {
                 ..matching
             },
         ] {
-            assert!(!bundle_inspection_matches_request(&mismatch));
+            assert!(!bundle_inspection_matches_request(mismatch));
         }
     }
 }

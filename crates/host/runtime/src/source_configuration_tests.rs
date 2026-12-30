@@ -437,7 +437,9 @@ fn hardlinked_readonly_kernel_allows_0440_and_0444_ignores_nlink_ctime_and_fails
         assert_eq!(reused, sentinel);
 
         // Mismatched immutable stamp hint ALWAYS fails closed and re-hashes full bytes.
-        let other_path = write_file(root.path(), format!("different kernel {mode:o}").as_bytes());
+        let other_dir = root.path().join(format!("other-{mode:o}"));
+        fs::create_dir(&other_dir).unwrap();
+        let other_path = write_file(&other_dir, format!("different kernel {mode:o}").as_bytes());
         let other_stamp = FileStamp::from_metadata(&other_path.metadata().unwrap());
         assert!(!other_stamp.matches_immutable_content(&stamp_after));
         let mut f_miss = File::open(&link).unwrap();

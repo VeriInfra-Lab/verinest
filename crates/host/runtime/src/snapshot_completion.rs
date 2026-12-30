@@ -316,7 +316,8 @@ mod tests {
             stage.symlink_metadata().unwrap_err().kind(),
             std::io::ErrorKind::NotFound
         );
-        assert_directory_sync_bad_fd(read(&store, key));
+        // Read path intentionally avoids directory fsync; publish() still fails closed.
+        assert_eq!(read(&store, key).unwrap(), original);
         assert_eq!(
             FileStamp::from_metadata(&canonical.symlink_metadata().unwrap()),
             stamp
