@@ -319,11 +319,10 @@ impl ControllerJournal {
     /// `CleanupSlot` effect (created by an intervening simulated `Apply` in
     /// the current coalesced batch), synthesizes its `WorkAction` with
     /// `outbox_id = None` and a placeholder `logical_action` — never allocating
-    /// speculative `SQLite` IDs or mutating the database. Startup/restore
-    /// commands (`ConfigureNetwork`, `ApplyFilePolicy`) are intentionally
-    /// excluded because `lifecycle_restore_action_work` looks up committed
-    /// `inner.journal.world()` effects and restore requires exact `outbox`
-    /// ordering (`PrepareVm -> ConfigureNetwork -> ActivateVm -> ApplyFilePolicy`).
+    /// speculative `SQLite` IDs or mutating the database. Speculative restore
+    /// `ConfigureNetwork(DenyAll)` resolves its `RestoreWorkRequest` against
+    /// `simulated_world` via `lifecycle_restore_action_work_in_world` so it
+    /// coalesces alongside `PrepareVm` without falling through to `host.execute`.
     /// # Errors
     /// Rejects corrupt storage or unreadable lifecycle records.
     pub(crate) fn preview_ready_stutter_action(
