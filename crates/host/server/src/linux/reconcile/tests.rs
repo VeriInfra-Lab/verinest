@@ -888,27 +888,50 @@ fn h1_staging_record_unlaunched_crash_survives_audit_host_slot() {
             &mut NeverCrash,
         )
         .unwrap();
-    // Complete opening fence, then simulate SIGKILL during PrepareVm (leaving
-    // `.staging-record.json` without `record.json`).
+    // Complete opening fence, schedule PrepareVm, then simulate SIGKILL during
+    // PrepareVm (leaving `.staging-record.json` without `record.json`).
     assert!(matches!(
         journal
             .dispatch_next::<FenceOk, _>(
-                &mut |action| Ok(WorkReceipt {
-                    identity: action.identity.clone(),
-                    outcome: WorkOutcome::ObservedSuccess(FenceOk {
-                        resource: action.identity.resource.clone(),
-                        command: action.command.command().clone(),
-                    }),
-                }),
+                &mut |action| {
+                    assert!(matches!(
+                        action.command.command(),
+                        core::Command::InstallFence { .. }
+                    ));
+                    Ok(WorkReceipt {
+                        identity: action.identity.clone(),
+                        outcome: WorkOutcome::ObservedSuccess(FenceOk {
+                            resource: action.identity.resource.clone(),
+                            command: action.command.command().clone(),
+                        }),
+                    })
+                },
                 &mut NeverCrash,
             )
             .unwrap(),
         DispatchResult::Completed { .. }
     ));
+    let (slot_ctx, _) = journal.host_slot_inventory().unwrap()[0];
+    journal
+        .apply(
+            core::ControllerInput::Scheduler(core::SchedulerInput::DispatchPrepare(
+                core::SandboxId(1),
+                slot_ctx.binding.vm,
+                slot_ctx.binding.network,
+            )),
+            &mut NeverCrash,
+        )
+        .unwrap();
     assert!(matches!(
         journal
             .dispatch_next::<FenceOk, _>(
-                &mut |_| Err(WorkerTransportError::ConnectionLost),
+                &mut |action| {
+                    assert!(matches!(
+                        action.command.command(),
+                        core::Command::PrepareVm { .. }
+                    ));
+                    Err(WorkerTransportError::ConnectionLost)
+                },
                 &mut NeverCrash,
             )
             .unwrap(),
@@ -1032,16 +1055,62 @@ fn h2_unlaunched_prepare_intent_prewarm_handoff_survives_reclaim() {
     );
     fs::set_permissions(&intent_path, fs::Permissions::from_mode(0o600)).unwrap();
 
-    // Real /run/netns + PrewarmPool::reclaim_unbound_prewarm_shells when root.
+    // Real /run/netns + /run/<trusted-root> + PrewarmPool::reclaim_unbound_prewarm_shells when root.
     if fs::metadata("/proc/self").unwrap().uid() == 0 {
-        let netns_path = std::path::PathBuf::from("/run/netns").join(&shell_id);
-        let _ = fs::remove_file(&netns_path);
-        fs::write(&netns_path, b"").unwrap();
+        struct RootH2Guard {
+            dir: PathBuf,
+            netns: String,
+        }
+        impl Drop for RootH2Guard {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("/usr/bin/ip")
+                    .args(["netns", "delete", &self.netns])
+                    .status();
+                let _ = fs::remove_dir_all(&self.dir);
+            }
+        }
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root_shell_id = format!("{}{ns}-{}", sandproof_node::PREWARM_PREFIX, std::process::id());
+        let root_dir = PathBuf::from(format!(
+            "/run/sandproof-test-h2-{}-{nonce}",
+            std::process::id()
+        ));
+        let root_guard = RootH2Guard {
+            dir: root_dir.clone(),
+            netns: root_shell_id.clone(),
+        };
+        let status = std::process::Command::new("/usr/bin/ip")
+            .args(["netns", "add", &root_shell_id])
+            .status()
+            .unwrap();
+        assert!(status.success(), "ip netns add failed");
+        let root_claim_dir = root_dir.join(".claims").join(&vm_name);
+        let root_prewarm = root_dir.join(".prewarm");
+        let root_shell_dir = root_prewarm.join(&root_shell_id);
+        fs::create_dir_all(&root_claim_dir).unwrap();
+        fs::create_dir_all(&root_shell_dir).unwrap();
+        for dir in [&root_dir, &root_prewarm, &root_shell_dir] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut root_intent_json = intent_json;
+        root_intent_json["prewarm_shell_id"] = serde_json::json!(root_shell_id);
+        let root_intent_path = root_claim_dir.join("prepare-intent.json");
+        fs::write(
+            &root_intent_path,
+            serde_json::to_vec(&root_intent_json).unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(&root_intent_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let netns_path = PathBuf::from("/run/netns").join(&root_shell_id);
         let meta_info = fs::symlink_metadata(&netns_path).unwrap();
-        let meta_path = shell_dir.join("meta.json");
+        let meta_path = root_shell_dir.join("meta.json");
         let meta_json = serde_json::json!({
-            "shell_id": shell_id,
-            "netns_name": shell_id,
+            "shell_id": root_shell_id,
+            "netns_name": root_shell_id,
             "netns_inode": meta_info.ino(),
             "netns_device": meta_info.dev(),
             "pool_epoch": 1,
@@ -1053,7 +1122,7 @@ fn h2_unlaunched_prepare_intent_prewarm_handoff_survives_reclaim() {
         fs::set_permissions(&meta_path, fs::Permissions::from_mode(0o600)).unwrap();
         let pool = PrewarmPool::new(
             ns.to_owned(),
-            chroot,
+            root_dir,
             2,
             sandproof_node::MAX_PREWARM_POOL_SIZE,
             1,
@@ -1069,6 +1138,7 @@ fn h2_unlaunched_prepare_intent_prewarm_handoff_survives_reclaim() {
             .unwrap();
         assert_eq!(reclaimed, 1);
         assert!(!netns_path.exists());
-        assert!(!shell_dir.exists());
+        assert!(!root_shell_dir.exists());
+        drop(root_guard);
     }
 }
