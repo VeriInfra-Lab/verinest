@@ -1460,32 +1460,7 @@ impl LinuxWorker {
         )
     }
 
-    fn capture_retirement(
-        &self,
-        context: &HostSlotContext,
-        unload_epoch: Option<core::Epoch>,
-    ) -> NodeResult<NodeRetirement> {
-        let binding = context.binding;
-        {
-            let _guard = self
-                .node_state_lock
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for path in self.retirement_paths(binding) {
-                node_staging::cleanup(&self.config, &path)?;
-            }
-        }
-        if let Some(epoch) = unload_epoch {
-            self.require_fence(binding.sandbox, epoch, false)?;
-        } else if self.fence_path(binding.sandbox).try_exists()?
-            && !self.fence(binding.sandbox)?.terminal
-        {
-            return Err("host release requires terminal fence".into());
-        }
-        if self.slot_path(binding.network).try_exists()? {
-            let slot = self.slot(binding.network)?;
-            require_slot_binding(&slot, binding)?;
-        }
+    fn validate_retirement_startup(&self, binding: HostBinding) -> NodeResult<()> {
         let startup_path = self
             .config
             .state_dir
@@ -1517,6 +1492,36 @@ impl LinuxWorker {
         } else {
             require_absent(&request_path)?;
         }
+        Ok(())
+    }
+
+    fn capture_retirement(
+        &self,
+        context: &HostSlotContext,
+        unload_epoch: Option<core::Epoch>,
+    ) -> NodeResult<NodeRetirement> {
+        let binding = context.binding;
+        {
+            let _guard = self
+                .node_state_lock
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for path in self.retirement_paths(binding) {
+                node_staging::cleanup(&self.config, &path)?;
+            }
+        }
+        if let Some(epoch) = unload_epoch {
+            self.require_fence(binding.sandbox, epoch, false)?;
+        } else if self.fence_path(binding.sandbox).try_exists()?
+            && !self.fence(binding.sandbox)?.terminal
+        {
+            return Err("host release requires terminal fence".into());
+        }
+        if self.slot_path(binding.network).try_exists()? {
+            let slot = self.slot(binding.network)?;
+            require_slot_binding(&slot, binding)?;
+        }
+        self.validate_retirement_startup(binding)?;
         let runtime = if self.has_secret_record(binding.sandbox, binding.generation)? {
             self.runtime_config(binding.sandbox, binding.vm)?
         } else {

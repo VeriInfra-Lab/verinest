@@ -233,6 +233,7 @@ pub(super) enum CaptureWorkerOutcome {
 
 /// Sub-step timings returned inside `CaptureWorkerReply` so the parent process
 /// can emit `SANDPROOF_TIMING_LOG=1` metrics without polluting worker `stderr`.
+#[allow(clippy::struct_field_names)]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CaptureWorkerTimings {
