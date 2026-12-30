@@ -123,6 +123,12 @@ impl CommittedWorld {
     }
 }
 
+#[derive(Clone)]
+enum PendingInbox {
+    Unverified,
+    Verified(Option<Box<super::lifecycle_inbox::Inbox>>),
+}
+
 pub(super) struct WorldTransaction<'a> {
     transaction: Option<Transaction<'a>>,
     committed: &'a CommittedWorld,
@@ -132,7 +138,7 @@ pub(super) struct WorldTransaction<'a> {
     start_changes: u64,
     non_inbox_changes: std::cell::Cell<u64>,
     pending_sql_usage: Option<super::capacity::SqlUsageSnapshot>,
-    pending_verified_inbox: Option<Option<super::lifecycle_inbox::Inbox>>,
+    pending_verified_inbox: PendingInbox,
 }
 
 #[derive(Default)]
@@ -276,7 +282,9 @@ impl<'a> WorldTransaction<'a> {
             .borrow()
             .as_ref()
             .filter(|(c, _)| *c == start_changes)
-            .map(|(_, inbox)| inbox.clone());
+            .map_or(PendingInbox::Unverified, |(_, inbox)| {
+                PendingInbox::Verified(inbox.clone().map(Box::new))
+            });
         committed.invalidate_inbox();
         let guard = Self {
             input_start,
@@ -363,7 +371,7 @@ impl<'a> WorldTransaction<'a> {
         self.committed.invalidate_inbox();
         self.committed.invalidate_sql_usage();
         let next_usage = self.pending_sql_usage.take();
-        let next_inbox = self.pending_verified_inbox.take();
+        let next_inbox = std::mem::replace(&mut self.pending_verified_inbox, PendingInbox::Unverified);
         let mut cells = TransactionCells {
             committed: &self.committed.value,
             candidate: &self.candidate,
@@ -373,14 +381,16 @@ impl<'a> WorldTransaction<'a> {
             if let Some(usage) = next_usage {
                 *self.committed.sql_usage_memo.borrow_mut() = Some(usage);
             }
-            if let Some((inbox, changes)) = next_inbox.zip(
+            if let (PendingInbox::Verified(inbox), Some(changes)) = (
+                next_inbox,
                 self.committed
                     .sql_usage_memo
                     .borrow()
                     .as_ref()
                     .map(|snap| snap.total_changes),
             ) {
-                *self.committed.verified_inbox.borrow_mut() = Some((changes, inbox));
+                *self.committed.verified_inbox.borrow_mut() =
+                    Some((changes, inbox.map(|b| *b)));
             }
         } else {
             self.committed.invalidate_inbox();
@@ -416,10 +426,10 @@ impl<'a> CommitEffects for WorldTransaction<'a> {
         let delta = current_changes.saturating_sub(self.start_changes);
         let untracked = delta.saturating_sub(self.non_inbox_changes.get());
         let result = if untracked == 0
-            && let Some(cached) = self.pending_verified_inbox.clone()
+            && let PendingInbox::Verified(ref cached) = self.pending_verified_inbox.clone()
         {
             match cached {
-                Some(ref inbox) => self.with_candidate_world(|tx, world| {
+                Some(inbox) => self.with_candidate_world(|tx, world| {
                     super::lifecycle_inbox::validate_cached(tx, world, inbox)
                 }),
                 None => Ok(()),
@@ -428,11 +438,11 @@ impl<'a> CommitEffects for WorldTransaction<'a> {
             let loaded = self.with_candidate_world(super::lifecycle_inbox::validate_and_load);
             match loaded {
                 Ok(inbox) => {
-                    self.pending_verified_inbox = Some(inbox);
+                    self.pending_verified_inbox = PendingInbox::Verified(inbox.map(Box::new));
                     Ok(())
                 }
                 Err(error) => {
-                    self.pending_verified_inbox = None;
+                    self.pending_verified_inbox = PendingInbox::Unverified;
                     Err(error)
                 }
             }

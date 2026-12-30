@@ -559,6 +559,10 @@ impl<H: ControllerHost> ControllerApplication<H> {
         self.observe_lifecycle_execution_using(intent, context, None, false)
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "102/100 lines on Linux cfg; keeps one-shot fresh ApplyFilePolicy probe fast path alongside credential verification"
+    )]
     fn observe_lifecycle_execution_using(
         &self,
         intent: &AcceptedLifecycleIntent,

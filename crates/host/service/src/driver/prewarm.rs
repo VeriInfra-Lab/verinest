@@ -226,28 +226,36 @@ async fn run_prewarm_driver_inner<P: PrewarmPoolPort>(
                 }
                 let mut first_error: Option<String> = None;
                 let mut succeeded = 0_usize;
+                let mut failed = 0_u32;
                 while let Some(joined) = spawns.join_next().await {
                     match joined {
                         Ok(Ok(())) => {
                             succeeded += 1;
                         }
                         Ok(Err(msg)) => {
+                            failed = failed.saturating_add(1);
                             if first_error.is_none() {
                                 first_error = Some(msg);
                             }
                         }
                         Err(join_err) => {
+                            failed = failed.saturating_add(1);
                             if first_error.is_none() {
                                 first_error = Some(format!("prewarm spawn task failed: {join_err}"));
                             }
                         }
                     }
                 }
-                if succeeded > 0 && first_error.is_none() {
-                    consecutive_failures = 0;
-                } else if let Some(msg) = first_error {
+                if let Some(msg) = first_error {
                     if succeeded > 0 {
                         consecutive_failures = 0;
+                    }
+                    // Count every failed spawn attempt in this batch so the
+                    // exponential backoff and circuit-breaker threshold match
+                    // exact failure counts instead of under-counting batches.
+                    let extra = failed.saturating_sub(1);
+                    if extra > 0 {
+                        consecutive_failures = consecutive_failures.saturating_add(extra);
                     }
                     if handle_prewarm_failure(
                         "spawn_one_fresh",
@@ -260,6 +268,8 @@ async fn run_prewarm_driver_inner<P: PrewarmPoolPort>(
                     {
                         break;
                     }
+                } else if succeeded > 0 {
+                    consecutive_failures = 0;
                 }
             }
             PrewarmReplenishDecision::TrimExcess => {

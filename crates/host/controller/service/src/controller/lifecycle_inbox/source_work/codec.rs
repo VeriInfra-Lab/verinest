@@ -243,6 +243,10 @@ fn load_records(
     Ok(records)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "keeps O(mutated rows) header check, digest compare, and lazy insert/update localized"
+)]
 pub(super) fn save(
     connection: &Connection,
     sources: &Sources,

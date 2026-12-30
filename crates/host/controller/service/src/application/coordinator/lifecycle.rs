@@ -296,6 +296,10 @@ impl<H: ControllerHost> ControllerApplication<H> {
         Ok(())
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "102/100 lines on Linux cfg; keeps crash-hook plumbing explicit in single-lock create path"
+    )]
     pub(super) fn create_locked(
         &self,
         inner: &mut Inner<H>,

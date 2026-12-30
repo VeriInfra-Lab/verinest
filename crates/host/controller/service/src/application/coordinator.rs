@@ -147,6 +147,9 @@ pub struct ApplicationConfig {
     pub domain: String,
 }
 
+/// Shared deterministic crash-hook callback type for fault-injection tests.
+type CrashHook = Arc<dyn Fn(crate::CrashPoint) -> Result<(), JournalError> + Send + Sync>;
+
 struct Inner<H: ControllerHost> {
     journal: ControllerJournal,
     host: Arc<H>,
@@ -162,7 +165,7 @@ struct Inner<H: ControllerHost> {
     /// `observe_resume_wait` skips the redundant `setns` second Guest `/files`
     /// probe while still probing `ActivateVm` live. Never persisted.
     fresh_file_policy_activations: BTreeMap<u64, (core::Generation, core::Epoch)>,
-    crash_hook: Option<Arc<dyn Fn(crate::CrashPoint) -> Result<(), JournalError> + Send + Sync>>,
+    crash_hook: Option<CrashHook>,
 }
 
 impl<H: ControllerHost> Inner<H> {
@@ -224,15 +227,13 @@ pub struct ControllerApplication<H: ControllerHost> {
     internal_build_vms: bool,
     _evidence: PhantomData<fn() -> H::Evidence>,
     clock: Arc<dyn Clock>,
-    crash_hook: Option<Arc<dyn Fn(crate::CrashPoint) -> Result<(), JournalError> + Send + Sync>>,
+    crash_hook: Option<CrashHook>,
     last_advance_sqlite_commits: std::sync::atomic::AtomicU64,
 }
 
 /// Wrapper adapting an optional shared crash hook into a `CrashInjector`.
 /// Defaults to a no-op (`NeverCrash` equivalent) in production.
-pub(super) struct SharedCrashInjector(
-    Option<Arc<dyn Fn(crate::CrashPoint) -> Result<(), JournalError> + Send + Sync>>,
-);
+pub(super) struct SharedCrashInjector(Option<CrashHook>);
 
 impl crate::CrashInjector for SharedCrashInjector {
     fn hit(&mut self, point: crate::CrashPoint) -> Result<(), JournalError> {

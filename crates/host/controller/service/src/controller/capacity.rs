@@ -352,10 +352,7 @@ pub(super) fn truncate_wal(connection: &Connection) -> Result<(), JournalError> 
 /// Non-blocking `PRAGMA wal_checkpoint(PASSIVE)` invoked only when the WAL file
 /// exceeds a fraction of `max_wal_bytes`. Concurrent readers returning `busy != 0`
 /// are tolerated without raising spurious `MaintenanceCapacity` errors.
-pub(super) fn passive_checkpoint_if_needed(
-    connection: &Connection,
-    cap: &CapacityConfig,
-) -> Result<(), JournalError> {
+pub(super) fn passive_checkpoint_if_needed(connection: &Connection, cap: &CapacityConfig) {
     let threshold = (cap.max_wal_bytes / 4).clamp(1024 * 1024, 64 * 1024 * 1024);
     let wal_too_large = connection
         .path()
@@ -366,7 +363,7 @@ pub(super) fn passive_checkpoint_if_needed(
         })
         .is_some_and(|bytes| bytes >= threshold);
     if !wal_too_large {
-        return Ok(());
+        return;
     }
     let _ = connection.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
         Ok((
@@ -375,7 +372,6 @@ pub(super) fn passive_checkpoint_if_needed(
             row.get::<_, i64>(2)?,
         ))
     });
-    Ok(())
 }
 
 /// Best-effort idle WAL checkpoint for background `Maintenance`. Tries
@@ -540,7 +536,7 @@ impl SqlUsage {
     }
 }
 
-/// Cached incremental SQLite usage baseline keyed by `connection.total_changes()`.
+/// Cached incremental `SQLite` usage baseline keyed by `connection.total_changes()`.
 /// Invalidated whenever `PRAGMA data_version` changes or a rollback/error occurs.
 #[derive(Clone, Debug)]
 pub(super) struct SqlUsageSnapshot {
@@ -1474,16 +1470,8 @@ mod tests {
         assert!(populated > 0);
     }
 
-    #[test]
-    fn size_only_sql_usage_matches_legacy_select_star_and_enforces_limits() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("db");
-        let journal = populated_store(&path);
-        let conn = &journal.journal.connection;
-        let policy = checkpoint::config(conn).unwrap().unwrap();
-        let cap = policy.capacity.as_ref().unwrap();
-        // Seed one legacy empty `b"null"` row so `has_null_work_key` size
-        // accounting is exercised alongside lazy populated rows.
+    fn seed_legacy_empty_source_work_row(conn: &Connection) {
+        use sha2::Digest as _;
         let reserve: i64 = conn
             .query_row(
                 "SELECT reserve_bytes FROM controller_source_work_records LIMIT 1",
@@ -1498,13 +1486,25 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        use sha2::Digest as _;
         let empty_sha = sha2::Sha256::digest(b"null");
         conn.execute(
             "INSERT INTO controller_source_work_records(id,state_json,sha256,reserve_bytes,work_key) VALUES(?1,?2,?3,?4,NULL)",
             params![next_id, b"null".as_slice(), empty_sha.as_slice(), reserve],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn size_only_sql_usage_matches_legacy_select_star_and_enforces_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let journal = populated_store(&path);
+        let conn = &journal.journal.connection;
+        let policy = checkpoint::config(conn).unwrap().unwrap();
+        let cap = policy.capacity.as_ref().unwrap();
+        // Seed one legacy empty `b"null"` row so `has_null_work_key` size
+        // accounting is exercised alongside lazy populated rows.
+        seed_legacy_empty_source_work_row(conn);
 
         conn.execute_batch(
             "CREATE TABLE \"mixed\"\"types\" (

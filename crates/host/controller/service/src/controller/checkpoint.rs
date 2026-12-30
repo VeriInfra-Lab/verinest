@@ -410,7 +410,7 @@ pub(super) fn prepare_write(
     // Do NOT run blocking PRAGMA wal_checkpoint(TRUNCATE) before every write tx.
     // Non-blocking PASSIVE checkpoint runs only when WAL size exceeds threshold;
     // RESTART/TRUNCATE runs in background Maintenance when idle.
-    super::capacity::passive_checkpoint_if_needed(connection, cap)?;
+    super::capacity::passive_checkpoint_if_needed(connection, cap);
     drain_covered(connection, &policy, world, committed)?;
     let cut: u64 = connection.query_row(
         "SELECT input_cut FROM controller_checkpoint WHERE id=1",
@@ -436,7 +436,7 @@ pub(super) fn prepare_write(
         committed.invalidate();
         commit_housekeeping(tx)?;
         drain_covered(connection, &policy, world, committed)?;
-        super::capacity::passive_checkpoint_if_needed(connection, cap)?;
+        super::capacity::passive_checkpoint_if_needed(connection, cap);
     }
     Ok(())
 }

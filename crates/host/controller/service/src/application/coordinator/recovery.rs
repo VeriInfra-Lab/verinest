@@ -399,6 +399,10 @@ fn observe_recovery_action<H: WorkRecovery>(
     )
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "keeps crash-hook threading explicit without reshaping recovery validation"
+)]
 fn blocked_launch_configs<H: LaunchConfiguration>(
     journal: &mut ControllerJournal,
     host: &H,
@@ -890,6 +894,10 @@ fn close_released_executions(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "keeps ordered startup recovery and crash-hook plumbing in one lock window"
+)]
 pub(super) fn recover_locked<H: ControllerHost>(
     inner: &mut Inner<H>,
     selected: Option<core::SandboxId>,
