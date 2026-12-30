@@ -19,8 +19,6 @@ use std::{
     time::Duration,
 };
 
-#[path = "snapshot_restore/balloon.rs"]
-pub mod balloon;
 #[path = "snapshot_restore/template_create.rs"]
 pub mod template_create;
 #[path = "snapshot_restore/uffd.rs"]
@@ -519,34 +517,6 @@ impl Runtime {
         }
     }
 
-    /// Issue the only load for a fresh candidate, with data access closed.
-    /// The caller has durably acquired unique authority, source pin and space
-    /// for private RAM/disk/state before entry. Existing claims are rejected;
-    /// after any error use `observe_loaded_snapshot` on this same candidate.
-    /// The private RAM File backend lives until exact VMM exit and jail cleanup.
-    /// Neither a successful return nor dropping `bundle` ends that obligation.
-    /// # Errors
-    /// Every error preserves the claim, source and partial private materials.
-    pub fn load_paused_snapshot(
-        &self,
-        id: &str,
-        bundle: &SnapshotBundle,
-        layout: &SnapshotLayout,
-        manifest_sha256: [u8; 32],
-        work_sha256: [u8; 32],
-        options: SnapshotRestoreOptions,
-    ) -> Result<LoadedSnapshotObservation, RuntimeError> {
-        self.load_paused_snapshot_with_handoff(
-            id,
-            bundle,
-            layout,
-            manifest_sha256,
-            work_sha256,
-            options,
-            None,
-        )
-    }
-
     /// Issue the only load for a fresh candidate, optionally adopting a validated
     /// prewarmed network namespace shell when `prewarm_net` is `Some`.
     /// # Errors
@@ -839,7 +809,7 @@ impl Runtime {
             .map_err(std::io::Error::from)?,
         );
         self.stage_restore_kernel(id, &root, protected_boot_plan.is_some())?;
-        let backing = self.stage_restore_backing(&root, layout, bundle, track_dirty_pages)?;
+        let backing = self.stage_restore_backing(&root, layout, bundle)?;
         let diff_parent =
             self.prepare_restore_memory_backing(&backing, track_dirty_pages, mem_backend)?;
         let _rootfs_file = bundle.clone_for_restore(
@@ -1151,11 +1121,11 @@ impl Runtime {
         root: &File,
         layout: &SnapshotLayout,
         bundle: &SnapshotBundle,
-        track_dirty_pages: bool,
     ) -> Result<File, RuntimeError> {
         // Private File backing is charged to the same enforced material
-        // project BEFORE RAM/state files acquire shared extents. The writable disk
-        // remains in the separately reserved runtime position.
+        // project BEFORE RAM/state files acquire shared extents. Each restore
+        // receives an independent XFS FICLONE inode (0o400, nlink == 1) outside
+        // <store_root>, preserving startup service_data invariants.
         fs::mkdirat(root, "restore", Mode::RWXU).map_err(std::io::Error::from)?;
         let backing = File::from(
             fs::openat(
@@ -1173,21 +1143,12 @@ impl Runtime {
             self.config.vm_uid,
             self.config.vm_gid,
         )?;
-        if track_dirty_pages {
-            bundle.clone_for_restore(
-                &backing,
-                SnapshotArtifact::Memory,
-                self.config.vm_uid,
-                self.config.vm_gid,
-            )?;
-        } else {
-            bundle.link_or_clone_memory_for_restore(
-                layout,
-                &backing,
-                self.config.vm_uid,
-                self.config.vm_gid,
-            )?;
-        }
+        bundle.clone_for_restore(
+            &backing,
+            SnapshotArtifact::Memory,
+            self.config.vm_uid,
+            self.config.vm_gid,
+        )?;
         fs::fchown(
             &backing,
             Some(rustix::process::Uid::from_raw(self.config.vm_uid)),

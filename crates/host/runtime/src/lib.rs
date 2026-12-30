@@ -47,15 +47,14 @@ pub use linux::{
     VerifiedTemplateBundle, VmState, WORKCHECKPOINT_LEGACY_KERNEL_BYTES,
     WORKCHECKPOINT_LEGACY_KERNEL_SHA256, WorkcheckpointKernel, accepts_jail_witness_record,
     check_trusted_path, check_trusted_path_for_owner, clear_in_process_drained_cgroups_for_test,
-    configure_bundle_cache_capacity_for_retention, configure_reaper_capacity_for_slots,
-    configure_restore_prefetch_bytes, decide_jailer_launch_limits, decide_mmds_auth_config,
-    derive_bundle_cache_capacity, derive_max_helpers, inspect_template_snapshot_bundle,
+    configure_bundle_cache_capacity_for_retention, configure_merkle_leaf_queue_capacity_for_slots,
+    configure_reaper_capacity_for_slots, configure_restore_prefetch_bytes,
+    decide_jailer_launch_limits, decide_mmds_auth_config, derive_bundle_cache_capacity,
+    derive_max_helpers, derive_merkle_leaf_queue_capacity, inspect_template_snapshot_bundle,
     open_and_inspect_template_snapshot_bundle, open_and_inspect_template_snapshot_bundle_cached,
     read_unlaunched_prepare_intent_prewarm_shell_id, resolve_template_snapshot_dir,
     restore_prefetch_bytes, template_snapshot_cache_key, timing_log_enabled,
 };
-#[cfg(all(target_os = "linux", feature = "experimental-uffd-balloon"))]
-pub use linux::{balloon, uffd};
 #[cfg(target_os = "linux")]
 pub use snapshot_store::material_retirement::allow_artifact_retirement;
 
@@ -69,6 +68,3 @@ mod snapshot_policy;
 mod material_project;
 #[cfg(target_os = "linux")]
 pub use material_project::{MaterialProjectSettings, ProjectTool};
-
-#[cfg(target_os = "linux")]
-pub mod promote_diff;

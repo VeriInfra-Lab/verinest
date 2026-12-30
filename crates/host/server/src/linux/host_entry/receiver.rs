@@ -1,9 +1,6 @@
 //! Mandatory production ports share one original facade and trusted cache.
 mod checkpoint_preparation;
 mod checkpoint_restore;
-pub(super) use checkpoint_restore::start_restore_freeze_evidence;
-#[cfg(feature = "fork-acceptance-fault")]
-mod historical_fork_acceptance;
 
 use super::cache::TemplateCache;
 use axum::{
@@ -171,17 +168,6 @@ impl LifecycleReceiver for RegisteredHost {
                 return Err(ReceiveError::Conflict);
             }
         }
-        #[cfg(feature = "fork-acceptance-fault")]
-        let fault = {
-            if !call.valid_for(&context) {
-                return Err(ReceiveError::Conflict);
-            }
-            let plans = binding
-                .guest_plans(&call)
-                .map_err(|_| ReceiveError::Conflict)?;
-            historical_fork_acceptance::PartialStart::select(&config.root, &call, plans)
-                .map_err(|_| ReceiveError::Unavailable)?
-        };
         let count = call.branches.targets.len();
         let scope = call.material.scope.clone();
         let preparation_has_readers = !preparation.readers.is_empty();
@@ -208,8 +194,6 @@ impl LifecycleReceiver for RegisteredHost {
                     NativeSaveGuest(
                         driver,
                         std::time::Duration::from_millis(config.stream_timeout_ms.get()),
-                        #[cfg(feature = "fork-acceptance-fault")]
-                        fault,
                     )
                 }))
             })
@@ -323,8 +307,6 @@ impl LifecycleReceiver for RegisteredHost {
                     let guest = NativeSaveGuest(
                         control,
                         std::time::Duration::from_millis(config.stream_timeout_ms.get()),
-                        #[cfg(feature = "fork-acceptance-fault")]
-                        None,
                     );
                     if !call.observe {
                         guest.require_checkpoint_probe(&runtime, generation)?;
@@ -707,11 +689,7 @@ impl StatusReceiver for RegisteredHost {
     }
 }
 
-struct NativeSaveGuest(
-    NativeBranchControl,
-    std::time::Duration,
-    #[cfg(feature = "fork-acceptance-fault")] Option<historical_fork_acceptance::PartialStart>,
-);
+struct NativeSaveGuest(NativeBranchControl, std::time::Duration);
 
 impl NativeSaveGuest {
     fn require_checkpoint_probe(
@@ -755,14 +733,6 @@ impl sandproof_host_service::CheckpointGuestPort for NativeSaveGuest {
             return Err(ApplicationError::OutcomeUnknown);
         };
         Ok(reply)
-    }
-
-    fn capture_diagnostic(
-        &self,
-        request: &[u8],
-    ) -> Result<Vec<u8>, sandproof_controller_service::application::ApplicationError> {
-        self.0
-            .exchange_checkpoint(request, std::time::Duration::from_secs(1))
     }
 
     fn open_material(
@@ -825,10 +795,6 @@ impl sandproof_host_service::HistoricalPrepareGuest for NativeSaveGuest {
             self.capture(value)
                 .map_err(|_| sandproof_controller_service::JournalError::UnresolvedAction)
         };
-        #[cfg(feature = "fork-acceptance-fault")]
-        if let Some(fault) = &self.2 {
-            return fault.exchange(request, capture);
-        }
         capture(request)
     }
 

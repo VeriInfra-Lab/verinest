@@ -75,7 +75,7 @@ fn never_bound_position_resumes_after_owned_staging_obstruction_is_removed() {
                 .is_some_and(|parent| parent.ends_with("secrets"))
         })
         .unwrap();
-    let marker = node_staging::path(&secret).unwrap();
+    let marker = secret.with_file_name(".unknown-stage-marker");
     let bytes = b"isolated original pre-dispatch staging refusal\n";
     fs::write(&marker, bytes).unwrap();
     fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
@@ -500,8 +500,14 @@ fn concurrent_real_worker_state_lock_and_retirement_prevent_not_found() {
                     terminal: false,
                 })
                 .unwrap();
-                node_staging::write(&worker.config, &fence_path, &bytes, false).unwrap();
-                node_staging::inspect(&worker.config, &fence_path).unwrap();
+                node_staging::write_with_lock(
+                    &worker.config,
+                    &fence_path,
+                    &bytes,
+                    false,
+                    Some(&worker.node_state_lock),
+                )
+                .unwrap();
                 check_trusted_path(&fence_path).unwrap();
             }
         });

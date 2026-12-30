@@ -319,20 +319,6 @@ impl Runtime {
         self.capture_full_cloning(paused, layout, directory_key, limits, None, None)
     }
 
-    /// Capture full snapshot using an explicit [`DigestScheme`] (such as [`DigestScheme::Merkle4M`]).
-    /// # Errors
-    /// Preserves the original VMM and every partial source/store directory.
-    pub fn capture_full_into_with_scheme(
-        &self,
-        paused: &PausedOriginalVm,
-        layout: &SnapshotLayout,
-        directory_key: [u8; 32],
-        limits: FullCaptureLimits,
-        scheme: DigestScheme,
-    ) -> Result<CapturedFullSnapshot, RuntimeError> {
-        self.capture_full_cloning(paused, layout, directory_key, limits, Some(scheme), None)
-    }
-
     /// Observe clone/target-measurement/sync boundaries in controlled debug builds.
     /// Measurement is full logical content read progress, not physical writes. The
     /// original Full request, identity checks, files and publication are shared.
@@ -348,29 +334,6 @@ impl Runtime {
         observe: &mut impl FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>,
     ) -> Result<CapturedFullSnapshot, RuntimeError> {
         self.capture_full_cloning(paused, layout, directory_key, limits, None, Some(observe))
-    }
-
-    /// Observe clone/target-measurement/sync boundaries with an explicit [`DigestScheme`].
-    /// # Errors
-    /// An observation failure preserves the same original/partial materials.
-    #[cfg(debug_assertions)]
-    pub fn capture_full_into_observed_with_scheme(
-        &self,
-        paused: &PausedOriginalVm,
-        layout: &SnapshotLayout,
-        directory_key: [u8; 32],
-        limits: FullCaptureLimits,
-        scheme: DigestScheme,
-        observe: &mut impl FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>,
-    ) -> Result<CapturedFullSnapshot, RuntimeError> {
-        self.capture_full_cloning(
-            paused,
-            layout,
-            directory_key,
-            limits,
-            Some(scheme),
-            Some(observe),
-        )
     }
 
     fn prepare_capture_directory_and_diff(

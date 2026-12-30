@@ -33,13 +33,6 @@ pub enum JailObservation {
     Unregistered,
 }
 
-impl JailObservation {
-    #[must_use]
-    pub fn is_present(self) -> bool {
-        self != Self::Absent
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct DirectoryIdentity {

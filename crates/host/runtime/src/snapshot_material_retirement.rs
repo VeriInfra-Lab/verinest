@@ -372,7 +372,6 @@ impl SnapshotStore {
         }
         self.directory.sync_all()?;
         self.verify_capture_absence(plan)?;
-        super::bundle::shared_memory::remove_best_effort(&self.directory, &plan.key, self.owner);
         gc_merkle_leaves_best_effort(&self.directory, self.owner);
         Ok(())
     }
@@ -496,7 +495,7 @@ fn collect_live_merkle_hexes(
     Some(live)
 }
 
-fn gc_merkle_leaves_best_effort(store_dir: &File, owner: u32) {
+pub(super) fn gc_merkle_leaves_best_effort(store_dir: &File, owner: u32) {
     let Some(leaves_dir) = super::open_merkle_leaves_dir_if_exists(store_dir, owner) else {
         return;
     };

@@ -5,9 +5,6 @@ use super::{
 };
 use crate::RuntimeError;
 use rustix::fs::{self, Mode, OFlags};
-
-#[path = "snapshot_bundle/shared_memory.rs"]
-pub(super) mod shared_memory;
 use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
@@ -799,27 +796,6 @@ impl SnapshotBundle {
             .iter()
             .map(|entry| entry.measurement.clone())
             .collect()
-    }
-
-    /// Link `<destination_root>/restore-memory.bin` to the bundle's shared
-    /// read-only POSIX-ACL backing when supported, otherwise fall back cleanly
-    /// to a private `clone_for_restore`.
-    /// # Errors
-    /// Propagates integrity failures or private clone errors.
-    pub(crate) fn link_or_clone_memory_for_restore(
-        &self,
-        layout: &crate::SnapshotLayout,
-        destination_root: &File,
-        uid: u32,
-        gid: u32,
-    ) -> Result<File, RuntimeError> {
-        self.verify_unchanged()?;
-        match shared_memory::link_shared_memory_for_restore(self, layout, destination_root, uid)? {
-            shared_memory::SharedLinkOutcome::Linked(file) => Ok(file),
-            shared_memory::SharedLinkOutcome::FallbackPrivate => {
-                self.clone_for_restore(destination_root, SnapshotArtifact::Memory, uid, gid)
-            }
-        }
     }
 
     /// Clone an original sealed artifact into one fresh private jail inode.

@@ -97,7 +97,6 @@ fn original_release_position<'a>(
 fn released_node_files_absent(retired: &NodeRetirement) -> NodeResult<()> {
     for (path, _) in &retired.files {
         require_absent(path)?;
-        require_absent(&node_staging::path(path)?)?;
     }
     Ok(())
 }
@@ -637,9 +636,6 @@ impl LinuxWorker {
         let mut sandboxes = BTreeSet::new();
         for entry in fs::read_dir(self.config.state_dir.join("host-slots"))? {
             let entry = entry?;
-            if self.known_position_stage(&entry.path(), config.maintenance.max_host_slots)? {
-                continue;
-            }
             let stored: StoredPosition = read_json(&entry.path())?;
             self.validate_helper_gate(stored.position, &stored.helper_gate)?;
             if entry.path() != self.host_position_path(stored.position)
@@ -814,15 +810,7 @@ impl LinuxWorker {
                     require_known_node_entry(&expected, &path)?;
                     check_trusted_path(&path)?;
                 } else {
-                    let target = expected
-                        .iter()
-                        .find(|target| {
-                            node_staging::path(target)
-                                .as_ref()
-                                .is_ok_and(|stage| stage == &path)
-                        })
-                        .ok_or("unknown node-state entry blocks bounded reuse")?;
-                    node_staging::inspect(&self.config, target)?;
+                    return Err("unknown node-state entry blocks bounded reuse".into());
                 }
             }
         }
@@ -870,28 +858,6 @@ impl LinuxWorker {
         Ok(stored.helper_gate)
     }
 
-    fn known_position_stage(&self, path: &Path, maximum: u64) -> NodeResult<bool> {
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            return Ok(false);
-        };
-        let Some(number) = name
-            .strip_prefix('.')
-            .and_then(|name| name.strip_suffix(".json.stage"))
-        else {
-            return Ok(false);
-        };
-        let position = number.parse::<u64>()?;
-        if position >= maximum || position.to_string() != number {
-            return Err("unknown position stage".into());
-        }
-        let target = self.host_position_path(HostSlotId(position));
-        if node_staging::path(&target)? != path {
-            return Err("position stage path mismatch".into());
-        }
-        node_staging::inspect(&self.config, &target)?;
-        Ok(true)
-    }
-
     fn require_known_gate_entries(&self, maximum: u64) -> NodeResult<()> {
         let mapping: StoredMapping =
             read_json(&self.config.state_dir.join("host-slot-config.json"))?;
@@ -921,32 +887,23 @@ impl LinuxWorker {
                 check_optional_gate_marker(&entry.path())?;
                 continue;
             }
-            let (number, staged, inflight) = if let Some(number) = name
-                .strip_prefix('.')
-                .and_then(|name| name.strip_suffix(".lock.stage"))
-            {
-                (number, true, false)
-            } else if let Some(number) = name
+            let (number, inflight) = if let Some(number) = name
                 .strip_prefix(".staging-")
                 .and_then(|name| name.strip_suffix(".lock.inflight.json"))
             {
-                (number, false, true)
+                (number, true)
             } else if let Some(number) = name.strip_suffix(".lock.inflight.json") {
-                (number, false, true)
+                (number, true)
             } else {
                 (
                     name.strip_suffix(".lock")
                         .ok_or("unknown helper gate entry")?,
-                    false,
                     false,
                 )
             };
             let position = number.parse::<u64>()?;
             if position >= maximum || position.to_string() != number {
                 return Err("helper gate outside fixed range".into());
-            }
-            if staged {
-                node_staging::inspect(&self.config, &self.gate_path(HostSlotId(position)))?;
             }
             if inflight {
                 if mapping.phase != MappingPhase::Ready {
@@ -1009,7 +966,6 @@ impl LinuxWorker {
 
     fn initialize_position(&self, position: HostSlotId) -> NodeResult<()> {
         let target = self.host_position_path(position);
-        node_staging::cleanup(&self.config, &target)?;
         if target.try_exists()? {
             let stored: StoredPosition = read_json(&target)?;
             StoredPosition::initialize(
@@ -1022,9 +978,14 @@ impl LinuxWorker {
             return Ok(());
         }
         let gate_path = self.gate_path(position);
-        node_staging::cleanup(&self.config, &gate_path)?;
         if !gate_path.try_exists()? {
-            node_staging::write(&self.config, &gate_path, &self.gate_bytes(position)?, false)?;
+            node_staging::write_with_lock(
+                &self.config,
+                &gate_path,
+                &self.gate_bytes(position)?,
+                false,
+                Some(&self.node_state_lock),
+            )?;
         }
         check_trusted_path(&gate_path)?;
         let metadata = fs::symlink_metadata(&gate_path)?;
@@ -1061,7 +1022,9 @@ impl LinuxWorker {
         let directories = BOUNDED_STATE_DIRECTORIES.map(|name| self.config.state_dir.join(name));
         let config = &self.config.bounded_host;
         validate_limits(config)?;
-        node_staging::cleanup(&self.config, &mapping)?;
+        // Unconditionally sweep incomplete pooled staging entries on cold boot
+        // (including MappingPhase::Initializing before any mapping write).
+        node_staging::cleanup_staging_pool(&self.config)?;
         let initial = if mapping.try_exists()? {
             let stored: StoredMapping = read_json(&mapping)?;
             if stored.version != 1 || stored.config != self.config {
@@ -1102,9 +1065,6 @@ impl LinuxWorker {
         }
         for entry in fs::read_dir(&directories[0])? {
             let entry = entry?;
-            if self.known_position_stage(&entry.path(), config.maintenance.max_host_slots)? {
-                continue;
-            }
             let stored: StoredPosition = read_json(&entry.path())?;
             if stored.value.is_some()
                 || stored.position.0 >= config.maintenance.max_host_slots
@@ -1519,15 +1479,6 @@ impl LinuxWorker {
         unload_epoch: Option<core::Epoch>,
     ) -> NodeResult<NodeRetirement> {
         let binding = context.binding;
-        {
-            let _guard = self
-                .node_state_lock
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for path in self.retirement_paths(binding) {
-                node_staging::cleanup(&self.config, &path)?;
-            }
-        }
         if let Some(epoch) = unload_epoch {
             self.require_fence(binding.sandbox, epoch, false)?;
         } else if self.fence_path(binding.sandbox).try_exists()?
@@ -2201,7 +2152,7 @@ fn check_occupied_action(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     #[test]
     fn restore_original_routes_ignore_only_classified_siblings() {
         use std::num::NonZeroU16;
@@ -2894,7 +2845,7 @@ mod tests {
         }
     }
 
-    fn test_node_config(root: &Path) -> crate::NodeConfig {
+    pub(super) fn test_node_config(root: &Path) -> crate::NodeConfig {
         crate::NodeConfig {
             namespace: "0123456789abcdef".into(),
             state_dir: root.join("node"),
@@ -2926,12 +2877,20 @@ mod tests {
         let node_config = test_node_config(dir.path());
         let owner = rustix::process::geteuid().as_raw();
         let slot_count = 4_usize;
+        let lock = std::sync::RwLock::new(());
         for i in 0..slot_count {
             let target = slots_dir.join(format!("position-{i}.json"));
             let bytes = serde_json::to_vec(&serde_json::json!({ "seq": 0 })).unwrap();
-            node_staging::write_for_test(&node_config, &target, &bytes, false, owner).unwrap();
+            node_staging::write_with_lock_for_test(
+                &node_config,
+                &target,
+                &bytes,
+                false,
+                owner,
+                Some(&lock),
+            )
+            .unwrap();
         }
-        let lock = std::sync::RwLock::new(());
         let make_hints = || -> HashMap<(u64, core::Generation), HostSlotId> {
             (0..slot_count)
                 .map(|i| ((i as u64, 1), HostSlotId(i as u64)))
@@ -2980,7 +2939,6 @@ mod tests {
                             let path = entry.unwrap().path();
                             let name = path.file_name().unwrap().to_string_lossy();
                             assert!(!name.ends_with(".stage"), "transient stage dir {name}");
-                            node_staging::inspect_for_test(node_config, &path, owner).unwrap();
                             assert!(stamp_for_owner_test(&path, owner).unwrap().is_some());
                             let parsed: serde_json::Value =
                                 serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();

@@ -55,7 +55,9 @@ pub use crate::child_process::{
     DEFAULT_MIN_HELPERS, configure_reaper_capacity_for_slots, derive_max_helpers,
 };
 pub use crate::snapshot_store::{
-    FileStamp, configure_bundle_cache_capacity_for_retention, derive_bundle_cache_capacity,
+    FileStamp, configure_bundle_cache_capacity_for_retention,
+    configure_merkle_leaf_queue_capacity_for_slots, derive_bundle_cache_capacity,
+    derive_merkle_leaf_queue_capacity,
 };
 pub use snapshot_restore::template_create::{
     TEMPLATE_BUNDLE_CACHE_CAPACITY, TEMPLATE_MANIFEST_FILE, TEMPLATE_SEAL_INSTANCE_ID,
@@ -69,8 +71,6 @@ pub use snapshot_restore::{
     LoadedSnapshotObservation, LoadedSnapshotState, SnapshotRestoreOptions, UnloadedRestoreCleanup,
     configure_restore_prefetch_bytes, restore_prefetch_bytes,
 };
-#[cfg(feature = "experimental-uffd-balloon")]
-pub use snapshot_restore::{balloon, uffd};
 #[path = "snapshot_layout.rs"]
 mod snapshot_layout;
 pub use snapshot_layout::{FullMaterialRetirement, SnapshotLayout};
@@ -2024,30 +2024,6 @@ impl Runtime {
         Ok(())
     }
 
-    /// Discover claimed IDs without treating directory names as proof that a
-    /// VM is running. Each result must still be checked with `observe`.
-    ///
-    /// # Errors
-    /// Rejects invalid claim names and filesystem errors.
-    pub fn discover_ids(&self) -> Result<Vec<String>, RuntimeError> {
-        let mut ids = Vec::new();
-        let claims = self.config.chroot_base.join(".claims");
-        for entry in fs::read_dir(claims)? {
-            let entry = entry?;
-            if !entry.file_type()?.is_dir() {
-                return Err(RuntimeError::InvalidConfiguration("unexpected claim entry"));
-            }
-            let id = entry
-                .file_name()
-                .into_string()
-                .map_err(|_| RuntimeError::InvalidId)?;
-            validate_id(&id)?;
-            ids.push(id);
-        }
-        ids.sort();
-        Ok(ids)
-    }
-
     fn read_record(&self, id: &str) -> Result<ProcessRecord, RuntimeError> {
         self.validate_network_id(id)?;
         let path = self
@@ -2198,29 +2174,6 @@ impl Runtime {
     ) -> Result<Vec<u8>, RuntimeError> {
         let _gate = self.acquire_helper_gate()?;
         self.exchange_hot_fanout_control(id, expected, request, Duration::from_secs(2))
-    }
-
-    /// Connect to the protected control socket of this exact opted-in VMM.
-    ///
-    /// The caller holds the original runtime's helper gate and accepted work.
-    /// The returned stream still needs the Firecracker CONNECT handshake.
-    /// # Errors
-    /// Rejects an ordinary or replaced runtime, mismatched socket peer, or
-    /// indeterminate Firecracker configuration.
-    pub fn connect_hot_fanout_control(
-        &self,
-        id: &str,
-        expected: &RuntimeProcessIdentity,
-        timeout: Duration,
-    ) -> Result<UnixStream, RuntimeError> {
-        let deadline =
-            Instant::now()
-                .checked_add(timeout)
-                .ok_or(RuntimeError::InvalidConfiguration(
-                    "hot fan-out deadline overflow",
-                ))?;
-        let (_, _, stream) = self.connect_hot_fanout_before(id, expected, deadline)?;
-        Ok(stream)
     }
 
     /// Start a raw checkpoint exchange on the original verified VMM socket.

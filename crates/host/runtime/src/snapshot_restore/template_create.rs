@@ -561,8 +561,6 @@ pub struct TemplateSnapshotSpec {
     pub track_dirty_pages: bool,
     /// Whether `/snapshot/load` should immediately resume the loaded vCPUs.
     pub resume_vm: bool,
-    /// Optional post-load `PATCH /balloon` target (MiB) if template has balloon.
-    pub balloon_amount_mib: Option<u32>,
     /// API timeout for `/snapshot/load`.
     pub timeout: Duration,
 }
@@ -581,7 +579,6 @@ impl TemplateSnapshotSpec {
             mem_backend: MemBackend::default_restore_file(),
             track_dirty_pages: true,
             resume_vm: false,
-            balloon_amount_mib: None,
             timeout,
         }
     }
@@ -591,19 +588,9 @@ impl TemplateSnapshotSpec {
 #[derive(Debug)]
 pub struct StagedTemplateFiles {
     pub backing_dir: File,
-    #[allow(dead_code)]
-    pub state_stamp: FileStamp,
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub memory_stamp: FileStamp,
-    #[allow(dead_code)]
-    pub disk_stamp: FileStamp,
-    #[allow(dead_code)]
-    pub state_bytes: u64,
-    #[allow(dead_code)]
-    pub memory_bytes: u64,
-    #[allow(dead_code)]
-    pub disk_bytes: u64,
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub clone_elapsed: Duration,
 }
 
@@ -760,13 +747,6 @@ impl TemplateSnapshotCreate {
             ));
         }
         Ok(request)
-    }
-
-    /// Access the validated specification.
-    #[must_use]
-    #[allow(dead_code)]
-    pub const fn spec(&self) -> &TemplateSnapshotSpec {
-        &self.spec
     }
 }
 
@@ -1038,7 +1018,7 @@ fn stage_verified_template_files(
     target_group: u32,
     use_file_backend: bool,
     _track_dirty_pages: bool,
-    start: Instant,
+    #[cfg_attr(not(test), allow(unused_variables))] start: Instant,
 ) -> Result<StagedTemplateFiles, RuntimeError> {
     matches_entry(&bundle.dir, OsStr::new(BASE_STATE_FILE), &bundle.base_state)?;
     matches_entry(&bundle.dir, OsStr::new(BASE_MEMORY_FILE), &bundle.base_mem)?;
@@ -1066,7 +1046,7 @@ fn stage_verified_template_files(
         layout.assign_new_capture_project(&backing_dir)?;
     }
 
-    let (state_file, state_stamp, state_bytes) = clone_into_jail(
+    let (state_file, _state_stamp, _state_bytes) = clone_into_jail(
         &bundle.base_state,
         &backing_dir,
         RESTORE_STATE_FILE,
@@ -1074,7 +1054,8 @@ fn stage_verified_template_files(
         0o400,
         false,
     )?;
-    let (memory_file, memory_stamp, memory_bytes) = clone_into_jail(
+    #[cfg_attr(not(test), allow(unused_variables))]
+    let (memory_file, memory_stamp, _memory_bytes) = clone_into_jail(
         &bundle.base_mem,
         &backing_dir,
         RESTORE_MEMORY_FILE,
@@ -1082,7 +1063,7 @@ fn stage_verified_template_files(
         0o400,
         use_file_backend,
     )?;
-    let (disk_file, disk_stamp, disk_bytes) = clone_into_jail(
+    let (disk_file, _disk_stamp, _disk_bytes) = clone_into_jail(
         &bundle.base_rootfs,
         jail_root,
         ROOTFS_FILE,
@@ -1111,12 +1092,9 @@ fn stage_verified_template_files(
 
     Ok(StagedTemplateFiles {
         backing_dir,
-        state_stamp,
+        #[cfg(test)]
         memory_stamp,
-        disk_stamp,
-        state_bytes,
-        memory_bytes,
-        disk_bytes,
+        #[cfg(test)]
         clone_elapsed: start.elapsed(),
     })
 }
@@ -1237,7 +1215,6 @@ struct TemplateRestoreHooks<'a> {
     api_call: ApiExchangeFn<'a>,
     observe_loaded: &'a mut dyn FnMut() -> Result<LoadedSnapshotObservation, RuntimeError>,
     persist_loaded: &'a mut dyn FnMut(&LoadedRecord) -> Result<(), RuntimeError>,
-    patch_balloon: &'a mut dyn FnMut(u32) -> Result<(), RuntimeError>,
     configure_mmds: &'a mut dyn FnMut() -> Result<(), RuntimeError>,
 }
 
@@ -1349,9 +1326,7 @@ fn execute_template_restore_flow(
         "template loaded record persistence out of order",
     )?;
 
-    if let Some(balloon_mib) = spec.balloon_amount_mib {
-        (hooks.patch_balloon)(balloon_mib)?;
-    }
+    // Balloon support has been removed; resume proceeds directly after validation.
     if !permits_template_activate(phase, spec.resume_vm) {
         if !spec.resume_vm {
             return Ok(paused);
@@ -1367,40 +1342,13 @@ impl Runtime {
     /// Fast-create a sandbox from a pre-warmed read-only Base Template Snapshot
     /// (`base-state.bin`, `base-mem.bin`, `base-rootfs.ext4`) using zero-copy
     /// XFS `ioctl_ficlone` and Firecracker `/snapshot/load`.
-    ///
-    /// When `track_dirty_pages` is `true`, even the sandbox's very first Pause
-    /// (Cycle 0) is tracked via [`RestoreIntent`] + [`LoadedRecord`] so
-    /// `snapshot_diff` captures Cycle 0 as an incremental Diff Pause.
-    ///
-    /// # Errors
-    /// Returns [`RuntimeError`] if validation, cloning, jail launch, or
-    /// `/snapshot/load` fails.
-    pub fn create_from_template_snapshot(
-        &self,
-        id: &str,
-        template_dir: &Path,
-        layout: Option<&SnapshotLayout>,
-        track_dirty_pages: bool,
-        resume_vm: bool,
-        timeout: Duration,
-    ) -> Result<LoadedSnapshotObservation, RuntimeError> {
-        self.create_from_template_snapshot_with_handoff(
-            id,
-            template_dir,
-            layout,
-            track_dirty_pages,
-            resume_vm,
-            timeout,
-            None,
-        )
-    }
-
     /// Fast-create a sandbox from a pre-warmed read-only Base Template Snapshot,
     /// optionally adopting a prewarmed network namespace handoff.
     ///
     /// # Errors
     /// Returns [`RuntimeError`] if validation, network adoption, cloning,
     /// jail launch, or `/snapshot/load` fails.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn create_from_template_snapshot_with_handoff(
         &self,
@@ -1417,120 +1365,6 @@ impl Runtime {
         spec.track_dirty_pages = track_dirty_pages;
         spec.resume_vm = resume_vm;
         self.create_from_template_snapshot_inner(id, &spec, layout, prewarm_net, |_, _| Ok(()))
-    }
-
-    /// Fast-create a sandbox from an already-opened, already-verified
-    /// [`VerifiedTemplateBundle`] without re-opening the template path.
-    ///
-    /// # Errors
-    /// Returns [`RuntimeError`] if validation, bundle inspection checks,
-    /// network adoption, cloning, jail launch, or `/snapshot/load` fails.
-    #[allow(clippy::too_many_arguments)]
-    pub fn create_from_verified_template_snapshot_with_handoff(
-        &self,
-        id: &str,
-        bundle: &VerifiedTemplateBundle,
-        layout: Option<&SnapshotLayout>,
-        track_dirty_pages: bool,
-        resume_vm: bool,
-        timeout: Duration,
-        prewarm_net: Option<&PrewarmedNetworkHandoff>,
-    ) -> Result<LoadedSnapshotObservation, RuntimeError> {
-        let mut spec = TemplateSnapshotSpec::for_fast_create(
-            &bundle.template_dir,
-            self.config.memory_mib,
-            timeout,
-        );
-        spec.track_dirty_pages = track_dirty_pages;
-        spec.resume_vm = resume_vm;
-        self.validate_template_launch_preconditions(id, &spec, layout, prewarm_net)?;
-        self.create_from_template_snapshot_with_bundle_inner(
-            id,
-            &spec,
-            bundle,
-            layout,
-            prewarm_net,
-            None,
-            || prewarm_net.cloned(),
-            || {},
-            |_, _| Ok(()),
-        )
-    }
-
-    /// Fast-create a sandbox from an already-opened, already-verified
-    /// [`VerifiedTemplateBundle`], claiming a prewarmed network shell lazily
-    /// only after claim, `prepare-intent.json`, jail, and cgroup are durable.
-    ///
-    /// # Errors
-    /// Returns [`RuntimeError`] if validation, bundle inspection checks,
-    /// network adoption, cloning, jail launch, or `/snapshot/load` fails.
-    #[allow(clippy::too_many_arguments)]
-    pub fn create_from_verified_template_snapshot_with_lazy_handoff(
-        &self,
-        id: &str,
-        bundle: &VerifiedTemplateBundle,
-        layout: Option<&SnapshotLayout>,
-        track_dirty_pages: bool,
-        resume_vm: bool,
-        timeout: Duration,
-        claim_prewarm: impl FnOnce() -> Option<PrewarmedNetworkHandoff>,
-    ) -> Result<LoadedSnapshotObservation, RuntimeError> {
-        let mut spec = TemplateSnapshotSpec::for_fast_create(
-            &bundle.template_dir,
-            self.config.memory_mib,
-            timeout,
-        );
-        spec.track_dirty_pages = track_dirty_pages;
-        spec.resume_vm = resume_vm;
-        self.validate_template_launch_preconditions(id, &spec, layout, None)?;
-        self.create_from_verified_template_snapshot_with_prewarm_intent(
-            id,
-            bundle,
-            layout,
-            track_dirty_pages,
-            resume_vm,
-            timeout,
-            None,
-            claim_prewarm,
-        )
-    }
-
-    /// Fast-create a sandbox from a verified template bundle, persisting
-    /// `prewarm_shell_id` in `prepare-intent.json` before invoking `claim_prewarm`.
-    /// # Errors
-    /// Returns [`RuntimeError`] if validation, bundle inspection checks,
-    /// network adoption, cloning, jail launch, or `/snapshot/load` fails.
-    #[allow(clippy::too_many_arguments)]
-    pub fn create_from_verified_template_snapshot_with_prewarm_intent(
-        &self,
-        id: &str,
-        bundle: &VerifiedTemplateBundle,
-        layout: Option<&SnapshotLayout>,
-        track_dirty_pages: bool,
-        resume_vm: bool,
-        timeout: Duration,
-        prewarm_shell_id: Option<String>,
-        claim_prewarm: impl FnOnce() -> Option<PrewarmedNetworkHandoff>,
-    ) -> Result<LoadedSnapshotObservation, RuntimeError> {
-        let mut spec = TemplateSnapshotSpec::for_fast_create(
-            &bundle.template_dir,
-            self.config.memory_mib,
-            timeout,
-        );
-        spec.track_dirty_pages = track_dirty_pages;
-        spec.resume_vm = resume_vm;
-        self.validate_template_launch_preconditions(id, &spec, layout, None)?;
-        self.create_from_template_snapshot_with_bundle_inner(
-            id,
-            &spec,
-            bundle,
-            layout,
-            None,
-            prewarm_shell_id,
-            claim_prewarm,
-            || {},
-            |_, _| Ok(()),
-        )
     }
 
     /// Fast-create a sandbox from a verified template bundle, persisting
@@ -1572,45 +1406,6 @@ impl Runtime {
             release_prewarm,
             |_, _| Ok(()),
         )
-    }
-
-    /// Fast-create a sandbox from a Base Template Snapshot using a host
-    /// `userfaultfd` pager listening on `uffd_uds_path` inside the jail chroot.
-    ///
-    /// `prepare_uffd` receives `(jail_root, restore_memory_path)` after private
-    /// XFS `ficlone` staging and sync, right before `PUT /snapshot/load`.
-    /// # Errors
-    /// Returns [`RuntimeError`] if validation, cloning, UFFD setup, or load fails.
-    #[allow(clippy::too_many_arguments)]
-    pub fn create_from_template_snapshot_with_uffd(
-        &self,
-        id: &str,
-        template_dir: &Path,
-        layout: Option<&SnapshotLayout>,
-        uffd_uds_path: &str,
-        track_dirty_pages: bool,
-        resume_vm: bool,
-        timeout: Duration,
-        prepare_uffd: impl FnOnce(&Path, &Path) -> Result<(), RuntimeError>,
-    ) -> Result<LoadedSnapshotObservation, RuntimeError> {
-        let mut spec =
-            TemplateSnapshotSpec::for_fast_create(template_dir, self.config.memory_mib, timeout);
-        spec.mem_backend = MemBackend::Uffd {
-            uds_path: uffd_uds_path.to_owned(),
-        };
-        spec.track_dirty_pages = track_dirty_pages;
-        spec.resume_vm = resume_vm;
-        self.create_from_template_snapshot_inner(id, &spec, layout, None, prepare_uffd)
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn create_from_template_snapshot_with_spec(
-        &self,
-        id: &str,
-        spec: &TemplateSnapshotSpec,
-        layout: Option<&SnapshotLayout>,
-    ) -> Result<LoadedSnapshotObservation, RuntimeError> {
-        self.create_from_template_snapshot_inner(id, spec, layout, None, |_, _| Ok(()))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1725,6 +1520,7 @@ impl Runtime {
         Ok(())
     }
 
+    #[cfg(test)]
     fn create_from_template_snapshot_inner(
         &self,
         id: &str,
@@ -1909,7 +1705,6 @@ impl Runtime {
                 persist_loaded: &mut |loaded| {
                     self.write_new_record(&claim.join("restore-loaded.json"), loaded)
                 },
-                patch_balloon: &mut |balloon_mib| self.patch_balloon(id, balloon_mib),
                 configure_mmds: &mut || self.configure_access_metadata(id),
             },
         )
@@ -2699,7 +2494,6 @@ mod tests {
                     events.borrow_mut().push("persist_loaded".into());
                     Ok(())
                 },
-                patch_balloon: &mut |_| unreachable!(),
                 configure_mmds: &mut || {
                     assert!(claim.join("restore-loaded.json").exists());
                     assert_eq!(vm_state.get(), LoadedSnapshotState::Paused);

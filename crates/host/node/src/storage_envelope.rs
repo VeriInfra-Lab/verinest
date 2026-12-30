@@ -133,9 +133,9 @@ impl HostMetadataEnvelope {
             )?,
             helper_files,
         )?;
-        // Shared roots: state_dir, each node child, each bounded child, .claims.
+        // Shared roots: state_dir, .staging pool, each node child, each bounded child, .claims.
         let roots = add(
-            add(2, count(NODE_STATE_DIRECTORIES.len())?)?,
+            add(3, count(NODE_STATE_DIRECTORIES.len())?)?,
             count(host_slots::BOUNDED_STATE_DIRECTORIES.len())?,
         )?;
         let directory_count = add(add(roots, live)?, targets)?;

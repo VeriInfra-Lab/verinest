@@ -293,6 +293,7 @@ struct PrewarmPoolInner {
     preparing_count: u32,
     ready: VecDeque<PrewarmSlotEntry>,
     reserved: BTreeMap<String, PrewarmSlotEntry>,
+    quarantined: Vec<PrewarmSlotEntry>,
 }
 
 /// Thread-safe, `tokio`-free pool of fresh-empty prewarmed network shells.
@@ -677,11 +678,17 @@ impl PrewarmPool {
         if let Err(err) = self.delete_netns_if_present(&disk_meta.netns_name) {
             let mut quarantined_meta = disk_meta;
             quarantined_meta.state = PrewarmSlotState::Quarantined;
-            let _ = self.write_meta(&entry.shell_dir, &quarantined_meta, true);
+            let write_res = self.write_meta(&entry.shell_dir, &quarantined_meta, true);
             let mut retracked = entry;
             retracked.meta = quarantined_meta;
-            let mut inner = self.lock_inner();
-            inner.ready.push_back(retracked);
+            // Never push Quarantined shells back into inner.ready.
+            self.lock_inner().quarantined.push(retracked);
+            if let Err(write_err) = write_res {
+                return Err(format!(
+                    "{err}; failed to persist quarantined prewarm meta: {write_err}"
+                )
+                .into());
+            }
             return Err(err);
         }
         if entry.shell_dir.exists() {
@@ -788,23 +795,23 @@ impl PrewarmPool {
 
     /// Graceful shutdown reclamation: tears down ONLY idle `ReadyFresh` shells
     /// still tracked in `inner.ready`, never touching in-flight `Claimed` shells.
+    /// Pops entries one-by-one so an error on one shell never drops or leaks
+    /// the remaining ready shells.
     ///
     /// # Errors
     /// Fails closed if any tracked entry is tenant-bound, corrupted, or cannot be
     /// cleanly deleted.
     pub fn reclaim_idle_ready_shells_on_shutdown(&self) -> NodeResult<u32> {
-        let entries: Vec<PrewarmSlotEntry> = {
-            let mut inner = self.lock_inner();
-            inner.ready.drain(..).collect()
-        };
         let mut reclaimed: u32 = 0;
-        for entry in entries {
+        while let Some(entry) = self.lock_inner().ready.pop_front() {
             if entry.meta.ever_bound_to_tenant || entry.meta.state != PrewarmSlotState::ReadyFresh {
-                return Err(format!(
+                let err: Box<dyn std::error::Error> = format!(
                     "refusing shutdown reclaim of non-fresh shell {}",
                     entry.shell_id
                 )
-                .into());
+                .into();
+                self.lock_inner().quarantined.push(entry);
+                return Err(err);
             }
             let disk_meta = self.read_trusted_meta(&entry.shell_dir)?;
             if disk_meta.ever_bound_to_tenant
@@ -814,19 +821,28 @@ impl PrewarmPool {
                 || disk_meta.pool_epoch != self.pool_epoch
                 || disk_meta.host_boot_id != self.host_boot_id
             {
-                return Err(format!(
+                let err: Box<dyn std::error::Error> = format!(
                     "refusing shutdown reclaim of non-fresh or mismatched shell {} on disk",
                     entry.shell_id
                 )
-                .into());
+                .into();
+                self.lock_inner().quarantined.push(entry);
+                return Err(err);
             }
             if let Err(err) = self.delete_netns_if_present(&disk_meta.netns_name) {
                 let mut quarantined_meta = disk_meta;
                 quarantined_meta.state = PrewarmSlotState::Quarantined;
-                let _ = self.write_meta(&entry.shell_dir, &quarantined_meta, true);
+                let write_res = self.write_meta(&entry.shell_dir, &quarantined_meta, true);
                 let mut retracked = entry;
                 retracked.meta = quarantined_meta;
-                self.lock_inner().ready.push_back(retracked);
+                // Never push Quarantined shells back into inner.ready.
+                self.lock_inner().quarantined.push(retracked);
+                if let Err(write_err) = write_res {
+                    return Err(format!(
+                        "{err}; failed to persist quarantined prewarm meta: {write_err}"
+                    )
+                    .into());
+                }
                 return Err(err);
             }
             if entry.shell_dir.exists() {
@@ -841,14 +857,27 @@ impl PrewarmPool {
     /// network namespace under `self.netns_dir`, skipping `NotFound` entries
     /// and failing closed on symlinks, non-regular files, or untrusted owners.
     ///
+    /// Half-handed-off slots whose `.claims/<vm>/prepare-intent.json` has no
+    /// `record.json` yet and records a `prewarm_shell_id` are excluded so a
+    /// `SIGKILL` between `mount_bind` and `remove_dir_all` never causes
+    /// `RejectAmbiguousResource` during cold-boot reconciliation.
+    ///
     /// # Errors
     /// Returns an error if any active VM netns entry is untrusted or unreadable.
     pub(crate) fn collect_active_bound_netns_ids(
         &self,
         active_bound_names: &BTreeSet<String>,
     ) -> NodeResult<BTreeSet<(u64, u64)>> {
+        let claims_dir = self.chroot_base.join(".claims");
         let mut ids = BTreeSet::new();
         for name in active_bound_names {
+            let entry_dir = claims_dir.join(name);
+            if matches!(
+                sandbox_runtime::read_unlaunched_prepare_intent_prewarm_shell_id(&entry_dir, name),
+                Ok(Some(_))
+            ) {
+                continue;
+            }
             let path = self.netns_dir.join(name);
             match fs::symlink_metadata(&path) {
                 Ok(metadata)
@@ -1984,6 +2013,109 @@ mod tests {
         std::os::unix::fs::symlink(&target, netns.join(&symlink_vm)).unwrap();
         let symlink_set = BTreeSet::from([symlink_vm]);
         assert!(pool.collect_active_bound_netns_ids(&symlink_set).is_err());
+
+        // Half-handed-off slot (prepare-intent.json with prewarm_shell_id and
+        // no record.json) must be excluded from active_bound_netns_ids so a
+        // SIGKILL between mount_bind and remove_dir_all never triggers
+        // RejectAmbiguousResource during cold-boot reconciliation.
+        let half_vm = "vm-0123456789abcdef-3".to_owned();
+        let shell_id = format!("{PREWARM_PREFIX}0123456789abcdef-99");
+        let half_netns = pool.netns_dir.join(&half_vm);
+        fs::write(&half_netns, b"netns").unwrap();
+        let claim_dir = pool.chroot_base.join(".claims").join(&half_vm);
+        fs::create_dir_all(&claim_dir).unwrap();
+        fs::set_permissions(
+            pool.chroot_base.join(".claims"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        fs::set_permissions(&claim_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let intent_json = serde_json::json!({
+            "version": 1,
+            "resource_id": half_vm,
+            "host_slot": null,
+            "jail": {
+                "version": 1,
+                "resource_id": half_vm,
+                "host_slot": null,
+                "vm_uid": 60001,
+                "vm_gid": 60001,
+                "parent": {
+                    "device": 1,
+                    "inode": 42,
+                    "birth_seconds": 1,
+                    "birth_nanoseconds": 0
+                }
+            },
+            "private_netns": true,
+            "prewarm_shell_id": shell_id
+        });
+        let intent_path = claim_dir.join("prepare-intent.json");
+        fs::write(&intent_path, serde_json::to_vec(&intent_json).unwrap()).unwrap();
+        fs::set_permissions(&intent_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            sandbox_runtime::read_unlaunched_prepare_intent_prewarm_shell_id(&claim_dir, &half_vm)
+                .unwrap()
+                .as_deref(),
+            Some(shell_id.as_str())
+        );
+        assert!(
+            pool.collect_active_bound_netns_ids(&BTreeSet::from([half_vm]))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn shutdown_reclaim_pops_one_by_one_and_never_requeues_quarantined() {
+        let dir = tempfile::tempdir().unwrap();
+        let chroot = dir.path().join("chroot");
+        let netns = dir.path().join("netns");
+        fs::create_dir(&chroot).unwrap();
+        fs::create_dir(&netns).unwrap();
+        let pool = test_pool(chroot, netns, 2, 102, "boot-q");
+        let bad = PrewarmSlotEntry {
+            shell_id: format!("{PREWARM_PREFIX}0123456789abcdef-1"),
+            shell_dir: pool.prewarm_root().join("bad"),
+            meta: PrewarmShellMeta {
+                shell_id: format!("{PREWARM_PREFIX}0123456789abcdef-1"),
+                netns_name: format!("{PREWARM_PREFIX}0123456789abcdef-1"),
+                netns_inode: 1,
+                netns_device: 1,
+                pool_epoch: 102,
+                host_boot_id: "boot-q".into(),
+                ever_bound_to_tenant: true,
+                state: PrewarmSlotState::ReadyFresh,
+            },
+        };
+        let second = PrewarmSlotEntry {
+            shell_id: format!("{PREWARM_PREFIX}0123456789abcdef-2"),
+            shell_dir: pool.prewarm_root().join("second"),
+            meta: PrewarmShellMeta {
+                shell_id: format!("{PREWARM_PREFIX}0123456789abcdef-2"),
+                netns_name: format!("{PREWARM_PREFIX}0123456789abcdef-2"),
+                netns_inode: 2,
+                netns_device: 1,
+                pool_epoch: 102,
+                host_boot_id: "boot-q".into(),
+                ever_bound_to_tenant: false,
+                state: PrewarmSlotState::ReadyFresh,
+            },
+        };
+        {
+            let mut inner = pool.lock_inner();
+            inner.ready.push_back(bad);
+            inner.ready.push_back(second);
+        }
+        assert!(pool.reclaim_idle_ready_shells_on_shutdown().is_err());
+        let inner = pool.lock_inner();
+        // First bad shell moved to quarantined (not re-queued); second shell remains in ready.
+        assert_eq!(inner.quarantined.len(), 1);
+        assert_eq!(inner.ready.len(), 1);
+        assert_eq!(
+            inner.ready[0].shell_id,
+            format!("{PREWARM_PREFIX}0123456789abcdef-2")
+        );
     }
 
     #[test]

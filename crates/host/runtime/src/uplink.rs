@@ -707,6 +707,37 @@ fn parse_conntrack_frame(
     })
 }
 
+fn disable_netns_interface_ipv6(netns_id: &str, iface: &str) -> Result<(), RuntimeError> {
+    let netns_path = format!("/run/netns/{netns_id}");
+    let sysctl_path = format!("/proc/sys/net/ipv6/conf/{iface}/disable_ipv6");
+    let netns_file = std::fs::File::open(&netns_path)?;
+    let handle = std::thread::Builder::new()
+        .name("netns-ipv6-disable".to_owned())
+        .spawn(move || -> Result<(), RuntimeError> {
+            use rustix::fd::AsFd as _;
+            rustix::thread::move_into_link_name_space(
+                netns_file.as_fd(),
+                Some(rustix::thread::LinkNameSpaceType::Network),
+            )
+            .map_err(std::io::Error::from)?;
+            match std::fs::write(&sysctl_path, b"1\n") {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(err) => return Err(RuntimeError::Io(err)),
+            }
+            let readback = std::fs::read_to_string(&sysctl_path)?;
+            if readback.trim() != "1" {
+                return Err(RuntimeError::Protocol(
+                    "failed to verify disable_ipv6=1 inside network namespace",
+                ));
+            }
+            Ok(())
+        })?;
+    handle
+        .join()
+        .map_err(|_| RuntimeError::Protocol("netns disable_ipv6 worker panicked"))?
+}
+
 fn netlink_netfilter_dump(
     request: &[u8; 20],
     recv_buf_size: Option<usize>,
@@ -722,11 +753,12 @@ fn netlink_netfilter_dump(
     if let Some(size) = recv_buf_size {
         let _ = rustix::net::sockopt::set_socket_recv_buffer_size(&sock, size);
     }
-    let _ = rustix::net::sockopt::set_socket_timeout(
+    rustix::net::sockopt::set_socket_timeout(
         &sock,
         rustix::net::sockopt::Timeout::Recv,
         Some(Duration::from_secs(5)),
-    );
+    )
+    .map_err(std::io::Error::from)?;
     rustix::net::bind(&sock, &rustix::net::netlink::SocketAddrNetlink::new(0, 0))
         .map_err(std::io::Error::from)?;
     let sent = loop {
@@ -1712,17 +1744,7 @@ impl Runtime {
                 "up",
             ],
         )?;
-        let _ = self.run_ip(
-            "disable namespace uplink IPv6",
-            &[
-                "netns",
-                "exec",
-                id,
-                "/usr/sbin/sysctl",
-                "-w",
-                "net.ipv6.conf.uplink0.disable_ipv6=1",
-            ],
-        );
+        disable_netns_interface_ipv6(id, "uplink0")?;
         self.run_ip(
             "route namespace egress",
             &[

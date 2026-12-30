@@ -636,6 +636,7 @@ impl LinuxWorker {
             usize::try_from(config.bounded_host.maintenance.max_host_slots).unwrap_or(usize::MAX);
         sandbox_runtime::configure_reaper_capacity_for_slots(max_slots);
         sandbox_runtime::configure_bundle_cache_capacity_for_retention(max_slots);
+        sandbox_runtime::configure_merkle_leaf_queue_capacity_for_slots(max_slots);
         let host_boot_id = prewarm_pool::read_host_boot_id()?;
         let pool_epoch = generate_pool_epoch();
         let prewarm_pool = prewarm_pool::PrewarmPool::new(
@@ -703,6 +704,14 @@ impl LinuxWorker {
     ///
     /// # Errors
     /// Fails closed if any prewarm-prefixed resource is ambiguous or tenant-bound.
+    pub fn collect_active_bound_netns_ids(
+        &self,
+        active_bound_names: &std::collections::BTreeSet<String>,
+    ) -> NodeResult<std::collections::BTreeSet<(u64, u64)>> {
+        self.prewarm_pool
+            .collect_active_bound_netns_ids(active_bound_names)
+    }
+
     pub fn reclaim_unbound_prewarm_shells(
         &self,
         active_bound_names: &BTreeSet<String>,
@@ -843,13 +852,6 @@ impl LinuxWorker {
     }
 
     fn sync_node_record(&self, path: &Path) -> NodeResult<()> {
-        {
-            let _guard = self
-                .node_state_lock
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            node_staging::cleanup(&self.config, path)?;
-        }
         File::open(path.parent().ok_or("node record parent")?)?.sync_all()?;
         Ok(())
     }

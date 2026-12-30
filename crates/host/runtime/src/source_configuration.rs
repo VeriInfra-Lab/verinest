@@ -122,9 +122,70 @@ fn original_file(original: &OriginalVmSource, name: &str) -> Result<File, Runtim
     Ok(file)
 }
 
-fn readonly_root_digest_cache() -> &'static Mutex<HashMap<ImmutableFileKey, [u8; 32]>> {
-    static CACHE: OnceLock<Mutex<HashMap<ImmutableFileKey, [u8; 32]>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+struct BoundedDigestCache {
+    entries: HashMap<ImmutableFileKey, [u8; 32]>,
+    order: std::collections::VecDeque<ImmutableFileKey>,
+    capacity: usize,
+}
+
+impl BoundedDigestCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::with_capacity(capacity.min(64)),
+            order: std::collections::VecDeque::with_capacity(capacity.min(64)),
+            capacity: capacity.max(1),
+        }
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn get(&mut self, key: &ImmutableFileKey) -> Option<[u8; 32]> {
+        let digest = self.entries.get(key).copied()?;
+        if self.order.back() != Some(key) {
+            if let Some(pos) = self.order.iter().position(|k| k == key) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(*key);
+        }
+        Some(digest)
+    }
+
+    fn insert(&mut self, key: ImmutableFileKey, digest: [u8; 32]) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = self.entries.entry(key) {
+            entry.insert(digest);
+            if self.order.back() != Some(&key) {
+                if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                    self.order.remove(pos);
+                }
+                self.order.push_back(key);
+            }
+            return;
+        }
+        while self.entries.len() >= self.capacity {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key);
+        self.entries.insert(key, digest);
+    }
+}
+
+const SOURCE_DIGEST_CACHE_CAPACITY: usize = 64;
+
+fn readonly_root_digest_cache() -> &'static Mutex<BoundedDigestCache> {
+    static CACHE: OnceLock<Mutex<BoundedDigestCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BoundedDigestCache::new(SOURCE_DIGEST_CACHE_CAPACITY)))
 }
 
 #[cfg(test)]
@@ -182,8 +243,7 @@ fn lookup_cached_readonly_digest(
     let digest = readonly_root_digest_cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&key)
-        .copied()?;
+        .get(&key)?;
     if !FileStamp::from_metadata(&file.metadata().ok()?).matches_immutable_content(&stamp) {
         return None;
     }
@@ -223,7 +283,7 @@ fn measure_cached_readonly_kernel_with_hint_for_owner(
     maximum: u64,
     required_uid: u32,
     hint: Option<(&FileStamp, &[u8; 32])>,
-    cache: &Mutex<HashMap<ImmutableFileKey, [u8; 32]>>,
+    cache: &Mutex<BoundedDigestCache>,
 ) -> Result<([u8; 32], FileStamp), RuntimeError> {
     let metadata = file.metadata()?;
     if !metadata.is_file()
@@ -246,13 +306,10 @@ fn measure_cached_readonly_kernel_with_hint_for_owner(
         if !FileStamp::from_metadata(&file.metadata()?).matches_immutable_content(&stamp) {
             return Err(error("source profile file changed"));
         }
-        let mut guard = cache
+        cache
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.len() >= 64 {
-            guard.clear();
-        }
-        guard.insert(stamp.immutable_key(), *hint_digest);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(stamp.immutable_key(), *hint_digest);
         return Ok((*hint_digest, stamp));
     }
     // Fail-closed fallback: any missing/mismatched immutable stamp hashes full bytes.
@@ -264,7 +321,7 @@ fn measure_cached_in(
     maximum: u64,
     allow_owner_write_executable: bool,
     required_uid: u32,
-    cache: &Mutex<HashMap<ImmutableFileKey, [u8; 32]>>,
+    cache: &Mutex<BoundedDigestCache>,
 ) -> Result<([u8; 32], FileStamp), RuntimeError> {
     let metadata = file.metadata()?;
     let nlink_ok = if allow_owner_write_executable {
@@ -290,8 +347,7 @@ fn measure_cached_in(
         let cached = cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&key)
-            .copied();
+            .get(&key);
         if let Some(digest) = cached {
             let current = FileStamp::from_metadata(&file.metadata()?);
             let same = if allow_shared_readonly_link {
@@ -313,13 +369,10 @@ fn measure_cached_in(
         measured_stamp == stamp
     };
     if cache_eligible && still_same {
-        let mut cache = cache
+        cache
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if cache.len() >= 64 {
-            cache.clear();
-        }
-        cache.insert(measured_stamp.immutable_key(), digest);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(measured_stamp.immutable_key(), digest);
     }
     Ok((digest, measured_stamp))
 }

@@ -1149,3 +1149,24 @@ fn h2_unlaunched_prepare_intent_prewarm_handoff_survives_reclaim() {
         drop(root_guard);
     }
 }
+
+/// Top-level cold-boot integration test invoking `audit_host_inventory(&node, &journal)`.
+/// Requires root on a Linux host with real trusted `/run` and KVM worker layout.
+#[test]
+#[ignore = "requires root Linux host layout for LinuxWorker::new"]
+fn cold_boot_audit_host_inventory_accepts_clean_initialized_host() {
+    let config_path = std::env::var_os("SANDPROOF_TEST_HOST_CONFIG")
+        .expect("SANDPROOF_TEST_HOST_CONFIG must point to a root-owned host config");
+    let raw = fs::read(config_path).unwrap();
+    let native: NativeSettings = serde_json::from_slice(&raw).unwrap();
+    let contract = super::super::config::DeploymentContract::validate(&native).unwrap();
+    let node_config = super::super::config::node_configuration(&native, contract.bounded.clone());
+    let journal = super::super::preflight::open_journal(
+        native.database.clone(),
+        &native.namespace,
+        &contract,
+    )
+    .unwrap();
+    let node = LinuxWorker::new(node_config).unwrap();
+    audit_host_inventory(&node, &journal).unwrap();
+}

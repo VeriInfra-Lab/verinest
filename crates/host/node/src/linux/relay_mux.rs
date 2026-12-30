@@ -20,7 +20,7 @@ use std::time::Duration;
 use super::{NodeResult, core};
 
 const READY_TIMEOUT: Duration = Duration::from_secs(2);
-const MAX_SOCKET_PATH_BYTES: usize = 60;
+const MAX_SOCKET_PATH_BYTES: usize = 104;
 const PROD_SOCKET_DIR: &str = "/run/sandproof-rmux";
 
 struct RelayMuxEntry {
