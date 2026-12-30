@@ -839,7 +839,7 @@ impl Runtime {
             .map_err(std::io::Error::from)?,
         );
         self.stage_restore_kernel(id, &root, protected_boot_plan.is_some())?;
-        let backing = self.stage_restore_backing(&root, layout, bundle)?;
+        let backing = self.stage_restore_backing(&root, layout, bundle, track_dirty_pages)?;
         let diff_parent =
             self.prepare_restore_memory_backing(&backing, track_dirty_pages, mem_backend)?;
         let _rootfs_file = bundle.clone_for_restore(
@@ -1151,6 +1151,7 @@ impl Runtime {
         root: &File,
         layout: &SnapshotLayout,
         bundle: &SnapshotBundle,
+        track_dirty_pages: bool,
     ) -> Result<File, RuntimeError> {
         // Private File backing is charged to the same enforced material
         // project BEFORE RAM/state files acquire shared extents. The writable disk
@@ -1166,8 +1167,26 @@ impl Runtime {
             .map_err(std::io::Error::from)?,
         );
         layout.assign_new_capture_project(&backing)?;
-        for role in [SnapshotArtifact::State, SnapshotArtifact::Memory] {
-            bundle.clone_for_restore(&backing, role, self.config.vm_uid, self.config.vm_gid)?;
+        bundle.clone_for_restore(
+            &backing,
+            SnapshotArtifact::State,
+            self.config.vm_uid,
+            self.config.vm_gid,
+        )?;
+        if track_dirty_pages {
+            bundle.clone_for_restore(
+                &backing,
+                SnapshotArtifact::Memory,
+                self.config.vm_uid,
+                self.config.vm_gid,
+            )?;
+        } else {
+            bundle.link_or_clone_memory_for_restore(
+                layout,
+                &backing,
+                self.config.vm_uid,
+                self.config.vm_gid,
+            )?;
         }
         fs::fchown(
             &backing,

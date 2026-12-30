@@ -7,9 +7,13 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(super) const MAX_PAYLOAD: usize = 16 * 1024 * 1024;
 pub(super) const STAGE_FILES: &[&str] = &["identity.json", "payload"];
+pub(super) const STAGING_POOL_DIR: &str = ".staging";
+static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Identity {
@@ -243,6 +247,189 @@ pub(super) fn write(
 ) -> NodeResult<()> {
     check_trusted_path(target.parent().ok_or("stage parent")?)?;
     write_owned(target, bytes, replace, &identity(config, target)?, 0)
+}
+
+fn ensure_staging_pool(config: &NodeConfig, owner: u32) -> NodeResult<PathBuf> {
+    let pool = config.state_dir.join(STAGING_POOL_DIR);
+    match fs::DirBuilder::new().mode(0o700).create(&pool) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    if owner == 0 {
+        check_trusted_path(&pool)?;
+    }
+    let metadata = fs::symlink_metadata(&pool)?;
+    if !metadata.is_dir()
+        || metadata.file_type().is_symlink()
+        || metadata.uid() != owner
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err("untrusted staging pool directory".into());
+    }
+    Ok(pool)
+}
+
+fn write_pooled_owned(
+    config: &NodeConfig,
+    target: &Path,
+    bytes: &[u8],
+    replace: bool,
+    owner: u32,
+    lock: Option<&RwLock<()>>,
+) -> NodeResult<()> {
+    if bytes.len() > MAX_PAYLOAD {
+        return Err("node record exceeds staged byte limit".into());
+    }
+    let expected = identity(config, target)?;
+    let identity_bytes = serde_json::to_vec(&expected)?;
+    if identity_bytes.len() > MAX_PAYLOAD {
+        return Err("node stage identity exceeds staged byte limit".into());
+    }
+    let parent = target.parent().ok_or("stage parent")?;
+    let pool = ensure_staging_pool(config, owner)?;
+    let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stage_dir = pool.join(format!("{}-{seq}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&stage_dir)?;
+    let identity_path = stage_dir.join("identity.json");
+    let payload_path = stage_dir.join("payload");
+    let stage_res = (|| -> NodeResult<()> {
+        create_file_with_sync(&identity_path, &identity_bytes, false)?;
+        // File fsync runs strictly OUTSIDE node_state_lock so concurrent readers
+        // and writers on distinct slots never stall on storage latency.
+        create_file_with_sync(&payload_path, bytes, true)
+    })();
+    if let Err(error) = stage_res {
+        let _ = fs::remove_file(&payload_path);
+        let _ = fs::remove_file(&identity_path);
+        let _ = fs::remove_dir(&stage_dir);
+        return Err(error);
+    }
+    // Hold node_state_lock.write() ONLY for the atomic rename/hard_link syscall.
+    let publish_res = {
+        let _guard = lock.map(|l| l.write().unwrap_or_else(std::sync::PoisonError::into_inner));
+        if replace {
+            fs::rename(&payload_path, target)
+        } else {
+            fs::hard_link(&payload_path, target)
+        }
+    };
+    if let Err(error) = publish_res {
+        let _ = fs::remove_file(&payload_path);
+        let _ = fs::remove_file(&identity_path);
+        let _ = fs::remove_dir(&stage_dir);
+        return Err(error.into());
+    }
+    if !replace {
+        fs::remove_file(&payload_path)?;
+    }
+    fs::remove_file(&identity_path)?;
+    fs::remove_dir(&stage_dir)?;
+    // Parent directory fsync runs strictly AFTER releasing node_state_lock.
+    sync_handle(&File::open(parent)?)?;
+    Ok(())
+}
+
+/// Stage in `state_dir/.staging/<pid>-<seq>/`, fsync outside `lock`, acquire
+/// `lock.write()` ONLY for the atomic `rename`/`hard_link`, and fsync parent
+/// strictly after releasing `lock`.
+pub(super) fn write_with_lock(
+    config: &NodeConfig,
+    target: &Path,
+    bytes: &[u8],
+    replace: bool,
+    lock: Option<&RwLock<()>>,
+) -> NodeResult<()> {
+    check_trusted_path(target.parent().ok_or("stage parent")?)?;
+    write_pooled_owned(config, target, bytes, replace, 0, lock)
+}
+
+fn cleanup_staging_pool_owned(config: &NodeConfig, owner: u32) -> NodeResult<()> {
+    let pool = config.state_dir.join(STAGING_POOL_DIR);
+    let metadata = match fs::symlink_metadata(&pool) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if owner == 0 {
+        check_trusted_path(&pool)?;
+    }
+    if !metadata.is_dir()
+        || metadata.file_type().is_symlink()
+        || metadata.uid() != owner
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err("untrusted staging pool directory".into());
+    }
+    let mapping = format!("{:x}", Sha256::digest(serde_json::to_vec(config)?));
+    let mut removed = false;
+    for entry in fs::read_dir(&pool)? {
+        let dir = entry?.path();
+        if owner == 0 {
+            check_trusted_path(&dir)?;
+        }
+        let dir_meta = fs::symlink_metadata(&dir)?;
+        if !dir_meta.is_dir()
+            || dir_meta.file_type().is_symlink()
+            || dir_meta.uid() != owner
+            || dir_meta.mode() & 0o077 != 0
+        {
+            return Err("untrusted staging pool entry".into());
+        }
+        for child in fs::read_dir(&dir)? {
+            if !child?
+                .file_name()
+                .to_str()
+                .is_some_and(|name| STAGE_FILES.contains(&name))
+            {
+                return Err("unknown staging pool entry file".into());
+            }
+        }
+        let identity_path = dir.join("identity.json");
+        let payload_path = dir.join("payload");
+        let id_file = owned_file(&identity_path, owner)?;
+        let payload_file = owned_file(&payload_path, owner)?;
+        if let Some(id_meta) = &id_file {
+            let parsed: Identity = serde_json::from_slice(&fs::read(&identity_path)?)?;
+            if parsed.version != 1 || parsed.mapping != mapping {
+                return Err("staging pool entry mapping mismatch".into());
+            }
+            let _ = id_meta;
+        } else if payload_file.is_some() {
+            return Err("staging pool payload missing identity".into());
+        }
+        remove_file(&payload_path, payload_file.as_ref(), owner)?;
+        remove_file(&identity_path, id_file.as_ref(), owner)?;
+        fs::remove_dir(&dir)?;
+        removed = true;
+    }
+    if removed {
+        sync_handle(&File::open(&pool)?)?;
+    }
+    Ok(())
+}
+
+/// Remove stale deterministic entries from `state_dir/.staging/` during cold
+/// boot recovery (single-threaded, before workers start).
+pub(super) fn cleanup_staging_pool(config: &NodeConfig) -> NodeResult<()> {
+    cleanup_staging_pool_owned(config, 0)
+}
+
+#[cfg(test)]
+pub(super) fn write_with_lock_for_test(
+    config: &NodeConfig,
+    target: &Path,
+    bytes: &[u8],
+    replace: bool,
+    owner: u32,
+    lock: Option<&RwLock<()>>,
+) -> NodeResult<()> {
+    write_pooled_owned(config, target, bytes, replace, owner, lock)
+}
+
+#[cfg(test)]
+pub(super) fn cleanup_staging_pool_for_test(config: &NodeConfig, owner: u32) -> NodeResult<()> {
+    cleanup_staging_pool_owned(config, owner)
 }
 
 #[cfg(test)]

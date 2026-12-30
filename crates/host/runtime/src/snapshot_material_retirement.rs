@@ -372,6 +372,7 @@ impl SnapshotStore {
         }
         self.directory.sync_all()?;
         self.verify_capture_absence(plan)?;
+        super::bundle::shared_memory::remove_best_effort(&self.directory, &plan.key, self.owner);
         gc_merkle_leaves_best_effort(&self.directory, self.owner);
         Ok(())
     }

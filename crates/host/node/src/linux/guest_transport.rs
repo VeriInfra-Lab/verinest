@@ -27,7 +27,7 @@ pub(super) struct SlotNamespaceLock {
 }
 
 impl SlotNamespaceLock {
-    fn acquire(self: &Arc<Self>) -> NodeResult<SlotNamespacePermit> {
+    pub(super) fn acquire(self: &Arc<Self>) -> NodeResult<SlotNamespacePermit> {
         let mut held = self
             .held
             .lock()
@@ -43,7 +43,7 @@ impl SlotNamespaceLock {
     }
 }
 
-struct SlotNamespacePermit(Arc<SlotNamespaceLock>);
+pub(super) struct SlotNamespacePermit(Arc<SlotNamespaceLock>);
 
 impl Drop for SlotNamespacePermit {
     fn drop(&mut self) {
@@ -1125,7 +1125,10 @@ fn run_single_http_request(
 }
 
 impl LinuxWorker {
-    fn slot_namespace_lock(&self, slot_index: u64) -> NodeResult<Arc<SlotNamespaceLock>> {
+    pub(super) fn slot_namespace_lock(
+        &self,
+        slot_index: u64,
+    ) -> NodeResult<Arc<SlotNamespaceLock>> {
         let mut map = self
             .slot_namespace_locks
             .lock()
