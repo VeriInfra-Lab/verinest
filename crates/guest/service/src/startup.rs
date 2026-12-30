@@ -39,7 +39,6 @@ pub enum Error {
 /// different VM incarnation; tokens and daemon restarts do not change them.
 /// This representation is not evidence that caller-provided IDs are authentic.
 pub struct VmIdentity {
-    instance: String,
     template: String,
     binding: Binding,
 }
@@ -48,6 +47,8 @@ impl VmIdentity {
     /// `PidClaims::create`. Normal startup uses only open with this same identity.
     /// # Errors
     /// Empty/NUL-containing/over-budget IDs or an invalid representation budget.
+    // Keep `instance: String` to preserve the public constructor signature.
+    #[allow(clippy::needless_pass_by_value)]
     pub fn new(instance: String, template: String, maximum: usize) -> Result<Self, Error> {
         if maximum == 0 || maximum > isize::MAX as usize / 16 {
             return Err(Error::InvalidConfiguration);
@@ -76,11 +77,7 @@ impl VmIdentity {
             hash.update(value.as_bytes());
         }
         let binding = Binding::new(hash.finalize().into()).map_err(Error::Storage)?;
-        Ok(Self {
-            instance,
-            template,
-            binding,
-        })
+        Ok(Self { template, binding })
     }
 
     #[must_use]
@@ -96,13 +93,15 @@ impl VmIdentity {
 /// It can never initialize or serve while MMDS still carries this sentinel.
 pub const TEMPLATE_SEAL_INSTANCE_ID: &str = "verinest-template-seal";
 
-/// Each new MMDS exchange for initialization must retain the original VM IDs.
-/// Credential rotation is allowed; replacing the VM/template is not. The
-/// original Session still owns same-token replay and authorization semantics.
+/// Each new MMDS exchange for initialization/activation must retain the
+/// original `template_id` and must never carry [`TEMPLATE_SEAL_INSTANCE_ID`].
 ///
-/// When the daemon booted with [`TEMPLATE_SEAL_INSTANCE_ID`] (tenant-free template seal),
-/// it rejects the uninstantiated sentinel itself and allows adopting the real per-sandbox
-/// `instance_id` once (which [`Session`] then pins across subsequent rotations).
+/// Non-sentinel `instance_id` rotation (both first adoption from
+/// [`TEMPLATE_SEAL_INSTANCE_ID`] and Mode-1 Fork rotation from a cold-booted
+/// parent VM) is delegated to `Session::verify_live_mmds_identity`, which
+/// validates the live MMDS `accessTokenHash` via
+/// `decide_guest_activation_identity`. Boot-time `pid-claims.bin` binding is
+/// enforced separately by [`Startup::open`] directly on the raw source.
 pub struct PinnedMetadata<M> {
     source: Arc<M>,
     identity: Arc<VmIdentity>,
@@ -110,14 +109,9 @@ pub struct PinnedMetadata<M> {
 impl<M: MetadataSource> MetadataSource for PinnedMetadata<M> {
     async fn fetch(&self) -> Result<Metadata, ServiceError> {
         let metadata = self.source.fetch().await?;
-        if metadata.template_id != self.identity.template {
-            return Err(ServiceError::Unavailable);
-        }
-        if self.identity.instance == TEMPLATE_SEAL_INSTANCE_ID {
-            if metadata.instance_id == TEMPLATE_SEAL_INSTANCE_ID {
-                return Err(ServiceError::Unavailable);
-            }
-        } else if metadata.instance_id != self.identity.instance {
+        if metadata.template_id != self.identity.template
+            || metadata.instance_id == TEMPLATE_SEAL_INSTANCE_ID
+        {
             return Err(ServiceError::Unavailable);
         }
         Ok(metadata)

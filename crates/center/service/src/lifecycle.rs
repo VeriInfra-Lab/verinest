@@ -281,7 +281,43 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
         request: &PublicUnloadRequest,
         deadline: Instant,
     ) -> Result<AcceptedLifecycleIntent, CurrentObservationError> {
-        let (current, phase) = self.current_lifecycle_intent(owner, session)?;
+        // Collapse intent lookup, frozen-branch check, and execution-origin
+        // classification into ONE authority snapshot instead of three Redis reads.
+        let (current, phase, freeze_branches, is_resumed) = {
+            let state = self.snapshot().inspect_err(|error| {
+                diagnostics::emit(
+                    DiagnosticStage::SendSnapshot,
+                    DiagnosticFailure::Port(*error),
+                );
+            })?;
+            let record = state
+                .lifecycle_session(owner, session)
+                .ok_or(PortError::NotFound)?;
+            let current = record
+                .operations()
+                .last()
+                .ok_or(PortError::OutcomeUnknown)?
+                .intent()
+                .clone();
+            let phase = record.phase();
+            let freeze_branches = self
+                .whole_machine_branch_lifecycle
+                .iter()
+                .any(|scope| owner.as_str().parse::<u64>().ok() == Some(scope.tenant.get()))
+                && record.operations().first().is_some_and(|first| {
+                    self.whole_machine_branch_lifecycle.iter().any(|scope| {
+                        crate::lifecycle_frozen::matches_frozen_create(
+                            scope,
+                            owner,
+                            first.intent(),
+                        )
+                    })
+                });
+            let is_resumed = record.current_execution_origin().is_some_and(|origin| {
+                matches!(origin.request.operation, LifecycleOperation::Resume { .. })
+            });
+            (current, phase, freeze_branches, is_resumed)
+        };
         let phase_kind = lifecycle_phase_kind(phase);
         if matches!(
             decide_unload_admission(phase_kind, false, false),
@@ -289,8 +325,6 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
         ) {
             return Err(PortError::Conflict.into());
         }
-        let freeze_branches = self.uses_frozen_branch_lifecycle(owner, session)?;
-        let is_resumed = self.is_resumed_execution(&current)?;
         match decide_unload_admission(phase_kind, is_resumed, freeze_branches) {
             UnloadAdmissionDecision::RejectConflict => Err(PortError::Conflict.into()),
             UnloadAdmissionDecision::AcceptFrozenResumed => {
