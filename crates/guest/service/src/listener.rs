@@ -270,8 +270,10 @@ where
     let (idle_tx, mut idle_rx) = watch::channel(deadline);
     let idle_tx_for_io = idle_tx.clone();
     let active_handlers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let open_bodies = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let active_changed = Arc::new(tokio::sync::Notify::new());
     let active_handlers_svc = Arc::clone(&active_handlers);
+    let open_bodies_svc = Arc::clone(&open_bodies);
     let active_changed_svc = Arc::clone(&active_changed);
     let mut builder = http1::Builder::new();
     builder
@@ -282,7 +284,9 @@ where
     let service = service_fn(move |request: Request<hyper::body::Incoming>| {
         let observed = Arc::clone(&observed);
         let active = Arc::clone(&active_handlers_svc);
+        let bodies = Arc::clone(&open_bodies_svc);
         let changed = Arc::clone(&active_changed_svc);
+        let changed_for_body = Arc::clone(&changed);
         let idle_tx = idle_tx.clone();
         active.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let guard = ActiveHandlerGuard {
@@ -291,10 +295,14 @@ where
             idle_timeout: limits.connection_timeout,
             idle_tx,
         };
-        let future = handler(
-            request
-                .map(|body| Body::new(rejection::ObservedBody::new(body, Arc::clone(&observed)))),
-        );
+        let future = handler(request.map(|body| {
+            Body::new(rejection::ObservedBody::new(
+                body,
+                Arc::clone(&observed),
+                bodies,
+                changed_for_body,
+            ))
+        }));
         async move {
             let _active_guard = guard;
             let mut response = future.await.map_err(HandlerFailure)?;
@@ -327,9 +335,12 @@ where
     }
     loop {
         let is_active = active_handlers.load(std::sync::atomic::Ordering::Acquire) > 0;
+        let has_open_body = open_bodies.load(std::sync::atomic::Ordering::Acquire) > 0;
         let current_deadline = *idle_rx.borrow_and_update();
         let idle_sleep = async {
-            if is_active && !shutting_down {
+            // Only exempt post-body handlers during normal operation so stalled
+            // partial request bodies (Slowloris) and shutdown drains always expire.
+            if is_active && !has_open_body && !shutting_down {
                 std::future::pending::<()>().await;
             } else {
                 tokio::time::sleep_until(current_deadline).await;
