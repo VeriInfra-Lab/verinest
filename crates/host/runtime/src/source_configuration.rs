@@ -477,6 +477,11 @@ impl Runtime {
         lookup_cached_readonly_digest(&kernel, max_kernel_bytes, 0)
     }
 
+    /// Inspect the same original source under its already accepted read work.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError`] if the source process, configuration, files, or
+    /// ownership/budget invariants cannot be verified.
     #[allow(clippy::too_many_lines)]
     pub fn observe_original_configuration(
         &self,

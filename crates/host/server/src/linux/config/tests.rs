@@ -119,10 +119,7 @@ fn valid_omissions_keep_lifetime_defaults_and_prebuilt_only_capability() {
 fn template_seal_timeout_scales_with_memory_and_capacity_within_bounds() {
     use super::super::host_entry::scaled_template_seal_timeout;
     use std::time::Duration;
-    assert_eq!(
-        scaled_template_seal_timeout(512, 0),
-        Duration::from_secs(60)
-    );
+    assert_eq!(scaled_template_seal_timeout(512, 0), Duration::from_mins(1));
     assert_eq!(
         scaled_template_seal_timeout(4096, 64),
         Duration::from_secs(60 + 20 + 16)
@@ -130,7 +127,7 @@ fn template_seal_timeout_scales_with_memory_and_capacity_within_bounds() {
     assert!(scaled_template_seal_timeout(8192, 64) > scaled_template_seal_timeout(512, 8));
     assert_eq!(
         scaled_template_seal_timeout(65536, 4096),
-        Duration::from_secs(300)
+        Duration::from_mins(5)
     );
 }
 

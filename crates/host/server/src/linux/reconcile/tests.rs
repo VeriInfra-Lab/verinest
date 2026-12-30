@@ -831,3 +831,314 @@ fn audit_observed_slot_state_covers_vm_network_and_destroyed_branches() {
         ObservedSlotAuditAction::RejectDestroyedLiveVm
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines, reason = "end-to-end H-1 cold-boot audit test")]
+fn h1_staging_record_unlaunched_crash_survives_audit_host_slot() {
+    use sandproof_controller_service::{DispatchResult, HostEvidence, NeverCrash};
+    use sandproof_protocol::{ResourceEvidence, ResourceRef, TenantId, WorkOutcome, WorkReceipt};
+    use std::os::unix::fs::PermissionsExt;
+
+    #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    struct FenceOk {
+        resource: ResourceRef,
+        command: core::Command,
+    }
+    impl ResourceEvidence for FenceOk {
+        fn resource(&self) -> &ResourceRef {
+            &self.resource
+        }
+    }
+    impl HostEvidence for FenceOk {
+        fn validates(&self, command: &core::Command) -> bool {
+            &self.command == command
+        }
+    }
+
+    let scratch = credential_scratch();
+    let database = scratch.0.join("h1-restart.db");
+    let value = settings();
+    let config: NativeSettings = serde_json::from_value(value.clone()).unwrap();
+    let bounded = resolve(value);
+    let mut journal = ControllerJournal::open_complete(
+        &database,
+        &config.namespace,
+        bounded.clone(),
+        config.maintenance.clone().unwrap(),
+        0,
+    )
+    .unwrap();
+    journal
+        .admit_create(
+            core::CreateRequest {
+                actor: core::Actor::Tenant(core::TenantId(1)),
+                owner: core::TenantId(1),
+                sandbox: core::SandboxId(1),
+                workspace: core::FsId(1),
+                file_policy: core::FilePolicyRef {
+                    digest: core::PolicyDigest(1),
+                },
+                policy: core::NetworkPolicy::DenyAll,
+                operation: core::OperationId(1),
+            },
+            0,
+            60,
+            1024,
+            application_config(&config, 1024).unwrap().limits,
+            &mut NeverCrash,
+        )
+        .unwrap();
+    // Complete opening fence, schedule PrepareVm, then simulate SIGKILL during
+    // PrepareVm (leaving `.staging-record.json` without `record.json`).
+    assert!(matches!(
+        journal
+            .dispatch_next::<FenceOk, _>(
+                &mut |action| {
+                    assert!(matches!(
+                        action.command.command(),
+                        core::Command::InstallFence { .. }
+                    ));
+                    Ok(WorkReceipt {
+                        identity: action.identity.clone(),
+                        outcome: WorkOutcome::ObservedSuccess(FenceOk {
+                            resource: action.identity.resource.clone(),
+                            command: action.command.command().clone(),
+                        }),
+                    })
+                },
+                &mut NeverCrash,
+            )
+            .unwrap(),
+        DispatchResult::Completed { .. }
+    ));
+    let (slot_ctx, _) = journal.host_slot_inventory().unwrap()[0];
+    journal
+        .apply(
+            core::ControllerInput::Scheduler(core::SchedulerInput::DispatchPrepare(
+                core::SandboxId(1),
+                slot_ctx.binding.vm,
+                slot_ctx.binding.network,
+            )),
+            &mut NeverCrash,
+        )
+        .unwrap();
+    assert!(matches!(
+        journal
+            .dispatch_next::<FenceOk, _>(
+                &mut |action| {
+                    assert!(matches!(
+                        action.command.command(),
+                        core::Command::PrepareVm { .. }
+                    ));
+                    Err(WorkerTransportError::ConnectionLost)
+                },
+                &mut NeverCrash,
+            )
+            .unwrap(),
+        DispatchResult::OutcomeUnknown { .. }
+    ));
+    drop(journal);
+
+    let journal = ControllerJournal::open_complete(
+        &database,
+        &config.namespace,
+        bounded,
+        config.maintenance.unwrap(),
+        1,
+    )
+    .unwrap();
+    let world = journal.world().unwrap();
+    let uncertain = journal.uncertain_actions().unwrap();
+    let (slot_ctx, _) = journal.host_slot_inventory().unwrap()[0];
+
+    let vm_name = format!("vm-{}-{}", config.namespace, slot_ctx.binding.vm.0);
+    let claim_dir = scratch.0.join("claims").join(&vm_name);
+    fs::create_dir_all(&claim_dir).unwrap();
+    fs::set_permissions(&claim_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let staging = claim_dir.join(".staging-record.json");
+    fs::write(&staging, b"{\"partial\":true}").unwrap();
+    fs::set_permissions(&staging, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        sandbox_runtime::read_unlaunched_prepare_intent_prewarm_shell_id(&claim_dir, &vm_name)
+            .unwrap(),
+        None
+    );
+
+    let observed = ObservedSlot {
+        owner: TenantId::try_from("tenant-1").unwrap(),
+        sandbox: slot_ctx.binding.sandbox,
+        generation: slot_ctx.binding.generation,
+        vm: slot_ctx.binding.vm,
+        slot: slot_ctx.binding.network,
+        claim_present: true,
+        helper_pending: false,
+        aborted_unlaunched: false,
+        failed_prepare_reclaimed: false,
+        process: None,
+        network_inode: None,
+        disk_inode: None,
+        cgroup_inode: Some(77),
+    };
+    assert!(audit_host_slot(&journal, &world, &uncertain, &observed).is_ok());
+    // Without the matched uncertain PrepareVm, the same claim MUST fail closed.
+    assert!(audit_host_slot(&journal, &world, &[], &observed).is_err());
+}
+
+#[test]
+#[allow(clippy::too_many_lines, reason = "end-to-end H-2 prewarm handoff reclaim test")]
+fn h2_unlaunched_prepare_intent_prewarm_handoff_survives_reclaim() {
+    use sandproof_node::{
+        PrewarmPool, PrewarmSlotState, PrewarmStartupAction,
+        decide_prewarm_startup_action_with_intent,
+    };
+    use std::collections::BTreeSet;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let scratch = credential_scratch();
+    let ns = "0123456789abcdef";
+    let shell_id = format!("{}{ns}-7", sandproof_node::PREWARM_PREFIX);
+    let vm_name = format!("vm-{ns}-1");
+    let chroot = scratch.0.join("chroot");
+    let claim_dir = chroot.join(".claims").join(&vm_name);
+    let prewarm_root = chroot.join(".prewarm");
+    let shell_dir = prewarm_root.join(&shell_id);
+    fs::create_dir_all(&claim_dir).unwrap();
+    fs::create_dir_all(&shell_dir).unwrap();
+    fs::set_permissions(&chroot, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&prewarm_root, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&shell_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let intent_path = claim_dir.join("prepare-intent.json");
+    let intent_json = serde_json::json!({
+        "version": 1,
+        "resource_id": vm_name,
+        "host_slot": null,
+        "jail": {
+            "version": 1,
+            "resource_id": vm_name,
+            "host_slot": null,
+            "vm_uid": 60001,
+            "vm_gid": 60001,
+            "parent": {
+                "device": 1,
+                "inode": 42,
+                "birth_seconds": 1,
+                "birth_nanoseconds": 0
+            }
+        },
+        "private_netns": true,
+        "prewarm_shell_id": shell_id
+    });
+    fs::write(&intent_path, serde_json::to_vec(&intent_json).unwrap()).unwrap();
+    fs::set_permissions(&intent_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    assert_eq!(
+        sandbox_runtime::read_unlaunched_prepare_intent_prewarm_shell_id(&claim_dir, &vm_name)
+            .unwrap()
+            .as_deref(),
+        Some(shell_id.as_str())
+    );
+    assert_eq!(
+        decide_prewarm_startup_action_with_intent(true, false, true, true),
+        PrewarmStartupAction::ReclaimUnboundPrewarmed
+    );
+    assert_eq!(
+        decide_prewarm_startup_action_with_intent(true, true, true, true),
+        PrewarmStartupAction::RejectAmbiguousResource
+    );
+
+    // Wrong mode on prepare-intent.json must fail closed.
+    fs::set_permissions(&intent_path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(
+        sandbox_runtime::read_unlaunched_prepare_intent_prewarm_shell_id(&claim_dir, &vm_name)
+            .is_err()
+    );
+    fs::set_permissions(&intent_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Real /run/netns + /run/<trusted-root> + PrewarmPool::reclaim_unbound_prewarm_shells when root.
+    if fs::metadata("/proc/self").unwrap().uid() == 0 {
+        struct RootH2Guard {
+            dir: PathBuf,
+            netns: String,
+        }
+        impl Drop for RootH2Guard {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("/usr/bin/ip")
+                    .args(["netns", "delete", &self.netns])
+                    .status();
+                let _ = fs::remove_dir_all(&self.dir);
+            }
+        }
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root_shell_id = format!("{}{ns}-{}", sandproof_node::PREWARM_PREFIX, std::process::id());
+        let root_dir = PathBuf::from(format!(
+            "/run/sandproof-test-h2-{}-{nonce}",
+            std::process::id()
+        ));
+        let root_guard = RootH2Guard {
+            dir: root_dir.clone(),
+            netns: root_shell_id.clone(),
+        };
+        let status = std::process::Command::new("/usr/bin/ip")
+            .args(["netns", "add", &root_shell_id])
+            .status()
+            .unwrap();
+        assert!(status.success(), "ip netns add failed");
+        let root_claim_dir = root_dir.join(".claims").join(&vm_name);
+        let root_prewarm = root_dir.join(".prewarm");
+        let root_shell_dir = root_prewarm.join(&root_shell_id);
+        fs::create_dir_all(&root_claim_dir).unwrap();
+        fs::create_dir_all(&root_shell_dir).unwrap();
+        for dir in [&root_dir, &root_prewarm, &root_shell_dir] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut root_intent_json = intent_json;
+        root_intent_json["prewarm_shell_id"] = serde_json::json!(root_shell_id);
+        let root_intent_path = root_claim_dir.join("prepare-intent.json");
+        fs::write(
+            &root_intent_path,
+            serde_json::to_vec(&root_intent_json).unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(&root_intent_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let netns_path = PathBuf::from("/run/netns").join(&root_shell_id);
+        let meta_info = fs::symlink_metadata(&netns_path).unwrap();
+        let meta_path = root_shell_dir.join("meta.json");
+        let meta_json = serde_json::json!({
+            "shell_id": root_shell_id,
+            "netns_name": root_shell_id,
+            "netns_inode": meta_info.ino(),
+            "netns_device": meta_info.dev(),
+            "pool_epoch": 1,
+            "host_boot_id": "boot-h2",
+            "ever_bound_to_tenant": true,
+            "state": PrewarmSlotState::Claimed
+        });
+        fs::write(&meta_path, serde_json::to_vec(&meta_json).unwrap()).unwrap();
+        fs::set_permissions(&meta_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let pool = PrewarmPool::new(
+            ns.to_owned(),
+            root_dir,
+            2,
+            sandproof_node::MAX_PREWARM_POOL_SIZE,
+            1,
+            "boot-h2".to_owned(),
+        );
+        let active_ids = BTreeSet::from([(meta_info.dev(), meta_info.ino())]);
+        assert!(
+            pool.reclaim_unbound_prewarm_shells(&BTreeSet::new(), &active_ids)
+                .is_err()
+        );
+        let reclaimed = pool
+            .reclaim_unbound_prewarm_shells(&BTreeSet::new(), &BTreeSet::new())
+            .unwrap();
+        assert_eq!(reclaimed, 1);
+        assert!(!netns_path.exists());
+        assert!(!root_shell_dir.exists());
+        drop(root_guard);
+    }
+}

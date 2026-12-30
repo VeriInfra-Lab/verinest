@@ -938,7 +938,7 @@ impl PrewarmPool {
                     || meta.uid() != self.trusted_owner
                     || meta.mode() & 0o077 != 0 =>
             {
-                return false;
+                false
             }
             Ok(_) => {
                 let meta_path = shell_dir.join(PREWARM_META_FILE);
@@ -2242,7 +2242,7 @@ mod tests {
         assert_eq!(MAX_PREWARM_POOL_SIZE, 256);
 
         // Corrupt meta.json for an intent-referenced shell must still fail closed.
-        let bad_id = format!("sp-prewarm-{ns}-99");
+        let bad_id = format!("{PREWARM_PREFIX}0123456789abcdef-99");
         let bad_dir = chroot.join(".prewarm").join(&bad_id);
         fs::create_dir_all(&bad_dir).unwrap();
         fs::set_permissions(&bad_dir, fs::Permissions::from_mode(0o700)).unwrap();

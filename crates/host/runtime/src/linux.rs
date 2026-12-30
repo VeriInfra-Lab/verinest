@@ -2529,6 +2529,54 @@ fn copy_private_kernel(
     )
 }
 
+fn try_hardlink_shared_readonly_kernel(
+    source: &Path,
+    destination: &Path,
+    original: &fs::Metadata,
+    user_id: u32,
+    group_id: u32,
+) -> Result<Option<File>, RuntimeError> {
+    let source_mode = original.mode() & 0o7777;
+    let shareable_readonly = original.uid() == 0
+        && ((original.gid() == 0 && source_mode == 0o444)
+            || (original.gid() == group_id && source_mode == 0o440));
+    if rustix::process::geteuid().as_raw() != 0
+        || user_id == 0
+        || !shareable_readonly
+        || fs::hard_link(source, destination).is_err()
+    {
+        return Ok(None);
+    }
+    let linked = File::from(
+        rustix::fs::open(
+            destination,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::CLOEXEC
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(errno_to_io)?,
+    );
+    let linked_meta = linked.metadata()?;
+    let current = fs::symlink_metadata(destination)?;
+    if !current.is_file()
+        || !linked_meta.is_file()
+        || current.dev() != original.dev()
+        || current.ino() != original.ino()
+        || linked_meta.dev() != original.dev()
+        || linked_meta.ino() != original.ino()
+        || current.len() != original.len()
+        || current.uid() != 0
+        || current.gid() != original.gid()
+        || current.mode() & 0o7777 != source_mode
+    {
+        return Err(RuntimeError::IdentityMismatch("hardlinked kernel replaced"));
+    }
+    File::open(destination.parent().ok_or(RuntimeError::InvalidId)?)?.sync_all()?;
+    Ok(Some(linked))
+}
+
 fn copy_private_kernel_with(
     source: &Path,
     destination: &Path,
@@ -2552,46 +2600,9 @@ fn copy_private_kernel_with(
     if !original.is_file() {
         return Err(RuntimeError::InvalidConfiguration("kernel is not a file"));
     }
-    // Fast path: when source is already an immutable read-only kernel
-    // (`0:0 0o444` shared host image across ALL slots, or `0:vm_gid 0o440`)
-    // on the same filesystem for a non-root jail, hardlink it directly so all
-    // VMs share the identical inode content identity without copying/rehashing.
-    let source_mode = original.mode() & 0o7777;
-    let shareable_readonly = original.uid() == 0
-        && ((original.gid() == 0 && source_mode == 0o444)
-            || (original.gid() == group_id && source_mode == 0o440));
-    if rustix::process::geteuid().as_raw() == 0
-        && user_id != 0
-        && shareable_readonly
-        && fs::hard_link(source, destination).is_ok()
+    if let Some(linked) =
+        try_hardlink_shared_readonly_kernel(source, destination, &original, user_id, group_id)?
     {
-        let linked = File::from(
-            rustix::fs::open(
-                destination,
-                rustix::fs::OFlags::RDONLY
-                    | rustix::fs::OFlags::CLOEXEC
-                    | rustix::fs::OFlags::NOFOLLOW
-                    | rustix::fs::OFlags::NONBLOCK,
-                rustix::fs::Mode::empty(),
-            )
-            .map_err(errno_to_io)?,
-        );
-        let linked_meta = linked.metadata()?;
-        let current = fs::symlink_metadata(destination)?;
-        if !current.is_file()
-            || !linked_meta.is_file()
-            || current.dev() != original.dev()
-            || current.ino() != original.ino()
-            || linked_meta.dev() != original.dev()
-            || linked_meta.ino() != original.ino()
-            || current.len() != original.len()
-            || current.uid() != 0
-            || current.gid() != original.gid()
-            || current.mode() & 0o7777 != source_mode
-        {
-            return Err(RuntimeError::IdentityMismatch("hardlinked kernel replaced"));
-        }
-        File::open(destination.parent().ok_or(RuntimeError::InvalidId)?)?.sync_all()?;
         return Ok(linked);
     }
     // The cached template remains untouched. A fresh inode avoids following or
