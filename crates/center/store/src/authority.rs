@@ -116,9 +116,40 @@ impl<R> BatchSlot<R> {
     }
 }
 
+/// Producer half of a [`BatchSlot`]; automatically fills
+/// `Err(AuthorityError::RecoveryRequired)` on `Drop` if dropped undelivered
+/// (e.g. during a panic unwind inside a decision closure or commit), ensuring
+/// waiting followers never deadlock.
+struct SlotSender<R> {
+    slot: BatchSlot<R>,
+    delivered: bool,
+}
+
+impl<R> SlotSender<R> {
+    fn new(slot: BatchSlot<R>) -> Self {
+        Self {
+            slot,
+            delivered: false,
+        }
+    }
+
+    fn deliver(mut self, value: Result<R, AuthorityError>) {
+        self.delivered = true;
+        self.slot.fill(value);
+    }
+}
+
+impl<R> Drop for SlotSender<R> {
+    fn drop(&mut self) {
+        if !self.delivered {
+            self.slot.fill(Err(AuthorityError::RecoveryRequired));
+        }
+    }
+}
+
 pub type BatchCompleteFn = Box<dyn FnOnce(Result<(), AuthorityError>) + Send>;
 pub type BatchDeliveryFn = Box<dyn FnOnce() + Send>;
-type BatchApplyFn<S> = Box<dyn FnOnce(&S) -> BatchApplyOutcome<S> + Send>;
+type BatchRunFn<S> = Box<dyn FnOnce(Result<&S, AuthorityError>) -> BatchApplyOutcome<S> + Send>;
 
 /// Type-erased outcome of folding a single participant inside a batch.
 pub enum BatchApplyOutcome<S> {
@@ -129,8 +160,7 @@ pub enum BatchApplyOutcome<S> {
 
 /// Type-erased pure decision participant for [`CenterAuthority::decide_batch`].
 pub struct BatchItem<S> {
-    apply: BatchApplyFn<S>,
-    abort: Box<dyn FnOnce(AuthorityError) + Send>,
+    run: BatchRunFn<S>,
 }
 
 impl<S> BatchItem<S> {
@@ -140,37 +170,42 @@ impl<S> BatchItem<S> {
         F: FnOnce(&S) -> Result<BatchDecision<S, R>, AuthorityError> + Send + 'static,
     {
         let slot = BatchSlot(Arc::new(Mutex::new(None)));
-        let apply_slot = slot.clone();
-        let abort_slot = slot.clone();
+        let sender = SlotSender::new(slot.clone());
         let item = Self {
-            apply: Box::new(move |current| match decision(current) {
-                Ok(BatchDecision::Commit(next, value)) => BatchApplyOutcome::Commit {
-                    next,
-                    complete: Box::new(move |status| {
-                        apply_slot.fill(status.map(|()| value));
-                    }),
-                },
-                Ok(BatchDecision::NoWrite(value)) => BatchApplyOutcome::NoWrite {
-                    complete: Box::new(move |status| {
-                        apply_slot.fill(status.map(|()| value));
-                    }),
-                },
+            run: Box::new(move |current| match current {
                 Err(error) => BatchApplyOutcome::Rejected {
-                    complete: Box::new(move || apply_slot.fill(Err(error))),
+                    complete: Box::new(move || sender.deliver(Err(error))),
+                },
+                Ok(state) => match decision(state) {
+                    Ok(BatchDecision::Commit(next, value)) => BatchApplyOutcome::Commit {
+                        next,
+                        complete: Box::new(move |status| {
+                            sender.deliver(status.map(|()| value));
+                        }),
+                    },
+                    Ok(BatchDecision::NoWrite(value)) => BatchApplyOutcome::NoWrite {
+                        complete: Box::new(move |status| {
+                            sender.deliver(status.map(|()| value));
+                        }),
+                    },
+                    Err(error) => BatchApplyOutcome::Rejected {
+                        complete: Box::new(move || sender.deliver(Err(error))),
+                    },
                 },
             }),
-            abort: Box::new(move |error| abort_slot.fill(Err(error))),
         };
         (item, slot)
     }
 
     pub fn abort_with(self, error: AuthorityError) {
-        (self.abort)(error);
+        if let BatchApplyOutcome::Rejected { complete } = (self.run)(Err(error)) {
+            complete();
+        }
     }
 
     #[must_use]
     pub fn apply(self, current: &S) -> BatchApplyOutcome<S> {
-        (self.apply)(current)
+        (self.run)(Ok(current))
     }
 }
 
