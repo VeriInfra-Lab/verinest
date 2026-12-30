@@ -146,30 +146,44 @@ impl LinuxWorker {
             )
             .collect();
         let mut bound = retiring.clone();
-        for entry in fs::read_dir(self.config.state_dir.join("slots"))? {
-            let entry = entry?;
-            let name = entry
-                .file_name()
-                .into_string()
-                .map_err(|_| "non-UTF8 slot name")?;
-            if !name.starts_with(&prefix) {
-                continue;
+        // Hold only the read lock while scanning and decoding slots/ so concurrent
+        // node_state_lock writers/unlinks cannot race with check_trusted_path/open,
+        // and drop it strictly before calling helpers that acquire node_state_lock.
+        let slot_bindings = {
+            let _guard = self
+                .node_state_lock
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut decoded = Vec::new();
+            for entry in fs::read_dir(self.config.state_dir.join("slots"))? {
+                let entry = entry?;
+                let name = entry
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| "non-UTF8 slot name")?;
+                if !name.starts_with(&prefix) {
+                    continue;
+                }
+                let number = name
+                    .strip_prefix(&prefix)
+                    .and_then(|tail| tail.strip_suffix(".json"))
+                    .ok_or("invalid slot filename")?
+                    .parse::<u64>()?;
+                let path = entry.path();
+                check_trusted_path(&path)?;
+                let metadata = fs::symlink_metadata(&path)?;
+                if !metadata.is_file() || metadata.uid() != 0 || metadata.mode() & 0o077 != 0 {
+                    return Err("untrusted slot record".into());
+                }
+                let binding: SlotBinding = crate::json_file::from_reader(File::open(&path)?)?;
+                if binding.slot.0 != number {
+                    return Err("slot filename or VM identity mismatch".into());
+                }
+                decoded.push(binding);
             }
-            let number = name
-                .strip_prefix(&prefix)
-                .and_then(|tail| tail.strip_suffix(".json"))
-                .ok_or("invalid slot filename")?
-                .parse::<u64>()?;
-            let path = entry.path();
-            check_trusted_path(&path)?;
-            let metadata = fs::symlink_metadata(&path)?;
-            if !metadata.is_file() || metadata.uid() != 0 || metadata.mode() & 0o077 != 0 {
-                return Err("untrusted slot record".into());
-            }
-            let binding: SlotBinding = crate::json_file::from_reader(File::open(&path)?)?;
-            if binding.slot.0 != number {
-                return Err("slot filename or VM identity mismatch".into());
-            }
+            decoded
+        };
+        for binding in slot_bindings {
             let vm_name = self.vm_name(binding.vm);
             let host_entry = host_slots
                 .iter()

@@ -672,6 +672,10 @@ impl LinuxWorker {
             }
             sandbox_runtime::UnloadedRestoreCleanup::ReadyToLoad => {
                 if slot_existed {
+                    let _guard = self
+                        .node_state_lock
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     std::fs::remove_file(&slot_path)?;
                     std::fs::File::open(slot_path.parent().ok_or("slot parent")?)?.sync_all()?;
                 }

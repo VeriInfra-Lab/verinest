@@ -267,13 +267,14 @@ fn stamp(path: &Path) -> NodeResult<Option<FileStamp>> {
     }
 }
 
-fn remove_exact_batch<'a>(
+fn remove_exact_batch_with_stamp<'a>(
     items: impl IntoIterator<Item = (&'a Path, Option<&'a FileStamp>)>,
+    stamp_fn: impl Fn(&Path) -> NodeResult<Option<FileStamp>>,
 ) -> NodeResult<()> {
     let mut parents = BTreeSet::new();
     for (path, expected) in items {
         let parent = path.parent().ok_or("retirement parent")?;
-        match stamp(path)? {
+        match stamp_fn(path)? {
             None => {
                 parents.insert(parent);
             }
@@ -290,6 +291,12 @@ fn remove_exact_batch<'a>(
         File::open(dir)?.sync_all()?;
     }
     Ok(())
+}
+
+fn remove_exact_batch<'a>(
+    items: impl IntoIterator<Item = (&'a Path, Option<&'a FileStamp>)>,
+) -> NodeResult<()> {
+    remove_exact_batch_with_stamp(items, stamp)
 }
 
 pub(super) fn require_slot_binding(binding: &SlotBinding, expected: HostBinding) -> NodeResult<()> {
@@ -1331,11 +1338,13 @@ impl LinuxWorker {
             .map_err(|_| "invalid host release")?
             .phase;
             if unload_epoch.is_some() {
-                return self.finish_fresh_unload(
-                    &row,
-                    &releasing,
-                    NodeRetirement::remove_original_files,
-                );
+                return self.finish_fresh_unload(&row, &releasing, |retired| {
+                    let _guard = self
+                        .node_state_lock
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    NodeRetirement::remove_original_files(retired)
+                });
             }
             self.store_release_position(&releasing)?;
             row = releasing;
@@ -1348,6 +1357,10 @@ impl LinuxWorker {
         let runtime = Runtime::for_existing(retired.runtime.clone())?;
         let id = self.vm_name(context.binding.vm);
         let remove_files = || -> NodeResult<()> {
+            let _guard = self
+                .node_state_lock
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             remove_exact_batch(
                 retired
                     .files
@@ -2833,78 +2846,129 @@ mod tests {
         assert!(!data_route_has_capacity(&config, 3, 3, false));
     }
 
+    fn stamp_for_owner_test(path: &Path, owner: u32) -> NodeResult<Option<FileStamp>> {
+        match fs::symlink_metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+            Ok(metadata) => {
+                if !metadata.is_file()
+                    || metadata.file_type().is_symlink()
+                    || metadata.uid() != owner
+                    || metadata.mode() & 0o077 != 0
+                {
+                    return Err("test retirement file is not private".into());
+                }
+                Ok(Some(FileStamp {
+                    device: metadata.dev(),
+                    inode: metadata.ino(),
+                    digest: artifact_digest(File::open(path)?)?,
+                }))
+            }
+        }
+    }
+
+    fn test_node_config(root: &Path) -> crate::NodeConfig {
+        crate::NodeConfig {
+            namespace: "0123456789abcdef".into(),
+            state_dir: root.join("node"),
+            jailer: root.join("jailer"),
+            firecracker: root.join("firecracker"),
+            chroot_base: root.join("jails"),
+            kernel: root.join("kernel"),
+            rootfs: root.join("rootfs"),
+            bounded_host: config(),
+            vcpu_count: 1,
+            memory_mib: 128,
+            host_resources: None,
+            enable_memory_diff: false,
+            template_snapshot_dir: None,
+            prewarm_pool_size: 0,
+            file_policy_digest: core::PolicyDigest(1),
+            hot_fanout_template: None,
+            retained_hot_fanout_templates: Vec::new(),
+        }
+    }
+
     #[test]
     fn concurrent_node_state_lock_and_atomic_hints_prevent_not_found() {
         let dir = tempfile::tempdir().unwrap();
-        let slots_dir = dir.path().join("host-slots");
-        fs::create_dir(&slots_dir).unwrap();
+        let node_dir = dir.path().join("node");
+        let (slots_dir, retire_dir) = (node_dir.join("host-slots"), node_dir.join("fences"));
+        fs::create_dir_all(&slots_dir).unwrap();
+        fs::create_dir_all(&retire_dir).unwrap();
+        let node_config = test_node_config(dir.path());
+        let owner = rustix::process::geteuid().as_raw();
         let slot_count = 4_usize;
         for i in 0..slot_count {
             let target = slots_dir.join(format!("position-{i}.json"));
-            fs::write(&target, serde_json::to_vec(&serde_json::json!({ "seq": 0 })).unwrap())
-                .unwrap();
+            let bytes = serde_json::to_vec(&serde_json::json!({ "seq": 0 })).unwrap();
+            node_staging::write_for_test(&node_config, &target, &bytes, false, owner).unwrap();
         }
         let lock = std::sync::RwLock::new(());
-        let hints = Mutex::new(HashMap::<(u64, core::Generation), HostSlotId>::new());
-        {
-            let mut initial = HashMap::new();
-            for i in 0..slot_count {
-                initial.insert((i as u64, 1), HostSlotId(i as u64));
-            }
-            *hints.lock().unwrap() = initial;
-        }
+        let make_hints = || -> HashMap<(u64, core::Generation), HostSlotId> {
+            (0..slot_count)
+                .map(|i| ((i as u64, 1), HostSlotId(i as u64)))
+                .collect()
+        };
+        let hints = Mutex::new(make_hints());
         std::thread::scope(|scope| {
-            for writer_id in 0..4_u64 {
-                let lock = &lock;
-                let slots_dir = &slots_dir;
-                let hints = &hints;
+            for writer_id in 0..3_u64 {
+                let (lock, slots_dir, retire_dir) = (&lock, &slots_dir, &retire_dir);
+                let (node_config, hints) = (&node_config, &hints);
                 scope.spawn(move || {
-                    for iter in 1..=25_u64 {
+                    for iter in 1..=12_u64 {
                         let _guard = lock.write().unwrap();
-                        let pos = (writer_id + iter) % slot_count as u64;
-                        let target = slots_dir.join(format!("position-{pos}.json"));
-                        let stage = slots_dir.join(format!(".position-{pos}.json.stage"));
-                        fs::create_dir(&stage).unwrap();
-                        let payload = stage.join("payload");
-                        fs::write(
-                            &payload,
-                            serde_json::to_vec(&serde_json::json!({ "seq": iter })).unwrap(),
+                        let target =
+                            slots_dir.join(format!("position-{}.json", (writer_id + iter) % 4));
+                        let bytes =
+                            serde_json::to_vec(&serde_json::json!({ "seq": iter })).unwrap();
+                        node_staging::write_for_test(node_config, &target, &bytes, true, owner)
+                            .unwrap();
+                        let fence = retire_dir.join(format!("fence-{writer_id}.json"));
+                        let fence_bytes =
+                            serde_json::to_vec(&serde_json::json!({ "epoch": iter })).unwrap();
+                        node_staging::write_for_test(
+                            node_config,
+                            &fence,
+                            &fence_bytes,
+                            false,
+                            owner,
                         )
                         .unwrap();
-                        fs::rename(&payload, &target).unwrap();
-                        fs::remove_dir(&stage).unwrap();
-
+                        let expected = stamp_for_owner_test(&fence, owner).unwrap();
+                        remove_exact_batch_with_stamp(
+                            std::iter::once((fence.as_path(), expected.as_ref())),
+                            |path| stamp_for_owner_test(path, owner),
+                        )
+                        .unwrap();
                         // Atomic map swap mirrors refresh_slot_position_hints().
-                        let mut next = HashMap::with_capacity(slot_count);
-                        for i in 0..slot_count {
-                            next.insert((i as u64, 1), HostSlotId(i as u64));
-                        }
-                        *hints.lock().unwrap() = next;
+                        *hints.lock().unwrap() = make_hints();
                     }
                 });
             }
             for _ in 0..4_u64 {
-                let lock = &lock;
-                let slots_dir = &slots_dir;
-                let hints = &hints;
+                let (lock, slots_dir, retire_dir) = (&lock, &slots_dir, &retire_dir);
+                let (node_config, hints) = (&node_config, &hints);
                 scope.spawn(move || {
-                    for _ in 0..50 {
+                    for _ in 0..40 {
                         let _guard = lock.read().unwrap();
-                        let entries = fs::read_dir(slots_dir).unwrap();
                         let mut seen = 0_usize;
-                        for entry in entries {
-                            let entry = entry.unwrap();
-                            let name = entry.file_name().to_string_lossy().into_owned();
+                        for entry in fs::read_dir(slots_dir).unwrap() {
+                            let path = entry.unwrap().path();
+                            let name = path.file_name().unwrap().to_string_lossy();
                             assert!(
                                 !name.ends_with(".stage"),
                                 "reader observed transient stage dir {name}"
                             );
-                            let bytes = fs::read(entry.path()).unwrap();
-                            let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                            node_staging::inspect_for_test(node_config, &path, owner).unwrap();
+                            assert!(stamp_for_owner_test(&path, owner).unwrap().is_some());
+                            let parsed: serde_json::Value =
+                                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
                             assert!(parsed.get("seq").is_some());
                             seen += 1;
                         }
                         assert_eq!(seen, slot_count);
+                        assert_eq!(fs::read_dir(retire_dir).unwrap().count(), 0);
                         assert_eq!(hints.lock().unwrap().len(), slot_count);
                     }
                 });
