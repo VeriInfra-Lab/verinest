@@ -174,6 +174,7 @@ async fn run_prewarm_driver_inner<P: PrewarmPoolPort>(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     let mut consecutive_failures: u32 = 0;
+    let mut warmed_once = false;
 
     loop {
         if *shutdown.borrow() {
@@ -210,8 +211,10 @@ async fn run_prewarm_driver_inner<P: PrewarmPoolPort>(
                     .max_pool_size
                     .saturating_sub(snap.ready_count.saturating_add(snap.preparing_count))
                     as usize;
-                let batch = if consecutive_failures > 0 {
-                    // Slow-start to single spawn while backing off from errors.
+                let batch = if !warmed_once || consecutive_failures > 0 {
+                    // Cold-start / error slow-start: probe with a single spawn
+                    // until the first healthy shell succeeds, then scale up to
+                    // the derived `(slots / 8).clamp(2, 8)` parallel refill.
                     1
                 } else {
                     deficit
@@ -245,6 +248,9 @@ async fn run_prewarm_driver_inner<P: PrewarmPoolPort>(
                             }
                         }
                     }
+                }
+                if succeeded > 0 {
+                    warmed_once = true;
                 }
                 if let Some(msg) = first_error {
                     if succeeded > 0 {
