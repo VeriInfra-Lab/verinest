@@ -474,3 +474,45 @@ fn slot_position_hint_hits_validates_gate_and_falls_back_after_release_and_reuse
             .is_err()
     );
 }
+
+#[test]
+#[ignore = "requires isolated root Linux and SANDPROOF_NODE_AUDIT_TEST_PARENT"]
+fn concurrent_real_worker_state_lock_and_retirement_prevent_not_found() {
+    let (_dir, config) = root_layout_fixture();
+    let state = Release::prepare(config);
+    let worker = &state.worker;
+    let fence_path = worker.fence_path(state.occupied.context.binding.sandbox);
+    let original_fence = stamp(&fence_path).unwrap();
+    assert!(original_fence.is_some());
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for epoch in 1..=20_u64 {
+                let _guard = worker
+                    .node_state_lock
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(expected) = stamp(&fence_path).unwrap() {
+                    remove_exact_batch(std::iter::once((fence_path.as_path(), Some(&expected))))
+                        .unwrap();
+                }
+                let bytes = serde_json::to_vec(&Fence {
+                    epoch,
+                    terminal: false,
+                })
+                .unwrap();
+                node_staging::write(&worker.config, &fence_path, &bytes, false).unwrap();
+                node_staging::inspect(&worker.config, &fence_path).unwrap();
+                check_trusted_path(&fence_path).unwrap();
+            }
+        });
+        for _ in 0..3 {
+            scope.spawn(|| {
+                for _ in 0..30 {
+                    let rows = worker.read_host_positions().unwrap();
+                    assert_eq!(rows.len(), 1);
+                    assert_eq!(rows[0].context, state.occupied.context);
+                }
+            });
+        }
+    });
+}

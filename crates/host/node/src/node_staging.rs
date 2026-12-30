@@ -246,6 +246,23 @@ pub(super) fn write(
 }
 
 #[cfg(test)]
+pub(super) fn write_for_test(
+    config: &NodeConfig,
+    target: &Path,
+    bytes: &[u8],
+    replace: bool,
+    owner: u32,
+) -> NodeResult<()> {
+    write_owned(target, bytes, replace, &identity(config, target)?, owner)
+}
+
+#[cfg(test)]
+pub(super) fn inspect_for_test(config: &NodeConfig, target: &Path, owner: u32) -> NodeResult<()> {
+    inspect_stage(target, &identity(config, target)?, owner)?;
+    Ok(())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;

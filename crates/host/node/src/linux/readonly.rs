@@ -54,6 +54,7 @@ impl LinuxWorker {
             cached_image_digests: Mutex::new(None),
             cached_template_bundle: sandbox_runtime::TemplateBundleDigestCache::default(),
             slot_namespace_locks: Mutex::new(BTreeMap::new()),
+            node_state_lock: std::sync::RwLock::new(()),
             slot_position_hints: Mutex::default(),
             relay_mux_pool: super::relay_mux::RelayMuxPool::default(),
             seal_seq: AtomicU64::new(0),
