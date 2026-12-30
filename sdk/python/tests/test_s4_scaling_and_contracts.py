@@ -267,6 +267,41 @@ class S4OpsScalingTests(unittest.TestCase):
                         max_templates=bad_tpl,
                     )
 
+    def test_artifact_source_max_connections_covers_template_cache_max_downloads(self):
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="vn-s4-art-") as tmp:
+            root = Path(tmp)
+            for max_tpl in (None, 16, 256):
+                with self.subTest(max_templates=max_tpl):
+                    label = "default" if max_tpl is None else str(max_tpl)
+                    host_cfg = build_host_config(
+                        state_dir=root / f"st-{label}",
+                        capture_layout_parent=root / f"cap-{label}",
+                        deployment_id="dep-art",
+                        center_id="ctr-art",
+                        max_active=2,
+                        retention_slots=4,
+                        max_templates=max_tpl,
+                    )
+                    center_cfg = build_center_config(
+                        state_dir=root / f"st-{label}",
+                        host_config=host_cfg,
+                        api_key="a" * 32,
+                        redis_password="b" * 32,
+                        max_templates=max_tpl,
+                    )
+                    max_dl = host_cfg["template_cache"]["max_downloads"]
+                    self.assertGreaterEqual(host_cfg["artifact_source"]["max_connections"], max_dl)
+                    self.assertLessEqual(host_cfg["artifact_source"]["max_connections"], 8192)
+                    self.assertGreaterEqual(center_cfg["artifact_service"]["max_connections"], max_dl)
+                    validate_host_config(host_cfg)
+                    validate_center_config(center_cfg)
+
+                    # Lowering artifact_source.max_connections below max_downloads must fail closed.
+                    bad = json.loads(json.dumps(host_cfg))
+                    bad["artifact_source"]["max_connections"] = max_dl - 1
+                    with self.assertRaisesRegex(OpsError, "artifact_source.max_connections"):
+                        validate_host_config(bad)
+
     def test_max_sql_value_bytes_and_material_inodes_scale_dynamically(self):
         # Small config -> 16 MiB floor; large inbox (>16 MiB) -> scales dynamically up to 64 MiB.
         small = compute_host_capacity_budget(8, 2, 4)

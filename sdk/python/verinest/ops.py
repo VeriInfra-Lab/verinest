@@ -2226,7 +2226,7 @@ def build_host_config(
                 "roots": [str(host_tls / "ca.der")],
                 "artifact_leaves": [str(host_tls / "center.der")],
             },
-            "max_connections": 1,
+            "max_connections": max(4, max_cache_downloads),
             "handshake_timeout_ms": 2000,
             "request_timeout_ms": 10000,
             "download_timeout_ms": 900000,
@@ -2456,7 +2456,7 @@ def build_center_config(
             "bind": host_config["artifact_source"]["address"],
             "server_name": host_config["artifact_source"]["server_name"],
             "tls": dict(common_tls),
-            "max_connections": 4,
+            "max_connections": max(4, int(host_config["template_cache"]["max_downloads"])),
             "handshake_timeout_ms": 2000,
             "request_timeout_ms": 10000,
             "stream_timeout_ms": 900000,
@@ -2576,6 +2576,32 @@ def validate_host_config(config: dict[str, Any]) -> None:
             f"host.json template_cache.max_entries must be an integer in "
             f"{MIN_MAX_TEMPLATES}..={MAX_MAX_TEMPLATES}"
         )
+    tc_downloads = config["template_cache"]["max_downloads"]
+    if (
+        isinstance(tc_downloads, bool)
+        or not isinstance(tc_downloads, int)
+        or not (1 <= tc_downloads <= tc_entries)
+    ):
+        raise OpsError(
+            f"host.json template_cache.max_downloads ({tc_downloads}) must be an integer in 1..={tc_entries}"
+        )
+    artifact_src = config["artifact_source"]
+    artifact_conns = artifact_src["max_connections"]
+    if (
+        isinstance(artifact_conns, bool)
+        or not isinstance(artifact_conns, int)
+        or not (tc_downloads <= artifact_conns <= 8192)
+    ):
+        raise OpsError(
+            f"host.json artifact_source.max_connections ({artifact_conns}) must be an integer in "
+            f"{tc_downloads}..=8192 (>= template_cache.max_downloads)"
+        )
+    if (
+        artifact_src["idle_timeout_ms"] <= 0
+        or artifact_src["idle_timeout_ms"] > artifact_src["download_timeout_ms"]
+        or artifact_src["download_timeout_ms"] > 86_400_000
+    ):
+        raise OpsError("host.json artifact_source idle/download timeouts out of bounds")
     max_ops_sandbox = native["maintenance"]["max_operations_per_sandbox"]
     if (
         isinstance(max_ops_sandbox, bool)
