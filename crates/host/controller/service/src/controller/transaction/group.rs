@@ -1054,11 +1054,16 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
             leader_guard.journal = Some(journal);
             commit_gen
         };
-        let (before_changes, before_epoch) = {
+        let (before_changes, before_epoch, before_wal_hdr_restarts) = {
             let journal = leader_guard.journal.as_ref().expect("leader holds journal");
             (
                 journal.journal.connection.total_changes(),
                 journal.active_host_epoch.clone(),
+                journal
+                    .committed_world
+                    .wal_checkpoint_state()
+                    .get()
+                    .wal_hdr_restarts,
             )
         };
         self.readers.begin_commit(next_gen);
@@ -1070,6 +1075,7 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
             next_gen,
             before_changes,
             before_epoch,
+            before_wal_hdr_restarts,
         })
     }
 
@@ -1137,13 +1143,90 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
             },
         }
 
+        // Run checkpoint housekeeping (`write_checkpoint` / `drain_covered`)
+        // strictly coordinated with `WalReadService` BEFORE `WorldTransaction::begin`
+        // so any housekeeping `COMMIT` never bumps `PRAGMA data_version` on
+        // concurrent readers while `in_flight_commit_gen == published_commit_gen`.
+        let prep_result = (|| -> Result<(), JournalError> {
+            let world = journal
+                .committed_world
+                .world_arc(&journal.journal.connection)?;
+            let mut prep_gen: Option<u64> = None;
+            let before_prep_changes = journal.journal.connection.total_changes();
+            let before_prep_restarts = journal
+                .committed_world
+                .wal_checkpoint_state()
+                .get()
+                .wal_hdr_restarts;
+            let res = super::super::checkpoint::prepare_write_with_hook(
+                &mut journal.journal.connection,
+                &world,
+                &journal.committed_world,
+                &mut || {
+                    if prep_gen.is_none() {
+                        let g = self.alloc_commit_gen();
+                        self.readers.begin_commit(g);
+                        prep_gen = Some(g);
+                    }
+                },
+            );
+            if let Some(g) = prep_gen {
+                let after_changes = journal.journal.connection.total_changes();
+                let after_restarts = journal
+                    .committed_world
+                    .wal_checkpoint_state()
+                    .get()
+                    .wal_hdr_restarts;
+                if matches!(res, Err(JournalError::CorruptStore)) {
+                    self.readers.mark_poisoned();
+                } else if after_changes > before_prep_changes
+                    || after_restarts != before_prep_restarts
+                    || matches!(res, Err(JournalError::CommitUncertain(_)))
+                {
+                    if matches!(res, Err(JournalError::CommitUncertain(_))) {
+                        journal.committed_world.invalidate();
+                    }
+                    match journal.build_projection(g) {
+                        Ok(proj) => self.readers.publish_projection(proj),
+                        Err(_) => self.readers.mark_poisoned(),
+                    }
+                } else {
+                    self.readers.abort_commit_clean();
+                }
+            } else if matches!(res, Err(JournalError::CorruptStore)) {
+                self.readers.mark_poisoned();
+            }
+            res
+        })();
+        if let Err(err) = prep_result {
+            if matches!(err, JournalError::CorruptStore) {
+                self.readers.mark_poisoned();
+            }
+            for p in participants {
+                p.deliver_journal_error(clone_journal_error(&err));
+            }
+            return Vec::new();
+        }
+
         let mut crashes = HookCrashInjector(crash_hook.cloned());
         let batch_len = participants.len();
         let before_total_changes = journal.journal.connection.total_changes();
+        let before_wal_hdr_restarts = journal
+            .committed_world
+            .wal_checkpoint_state()
+            .get()
+            .wal_hdr_restarts;
         let next_gen = self.alloc_commit_gen();
 
         let finalize_no_commit = |journal: &ControllerJournal, readers: &WalReadService| {
-            if journal.journal.connection.total_changes() > before_total_changes {
+            let wal_hdr_changed = journal
+                .committed_world
+                .wal_checkpoint_state()
+                .get()
+                .wal_hdr_restarts
+                != before_wal_hdr_restarts;
+            if journal.journal.connection.total_changes() > before_total_changes || wal_hdr_changed
+            {
                 match journal.build_projection(next_gen) {
                     Ok(proj) => readers.publish_projection(proj),
                     Err(_) => readers.mark_poisoned(),
@@ -1674,6 +1757,7 @@ pub(crate) struct ExclusiveJournalGuard<
     next_gen: u64,
     before_changes: u64,
     before_epoch: Option<crate::capture::HostEpochObservation>,
+    before_wal_hdr_restarts: u64,
 }
 
 impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> std::ops::Deref
@@ -1710,7 +1794,13 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> Drop
                 self.group.physical_commits.fetch_add(1, Ordering::Relaxed);
             }
             let epoch_changed = journal.active_host_epoch != self.before_epoch;
-            if wrote_sql || epoch_changed {
+            let wal_hdr_changed = journal
+                .committed_world
+                .wal_checkpoint_state()
+                .get()
+                .wal_hdr_restarts
+                != self.before_wal_hdr_restarts;
+            if wrote_sql || epoch_changed || wal_hdr_changed {
                 match journal.build_projection(self.next_gen) {
                     Ok(proj) => self.group.readers.publish_projection(proj),
                     Err(_) => self.group.readers.mark_poisoned(),

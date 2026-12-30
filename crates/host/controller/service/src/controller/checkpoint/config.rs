@@ -182,6 +182,12 @@ impl ControllerJournal {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn truncate_wal_tracked_for_test(&mut self) -> Result<(), JournalError> {
+        super::super::capacity::note_wal_hdr_restart(self.committed_world.wal_checkpoint_state());
+        super::super::capacity::truncate_wal(&self.journal.connection)
+    }
+
     /// Inspect the sole current lifecycle store without a writer lease or host
     /// effects. Old, partial, foreign and changed configurations are rejected.
     /// # Errors

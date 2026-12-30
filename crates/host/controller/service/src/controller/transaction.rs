@@ -676,6 +676,10 @@ impl<'a> WorldTransaction<'a> {
             committed: &self.committed.value,
             candidate: &self.candidate,
         };
+        // Any commit entering SQLite `sqlite3WalFrames` may invoke `walRestartHdr`
+        // (changing shared-memory `WalIndexHdr` and peer `PRAGMA data_version`),
+        // even if `CommitUncertain` occurs or 0 DML rows changed.
+        super::capacity::note_wal_hdr_restart(self.committed.wal_checkpoint_state());
         let result = memo::commit_with(&mut self.transaction, &mut cells, commit);
         if result.is_ok() {
             if let Some(usage) = next_usage {

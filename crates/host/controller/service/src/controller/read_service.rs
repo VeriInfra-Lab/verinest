@@ -182,7 +182,7 @@ struct ProjectionState {
 struct PooledReader {
     conn: Connection,
     last_data_version: i64,
-    last_writer_gen: u64,
+    last_writer_gen: Option<u64>,
 }
 
 struct ReadPoolState {
@@ -193,19 +193,25 @@ struct ReadPoolState {
 struct CheckedOutReader<'a> {
     pool: &'a WalReadService,
     reader: Option<PooledReader>,
+    healthy: bool,
 }
 
 impl Drop for CheckedOutReader<'_> {
     fn drop(&mut self) {
         if let Some(reader) = self.reader.take() {
-            self.pool.checkin(reader);
+            if self.healthy {
+                self.pool.checkin(reader);
+            } else {
+                drop(reader);
+                self.pool.release_slot();
+            }
         }
     }
 }
 
 fn open_read_only_connection(
     db_path: &std::path::Path,
-    writer_gen: u64,
+    writer_gen: Option<u64>,
 ) -> Result<PooledReader, JournalError> {
     let conn = Connection::open_with_flags(
         db_path,
@@ -274,7 +280,7 @@ impl WalReadService {
         let mut idle = Vec::with_capacity(INITIAL_READ_POOL_SIZE);
         if ok {
             for _ in 0..INITIAL_READ_POOL_SIZE {
-                match open_read_only_connection(&db_path, initial_gen) {
+                match open_read_only_connection(&db_path, Some(initial_gen)) {
                     Ok(reader) => idle.push(reader),
                     Err(_) => break,
                 }
@@ -395,27 +401,26 @@ impl WalReadService {
                 return Ok(CheckedOutReader {
                     pool: self,
                     reader: Some(reader),
+                    healthy: true,
                 });
             }
             if guard.total_open < MAX_READ_POOL_SIZE {
                 guard.total_open += 1;
                 drop(guard);
-                let current_gen = self
-                    .projection_state
-                    .lock()
-                    .map_or(0, |g| g.published_commit_gen);
-                match open_read_only_connection(&self.db_path, current_gen) {
+                // Dynamic pool growth runs without holding `projection_state`
+                // across `open_read_only_connection`; leave `last_writer_gen`
+                // unset until its first verified `with_reader` snapshot binds
+                // `(writer_commit_gen, data_version)` atomically.
+                match open_read_only_connection(&self.db_path, None) {
                     Ok(reader) => {
                         return Ok(CheckedOutReader {
                             pool: self,
                             reader: Some(reader),
+                            healthy: true,
                         });
                     }
                     Err(err) => {
-                        if let Ok(mut g) = self.pool_state.lock() {
-                            g.total_open = g.total_open.saturating_sub(1);
-                            self.pool_cv.notify_one();
-                        }
+                        self.release_slot();
                         return Err(err);
                     }
                 }
@@ -434,47 +439,80 @@ impl WalReadService {
         }
     }
 
+    fn release_slot(&self) {
+        if let Ok(mut guard) = self.pool_state.lock() {
+            guard.total_open = guard.total_open.saturating_sub(1);
+            self.pool_cv.notify_one();
+        }
+    }
+
     /// Execute a short read-only `SQLite` WAL snapshot on a pooled read-only
     /// connection, verify `PRAGMA data_version` against external tampering,
     /// hit cached `CommittedProjection` (`world`, `inbox`) in `O(1)` via
     /// `(input_high_water, inbox_sha256)`, and close the read transaction
     /// strictly before returning.
-    #[allow(clippy::too_many_lines)]
     pub(crate) fn with_reader<R>(
         &self,
         mut f: impl FnMut(&Transaction<'_>, &CommittedProjection) -> Result<R, JournalError>,
     ) -> Result<R, JournalError> {
         let mut checked = self.checkout()?;
         let reader = checked.reader.as_mut().expect("checked out reader");
+        let (result, close_ok) = self.with_reader_inner(reader, &mut f);
+        if matches!(result, Err(JournalError::Sqlite(_))) || !close_ok {
+            // A SQLite error (such as transient `SQLITE_BUSY` inside
+            // `sqlite3WalBeginReadTransaction`) can trigger `pager_reset()`,
+            // incrementing `iDataVersion` without updating `last_data_version`.
+            // Drop the connection instead of returning a desynchronized handle.
+            checked.healthy = false;
+        }
+        result
+    }
 
+    #[allow(clippy::too_many_lines)]
+    fn with_reader_inner<R>(
+        &self,
+        reader: &mut PooledReader,
+        f: &mut impl FnMut(&Transaction<'_>, &CommittedProjection) -> Result<R, JournalError>,
+    ) -> (Result<R, JournalError>, bool) {
         for attempt in 0..64 {
             let (start_in_flight, start_pub) = {
-                let guard = self
-                    .projection_state
-                    .lock()
-                    .map_err(|_| JournalError::ControllerBusy)?;
+                let Ok(guard) = self.projection_state.lock() else {
+                    return (Err(JournalError::ControllerBusy), true);
+                };
                 if guard.poisoned {
-                    return Err(JournalError::CorruptStore);
+                    return (Err(JournalError::CorruptStore), true);
                 }
                 (guard.in_flight_commit_gen, guard.published_commit_gen)
             };
 
-            let tx = reader.conn.unchecked_transaction()?;
+            let tx = match reader.conn.unchecked_transaction() {
+                Ok(tx) => tx,
+                Err(err) => return (Err(err.into()), false),
+            };
             // Perform table reads BEFORE querying `PRAGMA data_version` so
             // SQLite's `BEGIN DEFERRED` transaction acquires its WAL read
             // snapshot and refreshes `data_version` from the WAL-index header.
-            let hw = allocators::input_high_water(&tx)?;
-            let observed_inbox_sha = read_inbox_sha256(&tx)?;
-            let dv: i64 = tx.query_row("PRAGMA data_version", (), |row| row.get(0))?;
+            let hw = match allocators::input_high_water(&tx) {
+                Ok(v) => v,
+                Err(err) => return (Err(err), true),
+            };
+            let observed_inbox_sha = match read_inbox_sha256(&tx) {
+                Ok(v) => v,
+                Err(err) => return (Err(err), true),
+            };
+            let dv: i64 = match tx.query_row("PRAGMA data_version", (), |row| row.get(0)) {
+                Ok(v) => v,
+                Err(err) => return (Err(err.into()), false),
+            };
 
             let matched_proj: Option<Arc<CommittedProjection>> = {
-                let mut guard = self
-                    .projection_state
-                    .lock()
-                    .map_err(|_| JournalError::ControllerBusy)?;
+                let Ok(mut guard) = self.projection_state.lock() else {
+                    drop(tx);
+                    return (Err(JournalError::ControllerBusy), true);
+                };
                 if guard.poisoned {
                     drop(tx);
-                    return Err(JournalError::CorruptStore);
+                    return (Err(JournalError::CorruptStore), true);
                 }
 
                 let quiescent = start_in_flight == start_pub
@@ -487,20 +525,20 @@ impl WalReadService {
                     // (`start_pub`). Any `data_version` advance on a connection
                     // already at `start_pub` proves an external writer modified
                     // the SQLite store.
-                    if reader.last_writer_gen == start_pub && dv != reader.last_data_version {
+                    if reader.last_writer_gen == Some(start_pub) && dv != reader.last_data_version {
                         guard.poisoned = true;
                         guard.latest = None;
                         guard.history.clear();
                         self.projection_cv.notify_all();
                         drop(tx);
-                        return Err(JournalError::CorruptStore);
+                        return (Err(JournalError::CorruptStore), true);
                     }
                     let Some(latest) = guard.latest.as_ref() else {
                         guard.poisoned = true;
                         guard.history.clear();
                         self.projection_cv.notify_all();
                         drop(tx);
-                        return Err(JournalError::CorruptStore);
+                        return (Err(JournalError::CorruptStore), true);
                     };
                     if latest.writer_commit_gen == start_pub
                         && latest.input_high_water == hw
@@ -515,7 +553,7 @@ impl WalReadService {
                         guard.history.clear();
                         self.projection_cv.notify_all();
                         drop(tx);
-                        return Err(JournalError::CorruptStore);
+                        return (Err(JournalError::CorruptStore), true);
                     }
                 } else {
                     // A writer commit overlapped snapshot acquisition. Only bind
@@ -545,17 +583,20 @@ impl WalReadService {
                             && matching_all.next().is_none()
                             && first.writer_commit_gen >= start_pub
                         {
-                            if first.writer_commit_gen == reader.last_writer_gen
-                                && dv != reader.last_data_version
+                            // When `reader.last_writer_gen == Some(first.writer_commit_gen)`
+                            // and `dv != reader.last_data_version` during an overlapping
+                            // writer commit, SQLite's `sqlite3WalFrames -> walRestartLog
+                            // -> walRestartHdr` can update the shared-memory WAL-index
+                            // header (bumping peer `PRAGMA data_version`) BEFORE writing
+                            // the new commit's frames while table contents are still
+                            // `first`. Leave `unique_match = None` without poisoning or
+                            // updating `reader`'s baseline so we drop `tx`, wait for the
+                            // overlapping commit to settle, and re-verify cleanly.
+                            if reader.last_writer_gen != Some(first.writer_commit_gen)
+                                || dv == reader.last_data_version
                             {
-                                guard.poisoned = true;
-                                guard.latest = None;
-                                guard.history.clear();
-                                self.projection_cv.notify_all();
-                                drop(tx);
-                                return Err(JournalError::CorruptStore);
+                                unique_match = Some(Arc::clone(first));
                             }
-                            unique_match = Some(Arc::clone(first));
                         }
                     }
 
@@ -568,18 +609,18 @@ impl WalReadService {
                         while guard.in_flight_commit_gen > guard.published_commit_gen
                             && !guard.poisoned
                         {
-                            guard = self
-                                .projection_cv
-                                .wait(guard)
-                                .map_err(|_| JournalError::ControllerBusy)?;
+                            let Ok(next) = self.projection_cv.wait(guard) else {
+                                return (Err(JournalError::ControllerBusy), true);
+                            };
+                            guard = next;
                         }
                         if guard.poisoned {
-                            return Err(JournalError::CorruptStore);
+                            return (Err(JournalError::CorruptStore), true);
                         }
                         if attempt + 1 < 64 {
                             continue;
                         }
-                        return Err(JournalError::ControllerBusy);
+                        return (Err(JournalError::ControllerBusy), true);
                     }
                 }
             };
@@ -590,15 +631,15 @@ impl WalReadService {
             };
 
             reader.last_data_version = dv;
-            reader.last_writer_gen = proj.writer_commit_gen;
+            reader.last_writer_gen = Some(proj.writer_commit_gen);
 
             let result = f(&tx, &proj);
             // Explicitly close the read transaction BEFORE returning so WAL
             // frames are never pinned across host I/O.
-            let _ = tx.commit();
-            return result;
+            let close_ok = tx.commit().is_ok();
+            return (result, close_ok);
         }
-        Err(JournalError::ControllerBusy)
+        (Err(JournalError::ControllerBusy), true)
     }
 
     // -------------------------------------------------------------------------
