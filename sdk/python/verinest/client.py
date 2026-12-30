@@ -468,7 +468,6 @@ class VeriNestClient:
             sleep=sleep,
         )
         self.window_manager = WindowSequenceManager()
-        self._last_server_window: tuple[int, int | None] | None = None
 
     def close(self) -> None:
         """Close idle keep-alive connections held by the underlying transport."""
@@ -510,17 +509,10 @@ class VeriNestClient:
         try:
             return submit(used_window, used_seq, target_version)
         except VeriNestConflictError as exc:
-            self._last_server_window = None
             try:
-                fresh_window = self.request_window()
+                fresh_window, server_next_seq = self._fetch_request_window()
             except VeriNestError:
                 raise exc from None
-            server_next_seq: int | None = None
-            if (
-                self._last_server_window is not None
-                and self._last_server_window[0] == fresh_window
-            ):
-                server_next_seq = self._last_server_window[1]
             if fresh_window != used_window or (
                 server_next_seq is not None and server_next_seq > used_seq + 1
             ):
@@ -626,8 +618,8 @@ class VeriNestClient:
             sleep=self._sleep,
         )
 
-    def request_window(self) -> int:
-        """Query ``GET /sandproof/lifecycle/request-window`` and return the active window."""
+    def _fetch_request_window(self) -> tuple[int, int | None]:
+        """Thread-safely query ``request-window`` and return ``(window, server_next_sequence)``."""
         _, _, data = self.transport.request_json(
             "GET",
             f"{LIFECYCLE_PREFIX}/request-window",
@@ -646,8 +638,11 @@ class VeriNestClient:
         raw_next_seq = data.get("next_sequence")
         next_seq = int(raw_next_seq) if isinstance(raw_next_seq, int) and not isinstance(raw_next_seq, bool) else None
         resolved_window = self.window_manager.set_window(int(window), next_sequence=next_seq)
-        self._last_server_window = (resolved_window, next_seq)
-        return resolved_window
+        return resolved_window, next_seq
+
+    def request_window(self) -> int:
+        """Query ``GET /sandproof/lifecycle/request-window`` and return the active window."""
+        return self._fetch_request_window()[0]
 
     def _allocate_key(self) -> tuple[int, int]:
         return self.window_manager.allocate(self.request_window)

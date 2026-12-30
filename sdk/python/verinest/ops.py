@@ -589,18 +589,36 @@ def make_short_alias_id(seed: str | Path | None = None) -> str:
     return hashlib.sha256(os.fsencode(str(seed))).hexdigest()[:8]
 
 
-def _is_non_loopback_bind(bind: str) -> bool:
-    """Return True if ``host:port`` binds to a non-loopback IP address."""
+def _parse_bind_host(bind: str) -> str:
     raw_host = bind.strip()
     if raw_host.startswith("["):
         end = raw_host.find("]")
-        host = raw_host[1:end] if end > 0 else raw_host
-    else:
-        host = raw_host.rsplit(":", 1)[0]
+        return raw_host[1:end] if end > 0 else raw_host
+    return raw_host.rsplit(":", 1)[0]
+
+
+def _validate_public_bind(bind: str) -> bool:
+    """Validate ``public_bind`` and return True if non-loopback.
+
+    Rejects unspecified wildcard addresses (``0.0.0.0`` / ``::``) so operators
+    always specify an explicit loopback or private NIC IP matching Rust W3.
+    """
+    host = _parse_bind_host(bind)
     try:
-        return not ipaddress.ip_address(host).is_loopback
+        ip = ipaddress.ip_address(host)
     except ValueError:
         return host.lower() not in ("localhost",)
+    if ip.is_unspecified:
+        raise OpsError(
+            f"unspecified wildcard bind address {bind!r} is rejected; "
+            "pass an explicit loopback or private NIC IP (e.g. 127.0.0.1:3000 or 10.0.0.5:3000)"
+        )
+    return not ip.is_loopback
+
+
+def _is_non_loopback_bind(bind: str) -> bool:
+    """Return True if ``host:port`` binds to a non-loopback IP address."""
+    return _validate_public_bind(bind)
 
 
 def _bind_mount_source(path: Path) -> Path | None:
@@ -1920,8 +1938,8 @@ def build_host_config(
                     "max_sql_bytes": cap_budget["max_sql_bytes"],
                     "max_sql_value_bytes": cap_budget["max_sql_value_bytes"],
                     "max_receipt_bytes": cap_budget["max_receipt_bytes"],
-                    "max_transaction_inputs": 16,
-                    "max_transaction_bytes": 131072,
+                    "max_transaction_inputs": cap_budget["max_transaction_inputs"],
+                    "max_transaction_bytes": cap_budget["max_transaction_bytes"],
                     "max_database_bytes": cap_budget["max_database_bytes"],
                     "max_wal_bytes": cap_budget["max_wal_bytes"],
                     "max_shm_bytes": cap_budget["max_shm_bytes"],
@@ -2338,6 +2356,7 @@ def validate_center_config(config: dict[str, Any]) -> None:
     )
 
     bind = config["bind"]
+    _validate_public_bind(bind)
     artifact_bind = config["artifact_service"]["bind"]
     if bind == artifact_bind:
         raise OpsError("center.json bind and artifact_service.bind must differ")
@@ -3280,21 +3299,18 @@ def init_deployment(
         if alias.mode == "bind_mount" and template_snapshot_dir is not None:
             explicit_snap = Path(template_snapshot_dir).resolve(strict=False)
             alias_resolved = alias.alias_path.resolve(strict=False)
-            if explicit_snap != alias_resolved and alias_resolved not in explicit_snap.parents:
-                # Keep snapshot directory under the same bind-mount tree for identical stx_mnt_id.
-                explicit_snap.mkdir(parents=True, exist_ok=True, mode=0o700)
-                os.chmod(explicit_snap, 0o700)
-                _maybe_chown(explicit_snap, 0, 0)
-                mounted_snap = alias.alias_path / "t"
-                if sys.platform == "linux" and os.geteuid() == 0:
-                    _ensure_bind_mount(explicit_snap, mounted_snap)
-                else:
-                    mounted_snap.mkdir(parents=True, exist_ok=True, mode=0o700)
-                    os.chmod(mounted_snap, 0o700)
-                    _maybe_chown(mounted_snap, 0, 0)
-                resolved_snapshot_dir = mounted_snap
-            else:
+            target_resolved = alias.target_path.resolve(strict=False)
+            if explicit_snap == alias_resolved or alias_resolved in explicit_snap.parents:
                 resolved_snapshot_dir = explicit_snap
+            elif explicit_snap == target_resolved or target_resolved in explicit_snap.parents:
+                # Remap into alias tree so stx_mnt_id is identical with zero nested mountpoint.
+                resolved_snapshot_dir = alias_resolved / explicit_snap.relative_to(target_resolved)
+            else:
+                raise OpsError(
+                    f"explicit template_snapshot_dir ({explicit_snap}) must reside under "
+                    f"{target_resolved} or {alias_resolved} when bind-mount short alias is active "
+                    "(nested bind mounts produce a different stx_mnt_id and break down/up)"
+                )
         else:
             resolved_snapshot_dir = (
                 resolved_snapshot_dir

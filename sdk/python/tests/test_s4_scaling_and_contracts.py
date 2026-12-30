@@ -291,6 +291,21 @@ class S4OpsScalingTests(unittest.TestCase):
             )
             self.assertIs(center_priv.get("allow_non_loopback_bind"), True)
             validate_center_config(center_priv)
+            # Unspecified wildcard bind addresses must fail closed.
+            for bad_bind in ("0.0.0.0:3000", "[::]:3000"):
+                with self.subTest(bad_bind=bad_bind):
+                    with self.assertRaisesRegex(OpsError, "wildcard bind"):
+                        build_center_config(
+                            state_dir=root / "st-vcpu",
+                            host_config=host_vcpu,
+                            api_key="vn_" + "a" * 32,
+                            redis_password="b" * 32,
+                            public_bind=bad_bind,
+                        )
+                    bad_center = json.loads(json.dumps(center_priv))
+                    bad_center["bind"] = bad_bind
+                    with self.assertRaisesRegex(OpsError, "wildcard bind"):
+                        validate_center_config(bad_center)
             self.assertEqual(tc["max_entry_bytes"], 14 * GIB)
             self.assertEqual(tc["artifact_bytes"], 16 * 14 * GIB)
             self.assertEqual(center_cfg["bounds"]["max_templates_per_node"], 16)
@@ -550,17 +565,96 @@ class S4SdkContractTests(unittest.TestCase):
         self.assertEqual(params["template_digest"], [1] * 32)
         self.assertEqual(params["max_lifetime_ms"], params["timeout_ms"])
 
+    def test_explicit_snapshot_dir_bind_mount_policy_no_nested_mount(self):
+        from verinest.ops import ShortPathAlias, init_deployment
+
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="vnsn-") as tmp:
+            root = Path(tmp)
+            state_dir = root / "st"
+            alias_dir = root / "al" / "12345678"
+            target_dir = state_dir / "host" / "x"
+            alias_dir.mkdir(parents=True)
+            target_dir.mkdir(parents=True)
+            fake_alias = ShortPathAlias(
+                alias_path=alias_dir,
+                target_path=target_dir,
+                mode="bind_mount",
+            )
+            # (a) Under alias_path -> kept directly
+            under_alias = alias_dir / "snap-a"
+            with (
+                mock.patch("verinest.ops.allocate_short_alias", return_value=fake_alias),
+                mock.patch("verinest.ops._ensure_bind_mount") as bm_spy,
+                mock.patch("verinest.ops.generate_tls_material", wraps=__import__("verinest.ops", fromlist=["generate_tls_material"]).generate_tls_material),
+            ):
+                meta_a = init_deployment(
+                    state_dir,
+                    firecracker=Path("/usr/bin/firecracker"),
+                    template_snapshot_dir=under_alias,
+                )
+            bm_spy.assert_not_called()
+            cfg_a = json.loads(Path(meta_a["host_config"]).read_text(encoding="utf-8"))
+            self.assertEqual(Path(cfg_a["native"]["template_snapshot_dir"]), under_alias.resolve(strict=False))
+
+            # (b) Under target_path -> remapped onto alias_path (zero nested mount)
+            under_target = target_dir / "snap-b"
+            with (
+                mock.patch("verinest.ops.allocate_short_alias", return_value=fake_alias),
+                mock.patch("verinest.ops._ensure_bind_mount") as bm_spy,
+            ):
+                meta_b = init_deployment(
+                    root / "st-b",
+                    firecracker=Path("/usr/bin/firecracker"),
+                    template_snapshot_dir=under_target,
+                )
+            bm_spy.assert_not_called()
+            cfg_b = json.loads(Path(meta_b["host_config"]).read_text(encoding="utf-8"))
+            self.assertEqual(
+                Path(cfg_b["native"]["template_snapshot_dir"]),
+                alias_dir.resolve(strict=False) / "snap-b",
+            )
+
+            # (c) Outside both -> fail closed with OpsError
+            outside = root / "outside-snap"
+            with (
+                mock.patch("verinest.ops.allocate_short_alias", return_value=fake_alias),
+                mock.patch("verinest.ops._ensure_bind_mount") as bm_spy,
+            ):
+                with self.assertRaisesRegex(OpsError, "template_snapshot_dir"):
+                    init_deployment(
+                        root / "st-c",
+                        firecracker=Path("/usr/bin/firecracker"),
+                        template_snapshot_dir=outside,
+                    )
+            bm_spy.assert_not_called()
+
+    def test_private_bind_sets_allow_non_loopback_and_api_url(self):
+        from verinest.ops import init_deployment
+
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="vnnb-") as tmp:
+            root = Path(tmp)
+            with mock.patch.dict(os.environ, {"VERINEST_ALIAS_ROOT": str(root / "a")}):
+                meta = init_deployment(
+                    root / "st",
+                    public_bind="10.0.0.5:3000",
+                    firecracker=Path("/usr/bin/firecracker"),
+                    prefer_bind_mount=False,
+                )
+            self.assertEqual(meta["api_url"], "http://10.0.0.5:3000")
+            center = json.loads(Path(meta["center_config"]).read_text(encoding="utf-8"))
+            self.assertIs(center.get("allow_non_loopback_bind"), True)
+            self.assertTrue(Path(meta["api_key_file"]).read_text(encoding="utf-8").strip().startswith("vn_"))
+
     def test_409_real_conflict_window_rotation_and_next_sequence(self):
         # 1. Generic real HTTP 409 with rotated request_window retries ONCE.
         client = VeriNestClient("http://127.0.0.1:3000", "k" * 32)
         client.window_manager.set_window(1, next_sequence=1)
         calls = {"create": 0, "window": 0}
 
-        def fake_req_window():
+        def fake_fetch_window():
             calls["window"] += 1
             client.window_manager.set_window(2, next_sequence=1)
-            client._last_server_window = (2, 1)
-            return 2
+            return 2, 1
 
         def fake_json(method, path, **kw):
             if path.endswith("/create"):
@@ -580,7 +674,7 @@ class S4SdkContractTests(unittest.TestCase):
             raise AssertionError(f"unexpected {method} {path}")
 
         with (
-            mock.patch.object(client, "request_window", side_effect=fake_req_window),
+            mock.patch.object(client, "_fetch_request_window", side_effect=fake_fetch_window),
             mock.patch.object(client.transport, "request_json", side_effect=fake_json),
         ):
             sb = client.create_lifecycle({"template_revision": "base-r1"}, wait_ready=False)
@@ -593,10 +687,9 @@ class S4SdkContractTests(unittest.TestCase):
         client_seq.window_manager.set_window(4, next_sequence=1)
         seq_submitted: list[int] = []
 
-        def fake_rw_seq():
+        def fake_fw_seq():
             client_seq.window_manager.set_window(4, next_sequence=5)
-            client_seq._last_server_window = (4, 5)
-            return 4
+            return 4, 5
 
         def fake_create_seq(method, path, **kw):
             seq_submitted.append(kw["json_body"]["sequence"])
@@ -614,7 +707,7 @@ class S4SdkContractTests(unittest.TestCase):
             }
 
         with (
-            mock.patch.object(client_seq, "request_window", side_effect=fake_rw_seq),
+            mock.patch.object(client_seq, "_fetch_request_window", side_effect=fake_fw_seq),
             mock.patch.object(client_seq.transport, "request_json", side_effect=fake_create_seq),
         ):
             sb_seq = client_seq.create_lifecycle({"template_revision": "base-r1"}, wait_ready=False)
@@ -644,10 +737,6 @@ class S4SdkContractTests(unittest.TestCase):
                 client.window_manager = type(client.window_manager)()
                 client.window_manager.set_window(1, next_sequence=1)
 
-                def fake_rw():
-                    client._last_server_window = (1, 2)
-                    return 1
-
                 def fail_real_409(method, path, **kw):
                     attempts["n"] += 1
                     raise VeriNestConflictError(
@@ -658,7 +747,7 @@ class S4SdkContractTests(unittest.TestCase):
                     )
 
                 with (
-                    mock.patch.object(client, "request_window", side_effect=fake_rw),
+                    mock.patch.object(client, "_fetch_request_window", return_value=(1, 2)),
                     mock.patch.object(client, "status", return_value=status_running),
                     mock.patch.object(client.transport, "request_json", side_effect=fail_real_409),
                 ):
@@ -674,10 +763,6 @@ class S4SdkContractTests(unittest.TestCase):
         client.window_manager.set_window(5, next_sequence=1)
         sb = Sandbox(client, sandbox_id="sb-auto", current_version=2, phase="running", auto_resume=True)
         seen_versions: list[int] = []
-
-        def fake_rw():
-            client._last_server_window = (5, 2)
-            return 5
 
         def fake_status_unloaded(sid, **kw):
             return SessionStatus.from_dict(
@@ -706,7 +791,7 @@ class S4SdkContractTests(unittest.TestCase):
             }
 
         with (
-            mock.patch.object(client, "request_window", side_effect=fake_rw),
+            mock.patch.object(client, "_fetch_request_window", return_value=(5, 2)),
             mock.patch.object(client, "status", side_effect=fake_status_unloaded),
             mock.patch.object(client.transport, "request_json", side_effect=fake_destroy),
         ):
@@ -720,10 +805,6 @@ class S4SdkContractTests(unittest.TestCase):
                 c2.window_manager.set_window(5, next_sequence=1)
                 sb2 = Sandbox(c2, sandbox_id="sb-race", current_version=2, phase="running", auto_resume=True)
                 attempts = {"n": 0}
-
-                def fake_rw2():
-                    c2._last_server_window = (5, 2)
-                    return 5
 
                 def fake_st2(sid, **kw):
                     return SessionStatus.from_dict(
@@ -746,7 +827,7 @@ class S4SdkContractTests(unittest.TestCase):
                     )
 
                 with (
-                    mock.patch.object(c2, "request_window", side_effect=fake_rw2),
+                    mock.patch.object(c2, "_fetch_request_window", return_value=(5, 2)),
                     mock.patch.object(c2, "status", side_effect=fake_st2),
                     mock.patch.object(c2.transport, "request_json", side_effect=fail_409),
                 ):
