@@ -513,6 +513,17 @@ impl LinuxWorker {
         require_expected_request(&prepared.job.full, &expected)?;
         let worker = prepared.worker_binding()?;
         prepared.release_and_read(permit, |job, reply| {
+            if sandbox_runtime::timing_log_enabled()
+                && let Some(t) = &reply.timings
+            {
+                eprintln!(
+                    "[sandproof-timing] stage=capture_worker_breakdown check_source_ms={:.3} capture_ms={:.3} post_check_ms={:.3} persist_ms={:.3}",
+                    std::time::Duration::from_micros(t.check_source_us).as_secs_f64() * 1_000.0,
+                    std::time::Duration::from_micros(t.capture_us).as_secs_f64() * 1_000.0,
+                    std::time::Duration::from_micros(t.post_check_us).as_secs_f64() * 1_000.0,
+                    std::time::Duration::from_micros(t.persist_us).as_secs_f64() * 1_000.0,
+                );
+            }
             let completion = super::capture_worker::read_completion_synced(
                 &profile.layout,
                 &job.action,

@@ -490,6 +490,7 @@ mod tests {
             outcome: CaptureWorkerOutcome::Captured(super::super::CaptureWorkerSuccess {
                 manifest_digest: expected,
                 handoff: None,
+                timings: None,
             }),
         })
         .unwrap();

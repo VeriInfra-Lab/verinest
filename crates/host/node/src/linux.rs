@@ -430,6 +430,11 @@ pub struct LinuxWorker {
     cached_image_digests: Mutex<Option<CachedImageDigests>>,
     cached_template_bundle: sandbox_runtime::TemplateBundleDigestCache,
     slot_namespace_locks: Mutex<BTreeMap<u64, Arc<guest_transport::SlotNamespaceLock>>>,
+    /// Serializes `node_staging` writes/cleanups (`.write()`) against
+    /// `read_host_positions`/fast-path reads (`.read()`), eliminating Bug A's
+    /// concurrent `.stage/` dir `Io(NotFound)` races under `K=64` fork.
+    /// Lock depth is strictly 1 (never acquire recursively).
+    node_state_lock: std::sync::RwLock<()>,
     slot_position_hints:
         Mutex<HashMap<(u64, core::Generation), core::maintenance::slots::HostSlotId>>,
     relay_mux_pool: relay_mux::RelayMuxPool,
@@ -649,6 +654,7 @@ impl LinuxWorker {
             cached_image_digests: Mutex::new(None),
             cached_template_bundle: sandbox_runtime::TemplateBundleDigestCache::default(),
             slot_namespace_locks: Mutex::new(BTreeMap::new()),
+            node_state_lock: std::sync::RwLock::new(()),
             slot_position_hints: Mutex::new(HashMap::new()),
             relay_mux_pool: relay_mux::RelayMuxPool::default(),
             seal_seq: AtomicU64::new(0),
@@ -837,16 +843,28 @@ impl LinuxWorker {
     }
 
     fn sync_node_record(&self, path: &Path) -> NodeResult<()> {
+        let _guard = self
+            .node_state_lock
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         node_staging::cleanup(&self.config, path)?;
         File::open(path.parent().ok_or("node record parent")?)?.sync_all()?;
         Ok(())
     }
 
     fn write_node_json<T: Serialize>(&self, path: &Path, value: &T) -> NodeResult<()> {
+        let _guard = self
+            .node_state_lock
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         node_staging::write(&self.config, path, &serde_json::to_vec(value)?, false)
     }
 
     fn replace_node_json<T: Serialize>(&self, path: &Path, value: &T) -> NodeResult<()> {
+        let _guard = self
+            .node_state_lock
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         node_staging::write(&self.config, path, &serde_json::to_vec(value)?, true)
     }
 }

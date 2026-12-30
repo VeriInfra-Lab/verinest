@@ -799,6 +799,23 @@ fn verify_activate_response_body(body: &[u8], expected_nonce: &str) -> Result<()
     Ok(())
 }
 
+fn sanitize_error_snippet(body: &[u8]) -> Option<String> {
+    if body.is_empty() {
+        return None;
+    }
+    let slice = &body[..body.len().min(256)];
+    let mut out = String::with_capacity(slice.len());
+    for &b in slice {
+        if (0x20..=0x7e).contains(&b) {
+            out.push(b as char);
+        } else if matches!(b, b'\n' | b'\r' | b'\t') {
+            out.push(' ');
+        }
+    }
+    let trimmed = out.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 #[allow(clippy::too_many_lines)]
 fn try_activate_fast_path(
     conn: &mut Option<KeepAliveConn>,
@@ -846,8 +863,14 @@ fn try_activate_fast_path(
                 })?;
                 return Ok(ActivateFastResult::Activated(poll_index));
             }
-            Ok((resp, _)) if matches!(resp.status_code, 429 | 503) => {
+            Ok((resp, body)) if matches!(resp.status_code, 429 | 503) => {
                 if Instant::now() >= deadline {
+                    if let Some(snippet) = sanitize_error_snippet(&body) {
+                        eprintln!(
+                            "[sandproof-warn] stage=activate_fast_path status={:03} body={snippet}",
+                            resp.status_code
+                        );
+                    }
                     return Err(ActivateGuestFailure::HttpStatus {
                         stage: ActivateStage::Init,
                         status: format!("{:03}", resp.status_code),
@@ -872,7 +895,13 @@ fn try_activate_fast_path(
                     health_already_ok: false,
                 });
             }
-            Ok((resp, _)) => {
+            Ok((resp, body)) => {
+                if let Some(snippet) = sanitize_error_snippet(&body) {
+                    eprintln!(
+                        "[sandproof-warn] stage=activate_fast_path status={:03} body={snippet}",
+                        resp.status_code
+                    );
+                }
                 return Err(ActivateGuestFailure::HttpStatus {
                     stage: ActivateStage::Init,
                     status: format!("{:03}", resp.status_code),
@@ -2330,5 +2359,17 @@ mod tests {
         assert!(!empty_obj.contains_key("envVars"));
         assert!(!empty_obj.contains_key("defaultUser"));
         assert!(!empty_obj.contains_key("defaultWorkdir"));
+    }
+
+    #[test]
+    fn sanitize_error_snippet_bounds_length_and_strips_control_bytes() {
+        assert_eq!(sanitize_error_snippet(b""), None);
+        assert_eq!(sanitize_error_snippet(b"\n\r\t  "), None);
+        assert_eq!(
+            sanitize_error_snippet(b"{\"error\":\"mmds\x07\nunavailable\"}"),
+            Some("{\"error\":\"mmds unavailable\"}".to_owned())
+        );
+        let long = vec![b'a'; 512];
+        assert_eq!(sanitize_error_snippet(&long).unwrap().len(), 256);
     }
 }

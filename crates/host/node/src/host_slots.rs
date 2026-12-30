@@ -585,6 +585,10 @@ impl LinuxWorker {
     }
 
     fn read_host_positions(&self) -> NodeResult<Vec<HostPosition>> {
+        let _guard = self
+            .node_state_lock
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let config = &self.config.bounded_host;
         let lease = &self.host_lease;
         lease.validate()?;
@@ -664,14 +668,10 @@ impl LinuxWorker {
     }
 
     fn refresh_slot_position_hints(&self, rows: &[HostPosition]) {
-        let mut hints = self
-            .slot_position_hints
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        hints.clear();
+        let mut next = HashMap::with_capacity(rows.len());
         for row in rows {
             if row.phase == HostSlotPhase::Occupied && row.retirement.is_none() {
-                hints.insert(
+                next.insert(
                     (
                         row.context.binding.sandbox.0,
                         row.context.binding.generation,
@@ -680,6 +680,12 @@ impl LinuxWorker {
                 );
             }
         }
+        let mut hints = self
+            .slot_position_hints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Atomic swap so concurrent fast-path readers never observe a transiently cleared map.
+        *hints = next;
     }
 
     fn read_occupied_position_and_gate_fast(
@@ -688,6 +694,10 @@ impl LinuxWorker {
         generation: core::Generation,
         expected_vm: Option<core::VmId>,
     ) -> NodeResult<Option<(HostPosition, sandbox_runtime::RuntimeHelperGate)>> {
+        let _guard = self
+            .node_state_lock
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let hint = self
             .slot_position_hints
             .lock()
@@ -1443,8 +1453,14 @@ impl LinuxWorker {
         unload_epoch: Option<core::Epoch>,
     ) -> NodeResult<NodeRetirement> {
         let binding = context.binding;
-        for path in self.retirement_paths(binding) {
-            node_staging::cleanup(&self.config, &path)?;
+        {
+            let _guard = self
+                .node_state_lock
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for path in self.retirement_paths(binding) {
+                node_staging::cleanup(&self.config, &path)?;
+            }
         }
         if let Some(epoch) = unload_epoch {
             self.require_fence(binding.sandbox, epoch, false)?;
@@ -2815,6 +2831,85 @@ mod tests {
         assert!(data_route_has_capacity(&config, 7, 0, true));
         assert!(!data_route_has_capacity(&config, 8, 0, true));
         assert!(!data_route_has_capacity(&config, 3, 3, false));
+    }
+
+    #[test]
+    fn concurrent_node_state_lock_and_atomic_hints_prevent_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let slots_dir = dir.path().join("host-slots");
+        fs::create_dir(&slots_dir).unwrap();
+        let slot_count = 4_usize;
+        for i in 0..slot_count {
+            let target = slots_dir.join(format!("position-{i}.json"));
+            fs::write(&target, serde_json::to_vec(&serde_json::json!({ "seq": 0 })).unwrap())
+                .unwrap();
+        }
+        let lock = std::sync::RwLock::new(());
+        let hints = Mutex::new(HashMap::<(u64, core::Generation), HostSlotId>::new());
+        {
+            let mut initial = HashMap::new();
+            for i in 0..slot_count {
+                initial.insert((i as u64, 1), HostSlotId(i as u64));
+            }
+            *hints.lock().unwrap() = initial;
+        }
+        std::thread::scope(|scope| {
+            for writer_id in 0..4_u64 {
+                let lock = &lock;
+                let slots_dir = &slots_dir;
+                let hints = &hints;
+                scope.spawn(move || {
+                    for iter in 1..=25_u64 {
+                        let _guard = lock.write().unwrap();
+                        let pos = (writer_id + iter) % slot_count as u64;
+                        let target = slots_dir.join(format!("position-{pos}.json"));
+                        let stage = slots_dir.join(format!(".position-{pos}.json.stage"));
+                        fs::create_dir(&stage).unwrap();
+                        let payload = stage.join("payload");
+                        fs::write(
+                            &payload,
+                            serde_json::to_vec(&serde_json::json!({ "seq": iter })).unwrap(),
+                        )
+                        .unwrap();
+                        fs::rename(&payload, &target).unwrap();
+                        fs::remove_dir(&stage).unwrap();
+
+                        // Atomic map swap mirrors refresh_slot_position_hints().
+                        let mut next = HashMap::with_capacity(slot_count);
+                        for i in 0..slot_count {
+                            next.insert((i as u64, 1), HostSlotId(i as u64));
+                        }
+                        *hints.lock().unwrap() = next;
+                    }
+                });
+            }
+            for _ in 0..4_u64 {
+                let lock = &lock;
+                let slots_dir = &slots_dir;
+                let hints = &hints;
+                scope.spawn(move || {
+                    for _ in 0..50 {
+                        let _guard = lock.read().unwrap();
+                        let entries = fs::read_dir(slots_dir).unwrap();
+                        let mut seen = 0_usize;
+                        for entry in entries {
+                            let entry = entry.unwrap();
+                            let name = entry.file_name().to_string_lossy().into_owned();
+                            assert!(
+                                !name.ends_with(".stage"),
+                                "reader observed transient stage dir {name}"
+                            );
+                            let bytes = fs::read(entry.path()).unwrap();
+                            let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                            assert!(parsed.get("seq").is_some());
+                            seen += 1;
+                        }
+                        assert_eq!(seen, slot_count);
+                        assert_eq!(hints.lock().unwrap().len(), slot_count);
+                    }
+                });
+            }
+        });
     }
 }
 

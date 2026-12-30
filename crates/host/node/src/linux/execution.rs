@@ -1187,7 +1187,13 @@ impl LinuxWorker {
             .state_dir
             .join("startup")
             .join(format!("{name}.request"));
-        node_staging::write(&self.config, &durable_path, &payload, false)?;
+        {
+            let _guard = self
+                .node_state_lock
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            node_staging::write(&self.config, &durable_path, &payload, false)?;
+        }
         let (gate, mut command) = self.namespace_command(name)?;
         command
             .args([
