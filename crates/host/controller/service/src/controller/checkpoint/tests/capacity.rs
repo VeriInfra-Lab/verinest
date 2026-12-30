@@ -362,7 +362,7 @@ fn unknown_commit_preserves_reservation_and_contiguous_ids() {
 }
 
 #[test]
-fn held_reader_stops_writer_before_new_effect_and_resumes_after_release() {
+fn held_reader_does_not_spuriously_block_writer_with_maintenance_capacity() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("db");
     let mut journal = open_full(&path);
@@ -372,21 +372,16 @@ fn held_reader_stops_writer_before_new_effect_and_resumes_after_release() {
     let _: i64 = reader
         .query_row("SELECT count(*) FROM sandboxes", [], |row| row.get(0))
         .unwrap();
-    // The snapshot holds existing WAL frames. Zero busy timeout makes this a
-    // deterministic contention test rather than waiting for a random release.
+    // Under PR-13, per-tx blocking `wal_checkpoint(TRUNCATE)` is removed so a
+    // concurrent read snapshot no longer causes spurious MaintenanceCapacity 429s.
     journal
         .journal
         .connection
         .busy_timeout(std::time::Duration::ZERO)
         .unwrap();
-    let world = journal.world().unwrap();
-    assert!(matches!(
-        admit(&mut journal, 2, &mut NeverCrash),
-        Err(AdmissionError::Journal(JournalError::MaintenanceCapacity))
-    ));
-    assert_eq!(journal.world().unwrap(), world);
-    reader.execute_batch("ROLLBACK;").unwrap();
     create(&mut journal, 2);
+    reader.execute_batch("ROLLBACK;").unwrap();
+    assert_eq!(journal.world().unwrap().sandbox_records().len(), 2);
 }
 
 #[test]

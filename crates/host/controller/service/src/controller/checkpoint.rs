@@ -407,8 +407,11 @@ pub(super) fn prepare_write(
         .capacity
         .as_ref()
         .ok_or(JournalError::UnsupportedStore)?;
-    super::capacity::truncate_wal(connection)?;
-    let mut dirty_wal = drain_covered(connection, &policy, world, committed)?;
+    // Do NOT run blocking PRAGMA wal_checkpoint(TRUNCATE) before every write tx.
+    // Non-blocking PASSIVE checkpoint runs only when WAL size exceeds threshold;
+    // RESTART/TRUNCATE runs in background Maintenance when idle.
+    super::capacity::passive_checkpoint_if_needed(connection, cap)?;
+    drain_covered(connection, &policy, world, committed)?;
     let cut: u64 = connection.query_row(
         "SELECT input_cut FROM controller_checkpoint WHERE id=1",
         [],
@@ -432,13 +435,8 @@ pub(super) fn prepare_write(
         write_checkpoint(&tx, world, &policy)?;
         committed.invalidate();
         commit_housekeeping(tx)?;
-        super::capacity::truncate_wal(connection)?;
         drain_covered(connection, &policy, world, committed)?;
-        super::capacity::truncate_wal(connection)?;
-        dirty_wal = false;
-    }
-    if dirty_wal {
-        super::capacity::truncate_wal(connection)?;
+        super::capacity::passive_checkpoint_if_needed(connection, cap)?;
     }
     Ok(())
 }
@@ -458,7 +456,6 @@ fn drain_covered(
         if floor == cut {
             return Ok(drained);
         }
-        super::capacity::truncate_wal(connection)?;
         committed.invalidate(); // also covers an error/failed rollback before COMMIT
         let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         committed.check_identity(&tx)?;

@@ -11,7 +11,9 @@ use std::{sync::Arc, time::Duration};
 mod prewarm;
 mod scheduler;
 #[cfg(target_os = "linux")]
-pub use prewarm::{PrewarmDriverConfig, PrewarmPoolPort, run_prewarm_driver};
+pub use prewarm::{
+    PrewarmDriverConfig, PrewarmPoolPort, run_prewarm_driver, run_prewarm_driver_with_scaling,
+};
 
 /// Protected immutable cache lookup; never resolves a user alias or downloads
 /// under the application lock. Absence must not substitute a base template.

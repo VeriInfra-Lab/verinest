@@ -64,9 +64,10 @@ pub(crate) fn sql_i64(value: u64) -> Option<i64> {
     }
 }
 
-/// Pure `SQLite` `controller_source_work_records` row-count, contiguous-id,
+/// Pure `SQLite` `controller_source_work_records` row-count, id-bounds,
 /// reserve-bytes, and payload-length integrity check extracted from
-/// `source_work::codec::load_records`.
+/// `source_work::codec::load_records`. Accepts both lazy sparse rows
+/// (`0 <= row_count <= expected_rows_sql`) and legacy pre-allocated rows.
 #[must_use]
 #[expect(
     clippy::cast_sign_loss,
@@ -85,11 +86,17 @@ pub(crate) fn source_work_rows_valid(
     max_reserve: i64,
     max_len: i64,
 ) -> bool {
-    reserve <= max_sql_value_bytes
-        && reserve <= VALUE_LIMIT
-        && row_count == expected_rows_sql
-        && min_id == 1
-        && max_id == expected_rows_sql
+    if reserve > max_sql_value_bytes || reserve > VALUE_LIMIT || row_count < 0 {
+        return false;
+    }
+    if row_count > expected_rows_sql {
+        return false;
+    }
+    if row_count == 0 {
+        return min_id == 0 && max_id == 0 && max_len == 0;
+    }
+    min_id >= 1
+        && max_id <= expected_rows_sql
         && min_reserve == reserve_sql
         && max_reserve == reserve_sql
         && max_len >= 0
@@ -241,20 +248,52 @@ pub(super) fn save(
     sources: &Sources,
     max_sessions: u16,
 ) -> Result<(), JournalError> {
-    let current = load(connection)?.ok_or(JournalError::CorruptStore)?;
-    if sources.config != current.config
-        || sources.node != current.node
-        || sources.max_sessions != current.max_sessions
+    // Verify metadata header only (O(1)) without reading, JSON-parsing, or
+    // SHA-256ing unchanged rows in `controller_source_work_records`.
+    let version: i64 = connection.query_row(
+        "SELECT version FROM controller_meta WHERE id=1",
+        [],
+        |row| row.get(0),
+    )?;
+    if version != crate::LIFECYCLE_STORE_FORMAT_VERSION {
+        return Err(JournalError::CorruptStore);
+    }
+    let cap =
+        super::super::super::capacity::config(connection)?.ok_or(JournalError::CorruptStore)?;
+    let (meta_len, meta_reserve): (i64, i64) = connection.query_row(
+        "SELECT length(state_json),reserve_bytes FROM controller_source_work WHERE id=1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if meta_reserve != sql(METADATA_BYTES)?
+        || u64::try_from(meta_len).map_err(|_| JournalError::CorruptStore)? > METADATA_BYTES
+        || METADATA_BYTES > cap.max_sql_value_bytes
+    {
+        return Err(JournalError::CorruptStore);
+    }
+    let (meta_bytes, meta_sha): (Vec<u8>, Vec<u8>) = connection.query_row(
+        "SELECT state_json,sha256 FROM controller_source_work WHERE id=1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let config: Configuration = checked(&meta_bytes, &meta_sha)?;
+    if sources.config != config.config
+        || sources.node != config.node
+        || sources.max_sessions != config.max_sessions
         || max_sessions != sources.max_sessions
     {
         return Err(JournalError::CorruptStore);
     }
-    if sources.records.len() as u64 > reserved_records(connection, max_sessions)? {
+    let max_rows = reserved_records(connection, max_sessions)?;
+    if sources.records.len() as u64 > max_rows {
         return Err(JournalError::MaintenanceCapacity);
     }
     let reserve = sources.config.required_bytes(1);
+    if reserve > cap.max_sql_value_bytes || reserve > VALUE_LIMIT {
+        return Err(JournalError::CorruptStore);
+    }
     let mut keys = BTreeSet::new();
-    let mut encoded = Vec::new();
+    let mut encoded = Vec::with_capacity(sources.records.len());
     for record in &sources.records {
         let key = *record.work.requirement.work_binding.as_bytes();
         if !keys.insert(key)
@@ -267,50 +306,110 @@ pub(super) fn save(
         if bytes.len() as u64 > reserve {
             return Err(JournalError::MaintenanceCapacity);
         }
-        encoded.push((key, bytes, record));
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        encoded.push((key, bytes, digest, record));
     }
     // Existing responsibilities cannot be dropped by a general source update.
-    // The later GC settlement must have its own checked removal transaction.
-    if current.records.iter().any(|record| {
-        !keys.contains(record.work.requirement.work_binding.as_bytes())
-            || sources
-                .records
-                .iter()
-                .find(|next| next.work == record.work)
-                .is_none_or(|next| !super::retirement::preserves_saved_facts(record, next))
-    }) {
-        return Err(JournalError::Conflict);
-    }
-    let current_by_key: BTreeMap<[u8; 32], &SourceWorkRecord> = current
-        .records
-        .iter()
-        .map(|record| (*record.work.requirement.work_binding.as_bytes(), record))
-        .collect();
-    for (key, bytes, record) in encoded {
-        if current_by_key
-            .get(&key)
-            .is_some_and(|existing| *existing == record)
-        {
-            continue;
+    // Check only the indexed 32-byte `work_key` column without decoding blobs.
+    let mut existing_keys_stmt = connection
+        .prepare("SELECT work_key FROM controller_source_work_records WHERE work_key IS NOT NULL")?;
+    for row in existing_keys_stmt.query_map([], |row| row.get::<_, Vec<u8>>(0))? {
+        let existing_key = row?;
+        let Ok(arr): Result<[u8; 32], _> = existing_key.try_into() else {
+            return Err(JournalError::CorruptStore);
+        };
+        if !keys.contains(&arr) {
+            return Err(JournalError::Conflict);
         }
-        let existing: Option<i64> = connection
+    }
+    let max_rows_sql = sql(max_rows)?;
+    for (key, bytes, digest, record) in encoded {
+        let existing: Option<(i64, Vec<u8>)> = connection
             .query_row(
-                "SELECT id FROM controller_source_work_records WHERE work_key=?1",
+                "SELECT id, sha256 FROM controller_source_work_records WHERE work_key=?1",
                 [key.as_slice()],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        let id = match existing {
-            Some(id) => id,
-            None => connection
-                .query_row(
-                    "SELECT min(id) FROM controller_source_work_records WHERE work_key IS NULL",
-                    [],
-                    |row| row.get::<_, Option<i64>>(0),
-                )?
-                .ok_or(JournalError::MaintenanceCapacity)?,
+        if let Some((id, existing_sha)) = existing {
+            if existing_sha.as_slice() == digest.as_slice() {
+                // Unchanged row: skip JSON decode, fact check, and SQL UPDATE.
+                continue;
+            }
+            // Only decode & fact-check the mutated row(s).
+            let (old_bytes, old_reserve): (Vec<u8>, i64) = connection.query_row(
+                "SELECT state_json, reserve_bytes FROM controller_source_work_records WHERE id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            if old_reserve != sql(reserve)? {
+                return Err(JournalError::CorruptStore);
+            }
+            let old_record: SourceWorkRecord = checked(&old_bytes, &existing_sha)?;
+            if old_record.work != record.work
+                || !super::retirement::preserves_saved_facts(&old_record, record)
+            {
+                return Err(JournalError::Conflict);
+            }
+            if connection.execute(
+                "UPDATE controller_source_work_records SET state_json=?1,sha256=?2,work_key=?3 WHERE id=?4 AND (work_key IS NULL OR work_key=?3)",
+                params![bytes, digest.as_slice(), key.as_slice(), id],
+            )? != 1
+            {
+                return Err(JournalError::CorruptStore);
+            }
+            continue;
+        }
+        // Prefer reusing an empty legacy slot if present; otherwise lazily
+        // insert a new row on demand within 1..=max_rows.
+        let free_legacy: Option<i64> = connection.query_row(
+            "SELECT min(id) FROM controller_source_work_records WHERE work_key IS NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        if let Some(id) = free_legacy {
+            if connection.execute(
+                "UPDATE controller_source_work_records SET state_json=?1,sha256=?2,work_key=?3 WHERE id=?4 AND work_key IS NULL",
+                params![bytes, digest.as_slice(), key.as_slice(), id],
+            )? != 1
+            {
+                return Err(JournalError::CorruptStore);
+            }
+            continue;
+        }
+        let (count, max_id): (i64, i64) = connection.query_row(
+            "SELECT count(*), COALESCE(max(id), 0) FROM controller_source_work_records",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if count >= max_rows_sql {
+            return Err(JournalError::MaintenanceCapacity);
+        }
+        let next_id = if max_id < max_rows_sql {
+            max_id + 1
+        } else {
+            let mut stmt = connection
+                .prepare("SELECT id FROM controller_source_work_records ORDER BY id")?;
+            let mut expected = 1_i64;
+            for row in stmt.query_map([], |row| row.get::<_, i64>(0))? {
+                let id = row?;
+                if id != expected {
+                    break;
+                }
+                expected += 1;
+            }
+            if expected > max_rows_sql {
+                return Err(JournalError::MaintenanceCapacity);
+            }
+            expected
         };
-        if connection.execute("UPDATE controller_source_work_records SET state_json=?1,sha256=?2,work_key=?3 WHERE id=?4 AND (work_key IS NULL OR work_key=?3)", params![bytes,Sha256::digest(&bytes).as_slice(),key.as_slice(),id])? != 1 { return Err(JournalError::CorruptStore); }
+        if connection.execute(
+            "INSERT INTO controller_source_work_records(id,state_json,sha256,reserve_bytes,work_key) VALUES(?1,?2,?3,?4,?5)",
+            params![next_id, bytes, digest.as_slice(), sql(reserve)?, key.as_slice()],
+        )? != 1
+        {
+            return Err(JournalError::CorruptStore);
+        }
     }
     Ok(())
 }
@@ -403,14 +502,8 @@ pub(super) fn initialize(
             sql(METADATA_BYTES)?
         ],
     )?;
-    let empty = b"null";
-    let sha = Sha256::digest(empty);
-    for id in 1..=rows {
-        connection.execute(
-            "INSERT INTO controller_source_work_records VALUES(?1,?2,?3,?4,NULL)",
-            params![sql(id)?, empty.as_slice(), sha.as_slice(), sql(reserve)?],
-        )?;
-    }
+    // Lazy insertion: do NOT pre-insert `max_sessions * (N - 2)` empty rows
+    // at startup; rows are inserted on demand inside `save()` within `1..=rows`.
     Ok(())
 }
 
@@ -600,16 +693,30 @@ mod tests {
         let (journal, _record) = prepared_store(&path);
         let world = journal.world().unwrap();
 
-        // Find an empty row so we tamper strictly with the b"null" fast-path cases.
-        let empty_id: i64 = journal
+        // Seed an empty legacy `b"null"` row so we tamper strictly with the fast-path cases.
+        let (next_id, reserve): (i64, i64) = journal
             .journal
             .connection
             .query_row(
-                "SELECT min(id) FROM controller_source_work_records WHERE work_key IS NULL",
+                "SELECT COALESCE(max(id), 0) + 1, COALESCE(min(reserve_bytes), 0) FROM controller_source_work_records",
                 [],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
+        journal
+            .journal
+            .connection
+            .execute(
+                "INSERT INTO controller_source_work_records(id,state_json,sha256,reserve_bytes,work_key) VALUES(?1,?2,?3,?4,NULL)",
+                params![
+                    next_id,
+                    b"null".as_slice(),
+                    NULL_JSON_SHA256.as_slice(),
+                    reserve
+                ],
+            )
+            .unwrap();
+        let empty_id = next_id;
 
         // Baseline valid empty rows succeed via fast path.
         assert!(load(&journal.journal.connection).unwrap().is_some());

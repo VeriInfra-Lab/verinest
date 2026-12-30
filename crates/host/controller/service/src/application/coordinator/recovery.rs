@@ -3,7 +3,7 @@ use super::super::fault::{FaultContext, FaultKind, FaultRecord, FaultStage};
 use super::super::{HostSlots, LaunchConfiguration, WorkRecovery};
 use super::{
     ApplicationError, BTreeSet, Clock, ControllerApplication, ControllerHost, ControllerJournal,
-    DataLease, Inner, JournalError, NeverCrash, RecoveryReport, WorkAction, WorkReceipt,
+    DataLease, Inner, JournalError, RecoveryReport, WorkAction, WorkReceipt,
     WorkerTransportError, core, data_credentials, finish_accepted_kill,
     finish_admitted_create_timed, map_admission, map_journal, map_journal_at, same_secret, token,
 };
@@ -406,6 +406,7 @@ fn blocked_launch_configs<H: LaunchConfiguration>(
     selected: Option<core::SandboxId>,
     prior_blocked: &BTreeSet<core::SandboxId>,
     first_fault: &mut Option<FaultRecord>,
+    crashes: &mut impl crate::CrashInjector,
 ) -> Result<BTreeSet<core::SandboxId>, ApplicationError> {
     let mut blocked = BTreeSet::new();
     for (sandbox, record) in initial.sandbox_records() {
@@ -506,6 +507,7 @@ fn blocked_launch_configs<H: LaunchConfiguration>(
             digest,
             context,
             first_fault,
+            crashes,
         )? {
             blocked.insert(*sandbox);
         }
@@ -520,8 +522,9 @@ fn register_recovered_credential(
     digest: [u8; 32],
     context: FaultContext,
     first_fault: &mut Option<FaultRecord>,
+    crashes: &mut impl crate::CrashInjector,
 ) -> Result<bool, ApplicationError> {
-    match journal.register_data_credential(sandbox, generation, digest, &mut NeverCrash) {
+    match journal.register_data_credential(sandbox, generation, digest, crashes) {
         Ok(()) => Ok(true),
         Err(error @ JournalError::CredentialIndexPoisoned) => {
             // Management and exact cleanup stay available, but this shared
@@ -775,7 +778,13 @@ fn try_release_reclaimed_slot<H: ControllerHost>(
     {
         return Ok(false);
     }
-    let Inner { journal, host, .. } = inner;
+    let Inner {
+        journal,
+        host,
+        crash_hook,
+        ..
+    } = inner;
+    let mut crashes = super::SharedCrashInjector(crash_hook.clone());
     match journal.release_host_slot_with_save_backing(
         context,
         |context| {
@@ -790,7 +799,7 @@ fn try_release_reclaimed_slot<H: ControllerHost>(
                     WorkerTransportError::ReplyLost
                 })
         },
-        &mut NeverCrash,
+        &mut crashes,
     ) {
         Ok(()) => {
             inner.data_revocations.remove(&sandbox.0);
@@ -868,12 +877,13 @@ fn epoch_blocked_startups(
 fn close_released_executions(
     journal: &mut ControllerJournal,
     selected: Option<core::SandboxId>,
+    crashes: &mut impl crate::CrashInjector,
 ) -> Result<(), ApplicationError> {
     let originals = journal.world().map_err(map_journal)?;
     for (sandbox, _) in originals.sandbox_records() {
         if selected.is_none_or(|id| id == *sandbox) {
             journal
-                .close_released_lifecycle_execution(*sandbox, &mut NeverCrash)
+                .close_released_lifecycle_execution(*sandbox, crashes)
                 .map_err(map_journal)?;
         }
     }
@@ -885,15 +895,21 @@ pub(super) fn recover_locked<H: ControllerHost>(
     selected: Option<core::SandboxId>,
     clock: &dyn Clock,
 ) -> Result<RecoveryReport, ApplicationError> {
-    let Inner { journal, host, .. } = inner;
+    let Inner {
+        journal,
+        host,
+        crash_hook,
+        ..
+    } = inner;
+    let mut crashes = super::SharedCrashInjector(crash_hook.clone());
     // Expiry is a durable decision, not dependent on guest availability.
     // Once terminal, never try initialization before performing exact stop.
     if selected.is_none() {
         journal
-            .abort_due_startups(clock.now_ms()?, &mut NeverCrash)
+            .abort_due_startups(clock.now_ms()?, &mut crashes)
             .map_err(map_admission)?;
     }
-    close_released_executions(journal, selected)?;
+    close_released_executions(journal, selected, &mut crashes)?;
     let initial = journal.world().map_err(map_journal)?;
     // Use the state before reconciliation: work whose last cleanup receipt is
     // recovered in this scan must still finish and be counted once. Already
@@ -920,6 +936,7 @@ pub(super) fn recover_locked<H: ControllerHost>(
         selected,
         &blocked,
         &mut first_fault,
+        &mut crashes,
     )?;
     blocked.extend(launch_blocked);
     let unlaunched_recovered = reclaim_uncertain_actions(
@@ -941,7 +958,7 @@ pub(super) fn recover_locked<H: ControllerHost>(
     // Host I/O can cross the deadline. Recheck before any Running publication.
     if selected.is_none() {
         journal
-            .abort_due_startups(clock.now_ms()?, &mut NeverCrash)
+            .abort_due_startups(clock.now_ms()?, &mut crashes)
             .map_err(map_admission)?;
     }
     let pending = journal.world().map_err(map_journal)?;

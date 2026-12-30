@@ -1,7 +1,7 @@
 //! Internal intents enter the SAME application lock, host and recovery workflow.
 //! Reception is separate from execution; no remote low-level worker commands.
 use super::{
-    ApplicationError, ControllerApplication, ControllerHost, Inner, JournalError, NeverCrash,
+    ApplicationError, ControllerApplication, ControllerHost, Inner, JournalError,
     map_admission, map_journal, recover_locked, release_reclaimed_slots,
 };
 use crate::{
@@ -32,7 +32,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .lock()
             .map_err(|_| JournalError::ControllerBusy)?
             .journal
-            .close_internal_window(request, &mut NeverCrash)
+            .close_internal_window(request, &mut self.crash_injector())
     }
     /// Exact result acknowledgement shares the original writer and lock.
     /// # Errors
@@ -45,7 +45,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .lock()
             .map_err(|_| JournalError::ControllerBusy)?
             .journal
-            .confirm_internal_result(result, &mut NeverCrash)
+            .confirm_internal_result(result, &mut self.crash_injector())
     }
     /// Authenticated internal reception only. A mapped destroy withdraws local
     /// data routes under the original lock, including an uncertain commit.
@@ -61,7 +61,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .map_err(|_| JournalError::ControllerBusy)?;
         let result = inner
             .journal
-            .record_internal_intent(request, &mut NeverCrash);
+            .record_internal_intent(request, &mut self.crash_injector());
         if request.intent == Intent::Destroy {
             match &result {
                 Ok(_) => {
@@ -142,7 +142,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             let now_ms = self.clock.now_ms()?;
             let result = inner
                 .journal
-                .apply_internal_renew(request, now_ms, &mut NeverCrash);
+                .apply_internal_renew(request, now_ms, &mut self.crash_injector());
             if end_at_ms <= u64::try_from(now_ms).map_err(|_| ApplicationError::Invalid)?
                 && (result.is_ok()
                     || matches!(
@@ -173,7 +173,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 // retain Recorded/unknown responsibility and never use this path.
                 return inner
                     .journal
-                    .reject_internal_capacity(request, &mut NeverCrash)
+                    .reject_internal_capacity(request, &mut self.crash_injector())
                     .map_err(map_journal);
             }
         }
@@ -185,7 +185,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         // Reuse the original independent startup expiry BEFORE any resumption.
         inner
             .journal
-            .abort_due_startups(self.clock.now_ms()?, &mut NeverCrash)
+            .abort_due_startups(self.clock.now_ms()?, &mut self.crash_injector())
             .map_err(map_admission)?;
         if let Some(local) = local {
             if request.intent == Intent::Destroy {
@@ -196,7 +196,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         }
         inner
             .journal
-            .capture_internal_progress(request, &mut NeverCrash)
+            .capture_internal_progress(request, &mut self.crash_injector())
             .map_err(map_journal)
     }
 
@@ -221,7 +221,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         };
         let decision = inner
             .journal
-            .admit_internal_create(request, admission, &mut NeverCrash);
+            .admit_internal_create(request, admission, &mut self.crash_injector());
         match decision {
             Ok(_) => Ok(InternalAdmissionDecision::Admitted),
             Err(crate::AdmissionError::QuotaExceeded) => {

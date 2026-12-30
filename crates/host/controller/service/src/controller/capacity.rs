@@ -32,9 +32,10 @@ const INPUTS: u64 = 4 * ATTEMPTS
     + 2 // one RpcTimeout per operation
     + 2; // transferable expiry input credit for each possible retained result
 // One sandbox, two operations, attempts, receipts, logical keys, lifetime,
-// options, release witness, operation cursor, reservation, private anchor and
-// data credential digest. Each accepted object reserves its future digest row.
-const SQL_ROWS: u64 = 1 + 2 + ATTEMPTS + RECEIPTS + LOGICAL + 7;
+// options, release witness, operation cursor, reservation, private anchor,
+// data credential digest, and fork snapshot pin. Each accepted object reserves
+// its future digest row.
+const SQL_ROWS: u64 = 1 + 2 + ATTEMPTS + RECEIPTS + LOGICAL + 7 + 1;
 // Scalar schema envelope: no V1 row/reference has more than 64 scalar fields,
 // a field name longer than 32 bytes, or an integer wider than 20 digits. Allow
 // 6 punctuation bytes per field: 64*(32+20+6) < 4096. Policies are counted apart.
@@ -348,6 +349,55 @@ pub(super) fn truncate_wal(connection: &Connection) -> Result<(), JournalError> 
     Ok(())
 }
 
+/// Non-blocking `PRAGMA wal_checkpoint(PASSIVE)` invoked only when the WAL file
+/// exceeds a fraction of `max_wal_bytes`. Concurrent readers returning `busy != 0`
+/// are tolerated without raising spurious `MaintenanceCapacity` errors.
+pub(super) fn passive_checkpoint_if_needed(
+    connection: &Connection,
+    cap: &CapacityConfig,
+) -> Result<(), JournalError> {
+    let threshold = (cap.max_wal_bytes / 4).clamp(1024 * 1024, 64 * 1024 * 1024);
+    let wal_too_large = connection
+        .path()
+        .filter(|path| !path.is_empty())
+        .and_then(|path| {
+            let wal_path = format!("{path}-wal");
+            std::fs::metadata(wal_path).ok().map(|meta| meta.len())
+        })
+        .is_some_and(|bytes| bytes >= threshold);
+    if !wal_too_large {
+        return Ok(());
+    }
+    let _ = connection.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
+    });
+    Ok(())
+}
+
+/// Best-effort idle WAL checkpoint for background `Maintenance`. Tries
+/// `RESTART` then `TRUNCATE`; concurrent readers (`busy != 0`) are tolerated
+/// instead of failing with `MaintenanceCapacity`.
+pub(super) fn checkpoint_wal_idle(connection: &Connection) -> Result<(), JournalError> {
+    let restart: (i64, i64, i64) =
+        connection.query_row("PRAGMA wal_checkpoint(RESTART)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+    if restart.0 == 0 && restart.1 > 0 {
+        let _ = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        });
+    }
+    Ok(())
+}
+
 fn policy_size(policy: &core::NetworkPolicy) -> Result<(u64, u64), JournalError> {
     let entries = match policy {
         core::NetworkPolicy::DenyAll => 0,
@@ -487,6 +537,32 @@ impl SqlUsage {
         self.rows = add(self.rows, 1)?;
         self.bytes = add(self.bytes, bytes)?;
         Ok(())
+    }
+}
+
+/// Cached incremental SQLite usage baseline keyed by `connection.total_changes()`.
+/// Invalidated whenever `PRAGMA data_version` changes or a rollback/error occurs.
+#[derive(Clone, Debug)]
+pub(super) struct SqlUsageSnapshot {
+    pub(super) total_changes: u64,
+    total: SqlUsage,
+    owned: BTreeMap<String, SqlUsage>,
+    page_count: u64,
+}
+
+impl SqlUsageSnapshot {
+    fn new(
+        total_changes: u64,
+        total: SqlUsage,
+        owned: BTreeMap<String, SqlUsage>,
+        page_count: u64,
+    ) -> Self {
+        Self {
+            total_changes,
+            total,
+            owned,
+            page_count,
+        }
     }
 }
 
@@ -893,15 +969,101 @@ fn sandbox_index_maps<'a>(world: &'a core::World, namespace: &str) -> SandboxInd
 }
 
 pub(super) fn validate(connection: &Connection, world: &core::World) -> Result<(), JournalError> {
+    let _ = validate_and_snapshot(connection, world)?;
+    Ok(())
+}
+
+/// Full-table scan validation used strictly on cold boot, `audit`, and cache seeding.
+pub(super) fn validate_and_snapshot(
+    connection: &Connection,
+    world: &core::World,
+) -> Result<SqlUsageSnapshot, JournalError> {
     let policy = checkpoint::config(connection)?.ok_or(JournalError::UnsupportedStore)?;
     let cap = policy
         .capacity
         .as_ref()
         .ok_or(JournalError::UnsupportedStore)?;
     let host = bounded::config(connection)?.ok_or(JournalError::CorruptStore)?;
-    let (mut sql, owned) = sql_usage(connection, cap, &policy)?;
-    let sql_bytes = sql_lease(&policy, cap)?;
-    let g = graph(&policy)?;
+    let (sql_base, owned) = sql_usage(connection, cap, &policy)?;
+    let page_count: u64 = connection.query_row("PRAGMA page_count", [], |row| read(row, 0))?;
+    validate_with_usage(connection, world, &policy, cap, &host, sql_base, &owned)?;
+    Ok(SqlUsageSnapshot::new(
+        connection.total_changes(),
+        sql_base,
+        owned,
+        page_count,
+    ))
+}
+
+/// O(1) commit-time capacity validation: checks `PRAGMA page_count` against
+/// `max_database_bytes` and validates reservations/world bounds against the
+/// incrementally maintained `SqlUsageSnapshot` without scanning all 25 tables.
+/// Falls back to a full scan only when `snapshot` is absent.
+pub(super) fn validate_commit(
+    connection: &Connection,
+    world: &core::World,
+    snapshot: Option<&SqlUsageSnapshot>,
+    delta_changes: u64,
+) -> Result<SqlUsageSnapshot, JournalError> {
+    let Some(base) = snapshot else {
+        return validate_and_snapshot(connection, world);
+    };
+    let policy = checkpoint::config(connection)?.ok_or(JournalError::UnsupportedStore)?;
+    let cap = policy
+        .capacity
+        .as_ref()
+        .ok_or(JournalError::UnsupportedStore)?;
+    let host = bounded::config(connection)?.ok_or(JournalError::CorruptStore)?;
+    let page_size: u64 = connection.query_row("PRAGMA page_size", [], |row| read(row, 0))?;
+    let page_count: u64 = connection.query_row("PRAGMA page_count", [], |row| read(row, 0))?;
+    let max_pages = cap.max_database_bytes / page_size;
+    if page_count > max_pages || mul(page_count, page_size)? > cap.max_database_bytes {
+        return Err(JournalError::MaintenanceCapacity);
+    }
+    let mut sql_base = base.total;
+    if delta_changes > 0 {
+        sql_base.rows = add(sql_base.rows, delta_changes)?;
+        // When SQLite reuses freelist/existing pages (`page_count <= base.page_count`),
+        // charge a conservative per-mutation floor so incremental tracking never
+        // drifts silently to zero; fall back to an exact full-table scan before
+        // refusing a valid transaction.
+        let byte_delta = if page_count > base.page_count {
+            mul(page_count - base.page_count, page_size)?
+        } else {
+            mul(delta_changes, 64)?
+        };
+        let estimated_bytes = add(sql_base.bytes, byte_delta)?;
+        if sql_base.rows > cap.max_sql_rows || estimated_bytes > cap.max_sql_bytes {
+            return validate_and_snapshot(connection, world);
+        }
+        sql_base.bytes = estimated_bytes;
+    }
+    match validate_with_usage(connection, world, &policy, cap, &host, sql_base, &base.owned) {
+        Ok(()) => {}
+        Err(JournalError::MaintenanceCapacity) => {
+            return validate_and_snapshot(connection, world);
+        }
+        Err(error) => return Err(error),
+    }
+    Ok(SqlUsageSnapshot::new(
+        connection.total_changes(),
+        sql_base,
+        base.owned.clone(),
+        page_count,
+    ))
+}
+
+fn validate_with_usage(
+    connection: &Connection,
+    world: &core::World,
+    policy: &checkpoint::MaintenanceConfig,
+    cap: &CapacityConfig,
+    host: &super::BoundedHostConfig,
+    mut sql: SqlUsage,
+    owned: &BTreeMap<String, SqlUsage>,
+) -> Result<(), JournalError> {
+    let sql_bytes = sql_lease(policy, cap)?;
+    let g = graph(policy)?;
     let mut q=connection.prepare("SELECT sandbox_id,policy_entries,policy_bytes,input_left,effect_left,outbox_left,receipt_left FROM controller_capacity_reservations")?;
     let mut count = 0_u64;
     let mut refs = 0_u64;
@@ -1309,14 +1471,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        let empty: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM controller_source_work_records WHERE work_key IS NULL",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert!(populated > 0 && empty > 0);
+        assert!(populated > 0);
     }
 
     #[test]
@@ -1327,6 +1482,29 @@ mod tests {
         let conn = &journal.journal.connection;
         let policy = checkpoint::config(conn).unwrap().unwrap();
         let cap = policy.capacity.as_ref().unwrap();
+        // Seed one legacy empty `b"null"` row so `has_null_work_key` size
+        // accounting is exercised alongside lazy populated rows.
+        let reserve: i64 = conn
+            .query_row(
+                "SELECT reserve_bytes FROM controller_source_work_records LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let next_id: i64 = conn
+            .query_row(
+                "SELECT max(id) + 1 FROM controller_source_work_records",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        use sha2::Digest as _;
+        let empty_sha = sha2::Sha256::digest(b"null");
+        conn.execute(
+            "INSERT INTO controller_source_work_records(id,state_json,sha256,reserve_bytes,work_key) VALUES(?1,?2,?3,?4,NULL)",
+            params![next_id, b"null".as_slice(), empty_sha.as_slice(), reserve],
+        )
+        .unwrap();
 
         conn.execute_batch(
             "CREATE TABLE \"mixed\"\"types\" (
@@ -1407,5 +1585,29 @@ mod tests {
             validate_sql_values(&tx),
             Err(JournalError::MaintenanceCapacity)
         ));
+    }
+
+    #[test]
+    fn validate_commit_propagates_corrupt_store_instead_of_swallowing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let journal = populated_store(&path);
+        let conn = &journal.journal.connection;
+        let world = journal.world().unwrap();
+        let baseline = validate_and_snapshot(conn, &world).unwrap();
+
+        // Corrupt a reservation row so its sandbox_id does not exist in `world`.
+        // `validate_commit` MUST return Err(CorruptStore) and never swallow it.
+        let tx = conn.unchecked_transaction().unwrap();
+        tx.execute(
+            "INSERT INTO controller_capacity_reservations VALUES('missing-sandbox',0,0,0,0,0,0)",
+            [],
+        )
+        .unwrap();
+        let err = validate_commit(&tx, &world, Some(&baseline), 1);
+        assert!(
+            matches!(err, Err(JournalError::CorruptStore)),
+            "expected CorruptStore, got {err:?}"
+        );
     }
 }

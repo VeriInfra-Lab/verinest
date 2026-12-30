@@ -1,6 +1,6 @@
 //! Current intents enter the original application owner, journal and host workflow.
 use super::{
-    ApplicationError, ControllerApplication, ControllerHost, Inner, JournalError, NeverCrash,
+    ApplicationError, ControllerApplication, ControllerHost, Inner, JournalError,
     map_admission, map_journal,
 };
 use crate::{
@@ -271,7 +271,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .lock()
             .map_err(|_| JournalError::ControllerBusy)?
             .journal
-            .confirm_lifecycle_renewal(result, context, &mut NeverCrash)
+            .confirm_lifecycle_renewal(result, context, &mut self.crash_injector())
     }
 
     /// Persist the full authenticated center confirmation, after our original
@@ -287,7 +287,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .lock()
             .map_err(|_| JournalError::ControllerBusy)?
             .journal
-            .confirm_lifecycle_terminal(result, context, &mut NeverCrash)
+            .confirm_lifecycle_terminal(result, context, &mut self.crash_injector())
     }
 
     /// Close only after original physical cleanup, durable center confirmation
@@ -348,7 +348,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         }
         let closed = inner
             .journal
-            .close_lifecycle_window(request, context, &mut NeverCrash)?;
+            .close_lifecycle_window(request, context, &mut self.crash_injector())?;
         if let Some(local) = local {
             inner.branch_data_pins.remove(&local.sandbox.0);
         }
@@ -372,7 +372,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .map_err(map_journal)?;
         let result = inner
             .journal
-            .apply_lifecycle_renew(intent, context, now_ms, &mut NeverCrash);
+            .apply_lifecycle_renew(intent, context, now_ms, &mut self.crash_injector());
         let shortening_to_expired = matches!(
             intent.request.operation,
             LifecycleOperation::Renew {
@@ -566,8 +566,8 @@ impl<H: ControllerHost> ControllerApplication<H> {
         selected: Option<&RestoreRouteIdentity>,
         require_branch_readback: bool,
     ) -> Result<crate::LifecycleCreateObservation, JournalError> {
-        let (candidate, host, credential, restore) = {
-            let inner = self
+        let (candidate, host, credential, restore, skip_fresh_file_policy_probe) = {
+            let mut inner = self
                 .inner
                 .lock()
                 .map_err(|_| JournalError::ControllerBusy)?;
@@ -592,19 +592,44 @@ impl<H: ControllerHost> ControllerApplication<H> {
             } else {
                 None
             };
+            // Right after `PublishRunning` commits with a fresh activation
+            // receipt in this process, consume the one-shot marker to skip the
+            // redundant `setns` second Guest `/files` probe for `ApplyFilePolicy`
+            // while still probing `ActivateVm` live.
+            let skip_fresh_file_policy_probe = candidate.view.local.zip(candidate.view.native.as_ref()).is_some_and(
+                |(local, native)| {
+                    if let Some(&(generation, epoch)) = inner.fresh_file_policy_activations.get(&local.sandbox.0)
+                        && generation == native.generation
+                        && epoch == native.epoch
+                    {
+                        inner.fresh_file_policy_activations.remove(&local.sandbox.0);
+                        true
+                    } else {
+                        false
+                    }
+                },
+            );
             (
                 candidate,
                 std::sync::Arc::clone(&inner.host),
                 credential,
                 restore,
+                skip_fresh_file_policy_probe,
             )
         };
         let probes = if let Some(credential) = &credential {
             candidate
                 .actions
                 .iter()
-                .map(|action| {
+                .enumerate()
+                .map(|(index, action)| {
                     let command = action.command.command();
+                    if skip_fresh_file_policy_probe
+                        && matches!(command, sandbox_controller_core::Command::ApplyFilePolicy { .. })
+                        && let Some(cached) = candidate.verified_receipt::<H::Evidence>(index)
+                    {
+                        return Some(cached);
+                    }
                     if let Some(work) = candidate.continuation.as_ref() {
                         host.observe_lifecycle_original_continue(action, work)
                     } else if let Some(work) = &restore
@@ -679,7 +704,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         let result =
             inner
                 .journal
-                .record_lifecycle_with_roster(intent, context, roster, &mut NeverCrash);
+                .record_lifecycle_with_roster(intent, context, roster, &mut self.crash_injector());
         match data_revocation(&intent.request.operation, &result) {
             DataRevocation::None => {}
             DataRevocation::Sandbox(sandbox) => inner.revoke_data(sandbox),
@@ -717,7 +742,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         let Inner { journal, host, .. } = &mut *inner;
         journal.establish_host_epoch(
             &mut |requirement| host.observe_host_epoch(requirement),
-            &mut NeverCrash,
+            &mut self.crash_injector(),
         )
     }
 
@@ -777,14 +802,14 @@ impl<H: ControllerHost> ControllerApplication<H> {
                     }
                     return inner
                         .journal
-                        .refuse_lifecycle_create_capacity(&request, context, &mut NeverCrash)
+                        .refuse_lifecycle_create_capacity(&request, context, &mut self.crash_injector())
                         .map_err(map_journal);
                 }
             };
             if current.local.is_none() {
                 inner
                     .journal
-                    .admit_lifecycle_create(intent, context, admission, &mut NeverCrash)
+                    .admit_lifecycle_create(intent, context, admission, &mut self.crash_injector())
                     .map_err(map_admission)?;
             }
         }

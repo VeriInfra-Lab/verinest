@@ -36,7 +36,9 @@ mod promote;
 mod status_admission;
 pub use driver::{DriveReport, DriverConfig, TemplateSource};
 #[cfg(target_os = "linux")]
-pub use driver::{PrewarmDriverConfig, PrewarmPoolPort, run_prewarm_driver};
+pub use driver::{
+    PrewarmDriverConfig, PrewarmPoolPort, run_prewarm_driver, run_prewarm_driver_with_scaling,
+};
 pub use facade::HostFacade;
 pub use promote::{
     BranchdControlWinnerCleaner, Mode2WinnerCleaner, Mode2WinnerCleanupError, Mode2WinnerTarget,
@@ -65,6 +67,7 @@ fn create_observation_failure(category: &'static str) {
 }
 
 const LONG_POLL_RECHECK_SLICE: std::time::Duration = std::time::Duration::from_millis(80);
+const CONTROL_ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
 
 struct SessionNotifier {
     global: Arc<Notify>,
@@ -123,16 +126,49 @@ impl SessionNotifier {
     }
 }
 
-/// Separate bounded budgets for control, observation, normal work and cleanup.
-/// A canceled caller retains its permit until actual blocking work has exited.
+/// Derived concurrency limits for [`HostLifecycle`] and [`HostFacade`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostScalingProfile {
+    pub max_work: usize,
+    pub maintenance: usize,
+    pub terminal_cleanup: usize,
+    pub control: usize,
+    pub observations: usize,
+    pub observation_waiters: usize,
+    pub prewarm_parallel: usize,
+}
+
+impl HostScalingProfile {
+    /// Derive bounded host concurrency budgets from configured sandbox slots
+    /// and available host CPUs.
+    #[must_use]
+    pub fn from_slots_and_cpus(slots: usize, cpus: usize) -> Self {
+        Self {
+            max_work: slots.min(cpus).clamp(4, 32),
+            maintenance: 1,
+            terminal_cleanup: (slots / 4).clamp(2, 16),
+            control: (slots / 2).clamp(8, 64),
+            observations: slots.clamp(8, 64),
+            observation_waiters: (slots * 2).clamp(16, 128),
+            prewarm_parallel: (slots / 8).clamp(2, 8),
+        }
+    }
+}
+
+/// Separate bounded budgets for control, observation, normal work, terminal
+/// cleanup, and background maintenance. A canceled caller retains its permit
+/// until actual blocking work has exited.
 pub struct HostLifecycle<H: ControllerHost> {
     application: Arc<ControllerApplication<H>>,
+    scaling: HostScalingProfile,
     work: Arc<Semaphore>,
     status: Arc<Semaphore>,
     control: Arc<Semaphore>,
+    scheduler_control: Arc<Semaphore>,
     observations: Arc<Semaphore>,
     observation_waiters: Arc<Semaphore>,
-    cleanup: Arc<Semaphore>,
+    maintenance: Arc<Semaphore>,
+    terminal_cleanup: Arc<Semaphore>,
     max_work: usize,
     scan_cursor: Arc<AtomicUsize>,
     wakeup: Arc<Notify>,
@@ -143,12 +179,15 @@ impl<H: ControllerHost> Clone for HostLifecycle<H> {
     fn clone(&self) -> Self {
         Self {
             application: Arc::clone(&self.application),
+            scaling: self.scaling,
             work: Arc::clone(&self.work),
             status: Arc::clone(&self.status),
             control: Arc::clone(&self.control),
+            scheduler_control: Arc::clone(&self.scheduler_control),
             observations: Arc::clone(&self.observations),
             observation_waiters: Arc::clone(&self.observation_waiters),
-            cleanup: Arc::clone(&self.cleanup),
+            maintenance: Arc::clone(&self.maintenance),
+            terminal_cleanup: Arc::clone(&self.terminal_cleanup),
             max_work: self.max_work,
             scan_cursor: Arc::clone(&self.scan_cursor),
             wakeup: Arc::clone(&self.wakeup),
@@ -338,22 +377,58 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
     }
 
     /// Trusted assembly supplies the original fully configured application.
+    /// Automatically derives [`HostScalingProfile`] from
+    /// `application.max_active_global()` and host CPU parallelism.
     #[must_use]
     pub fn new(application: Arc<ControllerApplication<H>>) -> Self {
+        let slots = application.max_active_global();
+        let cpus = std::thread::available_parallelism().map_or(4, usize::from);
+        let profile = HostScalingProfile::from_slots_and_cpus(slots, cpus);
+        Self::new_with_scaling(application, profile)
+    }
+
+    fn new_with_scaling(
+        application: Arc<ControllerApplication<H>>,
+        profile: HostScalingProfile,
+    ) -> Self {
         Self {
             application,
-            work: Arc::new(Semaphore::new(4)),
+            scaling: profile,
+            work: Arc::new(Semaphore::new(profile.max_work)),
             status: Arc::new(Semaphore::new(1)),
-            control: Arc::new(Semaphore::new(2)),
-            observations: Arc::new(Semaphore::new(2)),
-            observation_waiters: Arc::new(Semaphore::new(2)),
-            cleanup: Arc::new(Semaphore::new(1)),
-            max_work: 4,
+            control: Arc::new(Semaphore::new(profile.control)),
+            scheduler_control: Arc::new(Semaphore::new(1)),
+            observations: Arc::new(Semaphore::new(profile.observations)),
+            observation_waiters: Arc::new(Semaphore::new(profile.observation_waiters)),
+            maintenance: Arc::new(Semaphore::new(profile.maintenance)),
+            terminal_cleanup: Arc::new(Semaphore::new(profile.terminal_cleanup)),
+            max_work: profile.max_work,
             scan_cursor: Arc::new(AtomicUsize::new(0)),
             wakeup: Arc::new(Notify::new()),
             session_notifier: Arc::new(SessionNotifier::new()),
             mode2_winner_cleaner: Arc::new(UnconfiguredMode2WinnerCleaner),
         }
+    }
+
+    /// Override the derived [`HostScalingProfile`] before serving.
+    #[must_use]
+    pub fn with_scaling(mut self, profile: HostScalingProfile) -> Self {
+        self.scaling = profile;
+        self.work = Arc::new(Semaphore::new(profile.max_work));
+        self.control = Arc::new(Semaphore::new(profile.control));
+        self.scheduler_control = Arc::new(Semaphore::new(1));
+        self.observations = Arc::new(Semaphore::new(profile.observations));
+        self.observation_waiters = Arc::new(Semaphore::new(profile.observation_waiters));
+        self.maintenance = Arc::new(Semaphore::new(profile.maintenance));
+        self.terminal_cleanup = Arc::new(Semaphore::new(profile.terminal_cleanup));
+        self.max_work = profile.max_work;
+        self
+    }
+
+    /// Current derived or overridden [`HostScalingProfile`].
+    #[must_use]
+    pub fn scaling(&self) -> HostScalingProfile {
+        self.scaling
     }
 
     /// Attach the cleaner responsible for deleting pinned Mode 2 winners after Mode 1 commit.
@@ -385,7 +460,15 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
 
     #[must_use]
     pub fn active_work(&self) -> usize {
-        self.max_work - self.work.available_permits() + 1 - self.cleanup.available_permits()
+        self.max_work.saturating_sub(self.work.available_permits())
+            + self
+                .scaling
+                .terminal_cleanup
+                .saturating_sub(self.terminal_cleanup.available_permits())
+            + self
+                .scaling
+                .maintenance
+                .saturating_sub(self.maintenance.available_permits())
     }
 
     #[must_use]
@@ -523,7 +606,6 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
             match result.map_err(|_| ApplicationError::OutcomeUnknown)? {
                 Ok(true) => {
                     report.workflows_completed += 1;
-                    self.notify_state_changed();
                 }
                 Ok(false) | Err(ApplicationError::Busy) => report.unresolved_sandboxes += 1,
                 Err(error) => return Err(error),
@@ -533,9 +615,45 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
     }
 
     fn work_permit(&self, cleanup: bool) -> Result<OwnedSemaphorePermit, ApplicationError> {
-        Arc::clone(if cleanup { &self.cleanup } else { &self.work })
+        Arc::clone(if cleanup {
+            &self.terminal_cleanup
+        } else {
+            &self.work
+        })
+        .try_acquire_owned()
+        .map_err(|_| ApplicationError::Busy)
+    }
+
+    fn maintenance_permit(&self) -> Result<OwnedSemaphorePermit, ApplicationError> {
+        Arc::clone(&self.maintenance)
             .try_acquire_owned()
             .map_err(|_| ApplicationError::Busy)
+    }
+
+    async fn acquire_control(&self) -> Result<OwnedSemaphorePermit, ApplicationError> {
+        tokio::time::timeout(
+            CONTROL_ACQUIRE_TIMEOUT,
+            Arc::clone(&self.control).acquire_owned(),
+        )
+        .await
+        .map_err(|_| ApplicationError::Busy)?
+        .map_err(|_| ApplicationError::Busy)
+    }
+
+    async fn scheduler_blocking<T: Send + 'static>(
+        &self,
+        run: impl FnOnce(&ControllerApplication<H>) -> Result<T, ApplicationError> + Send + 'static,
+    ) -> Result<T, ApplicationError> {
+        let permit = Arc::clone(&self.scheduler_control)
+            .try_acquire_owned()
+            .map_err(|_| ApplicationError::Busy)?;
+        let app = Arc::clone(&self.application);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            run(&app)
+        })
+        .await
+        .map_err(|_| ApplicationError::Busy)?
     }
 
     async fn execute_blocking<T: Send + 'static>(
@@ -556,9 +674,7 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         &self,
         run: impl FnOnce(&ControllerApplication<H>) -> Result<T, ApplicationError> + Send + 'static,
     ) -> Result<T, ApplicationError> {
-        let permit = Arc::clone(&self.control)
-            .try_acquire_owned()
-            .map_err(|_| ApplicationError::Busy)?;
+        let permit = self.acquire_control().await?;
         let app = Arc::clone(&self.application);
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -653,8 +769,9 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
             .as_protocol_id()
             .as_str()
             .to_owned();
-        let permit = Arc::clone(&self.control)
-            .try_acquire_owned()
+        let permit = self
+            .acquire_control()
+            .await
             .map_err(|_| ReceiveError::Capacity)?;
         let app = Arc::clone(&self.application);
         let confirmed = tokio::task::spawn_blocking(move || {
@@ -686,8 +803,9 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
             .as_protocol_id()
             .as_str()
             .to_owned();
-        let permit = Arc::clone(&self.control)
-            .try_acquire_owned()
+        let permit = self
+            .acquire_control()
+            .await
             .map_err(|_| ReceiveError::Capacity)?;
         let app = Arc::clone(&self.application);
         let confirmed = tokio::task::spawn_blocking(move || {
@@ -720,8 +838,9 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
             .as_protocol_id()
             .as_str()
             .to_owned();
-        let permit = Arc::clone(&self.control)
-            .try_acquire_owned()
+        let permit = self
+            .acquire_control()
+            .await
             .map_err(|_| ReceiveError::Capacity)?;
         let app = Arc::clone(&self.application);
         let closed = tokio::task::spawn_blocking(move || {
@@ -964,8 +1083,9 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
     ) -> Result<(sandproof_protocol::lifecycle::RecordedLifecycleIntent, bool), (ReceiveError, bool)>
     {
-        let permit = Arc::clone(&self.control)
-            .try_acquire_owned()
+        let permit = self
+            .acquire_control()
+            .await
             .map_err(|_| (ReceiveError::Capacity, true))?;
         let app = Arc::clone(&self.application);
         tokio::task::spawn_blocking(move || {
@@ -1029,8 +1149,9 @@ impl<H: ControllerHost + Send + 'static> ValidationReceiver for HostLifecycle<H>
         request: ValidationRequest,
         context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
     ) -> Result<ValidationEvidence, ReceiveError> {
-        let permit = Arc::clone(&self.control)
-            .try_acquire_owned()
+        let permit = self
+            .acquire_control()
+            .await
             .map_err(|_| ReceiveError::Capacity)?;
         let app = Arc::clone(&self.application);
         tokio::task::spawn_blocking(move || {
@@ -1274,8 +1395,14 @@ mod long_poll_tests {
         let waiter2 = tokio::spawn(async move { h2.observe_create_wait(c2, ctx2, 2000).await });
 
         tokio::time::sleep(Duration::from_millis(20)).await;
-        assert_eq!(host.observations.available_permits(), 2);
-        assert_eq!(host.observation_waiters.available_permits(), 2);
+        assert_eq!(
+            host.observations.available_permits(),
+            host.scaling().observations
+        );
+        assert_eq!(
+            host.observation_waiters.available_permits(),
+            host.scaling().observation_waiters
+        );
 
         // Concurrent non-wait observe succeeds without contention while both long-polls sleep.
         let instant = host
@@ -1328,7 +1455,10 @@ mod long_poll_tests {
             tokio::spawn(async move { h3.observe_terminal_wait(d3, ctx3, 2000).await });
 
         tokio::time::sleep(Duration::from_millis(20)).await;
-        assert_eq!(host.observations.available_permits(), 2);
+        assert_eq!(
+            host.observations.available_permits(),
+            host.scaling().observations
+        );
         let total_started = Instant::now();
         for _ in 0..2 {
             let report = host
@@ -2404,5 +2534,35 @@ mod long_poll_tests {
         let wait_obs = host.observe_resume_wait(resume, ctx, 500).await.unwrap();
         assert!(started.elapsed() < Duration::from_millis(50));
         assert_eq!(wait_obs.readiness, obs.readiness);
+    }
+
+    #[test]
+    fn host_scaling_profile_derives_formulas_and_clamps() {
+        let small = HostScalingProfile::from_slots_and_cpus(1, 2);
+        assert_eq!(small.max_work, 4);
+        assert_eq!(small.maintenance, 1);
+        assert_eq!(small.terminal_cleanup, 2);
+        assert_eq!(small.control, 8);
+        assert_eq!(small.observations, 8);
+        assert_eq!(small.observation_waiters, 16);
+        assert_eq!(small.prewarm_parallel, 2);
+
+        let mid = HostScalingProfile::from_slots_and_cpus(64, 16);
+        assert_eq!(mid.max_work, 16);
+        assert_eq!(mid.maintenance, 1);
+        assert_eq!(mid.terminal_cleanup, 16);
+        assert_eq!(mid.control, 32);
+        assert_eq!(mid.observations, 64);
+        assert_eq!(mid.observation_waiters, 128);
+        assert_eq!(mid.prewarm_parallel, 8);
+
+        let huge = HostScalingProfile::from_slots_and_cpus(256, 128);
+        assert_eq!(huge.max_work, 32);
+        assert_eq!(huge.maintenance, 1);
+        assert_eq!(huge.terminal_cleanup, 16);
+        assert_eq!(huge.control, 64);
+        assert_eq!(huge.observations, 64);
+        assert_eq!(huge.observation_waiters, 128);
+        assert_eq!(huge.prewarm_parallel, 8);
     }
 }
