@@ -61,10 +61,10 @@ network teardown reclaim returns `ok true` iff the loaded snapshot state is not 
 and returns `ok false` iff the loaded snapshot state is `Exited`. -/
 @[qedup.spec id := "fork_network_reclaim_state_allowed_iff", root := "sandproof_node::linux::recovery::fork_network_reclaim_state_allowed"]
 def ForkNetworkReclaimStateAllowedIff : Prop :=
-  ∀ (state : sandbox_runtime.snapshot_restore.LoadedSnapshotState),
+  ∀ (state : sandbox_runtime.linux.snapshot_restore.LoadedSnapshotState),
     (fork_network_reclaim_state_allowed state = ok true ↔
-      state ≠ sandbox_runtime.snapshot_restore.LoadedSnapshotState.Exited) ∧
+      state ≠ sandbox_runtime.linux.snapshot_restore.LoadedSnapshotState.Exited) ∧
     (fork_network_reclaim_state_allowed state = ok false ↔
-      state = sandbox_runtime.snapshot_restore.LoadedSnapshotState.Exited)
+      state = sandbox_runtime.linux.snapshot_restore.LoadedSnapshotState.Exited)
 
 end Proofs.Units.HostNode.Recovery
