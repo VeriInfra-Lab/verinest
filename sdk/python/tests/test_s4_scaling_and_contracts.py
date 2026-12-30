@@ -302,6 +302,51 @@ class S4OpsScalingTests(unittest.TestCase):
                     with self.assertRaisesRegex(OpsError, "artifact_source.max_connections"):
                         validate_host_config(bad)
 
+    def test_capacity_budget_tight_defaults_for_slots_16_and_66_keep_rust_parity(self):
+        from tools.template_physical_storage import activation_budget
+
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="vn-s4-cap-") as tmp:
+            root = Path(tmp)
+            for slots, ret, ops, old_activation_gib in (
+                (16, 64, 32, 318.7),
+                (66, 72, 32, 416.9),
+            ):
+                with self.subTest(slots=slots, ret=ret, ops=ops):
+                    host_cfg = build_host_config(
+                        state_dir=root / f"st-{slots}",
+                        capture_layout_parent=root / f"cap-{slots}",
+                        deployment_id="dep-cap",
+                        center_id="ctr-cap",
+                        max_active=slots,
+                        retention_slots=ret,
+                        operations_per_sandbox=ops,
+                    )
+                    validate_host_config(host_cfg)
+                    maint = host_cfg["native"]["maintenance"]
+                    cap = maint["capacity"]
+                    self.assertEqual(maint["max_input_bytes"], 4608)
+                    self.assertEqual(cap["max_receipt_bytes"], 8704)
+                    self.assertEqual(maint["max_tail_inputs"], 500)
+                    self.assertEqual(maint["max_tail_bytes"], 512 * 1024)
+                    self.assertGreaterEqual(maint["max_tail_inputs"], maint["prune_batch_rows"])
+                    phys = host_cfg["native"]["bounded_host"]["physical_storage"]
+                    ab = activation_budget(phys)
+                    # Strictly smaller than legacy 8192/16384/1000/4MiB sizing (~50 GiB saved at 16/64/32, ~58 GiB at 66/72/32)
+                    self.assertLess(ab["required_bytes"] / GIB, old_activation_gib - 40.0)
+                    # Exact Rust minimum_database / wal / shm parity checked fail-closed by validate_host_config
+                    bad_db = json.loads(json.dumps(host_cfg))
+                    bad_db["native"]["maintenance"]["capacity"]["max_database_bytes"] -= 1 * MIB
+                    with self.assertRaisesRegex(OpsError, "max_database_bytes"):
+                        validate_host_config(bad_db)
+                    bad_wal = json.loads(json.dumps(host_cfg))
+                    bad_wal["native"]["maintenance"]["capacity"]["max_wal_bytes"] -= 1 * MIB
+                    with self.assertRaisesRegex(OpsError, "max_wal_bytes"):
+                        validate_host_config(bad_wal)
+                    bad_input = json.loads(json.dumps(host_cfg))
+                    bad_input["native"]["maintenance"]["max_input_bytes"] = 4096
+                    with self.assertRaisesRegex(OpsError, "max_input_bytes"):
+                        validate_host_config(bad_input)
+
     def test_max_sql_value_bytes_and_material_inodes_scale_dynamically(self):
         # Small config -> 16 MiB floor; large inbox (>16 MiB) -> scales dynamically up to 64 MiB.
         small = compute_host_capacity_budget(8, 2, 4)

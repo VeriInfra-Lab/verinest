@@ -58,6 +58,16 @@ MIN_MAX_TEMPLATES = 2
 MAX_MAX_TEMPLATES = 256
 DEFAULT_RETRY_LIMIT = 3
 SCALAR_BYTES = 4096
+# Tight defaults satisfying Rust capacity.rs invariants with headroom:
+# - max_input_bytes >= SCALAR_BYTES + 9 (4105); 4608 leaves 512 B for network policy JSON
+# - max_receipt_bytes >= max_input_bytes + SCALAR_BYTES (8704)
+# - max_transaction_bytes (131072) >= max_transaction_inputs (16) * max_input_bytes (4608)
+# - max_tail_inputs >= max(max_transaction_inputs, prune_batch_rows=500)
+# - max_tail_bytes >= max_transaction_bytes (131072)
+DEFAULT_MAX_INPUT_BYTES = 4608
+DEFAULT_MAX_RECEIPT_BYTES = DEFAULT_MAX_INPUT_BYTES + SCALAR_BYTES  # 8704
+DEFAULT_MAX_TAIL_INPUTS = 500
+DEFAULT_MAX_TAIL_BYTES = 512 * 1024
 OPTIONS_BYTES = 65536
 RESULT_CONFIRMATION_BODY_BYTES = 8192
 RENEWAL_CONFIRMATION_BODY_BYTES = 8192
@@ -1372,8 +1382,8 @@ def graph(n: int) -> dict[str, int]:
 def sql_lease(
     g: dict[str, int],
     *,
-    max_input_bytes: int = 8192,
-    max_receipt_bytes: int = 16384,
+    max_input_bytes: int = DEFAULT_MAX_INPUT_BYTES,
+    max_receipt_bytes: int = DEFAULT_MAX_RECEIPT_BYTES,
 ) -> int:
     """Mirror ``capacity::sql_lease()`` in ``crates/host/controller/service``."""
     actions = g["attempts"] * (max_input_bytes + SCALAR_BYTES)
@@ -1450,10 +1460,10 @@ def compute_host_capacity_budget(
     max_active: int,
     effective_retention: int,
     *,
-    max_input_bytes: int = 8192,
-    max_receipt_bytes: int = 16384,
-    max_tail_inputs: int = 1000,
-    max_tail_bytes: int = 4 * MIB,
+    max_input_bytes: int = DEFAULT_MAX_INPUT_BYTES,
+    max_receipt_bytes: int = DEFAULT_MAX_RECEIPT_BYTES,
+    max_tail_inputs: int = DEFAULT_MAX_TAIL_INPUTS,
+    max_tail_bytes: int = DEFAULT_MAX_TAIL_BYTES,
     max_options_bytes: int = 4096,
     max_profile_bytes: int = 4096,
     max_manifest_bytes: int = 32768,
@@ -1534,6 +1544,10 @@ def compute_host_capacity_budget(
     )
     cleanup_reserve_bytes = max_online_storage_bytes + host_metadata_bytes
     return {
+        "max_input_bytes": max_input_bytes,
+        "max_receipt_bytes": max_receipt_bytes,
+        "max_tail_inputs": max_tail_inputs,
+        "max_tail_bytes": max_tail_bytes,
         "max_retained_results": max_retained_results,
         "max_records": max_records,
         "max_references": max_references,
@@ -2129,7 +2143,7 @@ def build_host_config(
                     "max_sql_rows": cap_budget["max_sql_rows"],
                     "max_sql_bytes": cap_budget["max_sql_bytes"],
                     "max_sql_value_bytes": cap_budget["max_sql_value_bytes"],
-                    "max_receipt_bytes": 16384,
+                    "max_receipt_bytes": cap_budget["max_receipt_bytes"],
                     "max_transaction_inputs": 16,
                     "max_transaction_bytes": 131072,
                     "max_database_bytes": cap_budget["max_database_bytes"],
@@ -2143,9 +2157,9 @@ def build_host_config(
                 "max_checkpoint_bytes": cap_budget["max_checkpoint_bytes"],
                 "max_records": cap_budget["max_records"],
                 "max_references": cap_budget["max_references"],
-                "max_tail_inputs": 1000,
-                "max_tail_bytes": 4 * MIB,
-                "max_input_bytes": 8192,
+                "max_tail_inputs": cap_budget["max_tail_inputs"],
+                "max_tail_bytes": cap_budget["max_tail_bytes"],
+                "max_input_bytes": cap_budget["max_input_bytes"],
                 "prune_batch_rows": 500,
             },
             "vcpu_count": vcpu_count,
@@ -2711,6 +2725,50 @@ def validate_host_config(config: dict[str, Any]) -> None:
         raise OpsError(
             f"host.json max_sql_value_bytes ({sql_value_cap}) must be in "
             f"{min_sql_value_cap}..={MAX_BLOCK_BYTES}"
+        )
+    max_input_bytes = int(maint["max_input_bytes"])
+    max_receipt_bytes = int(cap["max_receipt_bytes"])
+    max_tx_inputs = int(cap["max_transaction_inputs"])
+    max_tx_bytes = int(cap["max_transaction_bytes"])
+    max_tail_inputs = int(maint["max_tail_inputs"])
+    max_tail_bytes = int(maint["max_tail_bytes"])
+    if max_input_bytes < SCALAR_BYTES + 9:
+        raise OpsError(
+            f"host.json max_input_bytes ({max_input_bytes}) must be >= {SCALAR_BYTES + 9}"
+        )
+    if max_receipt_bytes < max_input_bytes + SCALAR_BYTES or max_receipt_bytes > sql_value_cap:
+        raise OpsError(
+            f"host.json max_receipt_bytes ({max_receipt_bytes}) must be in "
+            f"{max_input_bytes + SCALAR_BYTES}..={sql_value_cap}"
+        )
+    if max_tx_inputs < 4 or max_tx_inputs > max_tail_inputs:
+        raise OpsError("host.json max_transaction_inputs must be in 4..=max_tail_inputs")
+    if max_tx_bytes < max_tx_inputs * max_input_bytes or max_tx_bytes > max_tail_bytes:
+        raise OpsError(
+            "host.json max_transaction_bytes must be in "
+            "max_transaction_inputs*max_input_bytes..=max_tail_bytes"
+        )
+    page = 4096
+    logical_db = int(cap["max_sql_bytes"]) + 2 * int(maint["max_checkpoint_bytes"]) + 2 * max_tail_bytes
+    rows_db = int(cap["max_sql_rows"]) + 2 * max_tail_inputs + 2
+    min_database = 8 * logical_db + (8 * rows_db + 64) * page
+    db_bytes = int(cap["max_database_bytes"])
+    db_pages = db_bytes // page
+    if db_pages == 0 or db_pages * page < min_database:
+        raise OpsError(
+            f"host.json max_database_bytes ({db_bytes}) must be >= {min_database}"
+        )
+    frame = page + 24
+    min_wal = 32 + db_pages * frame + 65536 + frame
+    if int(cap["max_wal_bytes"]) < min_wal:
+        raise OpsError(
+            f"host.json max_wal_bytes ({cap['max_wal_bytes']}) must be >= {min_wal}"
+        )
+    wal_frames = (min_wal + frame - 1) // frame
+    min_shm = max(1, (wal_frames + 4061) // 4062) * 32768
+    if int(cap["max_shm_bytes"]) < min_shm:
+        raise OpsError(
+            f"host.json max_shm_bytes ({cap['max_shm_bytes']}) must be >= {min_shm}"
         )
     min_online = (
         int(cap["max_database_bytes"])
