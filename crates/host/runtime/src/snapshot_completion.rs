@@ -200,8 +200,6 @@ impl SnapshotStore {
             return Err(invalid("capture completion changed while reading"));
         }
         matches_entry(&self.directory, OsStr::new(&name), &file)?;
-        // Resolve a previous uncertain publication sync on this same directory.
-        self.directory.sync_all()?;
         Ok(bytes)
     }
 }

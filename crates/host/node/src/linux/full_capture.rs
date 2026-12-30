@@ -316,6 +316,21 @@ impl LinuxWorker {
         {
             return Err("capture worker source changed before preparation".into());
         }
+        let verified_kernel = crate::source_observation::expected_source(original)
+            .ok()
+            .and_then(|source_proc| {
+                expected
+                    .runtime
+                    .cached_verified_kernel(
+                        request.pause.source_resource.id.as_str(),
+                        &source_proc,
+                        original.limits.max_kernel_bytes,
+                    )
+                    .map(|(stamp, sha256)| super::capture_worker::VerifiedKernelDigest {
+                        stamp,
+                        sha256,
+                    })
+            });
         super::capture_worker::PreparedCaptureWorker::prepare(
             gate,
             &slot,
@@ -332,6 +347,7 @@ impl LinuxWorker {
                 layout_parent: profile.layout_parent.clone(),
                 layout_binding: profile.layout_binding,
                 material_project: profile.material_project.clone(),
+                verified_kernel,
                 // The helper deliberately inherits no ambient environment.
                 // This debug-only path is bound into its original job digest
                 // before V5 commits the launch permit; it grants no authority.

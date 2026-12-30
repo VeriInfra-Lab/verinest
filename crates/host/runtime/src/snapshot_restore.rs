@@ -82,8 +82,35 @@ pub struct SnapshotRestoreOptions {
     pub protected_boot_plan: Option<[u8; 32]>,
 }
 
-const RESTORE_PREFETCH_MEMORY_BYTES: u64 = 128 * 1024 * 1024;
-const RESTORE_PREFETCH_DISK_BYTES: u64 = 64 * 1024 * 1024;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Default restore `fadvise(WILLNEED)` memory prefetch window (`0` = disabled).
+/// Matches `TemplateSnapshotCreate`'s 4 KiB demand paging to avoid read storms
+/// and `do_fault_around` RSS bloat at high fork fan-out (`K=64`).
+pub const DEFAULT_RESTORE_PREFETCH_MEMORY_BYTES: u64 = 0;
+/// Default restore `fadvise(WILLNEED)` disk prefetch window (`0` = disabled).
+pub const DEFAULT_RESTORE_PREFETCH_DISK_BYTES: u64 = 0;
+
+static RESTORE_PREFETCH_MEMORY_BYTES: AtomicU64 =
+    AtomicU64::new(DEFAULT_RESTORE_PREFETCH_MEMORY_BYTES);
+static RESTORE_PREFETCH_DISK_BYTES: AtomicU64 =
+    AtomicU64::new(DEFAULT_RESTORE_PREFETCH_DISK_BYTES);
+
+/// Configure optional restore `fadvise(WILLNEED)` prefetch byte windows.
+/// Passing `0` disables prefetching (the default).
+pub fn configure_restore_prefetch_bytes(memory_bytes: u64, disk_bytes: u64) {
+    RESTORE_PREFETCH_MEMORY_BYTES.store(memory_bytes, Ordering::Release);
+    RESTORE_PREFETCH_DISK_BYTES.store(disk_bytes, Ordering::Release);
+}
+
+/// Current configured restore `fadvise(WILLNEED)` `(memory_bytes, disk_bytes)` windows.
+#[must_use]
+pub fn restore_prefetch_bytes() -> (u64, u64) {
+    (
+        RESTORE_PREFETCH_MEMORY_BYTES.load(Ordering::Acquire),
+        RESTORE_PREFETCH_DISK_BYTES.load(Ordering::Acquire),
+    )
+}
 
 fn invalid(message: &'static str) -> RuntimeError {
     RuntimeError::IdentityMismatch(message)
@@ -301,28 +328,36 @@ fn remove_claim_files_in_crash_safe_order(claim: &Path) -> Result<(), RuntimeErr
 }
 
 fn prefetch_restore_working_set(root: &File, backing: &File, tracked_memory: Option<&File>) {
+    let (memory_bytes, disk_bytes) = restore_prefetch_bytes();
+    if memory_bytes == 0 && disk_bytes == 0 {
+        return;
+    }
     if crate::snapshot_store::host_memory_low() {
         return;
     }
-    if let Some(memory) = tracked_memory {
-        let _ = uffd::advise_restore_working_set_willneed(memory, RESTORE_PREFETCH_MEMORY_BYTES);
-    } else if let Ok(fd) = fs::openat(
-        backing,
-        "restore-memory.bin",
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
-        let memory = File::from(fd);
-        let _ = uffd::advise_restore_working_set_willneed(&memory, RESTORE_PREFETCH_MEMORY_BYTES);
+    if memory_bytes > 0 {
+        if let Some(memory) = tracked_memory {
+            let _ = uffd::advise_restore_working_set_willneed(memory, memory_bytes);
+        } else if let Ok(fd) = fs::openat(
+            backing,
+            "restore-memory.bin",
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            let memory = File::from(fd);
+            let _ = uffd::advise_restore_working_set_willneed(&memory, memory_bytes);
+        }
     }
-    if let Ok(fd) = fs::openat(
-        root,
-        "rootfs.ext4",
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
+    if disk_bytes > 0
+        && let Ok(fd) = fs::openat(
+            root,
+            "rootfs.ext4",
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+    {
         let disk = File::from(fd);
-        let _ = uffd::advise_restore_working_set_willneed(&disk, RESTORE_PREFETCH_DISK_BYTES);
+        let _ = uffd::advise_restore_working_set_willneed(&disk, disk_bytes);
     }
 }
 
@@ -591,6 +626,38 @@ impl Runtime {
         prewarm_shell_id: Option<String>,
         claim_prewarm: impl FnOnce() -> Option<PrewarmedNetworkHandoff>,
     ) -> Result<LoadedSnapshotObservation, RuntimeError> {
+        self.load_paused_snapshot_with_prewarm_intent_released(
+            id,
+            bundle,
+            layout,
+            manifest_sha256,
+            work_sha256,
+            options,
+            prewarm_shell_id,
+            claim_prewarm,
+            || {},
+        )
+    }
+
+    /// Issue the only load for a fresh candidate, persisting `prewarm_shell_id`
+    /// into `prepare-intent.json` before invoking `claim_prewarm`, and invoking
+    /// `release_prewarm` immediately after network adoption completes (before
+    /// `spawn_jailer` or `/snapshot/load`).
+    /// # Errors
+    /// Every error preserves the claim, source and partial private materials.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_paused_snapshot_with_prewarm_intent_released(
+        &self,
+        id: &str,
+        bundle: &SnapshotBundle,
+        layout: &SnapshotLayout,
+        manifest_sha256: [u8; 32],
+        work_sha256: [u8; 32],
+        options: SnapshotRestoreOptions,
+        prewarm_shell_id: Option<String>,
+        claim_prewarm: impl FnOnce() -> Option<PrewarmedNetworkHandoff>,
+        release_prewarm: impl FnOnce(),
+    ) -> Result<LoadedSnapshotObservation, RuntimeError> {
         self.load_paused_snapshot_inner(
             id,
             bundle,
@@ -601,6 +668,7 @@ impl Runtime {
             None,
             prewarm_shell_id,
             claim_prewarm,
+            release_prewarm,
             &uffd::MemBackend::default_restore_file(),
             |_, _| Ok(()),
         )
@@ -645,6 +713,7 @@ impl Runtime {
             None,
             None,
             || None,
+            || {},
             &mem_backend,
             prepare_uffd,
         )
@@ -705,6 +774,7 @@ impl Runtime {
         prewarm_net: Option<&PrewarmedNetworkHandoff>,
         prewarm_shell_id: Option<String>,
         claim_prewarm: impl FnOnce() -> Option<PrewarmedNetworkHandoff>,
+        release_prewarm: impl FnOnce(),
         mem_backend: &uffd::MemBackend,
         prepare_uffd: impl FnOnce(&Path, &Path) -> Result<(), RuntimeError>,
     ) -> Result<LoadedSnapshotObservation, RuntimeError> {
@@ -741,7 +811,12 @@ impl Runtime {
         )?;
         let jail = self.reserve_jail(id, 0, &prepare_intent.jail)?;
         let cgroup = self.prepare_cgroup(id, prepare_intent.cgroup.as_ref())?;
-        let network = self.prepare_network_with_lazy_handoff(id, &claim, claim_prewarm)?;
+        let network = self.prepare_network_with_lazy_handoff_released(
+            id,
+            &claim,
+            claim_prewarm,
+            release_prewarm,
+        )?;
         // Network helpers have completed; hold the original exclusive gate
         // across process launch, private clones and the load API exchange.
         let _gate = self.acquire_helper_gate()?;
@@ -1986,5 +2061,16 @@ mod tests {
         }
         remove_claim_files_in_crash_safe_order(&claim).unwrap();
         assert_eq!(std::fs::read_dir(&claim).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn restore_prefetch_defaults_to_disabled_and_is_configurable() {
+        assert_eq!(DEFAULT_RESTORE_PREFETCH_MEMORY_BYTES, 0);
+        assert_eq!(DEFAULT_RESTORE_PREFETCH_DISK_BYTES, 0);
+        assert_eq!(restore_prefetch_bytes(), (0, 0));
+        configure_restore_prefetch_bytes(4096, 8192);
+        assert_eq!(restore_prefetch_bytes(), (4096, 8192));
+        configure_restore_prefetch_bytes(0, 0);
+        assert_eq!(restore_prefetch_bytes(), (0, 0));
     }
 }

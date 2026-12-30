@@ -90,6 +90,29 @@ fn valid_omissions_keep_lifetime_defaults_and_prebuilt_only_capability() {
         zero[field] = json!(0);
         assert!(check(zero).is_err(), "accepted zero {field}");
     }
+    // Relaxed default_timeout_secs: allows any 1..=max_timeout_secs (and <= max_lifetime_secs).
+    let mut custom_default = settings();
+    custom_default["default_timeout_secs"] = json!(60);
+    assert!(check(custom_default).is_ok());
+
+    let mut at_max = settings();
+    at_max["default_timeout_secs"] = at_max["max_timeout_secs"].clone();
+    assert!(check(at_max).is_ok());
+
+    let mut over_max = settings();
+    let max_timeout = over_max["max_timeout_secs"].as_u64().unwrap();
+    over_max["default_timeout_secs"] = json!(max_timeout + 1);
+    assert!(check(over_max).is_err());
+
+    let mut over_life = settings();
+    over_life["max_lifetime_secs"] = json!(120);
+    over_life["default_timeout_secs"] = json!(180);
+    assert!(check(over_life).is_err());
+
+    let mut within_life = settings();
+    within_life["max_lifetime_secs"] = json!(180);
+    within_life["default_timeout_secs"] = json!(120);
+    assert!(check(within_life).is_ok());
 }
 
 #[test]

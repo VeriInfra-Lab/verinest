@@ -26,6 +26,10 @@ fn classify_create_prepare_reclaim(
     }
 }
 
+fn fork_network_reclaim_state_allowed(state: sandbox_runtime::LoadedSnapshotState) -> bool {
+    !matches!(state, sandbox_runtime::LoadedSnapshotState::Exited)
+}
+
 impl LinuxWorker {
     /// Read-only check used by `observe_lifecycle_restore_action` after
     /// `reclaim_incomplete_prepare` tombstones an unlaunched restore candidate.
@@ -350,10 +354,24 @@ impl LinuxWorker {
         };
         self.require_fence(*sandbox, *epoch, false)?;
         self.require_slot(*sandbox, *generation, *vm, *slot)?;
-        self.running(*sandbox, *vm)?;
+        let secret = self.secret_for_vm(*sandbox, *vm)?;
+        let runtime = self.runtime(*sandbox, *vm)?;
+        let name = self.vm_name(*vm);
+        if let Some(fork_target) = secret.fork_target.as_ref() {
+            // A forked VM stays Paused during ConfigureNetwork until ActivateVm.
+            let observed = runtime.observe_loaded_snapshot(
+                &name,
+                *fork_target.manifest_digest.as_bytes(),
+                *fork_target.work_binding.as_bytes(),
+            )?;
+            if !fork_network_reclaim_state_allowed(observed.state) {
+                return Err("fork candidate exited during ConfigureNetwork recovery".into());
+            }
+        } else {
+            self.running(*sandbox, *vm)?;
+        }
         if matches!(policy, core::NetworkPolicy::Ipv4 { .. }) {
-            self.runtime(*sandbox, *vm)?
-                .reconcile_incomplete_ipv4_uplink(&self.vm_name(*vm), policy)?;
+            runtime.reconcile_incomplete_ipv4_uplink(&name, policy)?;
         }
         Ok(())
     }
@@ -435,6 +453,20 @@ impl LinuxWorker {
 #[cfg(test)]
 mod tests {
     use super::{CreatePrepareReclaim, VmState, classify_create_prepare_reclaim};
+
+    #[test]
+    fn fork_network_reclaim_allows_paused_and_running_rejects_exited() {
+        use sandbox_runtime::LoadedSnapshotState;
+        assert!(super::fork_network_reclaim_state_allowed(
+            LoadedSnapshotState::Paused
+        ));
+        assert!(super::fork_network_reclaim_state_allowed(
+            LoadedSnapshotState::Running
+        ));
+        assert!(!super::fork_network_reclaim_state_allowed(
+            LoadedSnapshotState::Exited
+        ));
+    }
 
     #[test]
     fn classify_create_prepare_reclaim_covers_all_five_outcomes() {

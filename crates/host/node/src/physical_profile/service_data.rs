@@ -16,8 +16,31 @@ struct ObservedDirectory {
     stamp: (i64, i64, i64, i64),
 }
 
+const MIN_SCAN_DEADLINE_SECS: u64 = 10;
+const MAX_SCAN_DEADLINE_SECS: u64 = 300;
+
+/// Derive the `service_data` startup observation deadline from total configured
+/// inode budgets and pool host slots (floor `10s`, ceiling `300s`).
+pub(super) fn derive_scan_deadline(total_inodes: u64, pool_slots: u64) -> Duration {
+    let inode_bonus_secs = total_inodes / 4096;
+    let slot_bonus_secs = pool_slots / 8;
+    let secs = MIN_SCAN_DEADLINE_SECS
+        .saturating_add(inode_bonus_secs)
+        .saturating_add(slot_bonus_secs)
+        .min(MAX_SCAN_DEADLINE_SECS);
+    Duration::from_secs(secs)
+}
+
 pub(super) fn validate(profile: &PhysicalStorageProfile, device: u64, trusted: bool) -> Result {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let total_inodes = profile
+        .service_data
+        .iter()
+        .fold(0_u64, |acc, service| acc.saturating_add(service.inode_budget));
+    let pool_slots = profile
+        .pools
+        .iter()
+        .fold(0_u64, |acc, pool| acc.saturating_add(pool.max_host_slots));
+    let deadline = Instant::now() + derive_scan_deadline(total_inodes, pool_slots);
     for service in &profile.service_data {
         inventory(service, device, trusted, deadline)?;
     }
@@ -119,6 +142,22 @@ fn inventory(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_deadline_scales_with_inodes_and_slots_and_clamps() {
+        assert_eq!(derive_scan_deadline(0, 0), Duration::from_secs(10));
+        assert_eq!(derive_scan_deadline(4096 * 4, 64), Duration::from_secs(22));
+        assert!(derive_scan_deadline(65536, 256) > derive_scan_deadline(4096, 16));
+        assert_eq!(
+            derive_scan_deadline(u64::MAX, u64::MAX),
+            Duration::from_secs(300)
+        );
+    }
 }
 
 use std::os::unix::fs::OpenOptionsExt;

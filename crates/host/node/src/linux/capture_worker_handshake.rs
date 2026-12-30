@@ -386,6 +386,7 @@ mod tests {
                     sha256: [3; 32],
                 },
             },
+            verified_kernel: None,
             #[cfg(debug_assertions)]
             measurement_gate: None,
         }

@@ -145,6 +145,40 @@ fn is_cache_eligible_for_owner(
     }
 }
 
+fn kernel_nlink_allowed(metadata: &Metadata, required_uid: u32) -> bool {
+    if metadata.uid() == required_uid && (metadata.mode() & 0o7777) == 0o440 {
+        metadata.nlink() >= 1
+    } else {
+        metadata.nlink() == 1
+    }
+}
+
+fn lookup_cached_readonly_digest(
+    file: &File,
+    maximum: u64,
+    required_uid: u32,
+) -> Option<(FileStamp, [u8; 32])> {
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file()
+        || !kernel_nlink_allowed(&metadata, required_uid)
+        || metadata.len() == 0
+        || metadata.len() > maximum
+        || !is_cache_eligible_for_owner(metadata.uid(), required_uid, metadata.mode(), false)
+    {
+        return None;
+    }
+    let stamp = FileStamp::from_metadata(&metadata);
+    let digest = readonly_root_digest_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&stamp)
+        .copied()?;
+    if FileStamp::from_metadata(&file.metadata().ok()?) != stamp {
+        return None;
+    }
+    Some((stamp, digest))
+}
+
 fn measure_cached_readonly_root(
     file: &mut File,
     maximum: u64,
@@ -159,6 +193,43 @@ fn measure_cached_readonly_root(
     )
 }
 
+fn measure_cached_readonly_kernel_with_hint(
+    file: &mut File,
+    maximum: u64,
+    hint: Option<(&FileStamp, &[u8; 32])>,
+) -> Result<([u8; 32], FileStamp), RuntimeError> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || !kernel_nlink_allowed(&metadata, 0)
+        || metadata.len() == 0
+        || metadata.len() > maximum
+    {
+        return Err(error("source profile file type, links or budget"));
+    }
+    let stamp = FileStamp::from_metadata(&metadata);
+    let cache_eligible = is_cache_eligible_for_owner(metadata.uid(), 0, metadata.mode(), false);
+    if cache_eligible
+        && let Some((hint_stamp, hint_digest)) = hint
+        && *hint_stamp == stamp
+    {
+        // Fast path across parent -> cold capture-worker: verify identical
+        // immutable FileStamp via fstat without rereading the 45 MiB kernel.
+        if FileStamp::from_metadata(&file.metadata()?) != stamp {
+            return Err(error("source profile file changed"));
+        }
+        let mut cache = readonly_root_digest_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(stamp.clone(), *hint_digest);
+        return Ok((*hint_digest, stamp));
+    }
+    // Fail-closed fallback: any missing/mismatched FileStamp hashes full bytes.
+    measure_cached_in(file, maximum, false, 0, readonly_root_digest_cache())
+}
+
 fn measure_cached_in(
     file: &mut File,
     maximum: u64,
@@ -167,11 +238,12 @@ fn measure_cached_in(
     cache: &Mutex<HashMap<FileStamp, [u8; 32]>>,
 ) -> Result<([u8; 32], FileStamp), RuntimeError> {
     let metadata = file.metadata()?;
-    if !metadata.is_file()
-        || metadata.nlink() != 1
-        || metadata.len() == 0
-        || metadata.len() > maximum
-    {
+    let nlink_ok = if allow_owner_write_executable {
+        metadata.nlink() == 1
+    } else {
+        kernel_nlink_allowed(&metadata, required_uid)
+    };
+    if !metadata.is_file() || !nlink_ok || metadata.len() == 0 || metadata.len() > maximum {
         return Err(error("source profile file type, links or budget"));
     }
     let stamp = FileStamp::from_metadata(&metadata);
@@ -194,7 +266,7 @@ fn measure_cached_in(
             return Ok((digest, stamp));
         }
     }
-    let (digest, measured_stamp) = measure(file, maximum)?;
+    let (digest, measured_stamp) = measure_allowing_hardlink(file, maximum, !allow_owner_write_executable && metadata.uid() == required_uid && (metadata.mode() & 0o7777) == 0o440)?;
     if cache_eligible && measured_stamp == stamp {
         let mut cache = cache
             .lock()
@@ -208,20 +280,39 @@ fn measure_cached_in(
 }
 
 fn measure(file: &mut File, maximum: u64) -> Result<([u8; 32], FileStamp), RuntimeError> {
-    measure_with(file, maximum, || Ok(()))
+    measure_with_opts(file, maximum, false, || Ok(()))
 }
 
+fn measure_allowing_hardlink(
+    file: &mut File,
+    maximum: u64,
+    allow_shared_readonly_link: bool,
+) -> Result<([u8; 32], FileStamp), RuntimeError> {
+    measure_with_opts(file, maximum, allow_shared_readonly_link, || Ok(()))
+}
+
+#[cfg(test)]
 fn measure_with(
     file: &mut File,
     maximum: u64,
     after_read: impl FnOnce() -> Result<(), RuntimeError>,
 ) -> Result<([u8; 32], FileStamp), RuntimeError> {
+    measure_with_opts(file, maximum, false, after_read)
+}
+
+fn measure_with_opts(
+    file: &mut File,
+    maximum: u64,
+    allow_shared_readonly_link: bool,
+    after_read: impl FnOnce() -> Result<(), RuntimeError>,
+) -> Result<([u8; 32], FileStamp), RuntimeError> {
     let metadata = file.metadata()?;
-    if !metadata.is_file()
-        || metadata.nlink() != 1
-        || metadata.len() == 0
-        || metadata.len() > maximum
-    {
+    let nlink_ok = if allow_shared_readonly_link {
+        metadata.nlink() >= 1
+    } else {
+        metadata.nlink() == 1
+    };
+    if !metadata.is_file() || !nlink_ok || metadata.len() == 0 || metadata.len() > maximum {
         return Err(error("source profile file type, links or budget"));
     }
     let stamp = FileStamp::from_metadata(&metadata);
@@ -257,11 +348,16 @@ fn private_metadata(
     mode: u32,
     maximum: u64,
 ) -> Result<(), RuntimeError> {
+    let nlink_ok = if owner == 0 && mode == 0o440 {
+        metadata.nlink() >= 1
+    } else {
+        metadata.nlink() == 1
+    };
     if !metadata.is_file()
         || metadata.uid() != owner
         || metadata.gid() != group
         || metadata.mode() & 0o7777 != mode
-        || metadata.nlink() != 1
+        || !nlink_ok
         || metadata.len() == 0
         || metadata.len() > maximum
     {
@@ -312,12 +408,48 @@ impl Runtime {
     /// # Errors
     /// Unknown/missing/changed sources, files or replies remain unresolved. No
     /// error grants cleanup or implies that the unique original state is gone.
+    /// Look up the verified `(FileStamp, sha256)` of a read-only `0:vm_gid 0o440`
+    /// kernel from the parent process's in-memory cache without re-reading the file.
+    #[must_use]
+    pub fn cached_verified_kernel(
+        &self,
+        id: &str,
+        expected: &RuntimeProcessIdentity,
+        max_kernel_bytes: u64,
+    ) -> Option<(FileStamp, [u8; 32])> {
+        let original = self.open_original_source(id, expected).ok()?;
+        let kernel = original_file(&original, "vmlinux").ok()?;
+        let meta = kernel.metadata().ok()?;
+        if meta.uid() != 0 || meta.gid() != self.config.vm_gid || meta.mode() & 0o7777 != 0o440 {
+            return None;
+        }
+        lookup_cached_readonly_digest(&kernel, max_kernel_bytes, 0)
+    }
+
     #[allow(clippy::too_many_lines)]
     pub fn observe_original_configuration(
         &self,
         id: &str,
         expected: &RuntimeProcessIdentity,
         limits: SourceConfigurationLimits,
+    ) -> Result<OriginalConfigurationObservation, RuntimeError> {
+        self.observe_original_configuration_with_kernel_hint(id, expected, limits, None)
+    }
+
+    /// Like [`Self::observe_original_configuration`], but allows a cold
+    /// `capture-worker` process to skip rereading the 45 MiB read-only
+    /// `0:vm_gid 0o440` kernel when `kernel_hint`'s `FileStamp` matches `fstat`
+    /// exactly. Any mismatch fails closed and falls back to full SHA-256 hashing.
+    ///
+    /// # Errors
+    /// Unknown/missing/changed sources, files or replies remain unresolved.
+    #[allow(clippy::too_many_lines)]
+    pub fn observe_original_configuration_with_kernel_hint(
+        &self,
+        id: &str,
+        expected: &RuntimeProcessIdentity,
+        limits: SourceConfigurationLimits,
+        kernel_hint: Option<(&FileStamp, &[u8; 32])>,
     ) -> Result<OriginalConfigurationObservation, RuntimeError> {
         if !limits_valid(limits) {
             return Err(error("source profile observation limits"));
@@ -348,7 +480,7 @@ impl Runtime {
                 0o440,
                 limits.kernel_bytes,
             )?;
-            measure_cached_readonly_root(&mut kernel, limits.kernel_bytes, false)?
+            measure_cached_readonly_kernel_with_hint(&mut kernel, limits.kernel_bytes, kernel_hint)?
         } else {
             private_metadata(
                 &kernel_meta,

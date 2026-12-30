@@ -346,35 +346,53 @@ impl LinuxWorker {
                     self.write_node_json(&self.slot_path(*slot), &binding)?;
                     let runtime = self.runtime(*sandbox, *vm)?;
                     let name = self.vm_name(*vm);
-                    let mut verified_bundle: Option<sandbox_runtime::VerifiedTemplateBundle> = None;
-                    let inspection = match (
+                    let (resolved_template_dir, inspection, mut verified_bundle) = match (
                         hot_parent.is_some(),
                         self.config.template_snapshot_dir.as_deref(),
                     ) {
-                        (false, Some(template_dir)) => {
-                            let (kernel_sha256, rootfs_sha256) = self.image_sha256_digests()?;
-                            match sandbox_runtime::open_and_inspect_template_snapshot_bundle_cached(
-                                template_dir,
-                                0,
-                                self.config.vcpu_count,
-                                self.config.memory_mib,
-                                &kernel_sha256,
-                                &rootfs_sha256,
-                                &self.cached_template_bundle,
-                            ) {
-                                Ok(bundle) => {
-                                    let info = bundle.inspection();
-                                    verified_bundle = Some(bundle);
-                                    Some(info)
+                        (false, Some(base_template_dir)) => {
+                            let (req_vcpus, req_mem_mib, req_kernel_sha256, req_rootfs_sha256) =
+                                self.requested_template_spec(template)?;
+                            let resolved = sandbox_runtime::resolve_template_snapshot_dir(
+                                base_template_dir,
+                                req_vcpus,
+                                req_mem_mib,
+                                &req_kernel_sha256,
+                                &req_rootfs_sha256,
+                            );
+                            if let Some(ref resolved_dir) = resolved {
+                                match sandbox_runtime::open_and_inspect_template_snapshot_bundle_cached(
+                                    resolved_dir,
+                                    0,
+                                    req_vcpus,
+                                    req_mem_mib,
+                                    &req_kernel_sha256,
+                                    &req_rootfs_sha256,
+                                    &self.cached_template_bundle,
+                                ) {
+                                    Ok(bundle) => {
+                                        let info = bundle.inspection();
+                                        (resolved, Some(info), Some(bundle))
+                                    }
+                                    Err(_) => (
+                                        resolved,
+                                        Some(sandbox_runtime::TemplateBundleInspection::failed()),
+                                        None,
+                                    ),
                                 }
-                                Err(_) => Some(sandbox_runtime::TemplateBundleInspection::failed()),
+                            } else {
+                                (None, None, None)
                             }
                         }
-                        _ => None,
+                        _ => (None, None, None),
                     };
+                    let load_timeout = derive_template_load_timeout(
+                        template.map_or(self.config.memory_mib, |t| t.resources.memory_mib),
+                        self.config.bounded_host.maintenance.max_host_slots,
+                    );
                     prepare_vm_launch(
                         hot_parent,
-                        self.config.template_snapshot_dir.as_deref(),
+                        resolved_template_dir.as_deref(),
                         inspection,
                         self.config.enable_memory_diff,
                         || {
@@ -385,6 +403,7 @@ impl LinuxWorker {
                         },
                         |_template_dir, track_dirty_pages| {
                             let bundle = verified_bundle
+                                .take()
                                 .ok_or("missing verified template bundle for fast create")?;
                             let started = Instant::now();
                             if let Some(layout) = self.snapshot_layout()
@@ -395,20 +414,24 @@ impl LinuxWorker {
                                     "[sandproof-warn] stage=ensure_template_merkle_leaves vm={name} error={err}"
                                 );
                             }
-                            let mut claimed_guard =
+                            let claimed_guard = std::cell::RefCell::new(
                                 super::prewarm_pool::ClaimedPrewarmShellGuard::new(
                                     &self.prewarm_pool,
-                                );
+                                ),
+                            );
                             let prewarmed = std::cell::Cell::new(false);
-                            let planned_shell_id = self.prewarm_pool.peek_ready_shell_id();
+                            let planned_shell_id = self.prewarm_pool.reserve_ready_shell_id();
+                            claimed_guard
+                                .borrow_mut()
+                                .set_reserved(planned_shell_id.clone());
                             let result = runtime
-                                .create_from_verified_template_snapshot_with_prewarm_intent(
+                                .create_from_verified_template_snapshot_with_prewarm_intent_released(
                                     &name,
                                     &bundle,
                                     None,
                                     track_dirty_pages,
                                     true,
-                                    Duration::from_secs(30),
+                                    load_timeout,
                                     planned_shell_id.clone(),
                                     || {
                                         let shell = planned_shell_id.as_deref().and_then(|id| {
@@ -424,10 +447,14 @@ impl LinuxWorker {
                                         if handoff.is_some() {
                                             prewarmed.set(true);
                                         }
-                                        claimed_guard.set(shell);
+                                        claimed_guard.borrow_mut().set(shell);
                                         handoff
                                     },
+                                    || {
+                                        claimed_guard.borrow_mut().release();
+                                    },
                                 );
+                            claimed_guard.borrow_mut().release();
                             drop(claimed_guard);
                             match result {
                                 Ok(loaded) => {
@@ -626,9 +653,17 @@ impl LinuxWorker {
         }
         self.vm_uid(vm)?;
         self.require_fence(sandbox, epoch, false)?;
-        let expected_memory = u64::from(self.config.memory_mib) * 1_048_576;
-        if fork_target.work.memory_bytes != expected_memory
-            || fork_target.work.pause.node != *profile.epoch.node()
+        let request_memory_mib = secret
+            .template
+            .as_ref()
+            .map_or(self.config.memory_mib, |template| {
+                template.resources.memory_mib
+            });
+        if !fork_memory_compatible(
+            request_memory_mib,
+            fork_target.work.memory_bytes,
+            profile.memory_max,
+        ) || fork_target.work.pause.node != *profile.epoch.node()
             || !fork_target.work.valid()
             || fork_target.committed().branch_freeze().is_some()
             || fork_target.work.compatibility.cpu != profile.epoch.registration().policy
@@ -667,8 +702,8 @@ impl LinuxWorker {
         let started = Instant::now();
         let (loaded, prewarmed) = super::restore::load_restore_with_prewarm(
             &self.prewarm_pool,
-            |prewarm_shell_id, claim| {
-                runtime.load_paused_snapshot_with_prewarm_intent(
+            |prewarm_shell_id, claim, release| {
+                runtime.load_paused_snapshot_with_prewarm_intent_released(
                     &name,
                     stored.bundle(),
                     &profile.layout,
@@ -681,6 +716,7 @@ impl LinuxWorker {
                     },
                     prewarm_shell_id,
                     claim,
+                    release,
                 )
             },
         )?;
@@ -955,6 +991,28 @@ impl LinuxWorker {
         )
     }
 
+    pub(super) fn requested_template_spec(
+        &self,
+        template: Option<&sandproof_controller_service::templates::TemplateBinding>,
+    ) -> NodeResult<(u8, u32, String, String)> {
+        if let Some(template) = template {
+            Ok((
+                template.resources.cpu_count,
+                template.resources.memory_mib,
+                template.kernel.sha256.clone(),
+                template.rootfs.sha256.clone(),
+            ))
+        } else {
+            let (kernel_sha256, rootfs_sha256) = self.image_sha256_digests()?;
+            Ok((
+                self.config.vcpu_count,
+                self.config.memory_mib,
+                kernel_sha256,
+                rootfs_sha256,
+            ))
+        }
+    }
+
     // Both callers obtain this exact immutable generation record from the
     // original VM binding. Restore keeps the same value for its final check.
     pub(super) fn initialize_guest_authorization(
@@ -965,6 +1023,7 @@ impl LinuxWorker {
         let total_started = Instant::now();
         let token = secret.token.clone();
         let env_vars = secret.env_vars.clone();
+        let is_fork = secret.fork_target.is_some();
         let startup = secret
             .template
             .as_ref()
@@ -978,13 +1037,22 @@ impl LinuxWorker {
                 let timestamp_unix_ms = current_unix_ms().map_err(|err| err.to_string())?;
                 let entropy_seed_hex =
                     generate_entropy_seed_hex().map_err(|err| err.to_string())?;
-                let init = crate::startup::init_payload_with_reseed(
-                    &token,
-                    &env_vars,
-                    startup.as_ref(),
-                    Some(timestamp_unix_ms),
-                    Some(&entropy_seed_hex),
-                );
+                let init = if is_fork {
+                    crate::startup::fork_init_payload_with_reseed(
+                        &token,
+                        &env_vars,
+                        Some(timestamp_unix_ms),
+                        Some(&entropy_seed_hex),
+                    )
+                } else {
+                    crate::startup::init_payload_with_reseed(
+                        &token,
+                        &env_vars,
+                        startup.as_ref(),
+                        Some(timestamp_unix_ms),
+                        Some(&entropy_seed_hex),
+                    )
+                };
                 serde_json::to_vec(&init).map_err(|err| err.to_string())
             },
             || {
@@ -1161,6 +1229,29 @@ impl LinuxWorker {
         gate.finish_tracked()?;
         crate::startup::read_started(std::io::Cursor::new(output.stdout))
     }
+}
+
+fn fork_memory_compatible(
+    request_memory_mib: u32,
+    fork_memory_bytes: u64,
+    profile_memory_max: u64,
+) -> bool {
+    let Some(expected_memory) = u64::from(request_memory_mib).checked_mul(1_048_576) else {
+        return false;
+    };
+    expected_memory > 0 && expected_memory <= profile_memory_max && fork_memory_bytes == expected_memory
+}
+
+/// Derive template `/snapshot/load` timeout from request VM memory and host
+/// slot capacity (floor `30s`, ceiling `300s`).
+pub(super) fn derive_template_load_timeout(memory_mib: u32, max_host_slots: u64) -> Duration {
+    let memory_bonus_secs = u64::from(memory_mib / 1024).saturating_mul(2);
+    let slot_bonus_secs = max_host_slots / 8;
+    let secs = 30_u64
+        .saturating_add(memory_bonus_secs)
+        .saturating_add(slot_bonus_secs)
+        .min(300);
+    Duration::from_secs(secs)
 }
 
 #[expect(
@@ -1729,5 +1820,22 @@ mod template_snapshot_prepare_tests {
         assert_ne!(first, second);
         let ts = current_unix_ms().unwrap();
         assert!(ts > 0);
+    }
+
+    #[test]
+    fn heterogeneous_fork_memory_and_timeout_scaling_use_request_spec() {
+        let mib = 1_048_576_u64;
+        // Request is 2048 MiB, host ceiling is 8192 MiB -> accepts 2048 MiB, rejects 1024 MiB.
+        assert!(fork_memory_compatible(2048, 2048 * mib, 8192 * mib));
+        assert!(!fork_memory_compatible(2048, 1024 * mib, 8192 * mib));
+        // Request is 8192 MiB, host ceiling is 8192 MiB -> accepts exact ceiling.
+        assert!(fork_memory_compatible(8192, 8192 * mib, 8192 * mib));
+        // Request exceeds host safety ceiling -> rejected.
+        assert!(!fork_memory_compatible(16384, 16384 * mib, 8192 * mib));
+        assert!(!fork_memory_compatible(0, 0, 8192 * mib));
+
+        assert_eq!(derive_template_load_timeout(512, 8), Duration::from_secs(31));
+        assert!(derive_template_load_timeout(8192, 64) > derive_template_load_timeout(512, 8));
+        assert_eq!(derive_template_load_timeout(65536, 4096), Duration::from_secs(300));
     }
 }

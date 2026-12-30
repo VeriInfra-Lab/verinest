@@ -63,7 +63,8 @@ pub use prewarm_pool::{
     ClaimedPrewarmShell, MAX_PREWARM_POOL_SIZE, PREWARM_PREFIX, PrewarmClaimDecision, PrewarmPool,
     PrewarmPoolSnapshot, PrewarmReplenishDecision, PrewarmSlotState, PrewarmStartupAction,
     TemplateCreateEligibility, decide_prewarm_claim, decide_prewarm_replenish,
-    decide_prewarm_startup_action, decide_template_fast_create_eligibility,
+    decide_prewarm_startup_action, decide_prewarm_startup_action_with_intent,
+    decide_template_fast_create_eligibility,
 };
 mod readonly;
 mod recovery;
@@ -626,6 +627,10 @@ impl LinuxWorker {
                 return Err("node state subdirectory must be root-only".into());
             }
         }
+        let max_slots = usize::try_from(config.bounded_host.maintenance.max_host_slots)
+            .unwrap_or(usize::MAX);
+        sandbox_runtime::configure_reaper_capacity_for_slots(max_slots);
+        sandbox_runtime::configure_bundle_cache_capacity_for_retention(max_slots);
         let host_boot_id = prewarm_pool::read_host_boot_id()?;
         let pool_epoch = generate_pool_epoch();
         let prewarm_pool = prewarm_pool::PrewarmPool::new(

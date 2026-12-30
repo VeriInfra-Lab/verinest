@@ -185,6 +185,16 @@ impl PreparedCaptureWorker {
 
 // Private pipe format. Its expected hash is bound to the original journal
 // before release; deserializing this object is not an execution permission.
+/// Verified read-only kernel `(FileStamp, sha256)` carried inside the
+/// digest-bound `CaptureWorkerJob` so the cold worker avoids rereading the
+/// 45 MiB kernel when `fstat` matches exactly (fail-closed fallback otherwise).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct VerifiedKernelDigest {
+    pub(super) stamp: sandbox_runtime::FileStamp,
+    pub(super) sha256: [u8; 32],
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CaptureWorkerJob {
@@ -201,6 +211,8 @@ pub(super) struct CaptureWorkerJob {
     pub(super) layout_parent: PathBuf,
     pub(super) layout_binding: ContentDigest,
     pub(super) material_project: sandbox_runtime::MaterialProjectSettings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) verified_kernel: Option<VerifiedKernelDigest>,
     #[cfg(debug_assertions)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) measurement_gate: Option<PathBuf>,
@@ -509,10 +521,13 @@ impl CaptureWorkerJob {
     ) -> NodeResult<()> {
         let id = self.full.pause.source_resource.id.as_str();
         runtime.verify_original_cpu_domain(id, original, allowed)?;
-        let measured = runtime.observe_original_configuration(
+        let measured = runtime.observe_original_configuration_with_kernel_hint(
             id,
             original,
             crate::source_observation::runtime_limits(&self.source.limits)?,
+            self.verified_kernel
+                .as_ref()
+                .map(|v| (&v.stamp, &v.sha256)),
         )?;
         if measured.resource_id() != id || measured.source() != original {
             return Err("capture worker measured a different source".into());

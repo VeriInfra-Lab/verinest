@@ -218,11 +218,17 @@ pub(super) fn node_configuration(
 fn validate_lifetime_settings(config: &NativeSettings) -> Result<(), Box<dyn Error>> {
     if config.expiry_scan_seconds == 0
         || config.startup_timeout_secs == 0
-        || config.default_timeout_secs != default_timeout_secs()
+        || config.default_timeout_secs == 0
         || config.default_timeout_secs > config.max_timeout_secs
         || config.max_lifetime_secs == Some(0)
+        || config
+            .max_lifetime_secs
+            .is_some_and(|max_life| config.default_timeout_secs > max_life)
     {
-        return Err("invalid lifetime scanner/limit; E2B default must be 300 seconds".into());
+        return Err(
+            "invalid lifetime scanner/limit; default_timeout_secs must be within 1..=max_instance_lifetime_secs"
+                .into(),
+        );
     }
     Ok(())
 }

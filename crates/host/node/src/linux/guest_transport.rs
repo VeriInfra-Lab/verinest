@@ -2294,4 +2294,41 @@ mod tests {
         assert!(initial_connect_timeout(0, near) <= Duration::from_millis(20));
         assert!(initial_connect_timeout(20, near) <= Duration::from_millis(20));
     }
+
+    #[test]
+    fn build_activate_body_preserves_fork_env_vars_without_clobbering_parent_defaults() {
+        let mut overrides = std::collections::BTreeMap::new();
+        overrides.insert("CHILD_ENV".into(), "override-value".into());
+        let init_json = crate::startup::fork_init_payload_with_reseed(
+            "tok-fork",
+            &overrides,
+            Some(999),
+            Some("abcd"),
+        );
+        let init_bytes = serde_json::to_vec(&init_json).unwrap();
+        let activate_bytes = build_activate_body(&init_bytes, "nonce-123").unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&activate_bytes).unwrap();
+        let obj = parsed.as_object().unwrap();
+        assert_eq!(obj["accessToken"], "tok-fork");
+        assert_eq!(obj["activationNonce"], "nonce-123");
+        assert_eq!(obj["envVars"]["CHILD_ENV"], "override-value");
+        assert!(!obj.contains_key("defaultUser"));
+        assert!(!obj.contains_key("defaultWorkdir"));
+
+        let empty_json = crate::startup::fork_init_payload_with_reseed(
+            "tok-fork-empty",
+            &std::collections::BTreeMap::new(),
+            Some(1000),
+            Some("ef01"),
+        );
+        let empty_bytes = build_activate_body(&serde_json::to_vec(&empty_json).unwrap(), "n2")
+            .unwrap();
+        let empty_parsed: serde_json::Value = serde_json::from_slice(&empty_bytes).unwrap();
+        let empty_obj = empty_parsed.as_object().unwrap();
+        assert_eq!(empty_obj["accessToken"], "tok-fork-empty");
+        assert_eq!(empty_obj["activationNonce"], "n2");
+        assert!(!empty_obj.contains_key("envVars"));
+        assert!(!empty_obj.contains_key("defaultUser"));
+        assert!(!empty_obj.contains_key("defaultWorkdir"));
+    }
 }

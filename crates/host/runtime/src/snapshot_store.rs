@@ -51,7 +51,10 @@ pub use merkle::DigestScheme;
 #[path = "snapshot_retirement.rs"]
 mod retirement;
 pub(crate) use bundle::BundleMeasurements;
-pub use bundle::{BundleReadLimits, LiveCaptureHandoff, SnapshotBundle};
+pub use bundle::{
+    BundleReadLimits, LiveCaptureHandoff, SnapshotBundle,
+    configure_bundle_cache_capacity_for_retention, derive_bundle_cache_capacity,
+};
 pub use material_retirement::CaptureStoreRetirement;
 
 const MAX_MANIFEST_BYTES: usize = 1_048_576;
@@ -105,7 +108,7 @@ pub struct SnapshotFileMeasurement {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct FileStamp {
+pub struct FileStamp {
     device: u64,
     inode: u64,
     owner: u32,
@@ -1115,9 +1118,9 @@ impl SnapshotStage {
                 t0.elapsed().as_secs_f64() * 1_000.0
             );
         }
-        // Persist best-effort Merkle leaf sidecars after the atomic publish
-        // barrier so they stay off the Pause critical sync path.
-        self.persist_published_merkle_leaves();
+        // Enqueue best-effort Merkle leaf sidecar persistence on the bounded
+        // background writer so it stays genuinely OFF the Pause critical path.
+        self.enqueue_published_merkle_leaves();
         let files = self
             .copied
             .iter()
@@ -1143,31 +1146,90 @@ impl SnapshotStage {
         })
     }
 
-    fn persist_published_merkle_leaves(&self) {
+    fn enqueue_published_merkle_leaves(&self) {
         if self.digest_scheme != DigestScheme::Merkle4M {
             return;
         }
+        let mut items = Vec::new();
         for entry in &self.copied {
             if matches!(
                 entry.measurement.artifact,
                 SnapshotArtifact::Memory | SnapshotArtifact::Disk(0)
             ) && let Some(leaves) = &entry.leaves
-                && let Err(err) = save_merkle_leaves(
-                    &self.parent,
-                    self.owner,
-                    entry.measurement.sha256,
-                    entry.measurement.length,
-                    leaves,
-                )
             {
-                eprintln!(
-                    "[sandproof-warn] stage=save_merkle_leaves artifact={} key={} error={err}",
-                    entry.measurement.artifact.relative_path(),
-                    hex_32(&self.directory_key)
-                );
+                items.push(PendingMerkleLeafWrite {
+                    artifact_path: entry.measurement.artifact.relative_path(),
+                    sha256: entry.measurement.sha256,
+                    length: entry.measurement.length,
+                    leaves: leaves.clone(),
+                });
             }
         }
+        if items.is_empty() {
+            return;
+        }
+        let Ok(parent_dir) = self.parent.try_clone() else {
+            return;
+        };
+        let job = PendingMerkleLeafJob {
+            parent_dir,
+            owner: self.owner,
+            directory_key: self.directory_key,
+            items,
+        };
+        if let Err(err) = merkle_leaf_writer_tx().try_send(job) {
+            eprintln!(
+                "[sandproof-warn] stage=enqueue_merkle_leaves key={} error={err}",
+                hex_32(&self.directory_key)
+            );
+        }
     }
+}
+
+struct PendingMerkleLeafWrite {
+    artifact_path: String,
+    sha256: [u8; 32],
+    length: u64,
+    leaves: Vec<[u8; 32]>,
+}
+
+struct PendingMerkleLeafJob {
+    parent_dir: File,
+    owner: u32,
+    directory_key: [u8; 32],
+    items: Vec<PendingMerkleLeafWrite>,
+}
+
+const MERKLE_LEAF_QUEUE_CAPACITY: usize = 64;
+
+fn merkle_leaf_writer_tx() -> &'static mpsc::SyncSender<PendingMerkleLeafJob> {
+    static TX: std::sync::OnceLock<mpsc::SyncSender<PendingMerkleLeafJob>> =
+        std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<PendingMerkleLeafJob>(MERKLE_LEAF_QUEUE_CAPACITY);
+        let _ = std::thread::Builder::new()
+            .name("merkle-leaf-persist".to_owned())
+            .spawn(move || {
+                for job in rx {
+                    for item in job.items {
+                        if let Err(err) = save_merkle_leaves(
+                            &job.parent_dir,
+                            job.owner,
+                            item.sha256,
+                            item.length,
+                            &item.leaves,
+                        ) {
+                            eprintln!(
+                                "[sandproof-warn] stage=save_merkle_leaves artifact={} key={} error={err}",
+                                item.artifact_path,
+                                hex_32(&job.directory_key)
+                            );
+                        }
+                    }
+                }
+            });
+        tx
+    })
 }
 
 fn hex_32(key: &[u8; 32]) -> String {
