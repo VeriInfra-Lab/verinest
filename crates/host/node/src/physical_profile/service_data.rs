@@ -4,7 +4,7 @@ use std::{
     collections::BTreeSet,
     error::Error,
     fs,
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -154,9 +154,7 @@ mod tests {
         assert!(derive_scan_deadline(65536, 256) > derive_scan_deadline(4096, 16));
         assert_eq!(
             derive_scan_deadline(u64::MAX, u64::MAX),
-            Duration::from_secs(300)
+            Duration::from_mins(5)
         );
     }
 }
-
-use std::os::unix::fs::OpenOptionsExt;

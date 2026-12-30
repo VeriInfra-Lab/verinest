@@ -1843,7 +1843,7 @@ mod template_snapshot_prepare_tests {
         assert!(derive_template_load_timeout(8192, 64) > derive_template_load_timeout(512, 8));
         assert_eq!(
             derive_template_load_timeout(65536, 4096),
-            Duration::from_secs(300)
+            Duration::from_mins(5)
         );
     }
 }
