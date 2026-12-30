@@ -305,13 +305,14 @@ fn write_pooled_owned(
         let _ = fs::remove_dir(&stage_dir);
         return Err(error);
     }
-    // Hold node_state_lock.write() ONLY for the atomic rename/hard_link syscall.
-    let publish_res = {
+    // Hold node_state_lock.write() ONLY for the atomic rename/hard_link+unlink
+    // syscalls so no concurrent reader ever observes target with nlink == 2.
+    let publish_res: std::io::Result<()> = {
         let _guard = lock.map(|l| l.write().unwrap_or_else(std::sync::PoisonError::into_inner));
         if replace {
             fs::rename(&payload_path, target)
         } else {
-            fs::hard_link(&payload_path, target)
+            fs::hard_link(&payload_path, target).and_then(|()| fs::remove_file(&payload_path))
         }
     };
     if let Err(error) = publish_res {
@@ -319,9 +320,6 @@ fn write_pooled_owned(
         let _ = fs::remove_file(&identity_path);
         let _ = fs::remove_dir(&stage_dir);
         return Err(error.into());
-    }
-    if !replace {
-        fs::remove_file(&payload_path)?;
     }
     fs::remove_file(&identity_path)?;
     fs::remove_dir(&stage_dir)?;

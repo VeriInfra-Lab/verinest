@@ -711,7 +711,11 @@ impl LinuxWorker {
                     *fork_target.work_binding.as_bytes(),
                     sandbox_runtime::SnapshotRestoreOptions {
                         timeout: profile.api_timeout,
-                        track_dirty_pages: self.config.enable_memory_diff,
+                        // Fork children restore read-only from the immutable parent
+                        // snapshot so they share one POSIX-ACL memory inode instead
+                        // of cloning private per-child memory files. Resume and
+                        // template creation retain `self.config.enable_memory_diff`.
+                        track_dirty_pages: false,
                         protected_boot_plan: None,
                     },
                     prewarm_shell_id,

@@ -170,11 +170,35 @@ fn shared_memory_name(key: &[u8; 32]) -> String {
     format!("{}.mem", super::super::hex_32(key))
 }
 
+#[cfg(test)]
+fn is_valid_mem_name(name: &str) -> bool {
+    name.strip_suffix(".mem").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    })
+}
+
+fn is_dead_tmp_name(name: &str) -> bool {
+    let Some((pid_str, _)) = name.strip_prefix(".tmp-").and_then(|r| r.split_once('-')) else {
+        return false;
+    };
+    let Ok(pid) = pid_str.parse::<u32>() else {
+        return false;
+    };
+    pid != std::process::id()
+        && matches!(
+            std::fs::symlink_metadata(format!("/proc/{pid}")),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+        )
+}
+
 fn open_or_create_fork_shared_dir(
     store_dir: &File,
     layout: &crate::SnapshotLayout,
     owner: u32,
-) -> Result<File, RuntimeError> {
+) -> Result<Option<File>, RuntimeError> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let (dir, created) = match fs::openat(store_dir, FORK_SHARED_DIR, flags, Mode::empty()) {
         Ok(fd) => (File::from(fd), false),
@@ -196,10 +220,17 @@ fn open_or_create_fork_shared_dir(
     }
     matches_entry(store_dir, OsStr::new(FORK_SHARED_DIR), &dir)?;
     if created {
-        layout.assign_new_capture_project(&dir)?;
+        if layout.assign_new_capture_project(&dir).is_err() {
+            // Avoid leaving an unlabelled directory that would cause EXDEV later.
+            let _ = fs::unlinkat(store_dir, FORK_SHARED_DIR, AtFlags::REMOVEDIR);
+            let _ = store_dir.sync_all();
+            return Ok(None);
+        }
         store_dir.sync_all()?;
+    } else if layout.require_capture_project(&dir).is_err() {
+        return Ok(None);
     }
-    Ok(dir)
+    Ok(Some(dir))
 }
 
 fn open_fork_shared_dir_if_exists(store_dir: &File, owner: u32) -> Option<File> {
@@ -294,12 +325,24 @@ fn create_shared_memory_file(
     })();
     match setup_res {
         Ok(true) => {
+            tmp_file.sync_all()?;
             if let Err(err) = fs::renameat(shared_dir, tmp_name.as_str(), shared_dir, name) {
                 let _ = fs::unlinkat(shared_dir, tmp_name.as_str(), AtFlags::empty());
                 return Err(os_error(err));
             }
-            matches_entry(shared_dir, OsStr::new(name), &tmp_file)?;
-            Ok(Some(tmp_file))
+            shared_dir.sync_all()?;
+            // Reopen strictly O_RDONLY rather than returning the O_RDWR creation fd.
+            let ro_file = File::from(
+                fs::openat(
+                    shared_dir,
+                    name,
+                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(os_error)?,
+            );
+            matches_entry(shared_dir, OsStr::new(name), &ro_file)?;
+            Ok(Some(ro_file))
         }
         Ok(false) => {
             let _ = fs::unlinkat(shared_dir, tmp_name.as_str(), AtFlags::empty());
@@ -332,7 +375,10 @@ pub(super) fn link_shared_memory_for_restore(
     let _guard = SHARED_MEMORY_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let shared_dir = open_or_create_fork_shared_dir(&bundle.parent, layout, bundle.owner)?;
+    let Some(shared_dir) = open_or_create_fork_shared_dir(&bundle.parent, layout, bundle.owner)?
+    else {
+        return Ok(SharedLinkOutcome::FallbackPrivate);
+    };
     let name = shared_memory_name(&bundle.directory_key);
     let shared_file = match fs::openat(
         &shared_dir,
@@ -367,22 +413,35 @@ pub(super) fn link_shared_memory_for_restore(
         }
         Err(err) => return Err(os_error(err)),
     };
-    fs::linkat(
+    match fs::linkat(
         &shared_dir,
         name.as_str(),
         backing,
         "restore-memory.bin",
         AtFlags::empty(),
-    )
-    .map_err(os_error)?;
+    ) {
+        Ok(()) => {}
+        Err(
+            rustix::io::Errno::XDEV
+            | rustix::io::Errno::MLINK
+            | rustix::io::Errno::OPNOTSUPP
+            | rustix::io::Errno::NOSYS,
+        ) => {
+            return Ok(SharedLinkOutcome::FallbackPrivate);
+        }
+        Err(err) => return Err(os_error(err)),
+    }
     matches_entry(backing, OsStr::new("restore-memory.bin"), &shared_file)?;
     Ok(SharedLinkOutcome::Linked(shared_file))
 }
 
 /// Best-effort unlink of `<store_root>/.fork-shared/<key_hex>.mem` on bundle
-/// retirement. Existing hardlinks held by live VMs stay intact until their
-/// jails are removed.
+/// retirement, serialized under `SHARED_MEMORY_LOCK`, while cleaning dead
+/// `.tmp-<dead_pid>-*` files and rejecting unexpected/symlink entries.
 pub(crate) fn remove_best_effort(store_dir: &File, key: &[u8; 32], owner: u32) {
+    let _guard = SHARED_MEMORY_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(shared_dir) = open_fork_shared_dir_if_exists(store_dir, owner) else {
         return;
     };
@@ -395,9 +454,56 @@ pub(crate) fn remove_best_effort(store_dir: &File, key: &[u8; 32], owner: u32) {
     {
         unlinked = true;
     }
+    if let Ok(iter) = fs::Dir::read_from(&shared_dir) {
+        for entry in iter.flatten() {
+            let raw = entry.file_name().to_bytes();
+            if raw == b"." || raw == b".." {
+                continue;
+            }
+            let Ok(entry_name) = std::str::from_utf8(raw) else {
+                continue;
+            };
+            if is_dead_tmp_name(entry_name)
+                && let Ok(st) = fs::statat(&shared_dir, entry_name, AtFlags::SYMLINK_NOFOLLOW)
+                && fs::FileType::from_raw_mode(st.st_mode) == fs::FileType::RegularFile
+                && st.st_uid == owner
+                && fs::unlinkat(&shared_dir, entry_name, AtFlags::empty()).is_ok()
+            {
+                unlinked = true;
+            }
+        }
+    }
     if unlinked {
         let _ = shared_dir.sync_all();
     }
+}
+
+/// Strictly validate that every entry in `<store_root>/.fork-shared` is a
+/// regular non-symlink `.mem` or `.tmp-*` file owned by `owner`.
+#[cfg(test)]
+fn audit_fork_shared_dir(store_dir: &File, owner: u32) -> Result<(), RuntimeError> {
+    let Some(shared_dir) = open_fork_shared_dir_if_exists(store_dir, owner) else {
+        return Ok(());
+    };
+    for entry in fs::Dir::read_from(&shared_dir).map_err(os_error)? {
+        let entry = entry.map_err(os_error)?;
+        let raw = entry.file_name().to_bytes();
+        if raw == b"." || raw == b".." {
+            continue;
+        }
+        let name =
+            std::str::from_utf8(raw).map_err(|_| invalid("non-UTF8 entry inside .fork-shared"))?;
+        if !is_valid_mem_name(name) && !name.starts_with(".tmp-") {
+            return Err(invalid("unexpected entry inside .fork-shared"));
+        }
+        let st = fs::statat(&shared_dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(os_error)?;
+        if fs::FileType::from_raw_mode(st.st_mode) != fs::FileType::RegularFile
+            || st.st_uid != owner
+        {
+            return Err(invalid("untrusted entry inside .fork-shared"));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -473,14 +579,32 @@ mod tests {
     #[test]
     #[ignore = "requires root Linux on ACL-capable XFS/ext4"]
     fn shared_memory_acl_shares_inode_preserves_original_and_enforces_dac() {
+        use std::os::unix::process::CommandExt;
+        use std::process::Command;
+
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        std::fs::set_permissions(root, Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(root, Permissions::from_mode(0o711)).unwrap();
         let store_path = root.join("store");
         let shared_path = store_path.join(FORK_SHARED_DIR);
-        std::fs::create_dir_all(&shared_path).unwrap();
-        std::fs::set_permissions(&shared_path, Permissions::from_mode(0o700)).unwrap();
-        let mem_path = shared_path.join(shared_memory_name(&[7; 32]));
+        let jail_a = root.join("jail-a");
+        let jail_b = root.join("jail-b");
+        for d in [&store_path, &shared_path] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::set_permissions(d, Permissions::from_mode(0o700)).unwrap();
+        }
+        for d in [&jail_a, &jail_b] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::set_permissions(d, Permissions::from_mode(0o755)).unwrap();
+        }
+        // Original immutable memory file must stay untouched (nlink == 1, exact stamp).
+        let orig_path = store_path.join("memory.bin");
+        std::fs::write(&orig_path, b"shared-ram-contents").unwrap();
+        std::fs::set_permissions(&orig_path, Permissions::from_mode(0o400)).unwrap();
+        let orig_before = FileStamp::from_metadata(&std::fs::symlink_metadata(&orig_path).unwrap());
+
+        let mem_name = shared_memory_name(&[7; 32]);
+        let mem_path = shared_path.join(&mem_name);
         std::fs::write(&mem_path, b"shared-ram-contents").unwrap();
         std::fs::set_permissions(&mem_path, Permissions::from_mode(0o400)).unwrap();
         let file = File::open(&mem_path).unwrap();
@@ -492,8 +616,53 @@ mod tests {
             decode_readonly_acl(&buf[..len]).unwrap(),
             BTreeSet::from([10_001, 10_002])
         );
+        // Link into two distinct jail dirs and confirm identical (dev, ino).
+        let link_a = jail_a.join("restore-memory.bin");
+        let link_b = jail_b.join("restore-memory.bin");
+        std::fs::hard_link(&mem_path, &link_a).unwrap();
+        std::fs::hard_link(&mem_path, &link_b).unwrap();
+        let meta_a = std::fs::symlink_metadata(&link_a).unwrap();
+        let meta_b = std::fs::symlink_metadata(&link_b).unwrap();
+        assert_eq!((meta_a.dev(), meta_a.ino()), (meta_b.dev(), meta_b.ino()));
+        assert_eq!(meta_a.nlink(), 3);
+        let orig_after = FileStamp::from_metadata(&std::fs::symlink_metadata(&orig_path).unwrap());
+        assert_eq!(orig_before, orig_after);
+        assert_eq!(std::fs::symlink_metadata(&orig_path).unwrap().nlink(), 1);
+        // Real kernel DAC: authorized UIDs read-only, unauthorized UID denied.
+        let can_read = |uid: u32, p: &std::path::Path| {
+            Command::new("cat")
+                .arg(p)
+                .uid(uid)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        let can_write = |uid: u32, p: &std::path::Path| {
+            Command::new("sh")
+                .args(["-c", "echo x >> \"$1\"", "--"])
+                .arg(p)
+                .uid(uid)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        assert!(can_read(10_001, &link_a));
+        assert!(!can_write(10_001, &link_a));
+        assert!(can_read(10_002, &link_b));
+        assert!(!can_write(10_002, &link_b));
+        assert!(!can_read(10_099, &link_a));
+        // Audit accepts valid .mem entry and rejects unexpected entry.
         let store_dir = File::open(&store_path).unwrap();
+        audit_fork_shared_dir(&store_dir, 0).unwrap();
+        std::fs::write(shared_path.join("bogus"), b"x").unwrap();
+        assert!(audit_fork_shared_dir(&store_dir, 0).is_err());
+        std::fs::remove_file(shared_path.join("bogus")).unwrap();
+        // Retirement unlinks .fork-shared/<key>.mem while live jail links survive.
         remove_best_effort(&store_dir, &[7; 32], 0);
         assert!(!mem_path.exists());
+        assert!(can_read(10_001, &link_a));
+        assert_eq!(std::fs::symlink_metadata(&link_a).unwrap().nlink(), 2);
     }
 }

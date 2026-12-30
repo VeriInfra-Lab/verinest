@@ -359,6 +359,13 @@ impl SnapshotLayout {
         Ok(())
     }
 
+    pub(crate) fn require_capture_project(&self, directory: &File) -> Result<(), RuntimeError> {
+        if let Some(project) = &self.material_project {
+            project.require(directory)?;
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn runtime_root(&self) -> PathBuf {
         self.path.join("v")
