@@ -51,9 +51,104 @@ fn audit(
     audit_host_slot_contexts(durable, observed, |_| true)
 }
 
+fn finish_admitted_create<E, W>(
+    journal: &mut ControllerJournal,
+    sandbox: core::SandboxId,
+    id: core::OperationId,
+    worker: &mut W,
+) -> Result<core::World, sandproof_controller_service::JournalError>
+where
+    E: sandproof_controller_service::HostEvidence
+        + serde::Serialize
+        + serde::de::DeserializeOwned
+        + PartialEq,
+    W: FnMut(
+        &WorkAction<core::EffectId>,
+    ) -> Result<sandproof_protocol::WorkReceipt<E>, WorkerTransportError>,
+{
+    use sandproof_controller_service::{DispatchResult, JournalError, NeverCrash};
+    let world = journal.world()?;
+    let current = world
+        .sandbox_record(sandbox)
+        .filter(|row| !row.terminal)
+        .and_then(|row| row.current_operation)
+        .ok_or(JournalError::UnsupportedInput)?;
+    if current.id != id || current.kind != core::OperationKind::Create {
+        return Err(JournalError::UnsupportedInput);
+    }
+    loop {
+        let world = journal.world()?;
+        match core::workflow::next_step(&world, sandbox) {
+            core::workflow::WorkflowStep::Apply(input) => {
+                journal.apply(*input, &mut NeverCrash)?;
+            }
+            core::workflow::WorkflowStep::Claim => {
+                match journal.dispatch_next_for(sandbox, worker, &mut NeverCrash)? {
+                    DispatchResult::ReceiptRecorded(_) => {}
+                    DispatchResult::NoReadyAction | DispatchResult::OutcomeUnknown { .. } => {
+                        return Err(JournalError::UnresolvedAction);
+                    }
+                }
+            }
+            core::workflow::WorkflowStep::PublishRunning => {
+                let next = journal
+                    .apply(
+                        core::ControllerInput::Publication(core::PublicationInput::Running(
+                            sandbox,
+                        )),
+                        &mut NeverCrash,
+                    )?
+                    .next;
+                if next
+                    .sandbox_record(sandbox)
+                    .is_some_and(|row| row.phase == core::Phase::Destroyed)
+                {
+                    return Err(JournalError::OperationFailed);
+                }
+                return Ok(next);
+            }
+            core::workflow::WorkflowStep::Complete => {
+                let next = journal.world()?;
+                if next
+                    .sandbox_record(sandbox)
+                    .is_some_and(|row| row.phase == core::Phase::Destroyed)
+                {
+                    return Err(JournalError::OperationFailed);
+                }
+                return Ok(next);
+            }
+            core::workflow::WorkflowStep::Blocked => return Err(JournalError::UnresolvedAction),
+        }
+    }
+}
+
+fn kill<E, W>(
+    journal: &mut ControllerJournal,
+    request: core::KillRequest,
+    worker: &mut W,
+) -> Result<core::World, sandproof_controller_service::JournalError>
+where
+    E: sandproof_controller_service::HostEvidence
+        + serde::Serialize
+        + serde::de::DeserializeOwned
+        + PartialEq,
+    W: FnMut(
+        &WorkAction<core::EffectId>,
+    ) -> Result<sandproof_protocol::WorkReceipt<E>, WorkerTransportError>,
+{
+    use sandproof_controller_service::{NeverCrash, finish_accepted_kill};
+    let sandbox = request.sandbox;
+    let id = request.operation;
+    journal.apply(
+        core::ControllerInput::Request(core::Request::Kill(request)),
+        &mut NeverCrash,
+    )?;
+    finish_accepted_kill(journal, sandbox, id, worker)
+}
+
 #[test]
 fn startup_reopens_only_terminal_fence_without_any_launch_dispatch() {
-    use sandproof_controller_service::{NeverCrash, kill};
+    use sandproof_controller_service::NeverCrash;
     struct Scratch(PathBuf);
     impl Drop for Scratch {
         fn drop(&mut self) {
@@ -434,7 +529,7 @@ fn reopening_with_a_local_credential_fault_preserves_the_original_unknown_occupa
 #[allow(clippy::too_many_lines, reason = "end-to-end reopen regression test")]
 fn startup_launch_options_includes_releasing_durable_slot_while_physical_is_occupied() {
     use HostSlotPhase::{Free, Occupied, Releasing};
-    use sandproof_controller_service::{HostEvidence, NeverCrash, finish_admitted_create, kill};
+    use sandproof_controller_service::{HostEvidence, NeverCrash};
     use sandproof_protocol::{ResourceEvidence, ResourceRef, WorkOutcome, WorkReceipt};
 
     #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

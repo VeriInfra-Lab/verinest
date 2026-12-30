@@ -639,7 +639,7 @@ impl LinuxWorker {
         let slot_path = self.slot_path(slot);
         let slot_existed = match std::fs::symlink_metadata(&slot_path) {
             Ok(_) => {
-                self.sync_node_record(&slot_path)?;
+                Self::sync_node_record(&slot_path)?;
                 self.require_slot(sandbox, generation, vm, slot)?;
                 if self.slot(slot)?.owner != action.identity.owner {
                     return Err("restore prepare slot owner mismatch".into());

@@ -260,7 +260,7 @@ pub(super) fn check_persistent_unload_parent(
     let Some(accepted) = accepted else {
         return Ok(false);
     };
-    if !template.is_some_and(|template| template.template_id == MEMCG_WHOLE_ROOT_TEMPLATE) {
+    if template.is_none_or(|template| template.template_id != MEMCG_WHOLE_ROOT_TEMPLATE) {
         return Err("persistent unload is not enabled for hot fan-out parents".into());
     }
     if approved_deployment_template(primary, retained, template)? != Some(accepted) {
@@ -517,7 +517,7 @@ impl LinuxWorker {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error.into()),
             Ok(_) => {
-                self.sync_node_record(&path)?;
+                Self::sync_node_record(&path)?;
                 self.secret(sandbox, generation)?;
                 Ok(true)
             }
@@ -587,7 +587,7 @@ impl LinuxWorker {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
             Ok(_) => {
-                self.sync_node_record(&path)?;
+                Self::sync_node_record(&path)?;
                 self.secret(sandbox, generation)?
             }
         };
@@ -799,6 +799,52 @@ mod tests {
 mod hot_fanout_tests {
     use super::*;
     use sandproof_controller_service::templates::ResourceShape;
+
+    // Test-only fixture constants (never compiled into production code).
+    const MEMCG_STABLE_REVISION: &str = "memcg-stable-v1";
+    const MEMCG_STABLE_ROOTFS_SHA256: &str =
+        "4744e72567e92336955ca20017bd8977f0e8037dac26fb9ffc264d0eb5df1c5d";
+    const MEMCG_STABLE_ROOTFS_BYTES: u64 = 10_737_418_240;
+    const MEMCG_WHOLE_ROOT_GATE_C_REVISION: &str = "stable-memcg-gate-c-v2";
+    const MEMCG_WHOLE_ROOT_GATE_C_ROOTFS_SHA256: &str =
+        "7d85af4251c3a3c6420e58aed76751903e441c81f800f7fa491b06ba507aff48";
+    const MEMCG_WHOLE_ROOT_GATE_C_V3_REVISION: &str = "stable-memcg-gate-c-v3";
+    const MEMCG_WHOLE_ROOT_GATE_C_V3_ROOTFS_SHA256: &str =
+        "28bad31a2d2ca7697941c6fc1b76442c264b07a801d26bd0574c8f7014e1c721";
+    const MEMCG_WHOLE_ROOT_GATE_C_SELECTED_SAVE_REVISION: &str =
+        "stable-memcg-gate-c-selected-save-v1";
+    const MEMCG_WHOLE_ROOT_GATE_C_SELECTED_SAVE_ROOTFS_SHA256: &str =
+        "55c6972fdc7e529e74cc43b8e2dc8da0df46208c51475845810c92e6419aee7a";
+    const MEMCG_WHOLE_ROOT_B_ONLY_V7_REVISION: &str = "stable-memcg-b-only-v7";
+    const MEMCG_WHOLE_ROOT_B_ONLY_V7_ROOTFS_SHA256: &str =
+        "c9605880ff1734725da2342b8ed6daea7c0dfbc10ffcfb0ca030b753965dfb11";
+    const MEMCG_SESSION_RESTORE_REVISION: &str = "stable-memcg-session-restore-v1";
+    const MEMCG_SESSION_RESTORE_ROOTFS_SHA256: &str =
+        "5881b496d332c4889b7698f0f7838e1bb55d7513ea9e7fc7092f364ac8d4bf42";
+    const MEMCG_SESSION_RETIRE_SDK_REVISION: &str = "stable-memcg-session-retire-sdk-v1";
+    const MEMCG_SESSION_RETIRE_SDK_ROOTFS_SHA256: &str =
+        "18424a2259afbb00eaeda487abbd30123fe0b4e5bcabbb4393697c29b421efcf";
+    const MEMCG_SESSION_ACTIVE_SDK_REVISION: &str = "stable-memcg-session-active-sdk-v1";
+    const MEMCG_SESSION_ACTIVE_SDK_ROOTFS_SHA256: &str =
+        "808484c00b6487de6ead709ae604836a4ca2f280ff3a30efb62c78dc3f2135cc";
+    const MEMCG_SESSION_FENCED_RESUME_REVISION: &str = "stable-memcg-session-fenced-resume-v1";
+    const MEMCG_SESSION_FENCED_RESUME_ROOTFS_SHA256: &str =
+        "bff3ff33359fb35be848aa3dc74ea6271efa26c4a3bd74cdf5293c535346a7a0";
+    const MEMCG_SESSION_FENCED_RESUME_V2_REVISION: &str = "stable-memcg-session-fenced-resume-v2";
+    const MEMCG_SESSION_FENCED_RESUME_V2_ROOTFS_SHA256: &str =
+        "4c28940307e50ce0d3e67ab4c8d9def4ed39ac8a7ef0c54e558c02ceedf1a944";
+    const MEMCG_SESSION_FENCED_RESUME_V3_REVISION: &str = "stable-memcg-session-fenced-resume-v3";
+    const MEMCG_SESSION_FENCED_RESUME_V3_ROOTFS_SHA256: &str =
+        "7c9b0be7e6a61ccd6ee9a1adb161e1425f72bb6688a218b12a759a889f4f691e";
+    const MEMCG_SELECTED_LISTENER_REVISION: &str = "stable-memcg-selected-listener-v1";
+    const MEMCG_SELECTED_LISTENER_ROOTFS_SHA256: &str =
+        "b5efa3444531124cc0603cce31bed267988c81a925daf6d82c1409ef2a73719e";
+    const MEMCG_SELECTED_LISTENER_V2_REVISION: &str = "stable-memcg-selected-listener-v2";
+    const MEMCG_SELECTED_LISTENER_V2_ROOTFS_SHA256: &str =
+        "29102c1d58812291f1a2fdbbc493587c6ff2c5493f405031cb227828c0c93790";
+    const MEMCG_SESSION_FREEZE_EVIDENCE_REVISION: &str = "stable-memcg-session-freeze-evidence-v1";
+    const MEMCG_SESSION_FREEZE_EVIDENCE_ROOTFS_SHA256: &str =
+        "c153796737353658abaaa7fd454f9b51921161615c69c560837ff279bda83c4d";
 
     fn descriptor() -> TemplateBinding {
         TemplateBinding {

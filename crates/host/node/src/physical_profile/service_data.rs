@@ -183,21 +183,20 @@ mod tests {
         let owner_uid = fs::symlink_metadata(&store_root).unwrap().uid();
         let device = fs::symlink_metadata(&store_root).unwrap().dev();
         let profile = PhysicalStorageProfile {
-            device_id: "test-dev".into(),
-            total_bytes: 1024 * 1024,
-            filesystem_overhead_bytes: 0,
-            total_inodes: 64,
-            reserved_inodes: 0,
-            host_template_caches: vec![],
+            version: 1,
+            coordination_file: root.path().join("coordination"),
             pools: vec![],
+            public_build: None,
+            host_template_caches: vec![],
             service_data: vec![PhysicalServiceData {
-                id: sandproof_protocol::ResourceId::try_from("snapshot-store").unwrap(),
                 root: store_root.clone(),
                 owner_uid,
                 peak_bytes: payload.len() as u64,
                 inode_budget: 3, // store_root + capture-abc + memory.bin (no .fork-shared!)
                 on_demand_capture: false,
             }],
+            filesystem_overhead_bytes: 0,
+            filesystem_overhead_inodes: 0,
         };
 
         // 1. Fork child in-flight: independent private clone outside store_root.
