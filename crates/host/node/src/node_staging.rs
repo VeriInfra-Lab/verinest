@@ -341,7 +341,7 @@ mod tests {
                 1 => create_file_with_sync(&stage_dir.join("identity.json"), b"", false).unwrap(),
                 2 => {
                     create_file_with_sync(&stage_dir.join("identity.json"), &id_bytes[..10], false)
-                        .unwrap()
+                        .unwrap();
                 }
                 3 => create_file_with_sync(
                     &stage_dir.join("identity.json"),
