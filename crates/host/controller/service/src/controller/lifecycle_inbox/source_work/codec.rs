@@ -243,15 +243,23 @@ fn load_records(
     Ok(records)
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "keeps O(mutated rows) header check, digest compare, and lazy insert/update localized"
-)]
 pub(super) fn save(
     connection: &Connection,
     sources: &Sources,
     max_sessions: u16,
 ) -> Result<(), JournalError> {
+    save_returning_ids(connection, sources, max_sessions).map(|_| ())
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "keeps O(mutated rows) header check, digest compare, and lazy insert/update localized"
+)]
+pub(super) fn save_returning_ids(
+    connection: &Connection,
+    sources: &Sources,
+    max_sessions: u16,
+) -> Result<Vec<i64>, JournalError> {
     // Verify metadata header only (O(1)) without reading, JSON-parsing, or
     // SHA-256ing unchanged rows in `controller_source_work_records`.
     let version: i64 = connection.query_row(
@@ -328,6 +336,7 @@ pub(super) fn save(
         }
     }
     let max_rows_sql = sql(max_rows)?;
+    let mut mutated_ids = Vec::new();
     for (key, bytes, digest, record) in encoded {
         let existing: Option<(i64, Vec<u8>)> = connection
             .query_row(
@@ -363,6 +372,7 @@ pub(super) fn save(
             {
                 return Err(JournalError::CorruptStore);
             }
+            mutated_ids.push(id);
             continue;
         }
         // Prefer reusing an empty legacy slot if present; otherwise lazily
@@ -380,6 +390,7 @@ pub(super) fn save(
             {
                 return Err(JournalError::CorruptStore);
             }
+            mutated_ids.push(id);
             continue;
         }
         let (count, max_id): (i64, i64) = connection.query_row(
@@ -415,8 +426,9 @@ pub(super) fn save(
         {
             return Err(JournalError::CorruptStore);
         }
+        mutated_ids.push(next_id);
     }
-    Ok(())
+    Ok(mutated_ids)
 }
 
 // Only final native Retire may consume the exact rows validated against its
@@ -532,6 +544,146 @@ pub(in crate::controller) fn validate_with_inbox(
         return Ok(());
     };
     validate_loaded(connection, world, &sources, inbox)
+}
+
+/// Targeted `O(|dirty_ids|)` pre-commit validation for `controller_source_work_records`
+/// rows mutated in the current transaction: checks table schemas, metadata header,
+/// row-bound aggregate invariants, exact SHA-256 + canonical JSON round-trip, and
+/// per-record world invariants. Falls back to full `validate_with_inbox` if any
+/// dirty row involves cross-record retirement relations.
+#[allow(
+    clippy::too_many_lines,
+    reason = "targeted dirty source-work validation keeps schema, metadata, digest and world checks together"
+)]
+pub(in crate::controller) fn validate_dirty_records(
+    connection: &Connection,
+    world: &sandbox_controller_core::World,
+    inbox: &super::super::Inbox,
+    dirty_ids: &BTreeSet<i64>,
+    cached_namespace: Option<&str>,
+) -> Result<(), JournalError> {
+    type SourceWorkRow = (Vec<u8>, Vec<u8>, i64, Option<Vec<u8>>);
+    if dirty_ids.is_empty() {
+        return Ok(());
+    }
+    let version: i64 = connection.query_row(
+        "SELECT version FROM controller_meta WHERE id=1",
+        [],
+        |row| row.get(0),
+    )?;
+    if version != crate::LIFECYCLE_STORE_FORMAT_VERSION {
+        return Err(JournalError::CorruptStore);
+    }
+    schema(connection, "controller_source_work", TABLE)?;
+    schema(connection, "controller_source_work_records", RECORDS_TABLE)?;
+    let cap =
+        super::super::super::capacity::config(connection)?.ok_or(JournalError::CorruptStore)?;
+    let (meta_len, meta_reserve): (i64, i64) = connection.query_row(
+        "SELECT length(state_json),reserve_bytes FROM controller_source_work WHERE id=1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if meta_reserve != sql(METADATA_BYTES)?
+        || u64::try_from(meta_len).map_err(|_| JournalError::CorruptStore)? > METADATA_BYTES
+        || METADATA_BYTES > cap.max_sql_value_bytes
+    {
+        return Err(JournalError::CorruptStore);
+    }
+    let (meta_bytes, meta_sha): (Vec<u8>, Vec<u8>) = connection.query_row(
+        "SELECT state_json,sha256 FROM controller_source_work WHERE id=1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let config: Configuration = checked(&meta_bytes, &meta_sha)?;
+    if !config.config.valid()
+        || !(1..=4096).contains(&config.max_sessions)
+        || config.node != inbox.config.node
+        || config.max_sessions != inbox.config.max_sessions
+    {
+        return Err(JournalError::CorruptStore);
+    }
+    let reserve = config.config.required_bytes(1);
+    let max_rows = reserved_records(connection, config.max_sessions)?;
+    let bounds: (i64, i64, i64, i64, i64, i64) = connection.query_row(
+        "SELECT count(*),COALESCE(min(id),0),COALESCE(max(id),0),COALESCE(min(reserve_bytes),0),COALESCE(max(reserve_bytes),0),COALESCE(max(length(state_json)),0) FROM controller_source_work_records",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+    )?;
+    if !source_work_rows_valid(
+        sql(max_rows)?,
+        reserve,
+        sql(reserve)?,
+        cap.max_sql_value_bytes,
+        bounds.0,
+        bounds.1,
+        bounds.2,
+        bounds.3,
+        bounds.4,
+        bounds.5,
+    ) {
+        return Err(JournalError::CorruptStore);
+    }
+    let reserve_sql = sql(reserve)?;
+    let high_water = crate::controller::allocators::input_high_water(connection)?;
+    let owned_ns;
+    let namespace = if let Some(ns) = cached_namespace {
+        ns
+    } else {
+        owned_ns = crate::controller::checkpoint::namespace(connection)?;
+        owned_ns.as_str()
+    };
+    let mut needs_full = false;
+    for &id in dirty_ids {
+        let row: Option<SourceWorkRow> = connection
+            .query_row(
+                "SELECT state_json,sha256,reserve_bytes,work_key FROM controller_source_work_records WHERE id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        let Some((bytes, sha, row_reserve, key)) = row else {
+            return Err(JournalError::CorruptStore);
+        };
+        if row_reserve != reserve_sql || bytes.len() as u64 > reserve {
+            return Err(JournalError::CorruptStore);
+        }
+        if bytes.as_slice() == b"null"
+            && sha.as_slice() == NULL_JSON_SHA256.as_slice()
+            && key.is_none()
+        {
+            continue;
+        }
+        let record: Option<SourceWorkRecord> = checked(&bytes, &sha)?;
+        match (record, key) {
+            (None, None) => {}
+            (Some(record), Some(key))
+                if key.as_slice() == record.work.requirement.work_binding.as_bytes()
+                    && record.work.requirement.work_binding
+                        == super::digest(&serde_json::to_vec(&record.work.anchor)?) =>
+            {
+                let _ = super::retirement::material_charge(&record)?;
+                super::retirement::validate_material_release(&record, world, high_water)?;
+                super::snapshot::validate_record_with_namespace_and_verified_anchor(
+                    world,
+                    inbox,
+                    &config.config,
+                    namespace,
+                    &record,
+                )?;
+                super::full::validate_record(&record, world)?;
+                super::restore::validate_record(&record, world)?;
+                super::retirement::validate_record(&record, world)?;
+                if record.retirement.is_some() {
+                    needs_full = true;
+                }
+            }
+            _ => return Err(JournalError::CorruptStore),
+        }
+    }
+    if needs_full {
+        return validate_with_inbox(connection, world, inbox);
+    }
+    Ok(())
 }
 
 fn validate_loaded(

@@ -73,6 +73,7 @@ impl RelayExit {
     }
 
     #[cfg(debug_assertions)]
+    #[cfg_attr(not(target_os = "linux"), allow(clippy::unused_async))]
     pub async fn wait_test_revocation_gate(&self, child: &RelayProcess) {
         #[cfg(target_os = "linux")]
         if std::env::var_os("SANDPROOF_TEST_DATA_DRAIN_GATE").is_some()

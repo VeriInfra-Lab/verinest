@@ -1,4 +1,4 @@
-use super::{JournalError, MAX_FULL, WorkAction, codec, core, matches_action, save};
+use super::{JournalError, MAX_FULL, WorkAction, codec, core, matches_action};
 
 /// Pure stop/cleanup protection guard extracted from `claim`.
 #[must_use]
@@ -34,9 +34,9 @@ pub(in crate::controller) fn claim(
     connection: &rusqlite::Connection,
     world: &core::World,
     action: &WorkAction<core::EffectId>,
-) -> Result<bool, JournalError> {
+) -> Result<Option<Vec<i64>>, JournalError> {
     let Some(mut sources) = codec::load(connection)? else {
-        return Ok(true);
+        return Ok(Some(Vec::new()));
     };
     let sandbox = action.command.command().sandbox();
     let terminal_stop = match action.command.command() {
@@ -73,7 +73,7 @@ pub(in crate::controller) fn claim(
     if !permits_protected_dispatch(action.command.command(), unfinished, terminal_stop) {
         // Stop of the exact terminal original source may precede writer drain.
         // Cleanup still requires actual saved end, even after successful Full.
-        return Ok(false);
+        return Ok(None);
     }
     let capture_action = matches!(
         action.command.command(),
@@ -82,14 +82,14 @@ pub(in crate::controller) fn claim(
             | core::Command::CommitSnapshot { .. }
     );
     if !capture_action {
-        return Ok(true);
+        return Ok(Some(Vec::new()));
     }
     let Some(index) = sources
         .records
         .iter()
         .position(|record| matches_action(record, action, world))
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let record = &sources.records[index];
     let capture = record.capture.as_ref().ok_or(JournalError::Conflict)?;
@@ -100,8 +100,9 @@ pub(in crate::controller) fn claim(
         capture.completed,
         capture.end.as_ref(),
     ) {
-        return Ok(false);
+        return Ok(None);
     }
+    let mut mutated_ids = Vec::new();
     if matches!(action.command.command(), core::Command::SealSnapshot { .. }) {
         let active = sources
             .records
@@ -113,14 +114,14 @@ pub(in crate::controller) fn claim(
             })
             .count();
         if capture.action.is_some() || active >= MAX_FULL {
-            return Ok(false);
+            return Ok(None);
         }
         sources.records[index]
             .capture
             .as_mut()
             .ok_or(JournalError::CorruptStore)?
             .action = Some(action.clone());
-        save(connection, &sources)?;
+        mutated_ids = super::save_returning_ids(connection, &sources)?;
     }
-    Ok(true)
+    Ok(Some(mutated_ids))
 }

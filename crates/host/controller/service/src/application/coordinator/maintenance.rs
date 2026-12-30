@@ -20,7 +20,7 @@ pub struct MaintenanceReport {
     pub tracked_data_sandboxes: usize,
 }
 
-fn local_routes_drained<H: ControllerHost>(inner: &Inner<H>, sandbox: core::SandboxId) -> bool {
+fn local_routes_drained<H: ControllerHost>(inner: &Inner<'_, H>, sandbox: core::SandboxId) -> bool {
     inner
         .data_revocations
         .get(&sandbox.0)
@@ -36,7 +36,7 @@ fn local_routes_drained<H: ControllerHost>(inner: &Inner<H>, sandbox: core::Sand
 }
 
 fn verify_local_quiescence<H: ControllerHost>(
-    inner: &Inner<H>,
+    inner: &Inner<'_, H>,
     candidate: &RetirementCandidate,
     reclaimed: &BTreeSet<core::SandboxId>,
 ) -> Result<(), WorkerTransportError> {
@@ -55,7 +55,7 @@ fn verify_local_quiescence<H: ControllerHost>(
 }
 
 pub(super) fn maintain_locked<H: ControllerHost>(
-    inner: &mut Inner<H>,
+    inner: &mut Inner<'_, H>,
     now: u64,
 ) -> Result<MaintenanceReport, ApplicationError> {
     let policy = inner
@@ -170,7 +170,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
     /// commits abort the pass.
     pub fn maintain(&self) -> Result<MaintenanceReport, ApplicationError> {
         self.maintain_lifecycle_materials()?;
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         let now = u64::try_from(self.clock.now_ms()?).map_err(|_| ApplicationError::Busy)?;
         let report = maintain_locked(&mut inner, now)?;
         let _ = inner.journal.checkpoint_wal_idle();

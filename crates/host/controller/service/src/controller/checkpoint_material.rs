@@ -21,6 +21,7 @@ pub use preparation::{
 pub(crate) use preparation::{PreparationBinding, RestoreBranchScope};
 pub(crate) use restore_fence::RestoreFenceStatus;
 pub(super) use restore_fence::branch_ingress_closed;
+pub(in crate::controller) use restore_fence::checkpoint_restore_ingress_closed_in_conn;
 pub use restore_sdk::RestoreSdkAssignment;
 pub(super) use restore_sdk::{restore_sdk_port_held, selected_branch_for_roster};
 pub use version::{
@@ -569,7 +570,7 @@ impl ControllerJournal {
         tx.execute_batch(capture::CAPTURE_SQL)?;
         tx.execute_batch(capture::RELEASE_SQL)?;
         tx.execute_batch(save_exit::SQL)?;
-        failed::ensure_plan_column(&tx)?;
+        tx.execute_batch(failed::SQL)?;
         tx.execute_batch(history::SQL)?;
         preparation::install(&tx)?;
         corruption::install(&tx)?;
@@ -603,7 +604,7 @@ impl ControllerJournal {
             tx.execute_batch(capture::CAPTURE_SQL)?;
             tx.execute_batch(capture::RELEASE_SQL)?;
             tx.execute_batch(save_exit::SQL)?;
-            failed::ensure_plan_column(&tx)?;
+            tx.execute_batch(failed::SQL)?;
             tx.execute_batch(history::SQL)?;
             preparation::install(&tx)?;
             corruption::install(&tx)?;
@@ -616,7 +617,7 @@ impl ControllerJournal {
         tx.execute_batch(capture::CAPTURE_SQL)?;
         tx.execute_batch(capture::RELEASE_SQL)?;
         tx.execute_batch(save_exit::SQL)?;
-        failed::ensure_plan_column(&tx)?;
+        tx.execute_batch(failed::SQL)?;
         tx.execute_batch(history::SQL)?;
         tx.execute_batch(&format!(
             "{CONFIG_SQL};{MATERIAL_SQL};{REFERENCE_SQL};{INDEX_SQL};{READER_SQL};{READER_INDEX_SQL};{RETIRE_SQL};"

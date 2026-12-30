@@ -12,9 +12,9 @@ struct MaterialRetirementGuard<'a, H: ControllerHost> {
 }
 impl<H: ControllerHost> Drop for MaterialRetirementGuard<'_, H> {
     fn drop(&mut self) {
-        if let Ok(mut inner) = self.application.inner.lock() {
-            inner.active_sandboxes.remove(&self.sandbox);
-            inner.active_sessions.remove(&self.session);
+        if let Ok(mut rt) = self.application.runtime.lock() {
+            rt.active_sandboxes.remove(&self.sandbox);
+            rt.active_sessions.remove(&self.session);
         }
     }
 }
@@ -29,7 +29,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         sandbox: core::SandboxId,
     ) -> Result<usize, ApplicationError> {
         let (questions, host, session) = {
-            let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+            let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
             let questions = inner
                 .journal
                 .lifecycle_material_retirement_questions(sandbox)
@@ -60,7 +60,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             // unrelated connections of a newer execution here.
             inner.active_sandboxes.insert(sandbox);
             inner.active_sessions.insert(session.clone());
-            (questions, Arc::clone(&inner.host), session)
+            (questions, Arc::clone(inner.host), session)
         };
         let _active = MaterialRetirementGuard {
             application: self,
@@ -80,7 +80,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         host: &H,
     ) -> Result<(), ApplicationError> {
         let saved = {
-            let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+            let inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
             inner
                 .journal
                 .saved_lifecycle_material_plan(question)
@@ -91,7 +91,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             None => host.prepare_lifecycle_material_retirement(&question.request)?,
         };
         let permit = {
-            let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+            let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
             inner
                 .journal
                 .prepare_lifecycle_material_retirement(question, &bytes, &mut self.crash_injector())
@@ -102,7 +102,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         let observation = host
             .retire_lifecycle_material(&question.request, &bytes, &permit)
             .map_err(|_| ApplicationError::OutcomeUnknown)?;
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         inner
             .journal
             .settle_lifecycle_material_retirement(

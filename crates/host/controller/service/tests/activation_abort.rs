@@ -4,7 +4,7 @@ use support::*;
 use sandbox_controller_core as core;
 use sandproof_controller_service::{
     AdmissionError, AdmissionLimits, ControllerJournal, CrashInjector, CrashPoint, JournalError,
-    NeverCrash, finish_admitted_create, finish_compensating_create,
+    NeverCrash,
 };
 use sandproof_protocol::{UnknownReason, WorkAction, WorkOutcome, WorkReceipt};
 use tempfile::TempDir;

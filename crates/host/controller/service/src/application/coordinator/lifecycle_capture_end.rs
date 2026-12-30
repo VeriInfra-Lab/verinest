@@ -7,7 +7,7 @@ use sandproof_protocol::lifecycle::AuthenticatedCenterContext;
 impl<H: ControllerHost> ControllerApplication<H> {
     pub(super) fn maintain_lifecycle_materials(&self) -> Result<(), ApplicationError> {
         let (sandboxes, host) = {
-            let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+            let inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
             if inner
                 .journal
                 .lifecycle_inbox_configuration()
@@ -24,7 +24,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 .iter()
                 .map(|(sandbox, _)| *sandbox)
                 .collect::<Vec<_>>();
-            (values, std::sync::Arc::clone(&inner.host))
+            (values, std::sync::Arc::clone(inner.host))
         };
         for sandbox in sandboxes {
             {
@@ -59,7 +59,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         &self,
         sandbox: core::SandboxId,
     ) -> Result<Vec<(SourceWorkRecord, AuthenticatedCenterContext)>, ApplicationError> {
-        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         let Some(config) = inner
             .journal
             .lifecycle_inbox_configuration()
@@ -104,8 +104,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         for (record, context) in self.pending_capture_ends(sandbox)? {
             if !record.capture_has_end() && record.capture_worker().is_none() {
                 let result = self
-                    .inner
-                    .lock()
+                    .lock_exclusive()
                     .map_err(|_| ApplicationError::Busy)?
                     .journal
                     .record_lifecycle_capture_never_released(
@@ -131,8 +130,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                     worker,
                 )
             {
-                self.inner
-                    .lock()
+                self.lock_exclusive()
                     .map_err(|_| ApplicationError::Busy)?
                     .journal
                     .record_lifecycle_capture_request_end(
@@ -145,7 +143,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 continue;
             }
             let question = {
-                let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+                let inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
                 match inner
                     .journal
                     .lifecycle_terminated_capture_work(&record.work)
@@ -163,8 +161,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             let Some(observation) = host.observe_lifecycle_terminated_capture(&work) else {
                 continue;
             };
-            self.inner
-                .lock()
+            self.lock_exclusive()
                 .map_err(|_| ApplicationError::Busy)?
                 .journal
                 .retire_lifecycle_terminated_capture(

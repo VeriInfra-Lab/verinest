@@ -20,9 +20,10 @@ use sandproof_controller_service::{
         WorkRecovery, host_slot_requires_launch_options,
     },
     capture::{
-        CaptureRequestEndObservation, CaptureRequestEndOutcome, CaptureWorkerBinding,
-        CommittedCaptureExpectation, FullCaptureLaunchPermit, FullCaptureResult,
-        FullCaptureWorkRequest, OriginalContinueExitObservation, OriginalContinueWorkRequest,
+        CaptureMaterialRetirementRequest, CaptureRequestEndObservation, CaptureRequestEndOutcome,
+        CaptureWorkerBinding, CommittedCaptureExpectation, FullCaptureLaunchPermit,
+        FullCaptureResult, FullCaptureWorkRequest, MaterialRetirementObservation,
+        MaterialRetirementPermit, OriginalContinueExitObservation, OriginalContinueWorkRequest,
         PauseWorkRequest, PreparedFullCapture, RawSourceObservation, RestoreActivationPermit,
         RestoreCandidateExitObservation, RestoreWorkRequest, SourceObservationRequirement,
         SourceProcessIdentity,
@@ -38,6 +39,7 @@ use sandproof_protocol::{
         VmCompatibility, WritableDrive,
     },
 };
+use sha2::{Digest as _, Sha256};
 use std::{
     path::Path,
     sync::{Arc, Mutex, atomic::AtomicI64},
@@ -569,9 +571,31 @@ impl WorkExecution for MatrixHost {
         let source = self.base.0.lock().unwrap().source.clone();
         Ok(Self::receipt(action, source))
     }
+
+    fn retire_lifecycle_material(
+        &self,
+        request: &CaptureMaterialRetirementRequest,
+        plan: &[u8],
+        _permit: &MaterialRetirementPermit,
+    ) -> Result<MaterialRetirementObservation, ApplicationError> {
+        let work_binding = request
+            .binding_digest()
+            .map_err(|_| ApplicationError::Invalid)?;
+        let plan_binding = ContentDigest::from_sha256(Sha256::digest(plan).into());
+        Ok(MaterialRetirementObservation {
+            work_binding,
+            plan_binding,
+        })
+    }
 }
 
 impl WorkRecovery for MatrixHost {
+    fn prepare_lifecycle_material_retirement(
+        &self,
+        _request: &CaptureMaterialRetirementRequest,
+    ) -> Result<Vec<u8>, ApplicationError> {
+        Ok(b"crash-matrix-material-retirement-plan".to_vec())
+    }
     fn observe_lifecycle_original_continue_exit(
         &self,
         action: &WorkAction<core::EffectId>,
@@ -1155,19 +1179,22 @@ fn create_path_before_and_after_execute_cuts_converge_without_leaks() {
 
             let reopened = open_app(&db, Arc::clone(&base), Arc::clone(&matrix), false, false);
             reopened.establish_lifecycle_host_epoch().unwrap();
-            let _ = reopened.recover_on_startup();
+            reopened.recover_on_startup().unwrap();
             for _ in 0..4 {
-                let _ = reopened.advance_lifecycle_create_with_verification(
-                    &create,
-                    &context,
-                    Some(local::fixture::template()),
-                    local::fixture::compute(),
-                    None,
-                );
-                if let Ok(work) = reopened.lifecycle_work_state(&create, &context)
-                    && let Some(local_binding) = work.local
-                {
-                    let _ = reopened.advance_current_workflow(local_binding.sandbox);
+                reopened
+                    .advance_lifecycle_create_with_verification(
+                        &create,
+                        &context,
+                        Some(local::fixture::template()),
+                        local::fixture::compute(),
+                        None,
+                    )
+                    .unwrap();
+                let work = reopened.lifecycle_work_state(&create, &context).unwrap();
+                if let Some(local_binding) = work.local {
+                    reopened
+                        .advance_current_workflow(local_binding.sandbox)
+                        .unwrap();
                 }
             }
             drop(reopened);
@@ -1303,23 +1330,46 @@ fn pause_unload_path_before_and_after_execute_cuts_preserve_data_and_free_slot()
         verify_cold_start_inventory_contract(&db, physical_phase, cut);
 
         let reopened = open_app(&db, Arc::clone(&base), Arc::clone(&matrix), false, false);
-        let _ = reopened.recover_on_startup();
+        reopened.recover_on_startup().unwrap();
+        let pre_commit_barrier_before = matches!(
+            cut,
+            CutPoint::BeforeCommand(CommandCut::SealSnapshot | CommandCut::CommitSnapshot)
+        );
         for _ in 0..4 {
+            if reopened
+                .observe_lifecycle_unloaded(&unload, &context)
+                .unwrap()
+                .outcome
+                .unloaded()
+                .is_some()
+            {
+                break;
+            }
             let res =
                 reopened.advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node);
-            if matches!(res, Ok(true)) {
+            if pre_commit_barrier_before {
+                assert!(
+                    matches!(res, Ok(false) | Err(ApplicationError::OutcomeUnknown)),
+                    "{cut:?}: unresolved pre-commit barrier must fail closed with Ok(false) or OutcomeUnknown, got {res:?}"
+                );
+                break;
+            }
+            if res.unwrap() {
                 break;
             }
         }
         // Drain any background CleanupVm -> CleanupSlot -> ConfirmRelease deferred after fast-commit.
-        if let Ok(work) = reopened.lifecycle_work_state(&unload, &context)
-            && let Some(local_binding) = work.local
-        {
-            for _ in 0..8 {
-                if reopened.pending_workflows().unwrap().is_empty() {
-                    break;
+        if !pre_commit_barrier_before {
+            let work = reopened.lifecycle_work_state(&unload, &context).unwrap();
+            if let Some(local_binding) = work.local {
+                for _ in 0..8 {
+                    if reopened.pending_workflows().unwrap().is_empty() {
+                        break;
+                    }
+                    reopened
+                        .advance_current_workflow(local_binding.sandbox)
+                        .unwrap();
                 }
-                let _ = reopened.advance_current_workflow(local_binding.sandbox);
             }
         }
         let obs = reopened
@@ -1400,10 +1450,10 @@ fn run_abort_prepare_cut(cut: CutPoint) {
     verify_cold_start_inventory_contract(&db, physical_phase, cut);
 
     let reopened = open_app(&db, Arc::clone(&base), Arc::clone(&matrix), false, true);
-    let _ = reopened.recover_on_startup();
+    reopened.recover_on_startup().unwrap();
     for _ in 0..4 {
-        let _ = reopened.accept_due_work();
-        let _ = reopened.advance_current_workflow(sandbox_id);
+        reopened.accept_due_work().unwrap();
+        reopened.advance_current_workflow(sandbox_id).unwrap();
     }
     assert!(
         reopened.pending_workflows().unwrap().is_empty(),
@@ -1500,10 +1550,10 @@ fn abort_prepare_and_terminal_destroy_cuts_converge_with_zero_leaked_resources()
         verify_cold_start_inventory_contract(&db, physical_phase, cut);
 
         let reopened = open_app(&db, Arc::clone(&base), Arc::clone(&matrix), false, true);
-        let _ = reopened.recover_on_startup();
+        reopened.recover_on_startup().unwrap();
         for _ in 0..4 {
-            let _ = reopened.accept_due_work();
-            let _ = reopened.advance_current_workflow(sandbox_id);
+            reopened.accept_due_work().unwrap();
+            reopened.advance_current_workflow(sandbox_id).unwrap();
         }
         assert!(
             reopened
@@ -1627,12 +1677,12 @@ fn fast_commit_unloaded_crash_before_cleanup_and_release_converges_without_leaks
         ContentDigest::from_sha256(MANIFEST_DIGEST)
     );
     assert_eq!(persisted.material_bytes, PAYLOAD.len() as u64);
-    let _ = reopened.recover_on_startup();
+    reopened.recover_on_startup().unwrap();
     for _ in 0..8 {
         if reopened.pending_workflows().unwrap().is_empty() {
             break;
         }
-        let _ = reopened.advance_current_workflow(sandbox_id);
+        reopened.advance_current_workflow(sandbox_id).unwrap();
     }
     assert!(reopened.pending_workflows().unwrap().is_empty());
     assert_eq!(
@@ -1712,7 +1762,7 @@ fn cross_sandbox_create_succeeds_while_paused_sandbox_has_pending_reclaim() {
         if app.pending_workflows().unwrap().is_empty() {
             break;
         }
-        let _ = app.advance_current_workflow(sandbox_a);
+        app.advance_current_workflow(sandbox_a).unwrap();
     }
     drop(app);
     let reserve = local::CLEANUP_BYTES + 1000;
@@ -2157,19 +2207,22 @@ fn mid_batch_stuttering_crash_cuts_recover_cleanly_at_16() {
                 16,
             );
             reopened.establish_lifecycle_host_epoch().unwrap();
-            let _ = reopened.recover_on_startup();
+            reopened.recover_on_startup().unwrap();
             for _ in 0..4 {
-                let _ = reopened.advance_lifecycle_create_with_verification(
-                    &create,
-                    &context,
-                    Some(local::fixture::template()),
-                    local::fixture::compute(),
-                    None,
-                );
-                if let Ok(work) = reopened.lifecycle_work_state(&create, &context)
-                    && let Some(local_binding) = work.local
-                {
-                    let _ = reopened.advance_current_workflow(local_binding.sandbox);
+                reopened
+                    .advance_lifecycle_create_with_verification(
+                        &create,
+                        &context,
+                        Some(local::fixture::template()),
+                        local::fixture::compute(),
+                        None,
+                    )
+                    .unwrap();
+                let work = reopened.lifecycle_work_state(&create, &context).unwrap();
+                if let Some(local_binding) = work.local {
+                    reopened
+                        .advance_current_workflow(local_binding.sandbox)
+                        .unwrap();
                 }
             }
             let work = reopened.lifecycle_work_state(&create, &context).unwrap();
@@ -2262,24 +2315,33 @@ fn mid_batch_stuttering_crash_cuts_recover_cleanly_at_16() {
                 16,
             );
             reopened.establish_lifecycle_host_epoch().unwrap();
-            let _ = reopened.recover_on_startup();
+            reopened.recover_on_startup().unwrap();
             for _ in 0..4 {
-                if matches!(
-                    reopened
-                        .advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node),
-                    Ok(true)
-                ) {
+                if reopened
+                    .observe_lifecycle_unloaded(&unload, &context)
+                    .unwrap()
+                    .outcome
+                    .unloaded()
+                    .is_some()
+                {
+                    break;
+                }
+                if reopened
+                    .advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
+                    .unwrap()
+                {
                     break;
                 }
             }
-            if let Ok(work) = reopened.lifecycle_work_state(&unload, &context)
-                && let Some(local_binding) = work.local
-            {
+            let work = reopened.lifecycle_work_state(&unload, &context).unwrap();
+            if let Some(local_binding) = work.local {
                 for _ in 0..8 {
                     if reopened.pending_workflows().unwrap().is_empty() {
                         break;
                     }
-                    let _ = reopened.advance_current_workflow(local_binding.sandbox);
+                    reopened
+                        .advance_current_workflow(local_binding.sandbox)
+                        .unwrap();
                 }
             }
             let obs = reopened
@@ -2388,7 +2450,7 @@ fn mid_batch_stuttering_crash_cuts_recover_cleanly_at_16() {
                 4,
                 16,
             );
-            let _ = reopened.recover_on_startup();
+            reopened.recover_on_startup().unwrap();
             for _ in 0..8 {
                 if reopened
                     .lifecycle_destroy_cleaned(&destroy, &context)
@@ -2396,7 +2458,7 @@ fn mid_batch_stuttering_crash_cuts_recover_cleanly_at_16() {
                 {
                     break;
                 }
-                let _ = reopened.advance_current_workflow(sandbox);
+                reopened.advance_current_workflow(sandbox).unwrap();
             }
             assert!(
                 reopened
@@ -2544,7 +2606,7 @@ fn ungraceful_abort_cuts_across_pause_open_fence_and_resume_path() {
             16,
         );
         reopened.establish_lifecycle_host_epoch().unwrap();
-        let _ = reopened.recover_on_startup();
+        reopened.recover_on_startup().unwrap();
         for _ in 0..8 {
             if reopened
                 .observe_lifecycle_unloaded(&unload, &context)
@@ -2555,17 +2617,19 @@ fn ungraceful_abort_cuts_across_pause_open_fence_and_resume_path() {
             {
                 break;
             }
-            let _ =
-                reopened.advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node);
+            reopened
+                .advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
+                .unwrap();
         }
-        if let Ok(work) = reopened.lifecycle_work_state(&unload, &context)
-            && let Some(local_binding) = work.local
-        {
+        let work = reopened.lifecycle_work_state(&unload, &context).unwrap();
+        if let Some(local_binding) = work.local {
             for _ in 0..8 {
                 if reopened.pending_workflows().unwrap().is_empty() {
                     break;
                 }
-                let _ = reopened.advance_current_workflow(local_binding.sandbox);
+                reopened
+                    .advance_current_workflow(local_binding.sandbox)
+                    .unwrap();
             }
         }
         let obs = reopened
@@ -2655,7 +2719,7 @@ fn ungraceful_abort_cuts_across_pause_open_fence_and_resume_path() {
                     if app.pending_workflows().unwrap().is_empty() {
                         break;
                     }
-                    let _ = app.advance_current_workflow(sandbox);
+                    app.advance_current_workflow(sandbox).unwrap();
                 }
                 {
                     let mut st = matrix.lock().unwrap();
@@ -2698,7 +2762,7 @@ fn ungraceful_abort_cuts_across_pause_open_fence_and_resume_path() {
                 16,
             );
             reopened.establish_lifecycle_host_epoch().unwrap();
-            let _ = reopened.recover_on_startup();
+            reopened.recover_on_startup().unwrap();
             for _ in 0..8 {
                 if reopened
                     .lifecycle_pending_resumes(&resume.request.binding.node)
@@ -2707,12 +2771,14 @@ fn ungraceful_abort_cuts_across_pause_open_fence_and_resume_path() {
                 {
                     break;
                 }
-                let _ = reopened.advance_recorded_lifecycle_resume(
-                    &resume,
-                    &resume.request.binding.node,
-                    local::fixture::compute(),
-                );
-                let _ = reopened.advance_current_workflow(sandbox);
+                reopened
+                    .advance_recorded_lifecycle_resume(
+                        &resume,
+                        &resume.request.binding.node,
+                        local::fixture::compute(),
+                    )
+                    .unwrap();
+                reopened.advance_current_workflow(sandbox).unwrap();
             }
             drop(reopened);
             let reserve = local::CLEANUP_BYTES + 1000;
@@ -2790,7 +2856,7 @@ fn c3_resume_prepare_vm_under_destroy_converges_unlaunched_and_launched() {
                 if app.pending_workflows().unwrap().is_empty() {
                     break;
                 }
-                let _ = app.advance_current_workflow(sandbox);
+                app.advance_current_workflow(sandbox).unwrap();
             }
             {
                 let mut st = matrix.lock().unwrap();
@@ -2845,7 +2911,7 @@ fn c3_resume_prepare_vm_under_destroy_converges_unlaunched_and_launched() {
             if reopened.pending_workflows().unwrap().is_empty() {
                 break;
             }
-            let _ = reopened.advance_current_workflow(sandbox);
+            reopened.advance_current_workflow(sandbox).unwrap();
         }
         let (reclaim_calls, reclaimed_aborted) = {
             let st = matrix.lock().unwrap();
@@ -3032,7 +3098,7 @@ fn background_reclaim_commit_count_and_dual_gen_interleaved_abort() {
         if app.pending_workflows().unwrap().is_empty() {
             break;
         }
-        let _ = app.advance_current_workflow(sandbox);
+        app.advance_current_workflow(sandbox).unwrap();
         bg_reclaim_commits = bg_reclaim_commits.saturating_add(app.last_advance_sqlite_commits());
     }
     assert!(
@@ -3109,7 +3175,7 @@ fn background_reclaim_commit_count_and_dual_gen_interleaved_abort() {
         16,
     );
     reopened2.establish_lifecycle_host_epoch().unwrap();
-    let _ = reopened2.recover_on_startup();
+    reopened2.recover_on_startup().unwrap();
     for _ in 0..8 {
         if reopened2
             .lifecycle_pending_resumes(&resume.request.binding.node)
@@ -3118,12 +3184,14 @@ fn background_reclaim_commit_count_and_dual_gen_interleaved_abort() {
         {
             break;
         }
-        let _ = reopened2.advance_recorded_lifecycle_resume(
-            &resume,
-            &resume.request.binding.node,
-            local::fixture::compute(),
-        );
-        let _ = reopened2.advance_current_workflow(sandbox2);
+        reopened2
+            .advance_recorded_lifecycle_resume(
+                &resume,
+                &resume.request.binding.node,
+                local::fixture::compute(),
+            )
+            .unwrap();
+        reopened2.advance_current_workflow(sandbox2).unwrap();
     }
     assert!(
         reopened2
@@ -3212,13 +3280,13 @@ fn workflow_tx_crash_hook_before_and_after_commit_roundtrip() {
             16,
         );
         reopened.establish_lifecycle_host_epoch().unwrap();
-        let _ = reopened.recover_on_startup();
+        reopened.recover_on_startup().unwrap();
         let resolved_sandbox = if let Some(id) = sandbox {
             for _ in 0..8 {
                 if reopened.pending_workflows().unwrap().is_empty() {
                     break;
                 }
-                let _ = reopened.advance_current_workflow(id);
+                reopened.advance_current_workflow(id).unwrap();
             }
             id
         } else {
@@ -3238,7 +3306,7 @@ fn workflow_tx_crash_hook_before_and_after_commit_roundtrip() {
                 if reopened.pending_workflows().unwrap().is_empty() {
                     break;
                 }
-                let _ = reopened.advance_current_workflow(id);
+                reopened.advance_current_workflow(id).unwrap();
             }
             id
         };
@@ -3351,12 +3419,12 @@ fn configure_network_ipv4_ungraceful_abort_cuts_converge_without_leaks() {
             true,
         );
         reopened.establish_lifecycle_host_epoch().unwrap();
-        let _ = reopened.recover_on_startup();
+        reopened.recover_on_startup().unwrap();
         for _ in 0..8 {
             if reopened.pending_workflows().unwrap().is_empty() {
                 break;
             }
-            let _ = reopened.advance_current_workflow(sandbox);
+            reopened.advance_current_workflow(sandbox).unwrap();
         }
         assert!(
             matrix.lock().unwrap().saw_ipv4_configure_network,
@@ -3444,7 +3512,14 @@ fn paused_fast_commit_reclaim_with_queued_destroy_dual_gen_abort() {
             st.active_cut = Some(CutPoint::BeforeCommand(CommandCut::PostCommitCleanupVm));
             st.abort_ungraceful = true;
         }
-        let _ = app.record_lifecycle_intent(&destroy, &context);
+        // Recording Destroy while Unload's background reclaim is still active
+        // must fail closed with `UnresolvedAction` (until reclaim drains); record
+        // again with `.unwrap()` after draining Paused reclaim below.
+        let pre_destroy = app.record_lifecycle_intent(&destroy, &context);
+        assert!(
+            matches!(pre_destroy, Err(JournalError::UnresolvedAction)),
+            "pre-crash Destroy record while reclaim is unresolved must return UnresolvedAction: {pre_destroy:?}"
+        );
         let aborted = run_catching_ungraceful(|| {
             let _ = app.advance_current_workflow(sandbox);
         });
@@ -3464,13 +3539,24 @@ fn paused_fast_commit_reclaim_with_queued_destroy_dual_gen_abort() {
         16,
     );
     reopened.establish_lifecycle_host_epoch().unwrap();
-    let _ = reopened.recover_on_startup();
-    let _ = reopened.record_lifecycle_intent(&destroy, &context);
+    reopened.recover_on_startup().unwrap();
+    // 1. Drain Paused background reclaim cleanly first.
     for _ in 0..8 {
         if reopened.pending_workflows().unwrap().is_empty() {
             break;
         }
-        let _ = reopened.advance_current_workflow(sandbox);
+        reopened.advance_current_workflow(sandbox).unwrap();
+    }
+    // 2. Strictly record + execute Destroy and assert Phase::Destroyed && lifecycle_destroy_cleaned == true.
+    reopened
+        .record_lifecycle_intent(&destroy, &context)
+        .unwrap();
+    for _ in 0..8 {
+        reopened.accept_due_work().unwrap();
+        if reopened.pending_workflows().unwrap().is_empty() {
+            break;
+        }
+        reopened.advance_current_workflow(sandbox).unwrap();
     }
     assert!(
         reopened.pending_workflows().unwrap().is_empty(),
@@ -3487,11 +3573,21 @@ fn paused_fast_commit_reclaim_with_queued_destroy_dual_gen_abort() {
     let journal = ControllerJournal::open_complete(
         &db,
         NAMESPACE,
-        host_cfg,
+        host_cfg.clone(),
         maintenance_with_tx_inputs(16),
         0,
     )
     .unwrap();
+    assert_eq!(
+        journal
+            .world()
+            .unwrap()
+            .sandbox_record(sandbox)
+            .unwrap()
+            .phase,
+        core::Phase::Destroyed,
+        "dual-gen-paused-destroy: sandbox must reach Phase::Destroyed"
+    );
     assert!(
         journal.uncertain_actions().unwrap().is_empty(),
         "dual-gen-paused-destroy: zero uncertain actions expected"
@@ -3503,6 +3599,46 @@ fn paused_fast_commit_reclaim_with_queued_destroy_dual_gen_abort() {
             .iter()
             .all(|(_, p)| *p == HostSlotPhase::Free),
         "dual-gen-paused-destroy: all host slots must be free"
+    );
+    drop(journal);
+    // Retire captured snapshot material and assert `lifecycle_destroy_cleaned == true`.
+    let retire_app = open_app_with_tx_inputs(
+        &db,
+        Arc::clone(&base),
+        Arc::clone(&matrix),
+        false,
+        true,
+        4,
+        16,
+    );
+    retire_app.establish_lifecycle_host_epoch().unwrap();
+    let _ = retire_app.maintain().unwrap();
+    assert!(
+        retire_app
+            .lifecycle_destroy_cleaned(&destroy, &context)
+            .unwrap(),
+        "dual-gen queued Destroy must report lifecycle_destroy_cleaned == true"
+    );
+    drop(retire_app);
+    let journal = ControllerJournal::open_complete(
+        &db,
+        NAMESPACE,
+        host_cfg,
+        maintenance_with_tx_inputs(16),
+        0,
+    )
+    .unwrap();
+    assert!(
+        journal.uncertain_actions().unwrap().is_empty(),
+        "dual-gen-paused-destroy: zero uncertain actions expected after retirement"
+    );
+    assert!(
+        journal
+            .host_slot_inventory()
+            .unwrap()
+            .iter()
+            .all(|(_, p)| *p == HostSlotPhase::Free),
+        "dual-gen-paused-destroy: all host slots must remain free after retirement"
     );
 }
 
@@ -3550,7 +3686,7 @@ fn speculative_resume_configure_network_deny_all_uses_restore_world_override() {
         if app.pending_workflows().unwrap().is_empty() {
             break;
         }
-        let _ = app.advance_current_workflow(sandbox);
+        app.advance_current_workflow(sandbox).unwrap();
     }
     // Reset counters before Resume so only Resume's ConfigureNetwork(DenyAll) is counted.
     {
@@ -3567,12 +3703,13 @@ fn speculative_resume_configure_network_deny_all_uses_restore_world_override() {
         {
             break;
         }
-        let _ = app.advance_recorded_lifecycle_resume(
+        app.advance_recorded_lifecycle_resume(
             &resume,
             &resume.request.binding.node,
             local::fixture::compute(),
-        );
-        let _ = app.advance_current_workflow(sandbox);
+        )
+        .unwrap();
+        app.advance_current_workflow(sandbox).unwrap();
     }
     assert!(
         app.lifecycle_pending_resumes(&resume.request.binding.node)

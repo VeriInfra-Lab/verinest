@@ -399,7 +399,10 @@ async fn forward_via_mux_with_activity(
     lease: Option<Arc<admission::Lease>>,
     activity_lease: Option<Arc<ActivityLeaseGuard>>,
 ) -> Response<Body> {
-    let Ok(stream) = connect_relay_mux_stream(stream) else {
+    let Ok(stream) = stream
+        .set_nonblocking(true)
+        .and_then(|()| tokio::net::UnixStream::from_std(stream))
+    else {
         return response(StatusCode::BAD_GATEWAY);
     };
     let tunnel = WriteIdle::new(
@@ -600,13 +603,11 @@ const MAX_RELAY_MUX_PATH_BYTES: usize = 100;
 #[cfg(unix)]
 fn watch_reader_eof_to_shutdown<R: io::Read + Send + 'static>(
     mut reader: R,
-) -> tokio::sync::oneshot::Receiver<()> {
+) -> io::Result<tokio::sync::oneshot::Receiver<()>> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     // Use a dedicated OS thread rather than tokio::io::stdin()/spawn_blocking
     // so runtime shutdown never hangs if relay_mux exits early on an error.
-    // On spawn failure the closure (and `tx`) drop immediately, closing `rx`
-    // so the caller fails closed.
-    let _ = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("relay-mux-stdin-eof".into())
         .spawn(move || {
             let mut buf = [0_u8; 64];
@@ -619,8 +620,8 @@ fn watch_reader_eof_to_shutdown<R: io::Read + Send + 'static>(
                 }
             }
             let _ = tx.send(());
-        });
-    rx
+        })?;
+    Ok(rx)
 }
 
 /// Persistent per-VM netns TCP multiplexer (`sandproof-host relay-mux <sock_path>`).
@@ -638,21 +639,10 @@ pub async fn relay_mux(sock_path: std::path::PathBuf) -> Result<(), Box<dyn std:
     let target = std::net::SocketAddr::from(ENVD_ADDRESS);
     #[cfg(not(target_os = "linux"))]
     let target = std::net::SocketAddr::from(([172, 16, 0, 2], 49_983));
-    let shutdown = watch_reader_eof_to_shutdown(io::stdin());
+    let shutdown = watch_reader_eof_to_shutdown(io::stdin())?;
     relay_mux_to(sock_path, target, MAX_RELAY_MUX_CONNECTIONS, Some(shutdown))
         .await
         .map_err(|err| err as Box<dyn std::error::Error>)
-}
-
-/// Hook helper used by `DataAccessPort::connect_data_relay_mux` once wired by
-/// Coordinator at PR-9 integration.
-#[cfg(unix)]
-#[allow(dead_code)]
-pub(crate) fn connect_relay_mux_stream(
-    stream: std::os::unix::net::UnixStream,
-) -> io::Result<tokio::net::UnixStream> {
-    stream.set_nonblocking(true)?;
-    tokio::net::UnixStream::from_std(stream)
 }
 
 #[cfg(unix)]
@@ -894,7 +884,7 @@ mod relay_mux_tests {
         let sock_path = dir.path().join("eof.s");
 
         let (read_half, write_half) = std::os::unix::net::UnixStream::pair().unwrap();
-        let shutdown_rx = watch_reader_eof_to_shutdown(read_half);
+        let shutdown_rx = watch_reader_eof_to_shutdown(read_half).unwrap();
 
         let server_path = sock_path.clone();
         let server_task = tokio::spawn(async move {

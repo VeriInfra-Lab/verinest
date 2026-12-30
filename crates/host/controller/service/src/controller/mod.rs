@@ -28,16 +28,10 @@ mod checkpoint_handoff;
 pub(crate) mod checkpoint_material;
 pub(crate) mod deltabox_guard;
 mod identity;
-mod internal_inbox;
 mod lifecycle_inbox;
-pub use internal_inbox::{
-    InternalAdmission, InternalAudit, InternalAuditOperation, InternalCreateResult,
-    InternalInboxConfig, InternalLocalBinding, InternalNativeAudit, InternalRetentionLane,
-    InternalTemplate, InternalWorkState,
-};
 pub use lifecycle_inbox::{
-    CreateReadiness, CreateReadinessPending, LifecycleAudit, LifecycleAuditOperation,
-    LifecycleCreateObservation, LifecycleInboxConfig, LifecycleReadyBasis,
+    CreateReadiness, CreateReadinessPending, InternalNativeAudit, LifecycleAudit,
+    LifecycleAuditOperation, LifecycleCreateObservation, LifecycleInboxConfig, LifecycleReadyBasis,
     LifecycleReadyObservation, LifecycleRetentionLane, LifecycleWorkState,
     MaterialRetirementQuestion, NativeCreateSnapshot, SourceWork, SourceWorkRecord,
     permits_parent_material_retirement_with_fork_pins,
@@ -45,14 +39,21 @@ pub use lifecycle_inbox::{
 mod private_build;
 mod promote_journal;
 pub use promote_journal::{PromoteBindingMetadata, PromoteJournalError};
+mod read_service;
+pub(crate) use read_service::{CommittedProjection, WalReadService};
 mod registry;
 mod storage;
 mod transaction;
+pub(crate) use transaction::group::{
+    ExclusiveJournalGuard, FlushStutterOwned, GroupCommitJournal, PostCommitCallback,
+    PostCommitEffect,
+};
 mod unlaunched;
 mod workflow_tx;
 
 pub(crate) use workflow_tx::{
-    ClaimTransition, FlushStutterRequest, StutterReceipt, WorkflowBatchOutcome, receipt_input_cost,
+    ClaimTransition, FlushStutterRequest, PendingDataCredential, StutterReceipt,
+    WorkflowBatchOutcome, receipt_input_cost,
 };
 
 pub use private_build::{BuildAnchor, BuildRetryConfig};
@@ -81,7 +82,10 @@ pub(crate) use checkpoint_material::{PreparationBinding, RestoreBranchScope, Res
 
 #[cfg(test)]
 use crate::{AdmissionError, AdmissionLimits};
-pub use admission::{CreateAdmission, CreateOptions, Lifetime};
+pub use admission::{
+    CreateAdmission, CreateOptions, InternalAdmission, InternalLocalBinding, InternalTemplate,
+    Lifetime,
+};
 #[cfg(test)]
 use sandproof_protocol::ResourceEvidence;
 
@@ -160,6 +164,7 @@ pub use crate::host_contract::HostEvidence;
 /// borrow across host I/O and receipt commit, so accepted lifecycle decisions
 /// cannot race that side effect. A process lock extends this to restarts.
 pub struct ControllerJournal {
+    db_path: PathBuf,
     journal: Journal,
     namespace: String,
     committed_world: transaction::CommittedWorld,
@@ -734,6 +739,7 @@ impl ControllerJournal {
             .commit()
             .map_err(JournalError::CommitUncertain)?;
         Ok(Self {
+            db_path: path,
             journal,
             committed_world,
             active_host_epoch: None,
@@ -742,25 +748,14 @@ impl ControllerJournal {
         })
     }
 
+    pub(crate) fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
     /// # Errors
     /// Rejects storage or replay errors.
     pub fn world(&self) -> Result<core::World, JournalError> {
         self.committed_world.world(&self.journal.connection)
-    }
-
-    /// Borrow the cached committed world without cloning all sandboxes to read
-    /// a freshly published `Running` activation marker.
-    pub(crate) fn running_activation_marker(
-        &self,
-        sandbox: core::SandboxId,
-    ) -> Result<Option<(core::Generation, core::Epoch)>, JournalError> {
-        self.committed_world
-            .with_world(&self.journal.connection, |world| {
-                world
-                    .sandbox_record(sandbox)
-                    .filter(|row| row.phase == core::Phase::Running && !row.terminal)
-                    .map(|row| (row.generation, row.epoch))
-            })
     }
 
     /// Canonical external IDs are bijective within the persisted namespace.
@@ -877,22 +872,32 @@ impl ControllerJournal {
             &mut self.journal.connection,
             &self.committed_world,
         )?;
+        let mut mutated_sw: (Vec<i64>, u64) = (Vec::new(), 0);
         let Some((id, action, input)) = select_claimable_in_conn(
             &transaction,
             self.active_host_epoch.as_ref(),
             &transaction.world(),
             selected,
             true,
+            Some(&mut mutated_sw),
         )?
         else {
             return Ok(None);
         };
+        if !mutated_sw.0.is_empty() || mutated_sw.1 > 0 {
+            transaction.note_dirty_source_work(&mutated_sw.0, mutated_sw.1);
+            transaction.note_touched_unowned_table("controller_source_work_records");
+            transaction.note_tracked_changes(mutated_sw.1);
+        }
         crashes.hit(CrashPoint::BeforeDispatchClaim)?;
         storage::apply(&transaction, &self.namespace, input)?;
-        transaction.execute(
+        let outbox_changes = transaction.execute(
             "UPDATE outbox SET dispatch_state='dispatched' WHERE id=?1 AND dispatch_state='ready'",
             [id],
-        )?;
+        )? as u64;
+        transaction.note_touched_sandbox(action.identity.sandbox.as_str());
+        transaction.note_tracked_changes(outbox_changes);
+        transaction.note_non_inbox_changes(outbox_changes);
         crashes.hit(CrashPoint::BeforeCommit)?;
         transaction.commit()?;
         crashes.hit(CrashPoint::AfterDispatchClaim)?;
@@ -1081,6 +1086,7 @@ pub(super) fn select_claimable_in_conn(
     world: &core::World,
     selected: Option<core::SandboxId>,
     allow_mutating_claim_hooks: bool,
+    mut mutated_sw: Option<&mut (Vec<i64>, u64)>,
 ) -> Result<Option<(i64, WorkAction<core::EffectId>, core::ControllerInput)>, JournalError> {
     let rows = {
         let mut query = connection.prepare(
@@ -1104,6 +1110,7 @@ pub(super) fn select_claimable_in_conn(
             world,
             &action,
             allow_mutating_claim_hooks,
+            mutated_sw.as_deref_mut(),
         )?
         else {
             continue;
@@ -1113,12 +1120,17 @@ pub(super) fn select_claimable_in_conn(
     Ok(None)
 }
 
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "optional mutable out-parameter carries dirty source-work IDs when claiming"
+)]
 pub(super) fn check_action_claimable(
     connection: &rusqlite::Connection,
     active_host_epoch: Option<&crate::capture::HostEpochObservation>,
     world: &core::World,
     action: &WorkAction<core::EffectId>,
     allow_mutating_claim_hooks: bool,
+    mutated_sw: Option<&mut (Vec<i64>, u64)>,
 ) -> Result<Option<core::ControllerInput>, JournalError> {
     if !lifecycle_inbox::dispatch_epoch_allows(
         connection,
@@ -1156,11 +1168,21 @@ pub(super) fn check_action_claimable(
         core::Command::SealSnapshot { .. } | core::Command::ActivateVm { .. }
     );
     if allow_mutating_claim_hooks || !mutating_hook_cmd {
-        if !lifecycle_inbox::source_work::full::claim(connection, world, action)? {
+        let sw_before = connection.total_changes();
+        let Some(full_ids) = lifecycle_inbox::source_work::full::claim(connection, world, action)?
+        else {
             return Ok(None);
-        }
-        if !lifecycle_inbox::source_work::restore::claim_activation(connection, world, action)? {
+        };
+        let Some(restore_ids) =
+            lifecycle_inbox::source_work::restore::claim_activation(connection, world, action)?
+        else {
             return Ok(None);
+        };
+        let sw_delta = connection.total_changes().saturating_sub(sw_before);
+        if let Some((ids, changes)) = mutated_sw {
+            ids.extend(full_ids);
+            ids.extend(restore_ids);
+            *changes = changes.saturating_add(sw_delta);
         }
     }
     Ok(Some(input))
@@ -1173,12 +1195,21 @@ pub(in crate::controller) fn claim_next_in_tx(
     selected: Option<core::SandboxId>,
 ) -> Result<Option<WorkAction<core::EffectId>>, JournalError> {
     let world = transaction.world();
-    let Some((id, action, input)) =
-        select_claimable_in_conn(transaction, active_host_epoch, &world, selected, true)?
+    let mut sw_mut = (Vec::new(), 0_u64);
+    let Some((id, action, input)) = select_claimable_in_conn(
+        transaction,
+        active_host_epoch,
+        &world,
+        selected,
+        true,
+        Some(&mut sw_mut),
+    )?
     else {
         return Ok(None);
     };
+    transaction.note_dirty_source_work(&sw_mut.0, sw_mut.1);
     storage::apply(transaction, namespace, input)?;
+    let before_outbox = transaction.total_changes();
     let changed = transaction.execute(
         "UPDATE outbox SET dispatch_state='dispatched' WHERE id=?1 AND dispatch_state='ready'",
         [id],
@@ -1186,6 +1217,10 @@ pub(in crate::controller) fn claim_next_in_tx(
     if changed != 1 {
         return Err(JournalError::Conflict);
     }
+    let outbox_delta = transaction.total_changes().saturating_sub(before_outbox);
+    transaction.note_touched_sandbox(action.identity.sandbox.as_str());
+    transaction.note_tracked_changes(outbox_delta);
+    transaction.note_non_inbox_changes(outbox_delta);
     Ok(Some(action))
 }
 
@@ -1215,12 +1250,21 @@ pub(in crate::controller) fn claim_exact_in_tx(
         return Ok(false);
     }
     let world = transaction.world();
-    let Some(input) =
-        check_action_claimable(transaction, active_host_epoch, &world, &action, true)?
+    let mut sw_mut = (Vec::new(), 0_u64);
+    let Some(input) = check_action_claimable(
+        transaction,
+        active_host_epoch,
+        &world,
+        &action,
+        true,
+        Some(&mut sw_mut),
+    )?
     else {
         return Ok(false);
     };
+    transaction.note_dirty_source_work(&sw_mut.0, sw_mut.1);
     storage::apply(transaction, namespace, input)?;
+    let before_outbox = transaction.total_changes();
     let changed = transaction.execute(
         "UPDATE outbox SET dispatch_state='dispatched' WHERE id=?1 AND dispatch_state='ready'",
         [outbox_id],
@@ -1228,6 +1272,10 @@ pub(in crate::controller) fn claim_exact_in_tx(
     if changed != 1 {
         return Err(JournalError::Conflict);
     }
+    let outbox_delta = transaction.total_changes().saturating_sub(before_outbox);
+    transaction.note_touched_sandbox(action.identity.sandbox.as_str());
+    transaction.note_tracked_changes(outbox_delta);
+    transaction.note_non_inbox_changes(outbox_delta);
     Ok(true)
 }
 
@@ -1285,12 +1333,15 @@ where
         &action,
         receipt,
     )?;
-    lifecycle_inbox::source_work::full::save_receipt(
+    let sw_before = transaction.total_changes();
+    let sw_ids = lifecycle_inbox::source_work::full::save_receipt(
         transaction,
         &transaction.world(),
         &action,
         receipt,
     )?;
+    let sw_delta = transaction.total_changes().saturating_sub(sw_before);
+    transaction.note_dirty_source_work(&sw_ids, sw_delta);
     lifecycle_inbox::source_work::restore::save_branch_install(transaction, &action, receipt)?;
     let next = apply_outcome(transaction, namespace, &action, receipt, id)?;
     let command = action.command.command();
@@ -1310,6 +1361,7 @@ where
             .sandbox_record(sandbox)
             .is_some_and(|r| r.terminal && r.phase == core::Phase::Destroyed),
     };
+    let tail_before = transaction.total_changes();
     if release_fork_pin {
         lifecycle_inbox::fork_pins::release_pin_tx(transaction, namespace, sandbox)?;
     }
@@ -1328,6 +1380,11 @@ where
         action.command.command().sandbox(),
         before_receipt,
     )?;
+    let tail_delta = transaction.total_changes().saturating_sub(tail_before);
+    transaction.note_touched_sandbox(action.identity.sandbox.as_str());
+    transaction.note_touched_unowned_table("controller_id_highwaters");
+    transaction.note_tracked_changes(tail_delta);
+    transaction.note_non_inbox_changes(tail_delta);
     Ok((next, true))
 }
 

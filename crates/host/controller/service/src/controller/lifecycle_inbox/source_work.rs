@@ -188,7 +188,9 @@ pub(super) fn digest(bytes: &[u8]) -> ContentDigest {
 #[cfg(test)]
 pub(in crate::controller) use codec::charged_bytes;
 pub(in crate::controller) use codec::remove_retired;
-pub(in crate::controller) use codec::{charged_bytes_from_sizes, validate, validate_with_inbox};
+pub(in crate::controller) use codec::{
+    charged_bytes_from_sizes, validate, validate_dirty_records, validate_with_inbox,
+};
 pub use retirement::MaterialRetirementQuestion;
 pub(in crate::controller) fn validate_terminal_sources(
     connection: &rusqlite::Connection,

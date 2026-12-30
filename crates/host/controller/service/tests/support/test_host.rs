@@ -1,6 +1,4 @@
-//! Original application fixture: controlled host effects, not a second controller.
-#[path = "../../../../../shared/protocol/tests/support/lifecycle.rs"]
-pub mod wire;
+//! Shared application test fixture: controlled host effects, not a second controller.
 #[allow(
     dead_code,
     reason = "original worker helpers serve several component tests"
@@ -9,12 +7,10 @@ pub mod wire;
 mod workflow;
 use sandbox_controller_core as core;
 use sandproof_controller_service::{
-    CreateOptions, HostSlotContext, InternalInboxConfig, InternalTemplate, NeverCrash,
-    WorkerTransportError,
+    CreateOptions, HostSlotContext, InternalTemplate, WorkerTransportError,
     application::{
-        ApplicationConfig, ApplicationError, Clock, ControllerApplication, DataRelay, HostCapacity,
-        HostSlots, LaunchConfiguration, TemplateArtifacts, WorkEvidence, WorkExecution,
-        WorkRecovery, branching::BranchRelayPort,
+        ApplicationError, Clock, DataRelay, HostCapacity, HostSlots, LaunchConfiguration,
+        TemplateArtifacts, WorkEvidence, WorkExecution, WorkRecovery, branching::BranchRelayPort,
     },
     physical_storage::{PhysicalPool, PhysicalStorageProfile},
     template_registry::CandidateVerification,
@@ -22,11 +18,13 @@ use sandproof_controller_service::{
 };
 use sandproof_protocol::{
     WorkAction, WorkReceipt,
-    internal::lifecycle::{Intent, LifecycleRequest},
+    internal::{
+        NodeIdentity,
+        lifecycle::{CreateBinding, Resources},
+    },
 };
 use std::{
     collections::BTreeMap,
-    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicI64, Ordering},
@@ -35,12 +33,50 @@ use std::{
 };
 pub use workflow::complete_fixture;
 
+pub mod wire {
+    use super::{CreateBinding, NodeIdentity, Resources};
+
+    pub fn resources(instances: u64) -> Resources {
+        Resources {
+            instances,
+            cpu: instances,
+            memory_bytes: instances * 1024,
+            disk_bytes: instances * 4096,
+        }
+    }
+
+    pub fn node(name: &str) -> NodeIdentity {
+        NodeIdentity {
+            deployment_id: "fixture-deployment".try_into().unwrap(),
+            node_id: name.try_into().unwrap(),
+            node_generation: 1.try_into().unwrap(),
+        }
+    }
+
+    pub fn binding() -> CreateBinding {
+        CreateBinding {
+            template_revision: "template-revision".try_into().unwrap(),
+            template_digest: [1; 32],
+            resources: resources(1),
+            options: br#"{"env_vars":{},"metadata":{}}"#.to_vec(),
+            startup_deadline_ms: 1000,
+            timeout_ms: 100,
+            max_lifetime_ms: 500,
+        }
+    }
+}
+
+pub struct CreateRequestFixture {
+    pub create: CreateBinding,
+}
+
 pub struct TestClock(pub AtomicI64);
 impl Clock for TestClock {
     fn now_ms(&self) -> Result<i64, ApplicationError> {
         Ok(self.0.load(Ordering::SeqCst))
     }
 }
+
 #[derive(Clone, Copy, Debug, Default)]
 pub enum TestEpoch {
     #[default]
@@ -83,6 +119,7 @@ pub struct State {
     pub source_probe: Option<SourceProbe>,
     pub source_calls: usize,
     pub actions: Vec<WorkAction<core::EffectId>>,
+    pub capture_attempts: Vec<WorkAction<core::EffectId>>,
     pub configurations: BTreeMap<(u64, core::Generation), (String, CreateOptions)>,
     pub lose_activation: bool,
     pub block_prepare: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
@@ -124,6 +161,7 @@ pub struct State {
     pub data_gate_drained_hook: Option<DataGateDrainedHook>,
     pub save_backing_on_release: Option<sandproof_controller_service::HostSaveBacking>,
 }
+
 pub struct TestHost(pub Arc<Mutex<State>>);
 impl WorkEvidence for TestHost {
     type Evidence = workflow::FakeHostEvidence;
@@ -197,6 +235,17 @@ impl WorkExecution for TestHost {
             return Err(WorkerTransportError::ConnectionLost);
         }
         self.execute(action)
+    }
+    fn execute_lifecycle_capture_action(
+        &self,
+        action: &WorkAction<core::EffectId>,
+        _full: &sandproof_controller_service::capture::FullCaptureWorkRequest,
+        _source: &sandproof_controller_service::capture::SourceObservationRequirement,
+        _worker: Option<&sandproof_controller_service::capture::CaptureWorkerBinding>,
+        _committed: Option<&sandproof_controller_service::capture::CommittedCaptureExpectation>,
+    ) -> Result<WorkReceipt<Self::Evidence>, WorkerTransportError> {
+        self.0.lock().unwrap().capture_attempts.push(action.clone());
+        Err(WorkerTransportError::ConnectionLost)
     }
     fn execute(
         &self,
@@ -298,12 +347,19 @@ impl WorkRecovery for TestHost {
         state.terminal_drain_observations += 1;
         let (device, inode) = state.terminal_drain_gate?;
         // Explicit controlled physical-boundary facts, never a real gate test.
-        Some(sandproof_controller_service::capture::TerminatedCaptureObservation::StoppedAndDrained{
-            work_binding:work.binding_digest().ok()?,full_work_binding:work.full().binding_digest().ok()?,
-            seal_action:work.seal_action().clone(),stop_action:work.stop_action().clone(),
-            source:work.source().source.clone(),worker:work.worker().cloned(),host_slot:work.host_slot(),
-            helper_gate_device:device,helper_gate_inode:inode,
-        })
+        Some(
+            sandproof_controller_service::capture::TerminatedCaptureObservation::StoppedAndDrained {
+                work_binding: work.binding_digest().ok()?,
+                full_work_binding: work.full().binding_digest().ok()?,
+                seal_action: work.seal_action().clone(),
+                stop_action: work.stop_action().clone(),
+                source: work.source().source.clone(),
+                worker: work.worker().cloned(),
+                host_slot: work.host_slot(),
+                helper_gate_device: device,
+                helper_gate_inode: inode,
+            },
+        )
     }
     fn observe_lifecycle_original_continue(
         &self,
@@ -320,7 +376,17 @@ impl WorkRecovery for TestHost {
         }
         let stop_pending = matches!(action.command.command(), core::Command::StopVm { sandbox, .. }
             if state.stop_before_effect == Some(*sandbox));
-        (state.actions.contains(action) && !state.observe_unavailable && !stop_pending).then(|| {
+        let executed = state.actions.iter().any(|done| {
+            done == action
+                || (done.identity.logical_action.as_str() == "speculative-0"
+                    && done.command == action.command
+                    && done.identity.sandbox == action.identity.sandbox
+                    && done.identity.operation == action.identity.operation
+                    && done.identity.epoch == action.identity.epoch
+                    && done.identity.generation == action.identity.generation
+                    && done.identity.resource == action.identity.resource)
+        });
+        (executed && !state.observe_unavailable && !stop_pending).then(|| {
             let mut receipt = workflow::success(action);
             if let sandproof_protocol::WorkOutcome::ObservedSuccess(evidence) = &mut receipt.outcome
             {
@@ -650,6 +716,7 @@ impl TemplateArtifacts for TestHost {
         }
     }
 }
+
 pub fn template() -> InternalTemplate {
     let local = TemplateBinding {
         guest: None,
@@ -682,6 +749,7 @@ pub fn template() -> InternalTemplate {
         local,
     }
 }
+
 pub fn compute() -> ComputeLimits {
     ComputeLimits {
         max_vcpus_global: 2,
@@ -690,13 +758,14 @@ pub fn compute() -> ComputeLimits {
         max_memory_bytes_per_tenant: 512 * 1024 * 1024,
     }
 }
-pub fn request() -> LifecycleRequest {
-    let mut r = wire::request(1, 1, Intent::Create);
-    r.create.timeout_ms = 60_000;
-    r.create.max_lifetime_ms = 300_000;
-    r.create.template_digest = template().digest;
-    r.create.resources.memory_bytes = template().local.resources.host_memory_bytes;
-    r.create.options = serde_json::to_vec(&CreateOptions {
+
+pub fn request() -> CreateRequestFixture {
+    let mut create = wire::binding();
+    create.timeout_ms = 60_000;
+    create.max_lifetime_ms = 300_000;
+    create.template_digest = template().digest;
+    create.resources.memory_bytes = template().local.resources.host_memory_bytes;
+    create.options = serde_json::to_vec(&CreateOptions {
         networking: Some(sandproof_controller_service::CreateNetworking {
             allow_internet_access: Some(false),
             network: None,
@@ -704,99 +773,5 @@ pub fn request() -> LifecycleRequest {
         ..CreateOptions::default()
     })
     .unwrap();
-    r
-}
-pub fn application(
-    path: &Path,
-    state: Arc<Mutex<State>>,
-    clock: Arc<TestClock>,
-    provision: bool,
-) -> Arc<ControllerApplication<TestHost>> {
-    application_with_inbox_config(
-        path,
-        state,
-        clock,
-        provision,
-        InternalInboxConfig {
-            node: wire::node("host-a"),
-            max_sandboxes: 2,
-            operations_per_sandbox: 3,
-            max_options_bytes: 128,
-        },
-    )
-}
-
-/// Selected component suites supply their explicit operation/options budget;
-/// the original application and all local admission/recovery logic stay shared.
-pub fn application_with_inbox_config(
-    path: &Path,
-    state: Arc<Mutex<State>>,
-    clock: Arc<TestClock>,
-    provision: bool,
-    inbox: InternalInboxConfig,
-) -> Arc<ControllerApplication<TestHost>> {
-    application_with_cache_config(path, state, clock, provision, inbox, None)
-}
-pub fn application_with_cache_config(
-    path: &Path,
-    state: Arc<Mutex<State>>,
-    clock: Arc<TestClock>,
-    provision: bool,
-    inbox: InternalInboxConfig,
-    cache: Option<sandproof_controller_service::physical_storage::PhysicalTemplateCache>,
-) -> Arc<ControllerApplication<TestHost>> {
-    let reserve = workflow::CLEANUP_BYTES + 1000;
-    let mut host = complete_fixture::host(path, workflow::NAMESPACE, 64, 2 * 1024 * 1024, reserve);
-    if let Some(cache) = cache {
-        let profile = host.physical_storage.as_mut().unwrap();
-        profile.filesystem_overhead_inodes += cache.inode_budget;
-        profile.host_template_caches = vec![cache];
-    }
-    application_with_host_config(path, state, clock, provision, inbox, host)
-}
-
-/// Real original `SQLite` authority with an explicitly selected registered pool.
-pub fn application_with_host_config(
-    path: &Path,
-    state: Arc<Mutex<State>>,
-    clock: Arc<TestClock>,
-    provision: bool,
-    inbox: InternalInboxConfig,
-    host: sandproof_controller_service::BoundedHostConfig,
-) -> Arc<ControllerApplication<TestHost>> {
-    let reserve = workflow::CLEANUP_BYTES + 1000;
-    let mut journal = sandproof_controller_service::ControllerJournal::open_complete(
-        path,
-        workflow::NAMESPACE,
-        host,
-        complete_fixture::maintenance(),
-        0,
-    )
-    .unwrap();
-    if provision {
-        journal
-            .initialize_internal_inbox(inbox, &mut NeverCrash)
-            .unwrap();
-    }
-    let mut limits = workflow::admission_limits();
-    limits.cleanup_reserve_bytes = reserve;
-    limits.max_disk_bytes_global = reserve + 2 * 1024 * 1024;
-    Arc::new(
-        ControllerApplication::new(
-            journal,
-            TestHost(state),
-            ApplicationConfig {
-                public_ipv4_enabled: false,
-                limits,
-                disk_bytes: 4096,
-                file_policy_digest: core::PolicyDigest(1),
-                cpu_count: 1,
-                memory_mb: 128,
-                disk_size_mb: 1,
-                envd_version: "fixed-envd".into(),
-                domain: "example.invalid".into(),
-            },
-        )
-        .with_clock(clock),
-    )
+    CreateRequestFixture { create }
 }

@@ -252,6 +252,15 @@ impl ControllerJournal {
     }
 }
 
+pub(super) fn next_sandbox_id_in_conn(
+    connection: &Connection,
+) -> Result<core::SandboxId, JournalError> {
+    read(connection, SANDBOX, "")?
+        .checked_add(1)
+        .map(core::SandboxId)
+        .ok_or(JournalError::IdentifierExhausted)
+}
+
 pub(super) fn input_high_water(connection: &Connection) -> Result<u64, JournalError> {
     read(connection, "input", "")
 }

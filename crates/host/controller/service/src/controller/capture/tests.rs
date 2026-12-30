@@ -1,5 +1,6 @@
 use super::*;
-use crate::{NeverCrash, finish_admitted_create};
+use crate::NeverCrash;
+use crate::controller::tests_support::finish_admitted_create;
 use sandproof_protocol::{ResourceEvidence, ResourceRef};
 use serde::{Deserialize, Serialize};
 

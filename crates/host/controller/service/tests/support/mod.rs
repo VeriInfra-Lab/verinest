@@ -1,7 +1,7 @@
 use sandbox_controller_core as core;
 use sandproof_controller_service::{
     AdmissionError, AdmissionLimits, ControllerJournal, CrashInjector, DispatchResult,
-    HostEvidence, JournalError, NeverCrash, WorkerTransportError, finish_admitted_create,
+    HostEvidence, JournalError, NeverCrash, WorkerTransportError,
 };
 use sandproof_protocol::{ResourceEvidence, ResourceRef, WorkAction, WorkOutcome, WorkReceipt};
 use serde::{Deserialize, Serialize};
@@ -56,6 +56,121 @@ pub fn admit(
     crashes: &mut impl CrashInjector,
 ) -> Result<core::ControllerDecision, AdmissionError> {
     journal.admit_create(request, 0, 300, 1000, admission_limits(), crashes)
+}
+
+#[allow(
+    dead_code,
+    reason = "shared workflow helper is not used by journal-only test executables"
+)]
+pub fn finish_admitted_create<E, W>(
+    journal: &mut ControllerJournal,
+    sandbox: core::SandboxId,
+    id: core::OperationId,
+    worker: &mut W,
+) -> Result<core::World, JournalError>
+where
+    E: HostEvidence + Serialize + serde::de::DeserializeOwned + PartialEq,
+    W: FnMut(&WorkAction<core::EffectId>) -> Result<WorkReceipt<E>, WorkerTransportError>,
+{
+    let world = journal.world()?;
+    let record = world
+        .sandbox_record(sandbox)
+        .ok_or(JournalError::UnsupportedInput)?;
+    let current = record
+        .current_operation
+        .ok_or(JournalError::UnsupportedInput)?;
+    if current.id != id || current.kind != core::OperationKind::Create || record.terminal {
+        return Err(JournalError::UnsupportedInput);
+    }
+    loop {
+        let world = journal.world()?;
+        match core::workflow::next_step(&world, sandbox) {
+            core::workflow::WorkflowStep::Apply(input) => {
+                journal.apply(*input, &mut NeverCrash)?;
+            }
+            core::workflow::WorkflowStep::Claim => {
+                match journal.dispatch_next_for(sandbox, worker, &mut NeverCrash)? {
+                    DispatchResult::ReceiptRecorded(_) => {}
+                    DispatchResult::NoReadyAction | DispatchResult::OutcomeUnknown { .. } => {
+                        return Err(JournalError::UnresolvedAction);
+                    }
+                }
+            }
+            core::workflow::WorkflowStep::PublishRunning => {
+                let next = journal
+                    .apply(
+                        core::ControllerInput::Publication(core::PublicationInput::Running(
+                            sandbox,
+                        )),
+                        &mut NeverCrash,
+                    )?
+                    .next;
+                if next
+                    .sandbox_record(sandbox)
+                    .is_some_and(|row| row.phase == core::Phase::Destroyed)
+                {
+                    return Err(JournalError::OperationFailed);
+                }
+                return Ok(next);
+            }
+            core::workflow::WorkflowStep::Complete => {
+                let next = journal.world()?;
+                if next
+                    .sandbox_record(sandbox)
+                    .is_some_and(|row| row.phase == core::Phase::Destroyed)
+                {
+                    return Err(JournalError::OperationFailed);
+                }
+                return Ok(next);
+            }
+            core::workflow::WorkflowStep::Blocked => return Err(JournalError::UnresolvedAction),
+        }
+    }
+}
+
+#[allow(
+    dead_code,
+    reason = "shared workflow helper is not used by journal-only test executables"
+)]
+pub fn finish_compensating_create<E, W>(
+    journal: &mut ControllerJournal,
+    sandbox: core::SandboxId,
+    id: core::OperationId,
+    worker: &mut W,
+) -> Result<core::World, JournalError>
+where
+    E: HostEvidence + Serialize + serde::de::DeserializeOwned + PartialEq,
+    W: FnMut(&WorkAction<core::EffectId>) -> Result<WorkReceipt<E>, WorkerTransportError>,
+{
+    let world = journal.world()?;
+    let current = world
+        .sandbox_record(sandbox)
+        .and_then(|row| row.current_operation)
+        .ok_or(JournalError::UnsupportedInput)?;
+    if current.id != id || current.kind != core::OperationKind::Create {
+        return Err(JournalError::UnsupportedInput);
+    }
+    loop {
+        let world = journal.world()?;
+        match core::workflow::next_step(&world, sandbox) {
+            core::workflow::WorkflowStep::Apply(input) => {
+                journal.apply(*input, &mut NeverCrash)?;
+            }
+            core::workflow::WorkflowStep::Claim => {
+                match journal.dispatch_next_for(sandbox, worker, &mut NeverCrash)? {
+                    DispatchResult::ReceiptRecorded(_) => {}
+                    DispatchResult::NoReadyAction | DispatchResult::OutcomeUnknown { .. } => {
+                        return Err(JournalError::UnresolvedAction);
+                    }
+                }
+            }
+            core::workflow::WorkflowStep::PublishRunning => {
+                return Err(JournalError::UnsupportedInput);
+            }
+            core::workflow::WorkflowStep::Complete => return journal.world(),
+            core::workflow::WorkflowStep::Blocked => return Err(JournalError::UnresolvedAction),
+        }
+    }
 }
 
 #[allow(

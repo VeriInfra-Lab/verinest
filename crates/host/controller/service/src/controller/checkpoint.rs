@@ -507,9 +507,14 @@ pub(super) fn prepare_write(
         .as_ref()
         .ok_or(JournalError::UnsupportedStore)?;
     // Do NOT run blocking PRAGMA wal_checkpoint(TRUNCATE) before every write tx.
-    // Non-blocking PASSIVE checkpoint runs only when WAL size exceeds threshold;
-    // RESTART/TRUNCATE runs in background Maintenance when idle.
-    super::capacity::passive_checkpoint_if_needed(connection, cap);
+    // Non-blocking PASSIVE checkpoint runs only when new WAL bytes since the
+    // last completed checkpoint reach threshold, and fails safely with
+    // MaintenanceCapacity if pinned readers let -wal approach max_wal_bytes.
+    super::capacity::passive_checkpoint_if_needed(
+        connection,
+        cap,
+        committed.wal_checkpoint_state(),
+    )?;
     let pre_changes = connection.total_changes();
     let cached_tail = committed
         .tail_summary(pre_changes)
@@ -557,7 +562,11 @@ pub(super) fn prepare_write(
         committed.invalidate();
         commit_housekeeping(tx)?;
         drain_covered(connection, &policy, world, committed)?;
-        super::capacity::passive_checkpoint_if_needed(connection, cap);
+        super::capacity::passive_checkpoint_if_needed(
+            connection,
+            cap,
+            committed.wal_checkpoint_state(),
+        )?;
     }
     Ok(())
 }
@@ -615,7 +624,10 @@ pub(super) fn validate_transaction(tx: &WorldTransaction<'_>) -> Result<(u64, u6
         .as_ref()
         .ok_or(JournalError::UnsupportedStore)?;
     let(count,bytes):(u64,u64)=tx.query_row("SELECT count(*),coalesce(sum(length(input_json)),0) FROM controller_inputs WHERE sequence>?1",[sql(tx.input_start)?],|row|Ok((read_u64(row,0)?,read_u64(row,1)?)))?;
-    if count > cap.max_transaction_inputs || bytes > cap.max_transaction_bytes {
+    let (max_inputs, max_bytes) = tx
+        .batch_tail_headroom()
+        .unwrap_or((cap.max_transaction_inputs, cap.max_transaction_bytes));
+    if count > max_inputs || bytes > max_bytes {
         return Err(JournalError::MaintenanceCapacity);
     }
     Ok((count, bytes))

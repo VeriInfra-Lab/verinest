@@ -50,7 +50,7 @@ impl RestoredDataPins {
     }
 }
 
-impl<H: ControllerHost> Inner<H> {
+impl<H: ControllerHost> Inner<'_, H> {
     pub(super) fn restored_data_pin(
         &self,
         carrier: &HostBranchParent,
@@ -116,7 +116,7 @@ fn route_error(error: JournalError) -> ApplicationError {
 }
 
 fn resolve<H: ControllerHost>(
-    inner: &Inner<H>,
+    inner: &Inner<'_, H>,
     access: RestoredAccess<'_>,
     now: i64,
 ) -> Result<
@@ -224,7 +224,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             &SourceProcessIdentity,
         ) -> Result<(), ApplicationError>,
     ) -> Result<(RestoredDataPermit, String), ApplicationError> {
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         let (carrier, process, assignment) = resolve(
             &inner,
             RestoredAccess {
@@ -241,7 +241,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .host
             .acquire_data_gate(sandbox, carrier.vm(), carrier.generation())?
             .ok_or(ApplicationError::Busy)?;
-        verify(&inner.host, &carrier, &process)?;
+        verify(inner.host, &carrier, &process)?;
         let inner = &mut *inner;
         let pins = inner
             .restored_data_revocations
@@ -299,7 +299,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             &SourceProcessIdentity,
         ) -> Result<(), ApplicationError>,
     ) -> Result<TrackedRelayChild, ApplicationError> {
-        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         if *permit.revoked.borrow() {
             return Err(ApplicationError::NotFound);
         }
@@ -324,7 +324,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         {
             return Err(ApplicationError::NotFound);
         }
-        verify(&inner.host, &carrier, &process)?;
+        verify(inner.host, &carrier, &process)?;
         let reaper = RelayReaper::new()?;
         inner
             .host

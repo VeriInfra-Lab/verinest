@@ -53,7 +53,7 @@ pub(super) fn validate_builder_configuration(
 
 impl<H: ControllerHost> ControllerApplication<H> {
     pub(super) fn lifecycle_capture_admission(
-        inner: &Inner<H>,
+        inner: &Inner<'_, H>,
     ) -> Result<Option<CaptureAdmission>, ApplicationError> {
         let Some(profile) = inner
             .journal
@@ -75,7 +75,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
 
     pub(super) fn validate_publication_admission(
         &self,
-        inner: &Inner<H>,
+        inner: &Inner<'_, H>,
     ) -> Result<(), ApplicationError> {
         self.physical_admission_bytes(inner, &CreateOptions::default(), 0)?;
         let required = full_profile(&inner.journal)?
@@ -89,7 +89,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
 
     pub(super) fn physical_admission_bytes(
         &self,
-        inner: &Inner<H>,
+        inner: &Inner<'_, H>,
         options: &CreateOptions,
         disk_bytes: u64,
     ) -> Result<u64, ApplicationError> {
@@ -111,25 +111,54 @@ impl<H: ControllerHost> ControllerApplication<H> {
         self.physical_capacity_bytes(inner, options, disk_bytes, role)
     }
 
-    /// Internal lifecycle uses the original registered pool, not the removed
-    /// public/private build product's second retry-window metadata or journal.
-    pub(super) fn internal_physical_admission_bytes(
+    /// Lock-free variant backed by immutable `CommittedProjection.static_config`.
+    pub(super) fn internal_physical_admission_bytes_from_projection(
         &self,
-        inner: &Inner<H>,
+        proj: &crate::controller::CommittedProjection,
         options: &CreateOptions,
         disk_bytes: u64,
     ) -> Result<u64, ApplicationError> {
-        let profile = full_profile(&inner.journal)?;
-        let role = profile
-            .pool(inner.journal.deployment_namespace())
-            .map_err(map_journal)?
-            .role;
-        self.physical_capacity_bytes(inner, options, disk_bytes, role)
+        let maintenance = &proj.static_config.maintenance;
+        let bounded = &proj.static_config.host;
+        let namespace = proj.namespace();
+        let capacity = maintenance
+            .capacity
+            .as_ref()
+            .ok_or(ApplicationError::Busy)?;
+        let profile = bounded
+            .physical_storage
+            .as_ref()
+            .ok_or(ApplicationError::Busy)?;
+        let pool = profile.pool(namespace).map_err(map_journal)?;
+        pool.validate_limits(&self.config.limits)
+            .map_err(map_journal)?;
+        if let Some(registry) = &self.registry {
+            profile
+                .validate_registry(namespace, registry.config())
+                .map_err(map_journal)?;
+        }
+        if bounded.maintenance.max_host_slots != pool.max_host_slots
+            || pool
+                .host_metadata_bytes
+                .checked_add(capacity.max_online_storage_bytes)
+                .is_none_or(|need| need > pool.cleanup_reserve_bytes)
+            || options
+                .template
+                .as_ref()
+                .is_some_and(|template| template.kernel.size_bytes > pool.kernel_copy_bytes)
+            || disk_bytes > pool.rootfs_budget_bytes
+        {
+            return Err(ApplicationError::Busy);
+        }
+        self.host.validate_physical_storage(profile, pool)?;
+        profile
+            .create_headroom_bytes(pool, disk_bytes)
+            .map_err(map_journal)
     }
 
     fn physical_capacity_bytes(
         &self,
-        inner: &Inner<H>,
+        inner: &Inner<'_, H>,
         options: &CreateOptions,
         disk_bytes: u64,
         role: PoolRole,

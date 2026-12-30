@@ -1,8 +1,7 @@
 //! A checked, secret-free view of the current inbox and original native world.
 use super::{codec, model::Inbox};
 use crate::{
-    ControllerJournal, HostSlotContext, InternalLocalBinding, InternalNativeAudit, JournalError,
-    LifecycleInboxConfig,
+    ControllerJournal, HostSlotContext, InternalLocalBinding, JournalError, LifecycleInboxConfig,
 };
 use sandbox_controller_core as core;
 use sandproof_protocol::{
@@ -26,6 +25,21 @@ pub struct LifecycleAuditOperation {
     pub confirmed_terminal: Option<TerminalLifecycleObservation>,
     pub local: Option<InternalLocalBinding>,
     pub local_operation: Option<core::OperationId>,
+}
+
+/// Original local state and exact resource references. No secret, environment,
+/// launch path or guest-controlled text is exported.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct InternalNativeAudit {
+    pub sandbox: core::SandboxId,
+    pub owner: core::TenantId,
+    pub phase: core::Phase,
+    pub terminal: bool,
+    pub epoch: u64,
+    pub generation: u64,
+    pub operation: Option<core::OperationId>,
+    pub current_vm: Option<core::VmId>,
+    pub resources: core::ResourceIndex,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

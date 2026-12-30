@@ -1,4 +1,4 @@
-use super::{JournalError, WorkAction, codec, core, matches_action, save};
+use super::{JournalError, WorkAction, codec, core, matches_action, save_returning_ids};
 use crate::HostEvidence;
 use sandproof_protocol::{WorkOutcome, WorkReceipt};
 
@@ -9,15 +9,15 @@ pub(in crate::controller) fn save_receipt<E: HostEvidence>(
     world: &core::World,
     action: &WorkAction<core::EffectId>,
     receipt: &WorkReceipt<E>,
-) -> Result<(), JournalError> {
+) -> Result<Vec<i64>, JournalError> {
     let Some(mut sources) = codec::load(connection)? else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     if !matches!(
         action.command.command(),
         core::Command::SealSnapshot { .. } | core::Command::CommitSnapshot { .. }
     ) {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let Some(record) = sources
         .records
@@ -31,7 +31,7 @@ pub(in crate::controller) fn save_receipt<E: HostEvidence>(
     }
     let capture = record.capture.as_mut().ok_or(JournalError::Conflict)?;
     let WorkOutcome::ObservedSuccess(evidence) = &receipt.outcome else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     let manifest = evidence
         .capture_manifest_digest(action.command.command())
@@ -56,5 +56,5 @@ pub(in crate::controller) fn save_receipt<E: HostEvidence>(
         return Err(JournalError::InvalidHostEvidence);
     }
     super::end::validate_record(record)?;
-    save(connection, &sources)
+    save_returning_ids(connection, &sources)
 }

@@ -713,7 +713,7 @@ pub(super) fn bind_recovery_slots<H: HostSlots>(
 // ControllerApplication's mutex keeps admission and host effects serialized throughout
 // durable release. Route pins drop without taking that mutex; never wait here.
 pub(super) fn release_reclaimed_slots<H: ControllerHost>(
-    inner: &mut Inner<H>,
+    inner: &mut Inner<'_, H>,
 ) -> Result<usize, ApplicationError> {
     let mut pending = 0;
     let world = inner.journal.world().map_err(map_journal)?;
@@ -735,7 +735,7 @@ pub(super) fn release_reclaimed_slots<H: ControllerHost>(
 }
 
 fn try_release_reclaimed_slot<H: ControllerHost>(
-    inner: &mut Inner<H>,
+    inner: &mut Inner<'_, H>,
     context: crate::HostSlotContext,
     resources_reclaimed: bool,
 ) -> Result<bool, ApplicationError> {
@@ -785,10 +785,9 @@ fn try_release_reclaimed_slot<H: ControllerHost>(
     let Inner {
         journal,
         host,
-        crash_hook,
-        ..
+        runtime,
     } = inner;
-    let mut crashes = super::SharedCrashInjector(crash_hook.clone());
+    let mut crashes = super::SharedCrashInjector(runtime.crash_hook.clone());
     match journal.release_host_slot_with_save_backing(
         context,
         |context| {
@@ -826,7 +825,7 @@ fn try_release_reclaimed_slot<H: ControllerHost>(
     }
 }
 
-fn prune_drained_data_routes<H: ControllerHost>(inner: &mut Inner<H>) {
+fn prune_drained_data_routes<H: ControllerHost>(inner: &mut Inner<'_, H>) {
     let drained: Vec<_> = inner
         .data_revocations
         .iter()
@@ -899,17 +898,16 @@ fn close_released_executions(
     reason = "keeps ordered startup recovery and crash-hook plumbing in one lock window"
 )]
 pub(super) fn recover_locked<H: ControllerHost>(
-    inner: &mut Inner<H>,
+    inner: &mut Inner<'_, H>,
     selected: Option<core::SandboxId>,
     clock: &dyn Clock,
 ) -> Result<RecoveryReport, ApplicationError> {
     let Inner {
         journal,
         host,
-        crash_hook,
-        ..
+        runtime,
     } = inner;
-    let mut crashes = super::SharedCrashInjector(crash_hook.clone());
+    let mut crashes = super::SharedCrashInjector(runtime.crash_hook.clone());
     // Expiry is a durable decision, not dependent on guest availability.
     // Once terminal, never try initialization before performing exact stop.
     if selected.is_none() {
@@ -1116,7 +1114,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
     /// # Errors
     /// Shared storage, replay, and commit failures abort startup recovery.
     pub fn recover_on_startup(&self) -> Result<RecoveryReport, ApplicationError> {
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         let mut report = recover_locked(&mut inner, None, self.clock.as_ref())?;
         inner
             .journal

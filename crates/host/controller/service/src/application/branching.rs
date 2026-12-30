@@ -4,8 +4,6 @@ pub mod historical;
 #[cfg(feature = "durable")]
 mod authorization;
 #[cfg(feature = "durable")]
-pub(crate) use authorization::observation_guard;
-#[cfg(feature = "durable")]
 pub use authorization::{HostBranchAuthorizationError, HostBranchObservation};
 
 #[path = "branch_snapshot.rs"]

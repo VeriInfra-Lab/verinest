@@ -11,6 +11,40 @@ use sandproof_protocol::lifecycle::{
 #[path = "refusal_tests.rs"]
 mod tests;
 
+pub(in crate::controller) fn refuse_lifecycle_create_capacity_in_tx(
+    tx: &WorldTransaction<'_>,
+    intent: &AcceptedLifecycleIntent,
+    context: &AuthenticatedCenterContext,
+) -> Result<(LifecycleWorkState, bool), JournalError> {
+    codec::validate(tx, &tx.world())?;
+    let mut inbox = codec::load(tx)?.ok_or(JournalError::UnsupportedStore)?;
+    authenticated(&inbox, intent, context)?;
+    let (s, e) = inbox.find(intent)?.ok_or(JournalError::Conflict)?;
+    if !matches!(intent.request.operation, LifecycleOperation::Create { .. }) {
+        return Err(JournalError::UnsupportedInput);
+    }
+    let state = inbox.state(s, e);
+    // Destroy/admission may have won while physical sampling was outside
+    // the lock. They keep their original responsibility, not a refusal.
+    if !state.current || state.terminal || state.local.is_some() || state.refusal.is_some() {
+        return Ok((state, false));
+    }
+    if inbox.sessions[s]
+        .entries
+        .iter()
+        .any(|entry| entry.local_operation.is_some() || entry.applied_deadline.is_some())
+        || super::source_work::retains_session(tx, &intent.request.binding.session)?
+    {
+        return Err(JournalError::UnresolvedAction);
+    }
+    // The original native create/outbox and this local mapping commit
+    // together. No mapping or local operation exists in this checked row;
+    // later native admission checks this same durable refusal again.
+    inbox.sessions[s].refusal = Some(CreateRefusalReason::Capacity);
+    codec::save_in_tx(tx, &inbox)?;
+    Ok((inbox.state(s, e), true))
+}
+
 impl ControllerJournal {
     // Only the actual low-physical-disk branch or a definite rolled-back native
     // QuotaExceeded calls this method. No HTTP caller supplies a reason flag.
@@ -21,33 +55,10 @@ impl ControllerJournal {
         crashes: &mut impl CrashInjector,
     ) -> Result<LifecycleWorkState, JournalError> {
         let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
-        codec::validate(&tx, &tx.world())?;
-        let mut inbox = codec::load(&tx)?.ok_or(JournalError::UnsupportedStore)?;
-        authenticated(&inbox, intent, context)?;
-        let (s, e) = inbox.find(intent)?.ok_or(JournalError::Conflict)?;
-        if !matches!(intent.request.operation, LifecycleOperation::Create { .. }) {
-            return Err(JournalError::UnsupportedInput);
-        }
-        let state = inbox.state(s, e);
-        // Destroy/admission may have won while physical sampling was outside
-        // the lock. They keep their original responsibility, not a refusal.
-        if !state.current || state.terminal || state.local.is_some() || state.refusal.is_some() {
+        let (state, mutated) = refuse_lifecycle_create_capacity_in_tx(&tx, intent, context)?;
+        if !mutated {
             return Ok(state);
         }
-        if inbox.sessions[s]
-            .entries
-            .iter()
-            .any(|entry| entry.local_operation.is_some() || entry.applied_deadline.is_some())
-            || super::source_work::retains_session(&tx, &intent.request.binding.session)?
-        {
-            return Err(JournalError::UnresolvedAction);
-        }
-        // The original native create/outbox and this local mapping commit
-        // together. No mapping or local operation exists in this checked row;
-        // later native admission checks this same durable refusal again.
-        inbox.sessions[s].refusal = Some(CreateRefusalReason::Capacity);
-        codec::save(&tx, &inbox)?;
-        let state = inbox.state(s, e);
         crashes.hit(CrashPoint::BeforeCommit)?;
         tx.commit()?;
         crashes.hit(CrashPoint::AfterCommit)?;

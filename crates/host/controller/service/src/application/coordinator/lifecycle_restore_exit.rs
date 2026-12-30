@@ -12,10 +12,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         context: &AuthenticatedCenterContext,
     ) -> Result<Option<ResumeObservation>, JournalError> {
         let (before, host) = {
-            let inner = self
-                .inner
-                .lock()
-                .map_err(|_| JournalError::ControllerBusy)?;
+            let inner = self.lock_exclusive()?;
             let now = self
                 .clock
                 .now_ms()
@@ -26,7 +23,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             else {
                 return Ok(None);
             };
-            (candidate, Arc::clone(&inner.host))
+            (candidate, Arc::clone(inner.host))
         };
         let Some(observed) = host.observe_lifecycle_restore_exit(&before.action, &before.work)
         else {
@@ -35,10 +32,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         if !before.matches(&observed) {
             return Ok(None);
         }
-        let inner = self
-            .inner
-            .lock()
-            .map_err(|_| JournalError::ControllerBusy)?;
+        let inner = self.lock_exclusive()?;
         let now = self
             .clock
             .now_ms()

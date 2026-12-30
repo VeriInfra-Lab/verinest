@@ -1,8 +1,6 @@
 use super::*;
-use crate::{
-    AdmissionLimits, BoundedHostConfig, CreateAdmission, MaintenanceConfig, NeverCrash,
-    finish_admitted_create, kill,
-};
+use crate::controller::tests_support::{finish_admitted_create, kill};
+use crate::{AdmissionLimits, BoundedHostConfig, CreateAdmission, MaintenanceConfig, NeverCrash};
 use tempfile::TempDir;
 
 const NS: &str = "0123456789abcdef";

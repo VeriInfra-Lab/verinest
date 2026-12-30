@@ -264,7 +264,11 @@ pub(in crate::controller) fn save_branch_install<E: crate::HostEvidence>(
             )?;
             claim.branch_installed = Some(observed.clone());
             branch_cleanup::fence_revocations(tx, claim)?;
-            codec::save(tx, &sources, sources.max_sessions)
+            let before_sw = tx.total_changes();
+            let ids = codec::save_returning_ids(tx, &sources, sources.max_sessions)?;
+            let delta = tx.total_changes().saturating_sub(before_sw);
+            tx.note_dirty_source_work(&ids, delta);
+            Ok(())
         }
         _ => Err(JournalError::InvalidHostEvidence),
     }
@@ -305,9 +309,9 @@ pub(in crate::controller) fn claim_activation(
     connection: &rusqlite::Connection,
     world: &core::World,
     action: &WorkAction<core::EffectId>,
-) -> Result<bool, JournalError> {
+) -> Result<Option<Vec<i64>>, JournalError> {
     let Some(mut sources) = codec::load(connection)? else {
-        return Ok(true);
+        return Ok(Some(Vec::new()));
     };
     let Some(index) = sources.records.iter().position(|record| {
         record.restore.as_ref().is_some_and(|claim| {
@@ -322,17 +326,17 @@ pub(in crate::controller) fn claim_activation(
                 })
         })
     }) else {
-        return Ok(true);
+        return Ok(Some(Vec::new()));
     };
     let record = &mut sources.records[index];
     let claim = record.restore.as_mut().ok_or(JournalError::CorruptStore)?;
     match decide_activation_claim(claim, action) {
-        ActivationClaimDecision::Reject => Ok(false),
-        ActivationClaimDecision::AllowExisting => Ok(true),
+        ActivationClaimDecision::Reject => Ok(None),
+        ActivationClaimDecision::AllowExisting => Ok(Some(Vec::new())),
         ActivationClaimDecision::RecordNew => {
             claim.activation = Some(action.clone());
-            codec::save(connection, &sources, sources.max_sessions)?;
-            Ok(true)
+            let ids = codec::save_returning_ids(connection, &sources, sources.max_sessions)?;
+            Ok(Some(ids))
         }
     }
 }
@@ -1078,4 +1082,35 @@ pub(in crate::controller) fn permits_resume_input(
             permits_resume_claim(claim, request, row, target_snapshot)
         })
     }))
+}
+
+pub(in crate::controller) fn restore_observation_work_in_conn(
+    tx: &rusqlite::Connection,
+    world: &core::World,
+    inbox: &super::super::model::Inbox,
+    intent: &AcceptedLifecycleIntent,
+    context: &AuthenticatedCenterContext,
+    require_branch_readback: bool,
+) -> Result<RestoreWorkRequest, JournalError> {
+    super::super::authenticated(inbox, intent, context)?;
+    inbox.find(intent)?.ok_or(JournalError::Conflict)?;
+    let sources = codec::load(tx)?.ok_or(JournalError::UnsupportedStore)?;
+    let record = sources
+        .records
+        .iter()
+        .find(|r| r.restore.as_ref().is_some_and(|c| c.intent == *intent))
+        .ok_or(JournalError::UnresolvedAction)?;
+    validate_record(record, world)?;
+    let request = work(record)?;
+    let request = if !require_branch_readback
+        && record
+            .restore
+            .as_ref()
+            .is_some_and(|claim| claim.branch_receipt_at_ms.is_some())
+    {
+        request.for_parent_observation()
+    } else {
+        request
+    };
+    Ok(request)
 }

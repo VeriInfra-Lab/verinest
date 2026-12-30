@@ -10,7 +10,7 @@ use super::{
 impl<H: ControllerHost> ControllerApplication<H> {
     pub(super) fn build_vm_locked(
         &self,
-        inner: &Inner<H>,
+        inner: &Inner<'_, H>,
         tenant: core::TenantId,
         id: &str,
         window: &str,
@@ -83,7 +83,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
 
     pub(super) fn resolve_template(
         &self,
-        inner: &Inner<H>,
+        inner: &Inner<'_, H>,
         tenant: core::TenantId,
         name: &str,
     ) -> Result<Option<TemplateBinding>, ApplicationError> {
@@ -135,8 +135,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         if !self.internal_build_vms || self.registry.is_some() {
             return Err(ApplicationError::NotFound);
         }
-        self.inner
-            .lock()
+        self.lock_exclusive()
             .map_err(|_| ApplicationError::Busy)?
             .journal
             .issue_build_window(
@@ -156,8 +155,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         if !self.internal_build_vms || self.registry.is_some() {
             return Err(ApplicationError::NotFound);
         }
-        self.inner
-            .lock()
+        self.lock_exclusive()
             .map_err(|_| ApplicationError::Busy)?
             .journal
             .close_build_window(
@@ -187,7 +185,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             return Err(ApplicationError::Invalid);
         }
         let owner = tenant_id(tenant)?;
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         let sandbox = request
             .sandbox_id
             .as_deref()
@@ -248,7 +246,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         // identity. Never fall back to searching by the user-supplied build ID.
         let window = window.ok_or(ApplicationError::Conflict)?;
         let tenant = tenant_id(tenant)?;
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         if inner
             .journal
             .build_retry_config()
@@ -319,7 +317,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             return Err(ApplicationError::Invalid);
         }
         let store = self.registry.as_ref().ok_or(ApplicationError::NotFound)?;
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         if let Some(value) = inner
             .journal
             .template_publication(owner.0, candidate)
@@ -426,7 +424,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             return Err(ApplicationError::Invalid);
         }
         self.registry.as_ref().ok_or(ApplicationError::NotFound)?;
-        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         let value = inner
             .journal
             .template_publication(owner.0, candidate)
@@ -445,7 +443,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
     pub fn template(&self, tenant: &str, name: &str) -> Result<TemplateView, ApplicationError> {
         let owner = tenant_id(tenant)?;
         self.registry.as_ref().ok_or(ApplicationError::NotFound)?;
-        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         let value = inner
             .journal
             .resolve_registered_template(owner.0, name)
@@ -471,7 +469,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         self.registry.as_ref().ok_or(ApplicationError::NotFound)?;
         crate::template_registry::query::validate_page(limit, cursor)
             .map_err(|_| ApplicationError::Invalid)?;
-        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         let values = inner
             .journal
             .registered_templates(owner.0)
@@ -515,7 +513,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         {
             return Err(ApplicationError::Invalid);
         }
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         inner
             .journal
             .set_template_alias(owner.0, name, target, expected)
@@ -541,7 +539,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         if !valid_alias(name) {
             return Err(ApplicationError::Invalid);
         }
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         if inner
             .journal
             .delete_template_alias(owner.0, name)

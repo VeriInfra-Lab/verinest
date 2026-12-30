@@ -51,7 +51,11 @@ fn failed_open_releases_local_lease_while_an_inherited_reference_remains() {
     let path = scratch.path().join("controller.db");
     // A real unsupported-format rejection at the same opener used by the
     // formal service. This does not enable historical stores in that service.
-    drop(Journal::open(&path).unwrap());
+    {
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        raw.execute_batch("PRAGMA application_id=0x53504631; PRAGMA user_version=1;")
+            .unwrap();
+    }
     let before = std::fs::read(&path).unwrap();
     let mut inherited = None;
     let failed = (|| -> Result<(), JournalError> {
