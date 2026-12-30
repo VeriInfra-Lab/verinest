@@ -367,20 +367,24 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
             let host = self.clone();
             let templates = Arc::clone(templates);
             let config = config.clone();
-            let target_session = match &candidate {
+            let (target_session, native_sandbox) = match &candidate {
                 Candidate::Create(intent)
                 | Candidate::Renew(intent)
                 | Candidate::Unload(intent)
-                | Candidate::Resume(intent) => Some(
-                    intent
-                        .request
-                        .binding
-                        .session
-                        .as_protocol_id()
-                        .as_str()
-                        .to_owned(),
+                | Candidate::Resume(intent) => (
+                    Some(
+                        intent
+                            .request
+                            .binding
+                            .session
+                            .as_protocol_id()
+                            .as_str()
+                            .to_owned(),
+                    ),
+                    None,
                 ),
-                Candidate::Native(_, _) | Candidate::Maintenance => None,
+                Candidate::Native(sandbox, _) => (None, Some(*sandbox)),
+                Candidate::Maintenance => (None, None),
             };
             workers.spawn(async move {
                 let node = config.node.clone();
@@ -398,14 +402,24 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
                                 .map_err(|_| ApplicationError::OutcomeUnknown)?;
                             false
                         };
+                        let notify_session = if advanced {
+                            match target_session {
+                                Some(session) => Some(session),
+                                None => native_sandbox.and_then(|sandbox| {
+                                    app.lifecycle_session_for_sandbox(sandbox).ok().flatten()
+                                }),
+                            }
+                        } else {
+                            None
+                        };
                         // Preserve business progress counters; a maintenance pass
                         // is neither a public operation nor a missing observation.
-                        Ok((emits_progress.then_some(advanced), advanced))
+                        Ok((emits_progress.then_some(advanced), notify_session))
                     })
                     .await;
                 match outcome {
-                    Ok((worker_outcome, advanced)) => {
-                        if advanced && let Some(session) = target_session.as_deref() {
+                    Ok((worker_outcome, notify_session)) => {
+                        if let Some(session) = notify_session.as_deref() {
                             host.notify_session_changed(session);
                         }
                         Ok(worker_outcome)

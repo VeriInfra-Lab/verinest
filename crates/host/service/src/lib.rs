@@ -66,6 +66,26 @@ fn create_observation_failure(category: &'static str) {
     }
 }
 
+fn resume_observation_failure(category: &'static str) {
+    use std::{io::Write, sync::atomic::Ordering};
+    static EMITTED: AtomicUsize = AtomicUsize::new(0);
+    if EMITTED
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n < 64).then_some(n + 1)
+        })
+        .is_ok()
+    {
+        let unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_millis());
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "host_resume_observation unix_ms={unix_ms:?} cause={category}"
+        );
+    }
+}
+
 const LONG_POLL_RECHECK_SLICE: std::time::Duration = std::time::Duration::from_millis(80);
 const CONTROL_ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
 
@@ -144,9 +164,9 @@ impl HostScalingProfile {
     #[must_use]
     pub fn from_slots_and_cpus(slots: usize, cpus: usize) -> Self {
         Self {
-            max_work: slots.min(cpus).clamp(4, 32),
+            max_work: slots.min(cpus).clamp(4, 64),
             maintenance: 1,
-            terminal_cleanup: (slots / 4).clamp(2, 16),
+            terminal_cleanup: (slots / 4).clamp(2, 32),
             control: (slots / 2).clamp(8, 64),
             observations: slots.clamp(8, 64),
             observation_waiters: (slots * 2).clamp(16, 128),
@@ -361,7 +381,10 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
     ) -> Result<(sandproof_protocol::lifecycle::ResumeObservation, bool), ReceiveError> {
         let permit = status_admission::observe(&self.observations, &self.observation_waiters)
             .await
-            .map_err(|_| ReceiveError::Capacity)?;
+            .map_err(|_| {
+                resume_observation_failure("AdmissionCapacity");
+                ReceiveError::Capacity
+            })?;
         let app = Arc::clone(&self.application);
         let (observation, still_in_progress) = tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -381,9 +404,26 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
                         };
                         (transient, true)
                     }
-                    Err(JournalError::Conflict) => return Err(ReceiveError::Conflict),
-                    Err(JournalError::MaintenanceCapacity) => return Err(ReceiveError::Capacity),
-                    Err(_) => return Err(ReceiveError::Unavailable),
+                    Err(JournalError::Conflict) => {
+                        resume_observation_failure("JournalConflict");
+                        return Err(ReceiveError::Conflict);
+                    }
+                    Err(JournalError::MaintenanceCapacity) => {
+                        resume_observation_failure("JournalCapacity");
+                        return Err(ReceiveError::Capacity);
+                    }
+                    Err(JournalError::UnresolvedAction) => {
+                        resume_observation_failure("JournalUnresolvedAction");
+                        return Err(ReceiveError::Unavailable);
+                    }
+                    Err(ref error) if error.is_transient_busy() => {
+                        resume_observation_failure("JournalBusy");
+                        return Err(ReceiveError::Unavailable);
+                    }
+                    Err(_) => {
+                        resume_observation_failure("JournalUnavailable");
+                        return Err(ReceiveError::Unavailable);
+                    }
                 };
             let still_in_progress = matches!(
                 observation.readiness,
@@ -2580,9 +2620,9 @@ mod long_poll_tests {
         assert_eq!(mid.prewarm_parallel, 8);
 
         let huge = HostScalingProfile::from_slots_and_cpus(256, 128);
-        assert_eq!(huge.max_work, 32);
+        assert_eq!(huge.max_work, 64);
         assert_eq!(huge.maintenance, 1);
-        assert_eq!(huge.terminal_cleanup, 16);
+        assert_eq!(huge.terminal_cleanup, 32);
         assert_eq!(huge.control, 64);
         assert_eq!(huge.observations, 64);
         assert_eq!(huge.observation_waiters, 128);
@@ -2607,5 +2647,54 @@ mod long_poll_tests {
         assert!(!JournalError::MaintenanceCapacity.is_transient_busy());
         assert!(!JournalError::ControllerBusy.is_transient_busy());
         assert!(!JournalError::UnresolvedAction.is_transient_busy());
+    }
+
+    #[tokio::test]
+    async fn native_workflow_advance_resolves_session_and_wakes_waiter_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, host, _base, _clock) = paused_resume_fixture::open_app(&dir.path().join("db"));
+        let create = local::request();
+        let ctx = local::context();
+        host.record_lifecycle(create.clone(), ctx.clone())
+            .await
+            .unwrap();
+        let local = app
+            .advance_lifecycle_create_with_verification(
+                &create,
+                &ctx,
+                Some(local::fixture::template()),
+                local::fixture::compute(),
+                None,
+            )
+            .unwrap()
+            .local
+            .unwrap();
+        let expected_session = create
+            .request
+            .binding
+            .session
+            .as_protocol_id()
+            .as_str()
+            .to_owned();
+        let session = app
+            .lifecycle_session_for_sandbox(local.sandbox)
+            .unwrap()
+            .expect("admitted sandbox must resolve back to its lifecycle session");
+        assert_eq!(session, expected_session);
+        let notify = host.session_notify(&session);
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let started = Instant::now();
+        host.notify_session_changed(&session);
+        tokio::time::timeout(Duration::from_millis(20), notified)
+            .await
+            .expect("targeted session wakeup must fire immediately without 80ms slice delay");
+        assert!(started.elapsed() < Duration::from_millis(20));
+        assert_eq!(
+            app.lifecycle_session_for_sandbox(sandbox_controller_core::SandboxId(999))
+                .unwrap(),
+            None
+        );
     }
 }
