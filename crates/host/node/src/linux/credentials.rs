@@ -199,6 +199,11 @@ pub(super) fn secret_file_name(
     format!("sb-{namespace}-{}-{generation}", sandbox.0)
 }
 
+fn is_memcg_kernel_template(template: &TemplateBinding) -> bool {
+    let (memcg_sha, memcg_bytes) = WorkcheckpointKernel::MemcgStableV1.identity();
+    template.kernel.sha256 == memcg_sha && template.kernel.size_bytes == memcg_bytes
+}
+
 fn approved_hot_template<'a>(
     configured: Option<&'a HotFanoutTemplate>,
     template: Option<&TemplateBinding>,
@@ -212,7 +217,8 @@ fn approved_hot_template<'a>(
         .map_err(|_| "invalid protected template descriptor")?;
     if digest != pin.descriptor_digest {
         if template.template_id == MEMCG_WHOLE_ROOT_TEMPLATE
-            || (template.template_id == "workcheckpoint" && pin.checkpoint_bootstrap)
+            || (template.template_id == "workcheckpoint"
+                && (pin.checkpoint_bootstrap || is_memcg_kernel_template(template)))
         {
             return Err("workcheckpoint differs from the approved descriptor".into());
         }
@@ -281,7 +287,11 @@ pub(super) fn workcheckpoint_boot(
     }) else {
         return Ok((false, None));
     };
+    let is_memcg_kernel = is_memcg_kernel_template(template);
     let Some(pin) = pin.filter(|pin| pin.checkpoint_bootstrap && pin.is_valid()) else {
+        if template.template_id == MEMCG_WHOLE_ROOT_TEMPLATE || is_memcg_kernel {
+            return Err("workcheckpoint MEMCG requires a protected template registration".into());
+        }
         return Ok((false, None));
     };
     if template.canonical_digest().ok() != Some(pin.descriptor_digest) {
@@ -296,9 +306,7 @@ pub(super) fn workcheckpoint_boot(
     {
         return Err("whole-root descriptor requires the training-whole-root-v1 scope".into());
     }
-    let (memcg_sha, memcg_bytes) = WorkcheckpointKernel::MemcgStableV1.identity();
-    let kernel = if template.kernel.sha256 == memcg_sha && template.kernel.size_bytes == memcg_bytes
-    {
+    let kernel = if is_memcg_kernel {
         Some(WorkcheckpointKernel::MemcgStableV1)
     } else if template.kernel.sha256 == sandbox_runtime::WORKCHECKPOINT_LEGACY_KERNEL_SHA256
         && template.kernel.size_bytes == sandbox_runtime::WORKCHECKPOINT_LEGACY_KERNEL_BYTES
@@ -1168,10 +1176,7 @@ mod hot_fanout_tests {
                 workcheckpoint_boot(Some(&pin), Some(&template)).unwrap(),
                 (true, Some(WorkcheckpointKernel::MemcgStableV1))
             );
-            assert_eq!(
-                workcheckpoint_boot(None, Some(&template)).unwrap(),
-                (false, None)
-            );
+            assert!(workcheckpoint_boot(None, Some(&template)).is_err());
             let mut wrong = template.clone();
             wrong.rootfs.sha256 = foreign.into();
             // Mismatched descriptor digest is rejected; matching pin binds the new rootfs/startup.
@@ -1585,16 +1590,13 @@ mod hot_fanout_tests {
             workcheckpoint_boot(selected, Some(&template)).unwrap(),
             (true, Some(kernel))
         );
-        assert_eq!(approved_hot_template(None, Some(&template)).unwrap(), None);
+        assert!(approved_hot_template(None, Some(&template)).is_err());
         let unprotected = HotFanoutTemplate {
             checkpoint_bootstrap: false,
             checkpoint_scope: None,
             ..pin.clone()
         };
-        assert_eq!(
-            workcheckpoint_boot(Some(&unprotected), Some(&template)).unwrap(),
-            (false, None)
-        );
+        assert!(approved_hot_template(Some(&unprotected), Some(&template)).is_err());
 
         // Digest pin binds kernel, rootfs, revision, and envd_version dynamically
         // without hardcoded historical SHA-256 constants.
