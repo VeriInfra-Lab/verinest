@@ -748,6 +748,21 @@ impl ControllerJournal {
         self.committed_world.world(&self.journal.connection)
     }
 
+    /// Borrow the cached committed world without cloning all sandboxes to read
+    /// a freshly published `Running` activation marker.
+    pub(crate) fn running_activation_marker(
+        &self,
+        sandbox: core::SandboxId,
+    ) -> Result<Option<(core::Generation, core::Epoch)>, JournalError> {
+        self.committed_world
+            .with_world(&self.journal.connection, |world| {
+                world
+                    .sandbox_record(sandbox)
+                    .filter(|row| row.phase == core::Phase::Running && !row.terminal)
+                    .map(|row| (row.generation, row.epoch))
+            })
+    }
+
     /// Canonical external IDs are bijective within the persisted namespace.
     /// # Errors
     /// Rejects an invalid identifier.

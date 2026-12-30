@@ -698,14 +698,12 @@ impl<H: ControllerHost> ControllerApplication<H> {
                     if outcome.committed() {
                         sqlite_commits = sqlite_commits.saturating_add(1);
                         if pub_ms.is_some()
-                            && let Ok(world) = inner.journal.world()
-                            && let Some(row) = world.sandbox_record(sandbox)
-                            && row.phase == core::Phase::Running
-                            && !row.terminal
+                            && let Ok(Some(marker)) =
+                                inner.journal.running_activation_marker(sandbox)
                         {
                             inner
                                 .fresh_file_policy_activations
-                                .insert(sandbox.0, (row.generation, row.epoch));
+                                .insert(sandbox.0, marker);
                         }
                     }
                     (outcome, slot_release_ctx)
