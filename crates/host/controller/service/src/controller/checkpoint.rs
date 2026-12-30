@@ -121,13 +121,17 @@ pub(in crate::controller) fn check_encoded_size(
     value: &impl Serialize,
     limit: u64,
 ) -> Result<(), JournalError> {
+    encoded_size_checked(value, limit).map(|_| ())
+}
+
+fn encoded_size_checked(value: &impl Serialize, limit: u64) -> Result<u64, JournalError> {
     let mut writer = CountingWriter {
         count: 0,
         limit: usize::try_from(limit).map_err(|_| JournalError::MaintenanceCapacity)?,
         exceeded: false,
     };
     match serde_json::to_writer(&mut writer, value) {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(writer.count as u64),
         Err(_) if writer.exceeded => Err(JournalError::MaintenanceCapacity),
         Err(error) => Err(error.into()),
     }
@@ -283,6 +287,26 @@ fn envelope(
     Ok(envelope)
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CandidateSizeMemo {
+    pub(super) total_changes: u64,
+    pub(super) exact_bytes: u64,
+    pub(super) accumulated_delta_bytes: u64,
+    pub(super) max_checkpoint_bytes: u64,
+    pub(super) sandbox_count: usize,
+    pub(super) retained_count: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct TailSummary {
+    pub(super) total_changes: u64,
+    pub(super) deleted_through: u64,
+    pub(super) input_cut: u64,
+    pub(super) input_high_water: u64,
+    pub(super) count: u64,
+    pub(super) bytes: u64,
+}
+
 // Refuse a transaction whose candidate cannot become a supported bounded
 // checkpoint. This is not a reservation for every future cleanup transition.
 pub(super) fn validate_candidate(
@@ -293,6 +317,68 @@ pub(super) fn validate_candidate(
     let config = config(connection)?.ok_or(JournalError::UnsupportedStore)?;
     let value = envelope(connection, world, &config)?;
     check_encoded_size(&value, config.max_checkpoint_bytes)
+}
+
+/// Commit-time candidate validation with conservative memoized checkpoint size
+/// tracking. Always validates structural invariants (`released_execution`), and
+/// runs the full `core::checkpoint::capture` + `CountingWriter` JSON sizing
+/// whenever no memo exists, `sandbox_count`/`retained_count` changed, or the
+/// conservative upper bound exceeds 75% of `max_checkpoint_bytes`.
+pub(super) fn validate_candidate_commit(
+    connection: &Connection,
+    world: &core::World,
+    prior: Option<CandidateSizeMemo>,
+    delta_changes: u64,
+    cached_policy: Option<(&MaintenanceConfig, &super::BoundedHostConfig, &str)>,
+) -> Result<CandidateSizeMemo, JournalError> {
+    super::lifecycle_inbox::released_execution::validate_saved(connection, world)?;
+    let owned_policy;
+    let config = if let Some((p, _, _)) = cached_policy {
+        p
+    } else {
+        owned_policy = config(connection)?.ok_or(JournalError::UnsupportedStore)?;
+        &owned_policy
+    };
+    let sandbox_count = world.sandbox_records().len();
+    let retained_count = world
+        .maintenance_state()
+        .map_or(0, core::maintenance::MaintenanceState::retained_count);
+    let current_changes = connection.total_changes();
+    if let Some(memo) = prior {
+        let per_change_upper = config.max_input_bytes.max(4096).saturating_mul(4);
+        let step_delta = delta_changes.saturating_mul(per_change_upper);
+        let next_delta = memo.accumulated_delta_bytes.saturating_add(step_delta);
+        let upper = memo.exact_bytes.saturating_add(next_delta);
+        let threshold = (config.max_checkpoint_bytes / 4).saturating_mul(3);
+        if memo.max_checkpoint_bytes == config.max_checkpoint_bytes
+            && memo.sandbox_count == sandbox_count
+            && memo.retained_count == retained_count
+            && upper <= threshold
+        {
+            if let Some((_, host, _)) = cached_policy {
+                let _ = bounded::validate_contexts(connection, world, host)?;
+                let _ = retirement::witnesses(connection, world)?;
+            }
+            return Ok(CandidateSizeMemo {
+                total_changes: current_changes,
+                exact_bytes: memo.exact_bytes,
+                accumulated_delta_bytes: next_delta,
+                max_checkpoint_bytes: config.max_checkpoint_bytes,
+                sandbox_count,
+                retained_count,
+            });
+        }
+    }
+    let value = envelope(connection, world, config)?;
+    let exact_bytes = encoded_size_checked(&value, config.max_checkpoint_bytes)?;
+    Ok(CandidateSizeMemo {
+        total_changes: current_changes,
+        exact_bytes,
+        accumulated_delta_bytes: 0,
+        max_checkpoint_bytes: config.max_checkpoint_bytes,
+        sandbox_count,
+        retained_count,
+    })
 }
 
 fn write_checkpoint(
@@ -359,9 +445,10 @@ impl ControllerJournal {
         &mut self,
         crashes: &mut impl CrashInjector,
     ) -> Result<CheckpointInfo, JournalError> {
-        let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
+        let mut tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
         let config = config(&tx)?.ok_or(JournalError::UnsupportedInput)?;
         let info = write_checkpoint(&tx, &tx.world(), &config)?;
+        tx.note_checkpoint_written();
         crashes.hit(CrashPoint::BeforeCommit)?;
         tx.commit()?;
         crashes.hit(CrashPoint::AfterCommit)?;
@@ -402,7 +489,7 @@ pub(super) fn prepare_write(
     world: &core::World,
     committed: &super::transaction::CommittedWorld,
 ) -> Result<(), JournalError> {
-    let policy = config(connection)?.ok_or(JournalError::UnsupportedStore)?;
+    let policy = committed.static_config(connection)?.maintenance.clone();
     let cap = policy
         .capacity
         .as_ref()
@@ -411,13 +498,35 @@ pub(super) fn prepare_write(
     // Non-blocking PASSIVE checkpoint runs only when WAL size exceeds threshold;
     // RESTART/TRUNCATE runs in background Maintenance when idle.
     super::capacity::passive_checkpoint_if_needed(connection, cap);
-    drain_covered(connection, &policy, world, committed)?;
-    let cut: u64 = connection.query_row(
-        "SELECT input_cut FROM controller_checkpoint WHERE id=1",
-        [],
-        |row| read_u64(row, 0),
-    )?;
-    let (count,bytes):(u64,u64)=connection.query_row("SELECT count(*),coalesce(sum(length(input_json)),0) FROM controller_inputs WHERE sequence>?1",[sql(cut)?],|row|Ok((read_u64(row,0)?,read_u64(row,1)?)))?;
+    let pre_changes = connection.total_changes();
+    let cached_tail = committed
+        .tail_summary(pre_changes)
+        .filter(|tail| tail.deleted_through == tail.input_cut);
+    let (count, bytes) = if let Some(tail) = cached_tail {
+        (tail.count, tail.bytes)
+    } else {
+        drain_covered(connection, &policy, world, committed)?;
+        let (cut, floor): (u64, u64) = connection.query_row(
+            "SELECT input_cut,deleted_through FROM controller_checkpoint,controller_checkpoint_gc WHERE controller_checkpoint.id=1 AND controller_checkpoint_gc.id=1",
+            [],
+            |row| Ok((read_u64(row, 0)?, read_u64(row, 1)?)),
+        )?;
+        let high = allocators::input_high_water(connection)?;
+        let (count, bytes): (u64, u64) = connection.query_row(
+            "SELECT count(*),coalesce(sum(length(input_json)),0) FROM controller_inputs WHERE sequence>?1",
+            [sql(cut)?],
+            |row| Ok((read_u64(row, 0)?, read_u64(row, 1)?)),
+        )?;
+        committed.set_tail_summary(TailSummary {
+            total_changes: connection.total_changes(),
+            deleted_through: floor,
+            input_cut: cut,
+            input_high_water: high,
+            count,
+            bytes,
+        });
+        (count, bytes)
+    };
     if count
         .checked_add(cap.max_transaction_inputs)
         .is_none_or(|n| n > policy.max_tail_inputs)
@@ -481,14 +590,25 @@ fn drain_covered(
     }
 }
 
-pub(super) fn validate_transaction(tx: &WorldTransaction<'_>) -> Result<(), JournalError> {
-    let policy = config(tx)?.ok_or(JournalError::UnsupportedStore)?;
-    let cap = policy.capacity.ok_or(JournalError::UnsupportedStore)?;
+pub(super) fn validate_transaction(
+    tx: &WorldTransaction<'_>,
+) -> Result<(u64, u64), JournalError> {
+    let owned_policy;
+    let policy = if let Some(cached) = tx.cached_static_config() {
+        &cached.maintenance
+    } else {
+        owned_policy = config(tx)?.ok_or(JournalError::UnsupportedStore)?;
+        &owned_policy
+    };
+    let cap = policy
+        .capacity
+        .as_ref()
+        .ok_or(JournalError::UnsupportedStore)?;
     let(count,bytes):(u64,u64)=tx.query_row("SELECT count(*),coalesce(sum(length(input_json)),0) FROM controller_inputs WHERE sequence>?1",[sql(tx.input_start)?],|row|Ok((read_u64(row,0)?,read_u64(row,1)?)))?;
     if count > cap.max_transaction_inputs || bytes > cap.max_transaction_bytes {
         return Err(JournalError::MaintenanceCapacity);
     }
-    Ok(())
+    Ok((count, bytes))
 }
 
 /// Current durable input frontiers, read in one validated recovery snapshot.

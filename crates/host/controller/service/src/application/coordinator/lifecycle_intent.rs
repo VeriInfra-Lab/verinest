@@ -592,11 +592,25 @@ impl<H: ControllerHost> ControllerApplication<H> {
             let credential =
                 observe_checkpoint_listener(&inner, context, &candidate.view, selected, now).ok();
             let restore = if matches!(intent.request.operation, LifecycleOperation::Resume { .. }) {
-                Some(inner.journal.lifecycle_restore_observation_work(
+                match inner.journal.lifecycle_restore_observation_work(
                     intent,
                     context,
                     require_branch_readback,
-                )?)
+                ) {
+                    Ok(work) => Some(work),
+                    Err(JournalError::UnresolvedAction) => {
+                        // Post-pause cleanup or pre-restore transition: this
+                        // Resume is authenticated and non-terminal, so return
+                        // `Pending(OriginalEvidenceMissing)` rather than a hard
+                        // 503 (`ReceiveError::Unavailable`).
+                        let mut view = candidate.view;
+                        view.readiness = crate::CreateReadiness::Pending(
+                            crate::CreateReadinessPending::OriginalEvidenceMissing,
+                        );
+                        return Ok(view);
+                    }
+                    Err(error) => return Err(error),
+                }
             } else {
                 None
             };

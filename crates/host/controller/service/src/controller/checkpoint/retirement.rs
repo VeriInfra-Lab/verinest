@@ -102,22 +102,74 @@ pub(in crate::controller) fn witnesses(
     connection: &Connection,
     world: &core::World,
 ) -> Result<Vec<HostReleaseWitness>, JournalError> {
-    let namespace = namespace(connection)?;
     let mut statement =
         connection.prepare("SELECT sandbox_id,witness_json FROM controller_release_witnesses")?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let namespace = namespace(connection)?;
+    let high_water = allocators::input_high_water(connection)?;
+    // Build all (sandbox, generation) -> HostBinding entries in a single pass
+    // over `world.operation_records()` instead of scanning all operations once
+    // per witness row (O(K * ops) instead of O(K^2 * ops)).
+    let mut bindings_map: BTreeMap<(u64, u64), Option<HostBinding>> = BTreeMap::new();
+    for (key, operation) in world.operation_records() {
+        if !matches!(
+            operation.operation.kind,
+            core::OperationKind::Create | core::OperationKind::Resume
+        ) {
+            continue;
+        }
+        let Some(row) = world.sandbox_record(key.sandbox) else {
+            continue;
+        };
+        let plan = world
+            .operation_plan(*key)
+            .ok_or(JournalError::CorruptStore)?;
+        match (plan.vm, plan.slot) {
+            (Some(vm), Some(network)) => {
+                let entry = bindings_map
+                    .entry((key.sandbox.0, plan.generation))
+                    .or_insert(None);
+                if entry.is_some() {
+                    return Err(JournalError::CorruptStore);
+                }
+                *entry = Some(HostBinding {
+                    owner: row.owner,
+                    sandbox: key.sandbox,
+                    generation: plan.generation,
+                    vm,
+                    network,
+                });
+            }
+            (None, None) => {}
+            _ => return Err(JournalError::CorruptStore),
+        }
+    }
     let mut values = BTreeMap::new();
-    for row in statement.query_map([], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
-    })? {
-        let (id, bytes) = row?;
+    for (id, bytes) in rows {
         let witness: HostReleaseWitness = serde_json::from_slice(&bytes)?;
         let binding = witness.context.binding;
+        let Some(record) = world.sandbox_record(binding.sandbox) else {
+            return Err(JournalError::CorruptStore);
+        };
+        if binding.generation == 0 || binding.generation > record.generation {
+            return Err(JournalError::CorruptStore);
+        }
+        let expected_binding = bindings_map
+            .get(&(binding.sandbox.0, binding.generation))
+            .copied()
+            .flatten();
         if serde_json::to_vec(&witness)? != bytes
             || super::super::identity::sandbox_id(&namespace, binding.sandbox)?.as_str() != id
-            || world.sandbox_record(binding.sandbox).is_none()
-            || execution_binding(world, binding.sandbox, binding.generation)? != Some(binding)
+            || expected_binding != Some(binding)
             || witness.input_sequence == 0
-            || witness.input_sequence > allocators::input_high_water(connection)?
+            || witness.input_sequence > high_water
             || values.insert(binding.sandbox.0, witness).is_some()
         {
             return Err(JournalError::CorruptStore);

@@ -164,6 +164,21 @@ impl JournalError {
                 | Self::ObsoleteReceipt
         )
     }
+
+    /// Returns true only for strictly transient lock contention (`SQLITE_BUSY`
+    /// or `SQLITE_LOCKED`) where a bounded retry/wait is safe. Storage
+    /// corruption, unsupported schema, conflicts, and poisoned locks return false.
+    #[must_use]
+    pub fn is_transient_busy(&self) -> bool {
+        #[cfg(feature = "durable")]
+        if let Self::Sqlite(rusqlite::Error::SqliteFailure(code, _)) = self {
+            return matches!(
+                code.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            );
+        }
+        false
+    }
 }
 
 impl Display for JournalError {

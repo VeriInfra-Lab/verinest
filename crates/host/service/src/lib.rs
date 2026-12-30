@@ -349,19 +349,42 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
         context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
     ) -> Result<(sandproof_protocol::lifecycle::ResumeObservation, bool), ReceiveError> {
+        self.observe_resume_with_in_progress_inner(intent, context, false)
+            .await
+    }
+
+    async fn observe_resume_with_in_progress_inner(
+        &self,
+        intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+        park_on_transient_busy: bool,
+    ) -> Result<(sandproof_protocol::lifecycle::ResumeObservation, bool), ReceiveError> {
         let permit = status_admission::observe(&self.observations, &self.observation_waiters)
             .await
             .map_err(|_| ReceiveError::Capacity)?;
         let app = Arc::clone(&self.application);
         let (observation, still_in_progress) = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let (observation, transient_not_running) = app
+            let (observation, transient_not_running) = match app
                 .observe_lifecycle_resume_with_in_progress(&intent, &context)
-                .map_err(|error| match error {
-                    JournalError::Conflict => ReceiveError::Conflict,
-                    JournalError::MaintenanceCapacity => ReceiveError::Capacity,
-                    _ => ReceiveError::Unavailable,
-                })?;
+            {
+                Ok(value) => value,
+                Err(ref error)
+                    if park_on_transient_busy
+                        && (error.is_transient_busy()
+                            || matches!(error, JournalError::RevisionConflict)) =>
+                {
+                    let transient = sandproof_protocol::lifecycle::ResumeObservation {
+                        request: intent.clone(),
+                        current_request: intent,
+                        readiness: sandproof_protocol::lifecycle::CurrentResumeReadiness::NotRunning,
+                    };
+                    (transient, true)
+                }
+                Err(JournalError::Conflict) => return Err(ReceiveError::Conflict),
+                Err(JournalError::MaintenanceCapacity) => return Err(ReceiveError::Capacity),
+                Err(_) => return Err(ReceiveError::Unavailable),
+            };
             let still_in_progress = matches!(
                 observation.readiness,
                 sandproof_protocol::lifecycle::CurrentResumeReadiness::Pending
@@ -1024,7 +1047,7 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
             session_notified.as_mut().enable();
             global_notified.as_mut().enable();
             let (observation, still_in_progress) = self
-                .observe_resume_with_in_progress(intent.clone(), context.clone())
+                .observe_resume_with_in_progress_inner(intent.clone(), context.clone(), true)
                 .await?;
             if !still_in_progress {
                 return Ok(observation);
@@ -2564,5 +2587,25 @@ mod long_poll_tests {
         assert_eq!(huge.observations, 64);
         assert_eq!(huge.observation_waiters, 128);
         assert_eq!(huge.prewarm_parallel, 8);
+    }
+
+    #[test]
+    fn journal_error_is_transient_busy_only_matches_sqlite_lock_contention() {
+        let busy = JournalError::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            None,
+        ));
+        let locked = JournalError::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_LOCKED),
+            None,
+        ));
+        assert!(busy.is_transient_busy());
+        assert!(locked.is_transient_busy());
+        assert!(!JournalError::CorruptStore.is_transient_busy());
+        assert!(!JournalError::UnsupportedStore.is_transient_busy());
+        assert!(!JournalError::Conflict.is_transient_busy());
+        assert!(!JournalError::MaintenanceCapacity.is_transient_busy());
+        assert!(!JournalError::ControllerBusy.is_transient_busy());
+        assert!(!JournalError::UnresolvedAction.is_transient_busy());
     }
 }
