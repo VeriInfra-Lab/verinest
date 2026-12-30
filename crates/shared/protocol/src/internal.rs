@@ -1,9 +1,6 @@
 //! Center/host wire identity. No local VM algorithm or transport is defined here.
-//!
-//! A successful probe confirms only the authenticated protocol binding, never
-//! storage health, admission, VM readiness, or a durable lifecycle result.
 
-use crate::{DeploymentId, NodeId, OperationId, SandboxId, TenantId};
+use crate::{DeploymentId, NodeId};
 use serde::{Deserialize, Serialize};
 use std::{error::Error, fmt};
 
@@ -29,8 +26,6 @@ impl ContractVersions {
         }
     }
 }
-pub const PROBE_PATH: &str = "/internal/probe";
-pub const PROBE_BODY_BYTES: usize = 4096;
 /// Namespace-specific data requests use the original envd URI after this prefix.
 /// The only routable destination is the node's original, authorized namespace.
 pub const DATA_PATH_PREFIX: &str = "/internal/data";
@@ -38,7 +33,6 @@ pub const DATA_IDENTITY_HEADER: &str = "x-sandproof-control-identity";
 pub const DATA_IDENTITY_BYTES: usize = 2048;
 
 pub mod lifecycle;
-pub mod window;
 
 /// Independent of the local core's epoch/generation and Redis revision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -104,120 +98,6 @@ pub struct NodeIdentity {
     pub deployment_id: DeploymentId,
     pub node_id: NodeId,
     pub node_generation: PositiveCounter,
-}
-
-/// Complete lifecycle binding; validating it does NOT authorize execution.
-/// The future durable operation record must also bind canonical parameters,
-/// request window, current intent and local instance identity.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ControlIdentity {
-    pub protocol_version: u16,
-    pub node: NodeIdentity,
-    pub tenant_id: TenantId,
-    pub sandbox_id: SandboxId,
-    pub operation_id: OperationId,
-    pub intent_version: PositiveCounter,
-    /// A bounded protected inbox position, not a native VM or public identifier.
-    pub retention_slot: u16,
-    /// Incarnation of this ONE retention slot, never a node-wide window.
-    pub request_window: PositiveCounter,
-}
-
-impl ControlIdentity {
-    /// # Errors
-    /// Rejects unknown protocol versions and a foreign registered node binding.
-    pub fn validate_node(&self, expected: &NodeIdentity) -> Result<(), InternalError> {
-        validate_version(self.protocol_version)?;
-        validate_node(&self.node, expected)?;
-        if self.retention_slot == 0 {
-            return Err(InternalError::BindingMismatch);
-        }
-        Ok(())
-    }
-
-    /// # Errors
-    /// Rejects any mismatch, including owner, operation, intent and window.
-    pub fn validate_response(&self, expected: &Self) -> Result<(), InternalError> {
-        self.validate_node(&expected.node)?;
-        expected.validate_node(&expected.node)?;
-        if self == expected {
-            Ok(())
-        } else {
-            Err(InternalError::BindingMismatch)
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProbeRequest {
-    pub protocol_version: u16,
-    pub node: NodeIdentity,
-    /// Correlates this read-only call; not a persisted lifecycle operation.
-    pub request_id: OperationId,
-}
-
-impl ProbeRequest {
-    /// # Errors
-    /// Rejects unknown protocol and foreign deployment/node/generation.
-    pub fn validate(&self, expected: &NodeIdentity) -> Result<(), InternalError> {
-        validate_version(self.protocol_version)?;
-        validate_node(&self.node, expected)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProbeResponse {
-    pub protocol_version: u16,
-    pub node: NodeIdentity,
-    pub request_id: OperationId,
-}
-
-impl ProbeResponse {
-    /// Called only after transport authenticates the registered center peer.
-    /// # Errors
-    /// Rejects a request for any other host identity or protocol.
-    pub fn for_request(
-        request: &ProbeRequest,
-        expected: &NodeIdentity,
-    ) -> Result<Self, InternalError> {
-        request.validate(expected)?;
-        Ok(Self {
-            protocol_version: INTERNAL_PROTOCOL_VERSION,
-            node: expected.clone(),
-            request_id: request.request_id.clone(),
-        })
-    }
-
-    /// # Errors
-    /// Rejects an unrelated or stale response, even over a valid TLS channel.
-    pub fn validate_for(&self, request: &ProbeRequest) -> Result<(), InternalError> {
-        request.validate(&self.node)?;
-        validate_version(self.protocol_version)?;
-        if self.request_id == request.request_id {
-            Ok(())
-        } else {
-            Err(InternalError::BindingMismatch)
-        }
-    }
-}
-
-fn validate_version(version: u16) -> Result<(), InternalError> {
-    if version == INTERNAL_PROTOCOL_VERSION {
-        Ok(())
-    } else {
-        Err(InternalError::UnsupportedVersion)
-    }
-}
-
-fn validate_node(actual: &NodeIdentity, expected: &NodeIdentity) -> Result<(), InternalError> {
-    if actual == expected {
-        Ok(())
-    } else {
-        Err(InternalError::BindingMismatch)
-    }
 }
 
 /// Fixed diagnostic classes; never echo private certificate/body details.

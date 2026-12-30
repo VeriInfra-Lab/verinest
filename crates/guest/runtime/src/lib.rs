@@ -49,3 +49,36 @@ pub use process::{
 };
 #[cfg(target_os = "linux")]
 pub use spec::{Credentials, LaunchSpec, ProcessLimits, PtySize};
+
+/// Set the kernel `CLOCK_REALTIME` wall clock directly via `clock_settime(2)`.
+/// Strictly fail-closed on invalid/overflowing timestamps or `EPERM`.
+/// # Errors
+/// Returns an `io::Error` if `timestamp_unix_ms` is zero/unrepresentable or if
+/// the kernel rejects `clock_settime(CLOCK_REALTIME)`.
+#[cfg(unix)]
+pub fn set_realtime_clock_unix_ms(timestamp_unix_ms: u64) -> std::io::Result<()> {
+    if timestamp_unix_ms == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "zero timestamp",
+        ));
+    }
+    let secs = rustix::time::Secs::try_from(timestamp_unix_ms / 1000).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "timestamp seconds overflow",
+        )
+    })?;
+    let nanos =
+        rustix::time::Nsecs::try_from((timestamp_unix_ms % 1000) * 1_000_000).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "timestamp nanos overflow")
+        })?;
+    rustix::time::clock_settime(
+        rustix::time::ClockId::Realtime,
+        rustix::time::Timespec {
+            tv_sec: secs,
+            tv_nsec: nanos,
+        },
+    )
+    .map_err(std::io::Error::from)
+}

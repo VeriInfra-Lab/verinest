@@ -1,8 +1,6 @@
 //! Pure current-contract regressions, not network, durable stores or KVM retirement.
 use super::*;
-use sandproof_protocol::internal::{
-    lifecycle::RESULT_CONFIRMATION_BODY_BYTES, window::RETENTION_LANE_BYTES,
-};
+use crate::RETENTION_LANE_BYTES;
 use sandproof_protocol::lifecycle::{
     ClosedLifecycleWindow, LifecycleWindowClose, RENEWAL_CONFIRMATION_BODY_BYTES,
     TERMINAL_RESULT_BODY_BYTES,
@@ -40,21 +38,18 @@ fn future_envelope_explicitly_reserves_confirmations_and_every_retention_lane() 
         * (b.max_options_bytes as usize * 8
             + usize::from(b.operations_per_sandbox) * (8192 + 128)
             + 8192
-            + RESULT_CONFIRMATION_BODY_BYTES
+            + TERMINAL_RESULT_BODY_BYTES
             + RENEWAL_CONFIRMATION_BODY_BYTES
             + TERMINAL_RESULT_BODY_BYTES
-            + 256)
+            + 512)
         + usize::from(b.max_nodes)
             * (4096
                 + usize::from(b.max_templates_per_node) * 512
                 + usize::from(b.max_sandboxes) * RETENTION_LANE_BYTES)
-        + usize::from(b.max_sandboxes) * 256
-        + 8192;
-    assert_eq!(b.required_block_bytes(), expected);
-    assert_eq!(
-        image.required_authority_bytes(),
-        expected + image.tenants.len() * (2 * 512) + 8192
-    );
+        + image.tenants.len() * 1024
+        + 16_384;
+    assert_eq!(b.required_block_bytes(image.tenants.len()), expected);
+    assert_eq!(image.required_authority_bytes(), expected);
 
     // Verify 64 sandboxes × 32 ops fits comfortably inside 64 MiB.
     let scale_bounds = Bounds {

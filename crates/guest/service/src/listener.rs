@@ -22,13 +22,15 @@ mod rejection;
 #[cfg(test)]
 mod tests;
 
-/// Trusted transport configuration, with no production defaults. The absolute
-/// connection lifetime covers headers, body, handler, response and keep-alive;
-/// it is never restarted by bytes or another request. Closing transport does
-/// not establish that a file effect or command stopped, and never retries it.
-/// After an unread body is abandoned, closing discards at most `buffer_bytes`
-/// additional raw bytes, using a 1024-byte scratch buffer and at most
-/// `header_timeout` more time, still clipped by the original connection deadline.
+/// Trusted transport configuration, with no production defaults. `connection_timeout`
+/// bounds idle socket inactivity (refreshed on socket read/write progress and paused
+/// while a post-body handler or quiet `application/connect+` response stream is active,
+/// while still expiring stalled partial request bodies, stalled non-Connect responses,
+/// and shutdown drains). Closing transport does not establish that a file effect or
+/// command stopped, and never retries it. After an unread body is abandoned, closing
+/// discards at most `buffer_bytes` additional raw bytes, using a 1024-byte scratch
+/// buffer and at most `header_timeout` more time, still clipped by the active idle
+/// deadline.
 #[derive(Clone, Copy, Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Limits {

@@ -19,7 +19,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CommittedDriver
         Self::snapshot(self)
     }
     fn drive_committed(&self, request: &AcceptedLifecycleIntent) -> Result<(), PortError> {
-        self.reconcile_lifecycle_intent(request, self.reply_deadline()?)
+        self.reconcile_lifecycle_intent_with_wait(request, self.reply_deadline()?, true)
             .map(|_| ())
     }
     fn destroy_exact(

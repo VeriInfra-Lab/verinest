@@ -99,6 +99,67 @@ struct CheckpointFixtureCapacity {
     freeze_budget: usize,
 }
 
+fn base_whole_root_material() -> sandproof_protocol::checkpoint::host::WholeRootSaveMaterial {
+    sandproof_protocol::checkpoint::host::WholeRootSaveMaterial {
+        template: ContentDigest::from_sha256(descriptor("base", None).canonical_digest().unwrap()),
+        base: digest(0x22),
+        tool: digest(3),
+        writer_runtime: digest(4),
+        mount_rules: digest(5),
+        capture_policy: digest(6),
+    }
+}
+
+fn save_adoption_for(
+    plan: &sandproof_center_service::checkpoint::CheckpointPlan,
+    manifest: ContentDigest,
+    adoption: ContentDigest,
+    reserved_bytes: u64,
+    physical_parents: Vec<sandproof_center_service::checkpoint::MaterialParent>,
+) -> sandproof_protocol::checkpoint::host::SaveAdoption {
+    let Allocation::Save {
+        checkpoint,
+        scope,
+        storage_bytes,
+    } = &plan.allocation
+    else {
+        unreachable!("expected save plan");
+    };
+    sandproof_protocol::checkpoint::host::SaveAdoption {
+        intent: sandproof_protocol::checkpoint::host::SaveIntent {
+            node: plan.host.clone(),
+            operation: plan.operation.clone(),
+            request: plan.request.clone(),
+            checkpoint: checkpoint.clone(),
+            template_revision: plan.template_revision.clone(),
+            scope: scope.clone(),
+            storage_bytes: (*storage_bytes).try_into().unwrap(),
+            lifecycle_version: plan.lifecycle_version.unwrap(),
+            checkpoint_expires_at_ms: plan.checkpoint_expires_at_ms.unwrap(),
+            physical_parents: plan.physical_parents.clone(),
+        },
+        manifest,
+        adoption,
+        reserved_bytes: reserved_bytes.try_into().unwrap(),
+        physical_parents,
+        whole_root_material: Some(base_whole_root_material()),
+    }
+}
+
+fn observe_whole_root_save(
+    authority: &SharedBusinessAuthority,
+    host: &sandproof_protocol::internal::NodeIdentity,
+    plan: sandproof_center_service::checkpoint::CheckpointPlan,
+    manifest: ContentDigest,
+    adoption: ContentDigest,
+    reserved_bytes: u64,
+    physical_parents: Vec<sandproof_center_service::checkpoint::MaterialParent>,
+    now_ms: u64,
+) -> Result<(), PortError> {
+    let receipt = save_adoption_for(&plan, manifest, adoption, reserved_bytes, physical_parents);
+    authority.observe_checkpoint_save_adoption(host, plan, receipt, now_ms)
+}
+
 fn checkpoint_authority_sized(
     fixture: &Engine,
     proxy: &reply_loss::ReplyLoss,
@@ -110,7 +171,7 @@ fn checkpoint_authority_sized(
     let mut state = envelope_with_owners(owners);
     state.metadata = state
         .metadata
-        .with_checkpoint_owner_retention(
+        .with_registered_checkpoint_versions(
             CheckpointLimits {
                 max_operations: capacity.max_operations,
                 max_storage_bytes_per_owner: 100,
@@ -120,6 +181,7 @@ fn checkpoint_authority_sized(
                 result_retention_ms: 2000,
             },
             vec!["base-r1".try_into().unwrap()],
+            vec![("base-r1".try_into().unwrap(), base_whole_root_material())],
             owner_retention,
         )
         .unwrap();
@@ -205,7 +267,9 @@ fn save(
         },
         Allocation::Save {
             checkpoint: checkpoint.clone(),
-            scope: "workspace".try_into().unwrap(),
+            scope: sandproof_protocol::checkpoint::host::WHOLE_ROOT_SCOPE
+                .try_into()
+                .unwrap(),
             storage_bytes: 100,
         },
         checkpoint,
@@ -329,49 +393,81 @@ fn original_key_replays_before_quota_and_only_exact_adoption_publishes() {
         Err(PortError::Conflict)
     );
     assert_eq!(query(&owner, NOW).unwrap().outcome, Outcome::Reconciling {});
-    let receipt = CheckpointReceipt {
-        plan,
-        disposition: HostDisposition::Adopted {
-            manifest: ContentDigest::from_sha256([7; 32]),
-            adoption: ContentDigest::from_sha256([11; 32]),
-            reserved_bytes: 100,
-            physical_parents: Vec::new(),
-        },
-    };
-    let mut exceeded = receipt.clone();
-    let HostDisposition::Adopted { reserved_bytes, .. } = &mut exceeded.disposition else {
-        unreachable!()
-    };
-    *reserved_bytes = 101;
+    let host = plan.host.clone();
+    let manifest = ContentDigest::from_sha256([7; 32]);
+    let adoption = ContentDigest::from_sha256([11; 32]);
     assert_eq!(
-        authority.observe_checkpoint_operation(&receipt.plan.host, &exceeded, NOW),
+        observe_whole_root_save(
+            &authority,
+            &host,
+            plan.clone(),
+            manifest,
+            adoption,
+            101,
+            Vec::new(),
+            NOW,
+        ),
         Err(PortError::Conflict)
     );
-    let mut stale = receipt.clone();
-    let Action::Checkpoint { expected, .. } = &mut stale.plan.request.action else {
+    let mut stale = plan.clone();
+    let Action::Checkpoint { expected, .. } = &mut stale.request.action else {
         unreachable!()
     };
     expected.execution.generation = 2.try_into().unwrap();
     assert_eq!(
-        authority.observe_checkpoint_operation(&receipt.plan.host, &stale, NOW),
+        observe_whole_root_save(
+            &authority,
+            &host,
+            stale,
+            manifest,
+            adoption,
+            100,
+            Vec::new(),
+            NOW,
+        ),
         Err(PortError::Conflict)
     );
     assert_eq!(
-        authority.observe_checkpoint_operation(&wire::node("host-other"), &receipt, NOW),
+        observe_whole_root_save(
+            &authority,
+            &wire::node("host-other"),
+            plan.clone(),
+            manifest,
+            adoption,
+            100,
+            Vec::new(),
+            NOW,
+        ),
         Err(PortError::Conflict)
     );
     assert_eq!(
         authority.query_checkpoint(&owner, &checkpoint, NOW),
         Err(PortError::NotFound)
     );
-    authority
-        .observe_checkpoint_operation(&receipt.plan.host, &receipt, NOW)
-        .unwrap();
+    observe_whole_root_save(
+        &authority,
+        &host,
+        plan.clone(),
+        manifest,
+        adoption,
+        100,
+        Vec::new(),
+        NOW,
+    )
+    .unwrap();
     let original = query(&owner, NOW).unwrap();
     let revision = fixture.revision();
-    authority
-        .observe_checkpoint_operation(&receipt.plan.host, &receipt, NOW + 20)
-        .unwrap();
+    observe_whole_root_save(
+        &authority,
+        &host,
+        plan,
+        manifest,
+        adoption,
+        100,
+        Vec::new(),
+        NOW + 20,
+    )
+    .unwrap();
     // Every call freshly confirms Redis, but the duplicate does not replace the outcome.
     assert_ne!(fixture.revision(), revision);
     assert_eq!(query(&owner, NOW + 20).unwrap(), original);
@@ -569,21 +665,17 @@ fn restore_requires_reconfirmed_decision_before_activation_and_keeps_old_route_f
         .operation;
     let plan = authority.claim_checkpoint_dispatch(&save_key).unwrap();
     let host = plan.host.clone();
-    authority
-        .observe_checkpoint_operation(
-            &host,
-            &CheckpointReceipt {
-                plan,
-                disposition: HostDisposition::Adopted {
-                    manifest: ContentDigest::from_sha256([5; 32]),
-                    adoption: ContentDigest::from_sha256([11; 32]),
-                    reserved_bytes: 100,
-                    physical_parents: Vec::new(),
-                },
-            },
-            NOW,
-        )
-        .unwrap();
+    observe_whole_root_save(
+        &authority,
+        &host,
+        plan,
+        ContentDigest::from_sha256([5; 32]),
+        ContentDigest::from_sha256([11; 32]),
+        100,
+        Vec::new(),
+        NOW,
+    )
+    .unwrap();
 
     let mut candidate = expected.execution.clone();
     candidate.generation = 2.try_into().unwrap();
@@ -831,18 +923,17 @@ fn original_save_adoption_after_destroy_publishes_and_releases_history_pin() {
     );
 
     let host = plan.host.clone();
-    let receipt = CheckpointReceipt {
+    observe_whole_root_save(
+        &authority,
+        &host,
         plan,
-        disposition: HostDisposition::Adopted {
-            manifest: digest(7),
-            adoption: digest(11),
-            reserved_bytes: 100,
-            physical_parents: Vec::new(),
-        },
-    };
-    authority
-        .observe_checkpoint_operation(&host, &receipt, 200)
-        .unwrap();
+        digest(7),
+        digest(11),
+        100,
+        Vec::new(),
+        200,
+    )
+    .unwrap();
     assert_eq!(
         authority
             .query_checkpoint(&owner, &checkpoint, 200)
@@ -971,21 +1062,17 @@ fn adopt_small(
         .unwrap()
         .operation;
     let plan = authority.claim_checkpoint_dispatch(&operation).unwrap();
-    authority
-        .observe_checkpoint_operation(
-            &plan.host,
-            &CheckpointReceipt {
-                plan: plan.clone(),
-                disposition: HostDisposition::Adopted {
-                    manifest: digest(10),
-                    adoption: digest(11),
-                    reserved_bytes: 30,
-                    physical_parents: parents,
-                },
-            },
-            NOW,
-        )
-        .unwrap();
+    observe_whole_root_save(
+        authority,
+        &plan.host.clone(),
+        plan,
+        digest(10),
+        digest(11),
+        30,
+        parents,
+        NOW,
+    )
+    .unwrap();
     checkpoint
 }
 
@@ -1491,10 +1578,12 @@ fn original_host_retirement_receipt_survives_reply_loss_and_settles_center_upper
             writer: "capture-worker".try_into().unwrap(),
         },
         template_revision: original.template_revision.clone(),
-        template: digest(1),
-        scope: "workspace".try_into().unwrap(),
-        tool: digest(2),
-        whole_root_material: None,
+        template: base_whole_root_material().template,
+        scope: sandproof_protocol::checkpoint::host::WHOLE_ROOT_SCOPE
+            .try_into()
+            .unwrap(),
+        tool: base_whole_root_material().tool,
+        whole_root_material: Some(base_whole_root_material()),
         logical_parent: None,
         physical_parents: vec![],
         files: [
@@ -1532,21 +1621,17 @@ fn original_host_retirement_receipt_survives_reply_loss_and_settles_center_upper
         .unwrap();
     let adoption = adopted.digest().unwrap();
     let host = adopted.source.node;
-    authority
-        .observe_checkpoint_operation(
-            &host,
-            &CheckpointReceipt {
-                plan: original,
-                disposition: HostDisposition::Adopted {
-                    manifest: adopted.manifest_sha256,
-                    adoption,
-                    reserved_bytes: adopted.reserved_bytes,
-                    physical_parents: vec![],
-                },
-            },
-            NOW,
-        )
-        .unwrap();
+    observe_whole_root_save(
+        &authority,
+        &host,
+        original,
+        adopted.manifest_sha256,
+        adoption,
+        adopted.reserved_bytes,
+        vec![],
+        NOW,
+    )
+    .unwrap();
 
     let fork = Request {
         sequence: 2.try_into().unwrap(),

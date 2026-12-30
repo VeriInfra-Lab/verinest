@@ -76,7 +76,7 @@ fn base_state(operations_per_sandbox: u16) -> CenterState {
             mode: NodeMode::Accepting,
             healthy_until_ms: 10_000_000,
             free: wire::resources(2),
-            free_execution_slots: Some(2),
+            free_execution_slots: 2,
             templates: vec![AvailableTemplate {
                 revision: wire::binding().template_revision,
                 digest: wire::binding().template_digest,

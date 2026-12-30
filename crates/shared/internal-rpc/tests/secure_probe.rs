@@ -3,14 +3,20 @@ use hyper::{Request, Response, StatusCode, body::Bytes, client::conn::http1, ser
 use hyper_util::rt::TokioIo;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use sandproof_internal::{
-    ClientTls, InternalClient, InternalServer, Limits, RegisteredEndpoint, RejectLifecycle,
-    ServerTls, TransportError,
+    CacheReceiver, ClientTls, DataReceiver, InternalClient, InternalServer, LifecycleReceiver,
+    Limits, ReceiveError, RegisteredEndpoint, RejectLifecycle, ServerTls, TransportError,
+    ValidationReceiver,
+    cache::{CacheAvailability, CacheRequest},
+    status::{
+        HostStatus, STATUS_PATH, STATUS_REQUEST_BYTES, STATUS_RESPONSE_BYTES, StatusReceiver,
+        StatusRequest,
+    },
+    template::{ValidationEvidence, ValidationRequest},
 };
 use sandproof_protocol::{
-    DeploymentId, NodeId, OperationId,
-    internal::{
-        INTERNAL_PROTOCOL_VERSION, NodeIdentity, PositiveCounter, ProbeRequest, ProbeResponse,
-    },
+    DeploymentId, NodeId,
+    internal::{NodeIdentity, PositiveCounter, lifecycle::Resources},
+    lifecycle::{AuthenticatedCenterContext, LifecycleAccessIdentity},
 };
 use std::{convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
@@ -33,6 +39,58 @@ mod python_relay;
 #[path = "support/status_cases.rs"]
 mod status_cases;
 
+struct AcceptStatus;
+impl StatusReceiver for AcceptStatus {
+    async fn status(&self, request: StatusRequest) -> Result<HostStatus, ReceiveError> {
+        Ok(HostStatus {
+            node: request.node,
+            retention_slots: 2,
+            observed_at_ms: 1234,
+            free: Resources::ZERO,
+            free_execution_slots: 1,
+            idle_candidates: Vec::new(),
+        })
+    }
+}
+impl LifecycleReceiver for AcceptStatus {
+    async fn observe_resume(
+        &self,
+        _: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        _: AuthenticatedCenterContext,
+    ) -> Result<sandproof_protocol::lifecycle::ResumeObservation, ReceiveError> {
+        Err(ReceiveError::Unavailable)
+    }
+}
+impl DataReceiver for AcceptStatus {
+    async fn receive_data(
+        &self,
+        identity: LifecycleAccessIdentity,
+        context: AuthenticatedCenterContext,
+        request: Request<axum::body::Body>,
+    ) -> Response<axum::body::Body> {
+        RejectLifecycle
+            .receive_data(identity, context, request)
+            .await
+    }
+}
+impl ValidationReceiver for AcceptStatus {
+    async fn validation_evidence(
+        &self,
+        request: ValidationRequest,
+        context: AuthenticatedCenterContext,
+    ) -> Result<ValidationEvidence, ReceiveError> {
+        RejectLifecycle.validation_evidence(request, context).await
+    }
+}
+impl CacheReceiver for AcceptStatus {
+    async fn cache_template(
+        &self,
+        request: CacheRequest,
+    ) -> Result<CacheAvailability, ReceiveError> {
+        RejectLifecycle.cache_template(request).await
+    }
+}
+
 fn node() -> NodeIdentity {
     NodeIdentity {
         deployment_id: DeploymentId::try_from("deployment-a").unwrap(),
@@ -41,11 +99,18 @@ fn node() -> NodeIdentity {
     }
 }
 
-fn request() -> ProbeRequest {
-    ProbeRequest {
-        protocol_version: INTERNAL_PROTOCOL_VERSION,
+fn request() -> StatusRequest {
+    StatusRequest { node: node() }
+}
+
+fn sample_status() -> HostStatus {
+    HostStatus {
         node: node(),
-        request_id: OperationId::try_from("probe-a").unwrap(),
+        retention_slots: 2,
+        observed_at_ms: 1234,
+        free: Resources::ZERO,
+        free_execution_slots: 1,
+        idle_candidates: Vec::new(),
     }
 }
 
@@ -54,7 +119,7 @@ fn limits() -> Limits {
 }
 
 struct Running {
-    server: InternalServer<RejectLifecycle>,
+    server: InternalServer<AcceptStatus>,
     address: SocketAddr,
     shutdown: oneshot::Sender<()>,
     task: JoinHandle<Result<(), TransportError>>,
@@ -80,7 +145,7 @@ fn start_listener(certs: &Certificates, limits: Limits, listener: TcpListener) -
         vec![certs.center.pin()],
     )
     .unwrap();
-    let server = InternalServer::new(tls, node(), limits, RejectLifecycle);
+    let server = InternalServer::new(tls, node(), limits, AcceptStatus);
     let address = listener.local_addr().unwrap();
     let (shutdown, receiver) = oneshot::channel();
     let run_server = server.clone();
@@ -226,12 +291,12 @@ async fn start_response_peer(
 }
 
 #[tokio::test]
-async fn real_mutual_tls_probe_is_repeatable_without_claiming_lifecycle_success() {
+async fn real_mutual_tls_status_is_repeatable_without_claiming_lifecycle_success() {
     let certs = certificates();
     let running = start(&certs, limits()).await;
     let client = client(&certs, running.address);
     for _ in 0..8 {
-        let response = client.probe(&request()).await.unwrap();
+        let response = client.status().await.unwrap();
         response.validate_for(&request()).unwrap();
         assert_eq!(client.active_calls(), 0);
     }
@@ -254,7 +319,7 @@ async fn absent_foreign_and_wrong_role_client_certificates_cannot_reach_handler(
             raw_request(
                 running.address,
                 raw_config(&certs, identity),
-                http_request("/internal/probe", encoded),
+                http_request(STATUS_PATH, encoded),
             )
             .await
             .is_err()
@@ -279,27 +344,26 @@ async fn client_requires_server_root_name_and_registered_pin() {
             RegisteredEndpoint::new(running.address, name.into(), node()).unwrap(),
             limits(),
         );
-        assert!(client.probe(&request()).await.is_err());
+        assert!(client.status().await.is_err());
         assert_eq!(client.active_calls(), 0);
     }
     running.stop().await;
 }
 
 #[tokio::test]
-async fn receiving_boundary_rejects_old_generation_wrong_binding_and_version() {
+async fn receiving_boundary_rejects_old_generation_and_wrong_binding() {
     let certs = certificates();
     let running = start(&certs, limits()).await;
-    let mut variants = vec![request(); 4];
+    let mut variants = vec![request(); 3];
     variants[0].node.node_generation = PositiveCounter::try_from(2).unwrap();
     variants[1].node.node_id = NodeId::try_from("node-b").unwrap();
     variants[2].node.deployment_id = DeploymentId::try_from("deployment-b").unwrap();
-    variants[3].protocol_version += 1;
     for request in variants {
         let (status, body) = raw_request(
             running.address,
             raw_config(&certs, Some(&certs.center)),
             http_request(
-                "/internal/probe",
+                STATUS_PATH,
                 Bytes::from(serde_json::to_vec(&request).unwrap()),
             ),
         )
@@ -308,17 +372,12 @@ async fn receiving_boundary_rejects_old_generation_wrong_binding_and_version() {
         assert_eq!(status, StatusCode::CONFLICT);
         assert!(body.is_empty());
     }
-    assert!(
-        client(&certs, running.address)
-            .probe(&request())
-            .await
-            .is_ok()
-    );
+    assert!(client(&certs, running.address).status().await.is_ok());
     running.stop().await;
 }
 
 #[tokio::test]
-async fn probe_rejects_unlisted_paths_methods_and_malformed_wire() {
+async fn management_rejects_unlisted_legacy_probe_methods_and_malformed_wire() {
     let certs = certificates();
     let running = start(&certs, limits()).await;
     let body = Bytes::from(serde_json::to_vec(&request()).unwrap());
@@ -327,26 +386,31 @@ async fn probe_rejects_unlisted_paths_methods_and_malformed_wire() {
             http_request("/internal/execute", body.clone()),
             StatusCode::NOT_FOUND,
         ),
+        // Legacy Gen-1 /internal/probe route is permanently removed.
         (
-            http_request("/internal/probe?url=private", body.clone()),
+            http_request("/internal/probe", body.clone()),
             StatusCode::NOT_FOUND,
         ),
         (
-            http_request(
-                "/internal/probe",
-                Bytes::from_static(b"private-invalid-input"),
-            ),
+            http_request("/internal/node-status?url=private", body.clone()),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            http_request(STATUS_PATH, Bytes::from_static(b"private-invalid-input")),
             StatusCode::BAD_REQUEST,
         ),
         (
-            http_request("/internal/probe", Bytes::from(vec![b' '; 4097])),
+            http_request(
+                STATUS_PATH,
+                Bytes::from(vec![b' '; STATUS_REQUEST_BYTES + 1]),
+            ),
             StatusCode::PAYLOAD_TOO_LARGE,
         ),
     ];
-    let mut get = http_request("/internal/probe", body.clone());
+    let mut get = http_request(STATUS_PATH, body.clone());
     *get.method_mut() = hyper::Method::GET;
     cases.push((get, StatusCode::METHOD_NOT_ALLOWED));
-    let mut compressed = http_request("/internal/probe", body);
+    let mut compressed = http_request(STATUS_PATH, body);
     compressed
         .headers_mut()
         .insert("content-encoding", "gzip".parse().unwrap());
@@ -355,7 +419,7 @@ async fn probe_rejects_unlisted_paths_methods_and_malformed_wire() {
     unknown["url"] = "private-untrusted-target".into();
     cases.push((
         http_request(
-            "/internal/probe",
+            STATUS_PATH,
             Bytes::from(serde_json::to_vec(&unknown).unwrap()),
         ),
         StatusCode::BAD_REQUEST,
@@ -377,14 +441,14 @@ async fn probe_rejects_unlisted_paths_methods_and_malformed_wire() {
 #[tokio::test]
 async fn untrusted_peer_responses_are_rejected_and_release_the_full_call_budget() {
     let certs = certificates();
-    let good = ProbeResponse::for_request(&request(), &node()).unwrap();
+    let good = sample_status();
     let mut old = good.clone();
     old.node.node_generation = PositiveCounter::try_from(2).unwrap();
-    let mut foreign = good.clone();
-    foreign.request_id = OperationId::try_from("probe-b").unwrap();
+    let mut bad_slots = good.clone();
+    bad_slots.retention_slots = 0;
     let encoded = Bytes::from(serde_json::to_vec(&good).unwrap());
     let mut oversized_body = encoded.to_vec();
-    oversized_body.resize(4097, b' ');
+    oversized_body.resize(STATUS_RESPONSE_BYTES + 1, b' ');
     let mut too_many_headers = peer_response(encoded.clone());
     for index in 0..17 {
         too_many_headers.headers_mut().insert(
@@ -408,7 +472,7 @@ async fn untrusted_peer_responses_are_rejected_and_release_the_full_call_budget(
         .insert("content-type", "text/plain".parse().unwrap());
     for response in [
         peer_response(Bytes::from(serde_json::to_vec(&old).unwrap())),
-        peer_response(Bytes::from(serde_json::to_vec(&foreign).unwrap())),
+        peer_response(Bytes::from(serde_json::to_vec(&bad_slots).unwrap())),
         peer_response(Bytes::from_static(b"not-json")),
         // Still valid JSON: removing Limited would make this response succeed.
         peer_response(Bytes::from(oversized_body)),
@@ -420,7 +484,7 @@ async fn untrusted_peer_responses_are_rejected_and_release_the_full_call_budget(
     ] {
         let (address, task) = start_response_peer(&certs, response).await;
         let client = client(&certs, address);
-        assert!(client.probe(&request()).await.is_err());
+        assert!(client.status().await.is_err());
         assert_eq!(client.active_calls(), 0);
         timeout(Duration::from_secs(5), task)
             .await
@@ -437,9 +501,18 @@ async fn chunked_request_without_length_cannot_bypass_the_body_budget() {
         .await
         .unwrap();
     let mut oversized_body = serde_json::to_vec(&request()).unwrap();
-    oversized_body.resize(4097, b' ');
-    stream.write_all(b"POST /internal/probe HTTP/1.1\r\nHost: host.test\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n1001\r\n").await.unwrap();
-    // Still valid JSON: removing Limited would publish a successful probe.
+    oversized_body.resize(STATUS_REQUEST_BYTES + 1, b' ');
+    stream
+        .write_all(
+            format!(
+                "POST {STATUS_PATH} HTTP/1.1\r\nHost: host.test\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",
+                oversized_body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    // Still valid JSON: removing Limited would publish a successful status response.
     stream.write_all(&oversized_body).await.unwrap();
     stream.write_all(b"\r\n0\r\n\r\n").await.unwrap();
     stream.flush().await.unwrap();
@@ -457,7 +530,7 @@ async fn caller_cancellation_closes_original_tls_connection_before_reusing_slot(
     let certs = certificates();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let probe_client = client(&certs, address);
+    let status_client = client(&certs, address);
     let acceptor = peer_acceptor(&certs);
     let (observed, ready) = oneshot::channel();
     let peer = tokio::spawn(async move {
@@ -485,7 +558,7 @@ async fn caller_cancellation_closes_original_tls_connection_before_reusing_slot(
                 })
             })
             .unwrap();
-        assert!(length <= 4096);
+        assert!(length <= STATUS_REQUEST_BYTES);
         while input.len() < end + length {
             let mut chunk = [0; 1024];
             let length = stream.read(&mut chunk).await.unwrap();
@@ -506,26 +579,26 @@ async fn caller_cancellation_closes_original_tls_connection_before_reusing_slot(
             result => panic!("cancelled connection was not closed: {result:?}"),
         }
     });
-    let caller = probe_client.clone();
-    let task = tokio::spawn(async move { caller.probe(&request()).await });
+    let caller = status_client.clone();
+    let task = tokio::spawn(async move { caller.status().await });
     timeout(Duration::from_secs(5), ready)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(probe_client.active_calls(), 1);
+    assert_eq!(status_client.active_calls(), 1);
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
-    assert_eq!(probe_client.active_calls(), 0);
+    assert_eq!(status_client.active_calls(), 0);
     timeout(Duration::from_secs(5), peer)
         .await
         .unwrap()
         .unwrap();
     let healthy = start_listener(&certs, limits(), TcpListener::bind(address).await.unwrap());
-    assert!(probe_client.probe(&request()).await.is_ok());
+    assert!(status_client.status().await.is_ok());
     healthy.stop().await;
 }
 
-async fn wait_for_active(server: &InternalServer<RejectLifecycle>, count: usize) {
+async fn wait_for_active(server: &InternalServer<AcceptStatus>, count: usize) {
     timeout(Duration::from_secs(5), async {
         while server.active_connections() != count {
             tokio::task::yield_now().await;
@@ -577,7 +650,15 @@ async fn handshake_and_partial_http_deadlines_release_slots_without_sleeps() {
     let mut stream = raw_stream(running.address, raw_config(&certs, Some(&certs.center)))
         .await
         .unwrap();
-    stream.write_all(b"POST /internal/probe HTTP/1.1\r\nHost: host.test\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{").await.unwrap();
+    stream
+        .write_all(
+            format!(
+                "POST {STATUS_PATH} HTTP/1.1\r\nHost: host.test\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{{"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
     stream.flush().await.unwrap();
     wait_for_active(&running.server, 1).await;
     tokio::time::pause();
@@ -604,13 +685,10 @@ async fn client_budget_has_no_wait_queue_and_no_detached_driver_on_deadline() {
         Limits::new(1, Duration::from_secs(30), Duration::from_mins(1)).unwrap(),
     );
     let first_client = client.clone();
-    let first = tokio::spawn(async move { first_client.probe(&request()).await });
+    let first = tokio::spawn(async move { first_client.status().await });
     let (_socket, _) = listener.accept().await.unwrap();
     assert_eq!(client.active_calls(), 1);
-    assert_eq!(
-        client.probe(&request()).await,
-        Err(TransportError::Overloaded)
-    );
+    assert_eq!(client.status().await, Err(TransportError::Overloaded));
     tokio::task::yield_now().await;
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(61)).await;
@@ -684,12 +762,12 @@ async fn keep_alive_pool_reuses_mtls_connection_and_preserves_peer_verification(
         }
     });
 
-    let probe_client = client(&certs, proxy_addr);
+    let status_client = client(&certs, proxy_addr);
     for _ in 0..8 {
-        let response = probe_client.probe(&request()).await.unwrap();
+        let response = status_client.status().await.unwrap();
         response.validate_for(&request()).unwrap();
-        assert_eq!(probe_client.active_calls(), 0);
-        assert_eq!(probe_client.pooled_connections(), 1);
+        assert_eq!(status_client.active_calls(), 0);
+        assert_eq!(status_client.pooled_connections(), 1);
     }
     assert_eq!(accepted.load(Ordering::SeqCst), 1);
 
@@ -705,10 +783,10 @@ async fn keep_alive_pool_reuses_mtls_connection_and_preserves_peer_verification(
         RegisteredEndpoint::new(proxy_addr, "host.test".into(), node()).unwrap(),
         limits(),
     );
-    assert!(bad_client.probe(&request()).await.is_err());
+    assert!(bad_client.status().await.is_err());
     assert_eq!(bad_client.pooled_connections(), 0);
 
-    drop(probe_client);
+    drop(status_client);
     proxy_task.abort();
     running.stop().await;
 }
@@ -724,38 +802,38 @@ async fn keep_alive_pool_evicts_expired_idle_connections_and_drops_failed_connec
         vec![certs.host.pin()],
     )
     .unwrap();
-    let probe_client = InternalClient::new(
+    let status_client = InternalClient::new(
         tls,
         RegisteredEndpoint::new(running.address, "host.test".into(), node()).unwrap(),
         test_limits,
     );
 
-    assert!(probe_client.probe(&request()).await.is_ok());
-    assert_eq!(probe_client.pooled_connections(), 1);
+    assert!(status_client.status().await.is_ok());
+    assert_eq!(status_client.pooled_connections(), 1);
     assert_eq!(running.server.active_connections(), 1);
 
     // Advance past both client pool idle TTL and server keep-alive header timeout.
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(3)).await;
     tokio::time::resume();
-    assert_eq!(probe_client.pooled_connections(), 0);
+    assert_eq!(status_client.pooled_connections(), 0);
     wait_for_active(&running.server, 0).await;
 
     // A fresh request re-establishes and pools a healthy connection.
-    assert!(probe_client.probe(&request()).await.is_ok());
-    assert_eq!(probe_client.pooled_connections(), 1);
+    assert!(status_client.status().await.is_ok());
+    assert_eq!(status_client.pooled_connections(), 1);
 
     // A rejected response (HTTP error) drops the connection rather than pooling it.
     let bad_response = peer_response(Bytes::from_static(b"rejected"));
     let (bad_addr, bad_task) = start_response_peer(&certs, bad_response).await;
     let err_client = client(&certs, bad_addr);
-    assert!(err_client.probe(&request()).await.is_err());
+    assert!(err_client.status().await.is_err());
     assert_eq!(err_client.pooled_connections(), 0);
     timeout(Duration::from_secs(5), bad_task)
         .await
         .unwrap()
         .unwrap();
 
-    drop(probe_client);
+    drop(status_client);
     running.stop().await;
 }

@@ -51,6 +51,7 @@ pub async fn serve(inputs: CenterAssemblyInputs) -> Result<(), &'static str> {
         hosts: hosts.clone(),
         policy: inputs.node_observation,
         handle: tokio::runtime::Handle::current(),
+        idle_dispatch_inflight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let material_deadline = inputs.application.reply_timeout;
     let application = Arc::new(
@@ -331,6 +332,7 @@ struct ObservationWork {
     hosts: RegisteredHosts,
     policy: sandproof_center_service::NodeObservationPolicy,
     handle: tokio::runtime::Handle,
+    idle_dispatch_inflight: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -349,6 +351,16 @@ fn should_refresh_observation(
     interval: Duration,
 ) -> bool {
     last_refresh.is_none_or(|prev| now.saturating_duration_since(prev) >= interval)
+}
+
+fn foreground_wakeup_backoff(
+    outcome: RoundOutcome,
+    bg_pending: bool,
+    all_foreground_owned: bool,
+    interval: Duration,
+) -> Option<Duration> {
+    (outcome == RoundOutcome::Woken && all_foreground_owned && !bg_pending)
+        .then(|| interval.min(FAST_RECONCILE_INTERVAL))
 }
 
 fn next_fast_until_after_outcome(
@@ -398,6 +410,7 @@ async fn coordinate_observation(
                         &obs.hosts,
                         obs.policy,
                         &obs.handle,
+                        &obs.idle_dispatch_inflight,
                     );
                 })
                 .await;
@@ -434,32 +447,47 @@ async fn coordinate(
         };
         let app = Arc::clone(&application);
         let has_pending = Arc::new(AtomicBool::new(false));
+        let all_foreground_owned = Arc::new(AtomicBool::new(false));
         let has_pending_flag = Arc::clone(&has_pending);
+        let all_fg_flag = Arc::clone(&all_foreground_owned);
         let outcome = observation_round_outcome(
             &admission,
             round_interval,
             shutdown,
             Some(&wakeup),
             move || {
-                let pending = app.lifecycle_background_round_has_pending(|| Ok(()));
-                has_pending_flag.store(pending, Ordering::Relaxed);
+                let status = app.lifecycle_background_round_status(|| Ok(()));
+                has_pending_flag.store(status.has_pending, Ordering::Relaxed);
+                all_fg_flag.store(status.all_foreground_owned, Ordering::Relaxed);
             },
         )
         .await?;
         if outcome == RoundOutcome::Shutdown {
             break;
         }
+        let fg_only = all_foreground_owned.load(Ordering::Relaxed);
+        let bg_pending = has_pending.load(Ordering::Relaxed);
+        if let Some(backoff) = foreground_wakeup_backoff(outcome, bg_pending, fg_only, interval) {
+            // All pending lifecycle intents are foreground-owned; back off
+            // instead of 0.25ms busy-spinning on foreground wakeups.
+            tokio::select! {
+                biased;
+                () = wait_shutdown(shutdown) => break,
+                () = tokio::time::sleep(backoff) => {}
+            }
+            continue;
+        }
         fast_until = next_fast_until_after_outcome(
             fast_until,
             outcome,
-            has_pending.load(Ordering::Relaxed),
+            bg_pending,
             tokio::time::Instant::now(),
         );
     }
     Ok(())
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 async fn observation_round(
     admission: &RequestAdmission,
     interval: Duration,
@@ -469,6 +497,7 @@ async fn observation_round(
     observation_round_with_wakeup(admission, interval, shutdown, None, work).await
 }
 
+#[cfg(test)]
 async fn observation_round_with_wakeup(
     admission: &RequestAdmission,
     interval: Duration,
@@ -830,5 +859,30 @@ mod tests {
         trigger.notify_one();
         assert!(waiter.await.unwrap());
         assert!(before_wake.elapsed() < FAST_RECONCILE_INTERVAL);
+    }
+
+    #[test]
+    fn foreground_wakeup_backoff_throttles_only_foreground_owned_wakeups() {
+        let interval = Duration::from_secs(1);
+        assert_eq!(
+            foreground_wakeup_backoff(RoundOutcome::Woken, false, true, interval),
+            Some(FAST_RECONCILE_INTERVAL)
+        );
+        assert_eq!(
+            foreground_wakeup_backoff(RoundOutcome::Woken, false, true, Duration::from_millis(5)),
+            Some(Duration::from_millis(5))
+        );
+        assert_eq!(
+            foreground_wakeup_backoff(RoundOutcome::Woken, true, true, interval),
+            None
+        );
+        assert_eq!(
+            foreground_wakeup_backoff(RoundOutcome::Woken, false, false, interval),
+            None
+        );
+        assert_eq!(
+            foreground_wakeup_backoff(RoundOutcome::Timer, false, true, interval),
+            None
+        );
     }
 }

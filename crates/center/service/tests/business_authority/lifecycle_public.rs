@@ -5,7 +5,10 @@ use sandproof_center_service::LifecyclePolicy;
 use sandproof_protocol::lifecycle::{CreateParameters, PublicCreateRequest, PublicSessionPhase};
 use std::{
     net::SocketAddrV4,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 #[path = "lifecycle_window_replay.rs"]
@@ -181,10 +184,11 @@ fn public_replay_preserves_full_relative_parameters_without_reading_new_clock() 
     let business = setup(&fixture, &proxy);
     let owner = "8".try_into().unwrap();
     let request = request();
-    let reads = AtomicUsize::new(0);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let reads_bg = Arc::clone(&reads);
     let first = business
-        .accept_public_create(&owner, &request, policy(), || {
-            reads.fetch_add(1, Ordering::SeqCst);
+        .accept_public_create(&owner, &request, policy(), move || {
+            reads_bg.fetch_add(1, Ordering::SeqCst);
             Ok(100)
         })
         .unwrap();

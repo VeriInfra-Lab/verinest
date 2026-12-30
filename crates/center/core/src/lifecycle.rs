@@ -595,19 +595,7 @@ impl CenterState {
     }
     #[must_use]
     pub fn required_authority_bytes(&self) -> usize {
-        self.bounds
-            .required_block_bytes()
-            .saturating_add(self.lifecycle_required_bytes())
-    }
-    pub(crate) fn lifecycle_required_bytes(&self) -> usize {
-        // Bounds::required_block_bytes() already reserves every sandbox row,
-        // Create options (submission + intent), operations, receipts, lanes,
-        // and fork snapshot pins. Only lifecycle request windows and tenant
-        // metadata remain outside Bounds.
-        self.tenants
-            .len()
-            .saturating_mul(2 * 512)
-            .saturating_add(8192)
+        self.bounds.required_block_bytes(self.tenants.len())
     }
     #[must_use]
     pub fn lifecycle_session(&self, owner: &TenantId, session: &SessionId) -> Option<&Sandbox> {

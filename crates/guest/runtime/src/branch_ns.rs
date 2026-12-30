@@ -1816,15 +1816,22 @@ pub fn build_branch_command_with_user(
         cmd.arg("--").arg(&spec.cmd).args(&spec.args);
         cmd
     } else {
-        let root = ContainedRoot::open(&spec.root_path)?;
-        let (host_cwd, _) =
-            root.resolve_exec_cwd(spec.cwd.as_deref(), spec.default_workdir.as_deref())?;
-        let mut cmd = Command::new(&spec.cmd);
-        cmd.env_clear();
-        cmd.args(&spec.args).current_dir(&host_cwd);
-        cmd.envs(&spec.envs);
-        cmd.env("SANDBOX_ROOT", root.path());
-        cmd
+        #[cfg(test)]
+        {
+            let root = ContainedRoot::open(&spec.root_path)?;
+            let (host_cwd, _) =
+                root.resolve_exec_cwd(spec.cwd.as_deref(), spec.default_workdir.as_deref())?;
+            let mut cmd = Command::new(&spec.cmd);
+            cmd.env_clear();
+            cmd.args(&spec.args).current_dir(&host_cwd);
+            cmd.envs(&spec.envs);
+            cmd.env("SANDBOX_ROOT", root.path());
+            cmd
+        }
+        #[cfg(not(test))]
+        {
+            return Err(BranchPathError::InvalidRoot);
+        }
     };
 
     command.process_group(0);

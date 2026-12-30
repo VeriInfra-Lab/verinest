@@ -14,7 +14,13 @@ use crate::{
     AuthorityPort, CenterApplication, CenterPort, HostPort, TemplateProvider,
     business::{LifecycleQuery, SharedBusinessAuthority},
 };
-use sandproof_api::{PortError, lifecycle::LifecyclePort};
+use sandproof_api::{
+    PortError,
+    lifecycle::{
+        CAPACITY_RETRY_INITIAL_BACKOFF, CAPACITY_RETRY_MAX_BACKOFF, CAPACITY_RETRY_WINDOW,
+        LifecyclePort, RECENT_UNLOAD_GRACE_MS,
+    },
+};
 use sandproof_center_core::SessionPhase;
 use sandproof_internal::status::HostIdleCandidate;
 use sandproof_protocol::{
@@ -48,22 +54,68 @@ fn log_timing(op: &str, started: Option<Instant>, ok: bool) {
     }
 }
 
+/// Summary of a background lifecycle round used by `center-server` to avoid
+/// busy-spinning when all pending intents are actively owned by foreground
+/// reconcilers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackgroundRoundStatus {
+    pub has_pending: bool,
+    pub all_foreground_owned: bool,
+}
+
 impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority, H, T> {
-    /// Run one lifecycle background round and report whether any pending
-    /// lifecycle operations remain to be reconciled.
+    fn shared_authority(&self) -> Result<SharedBusinessAuthority, PortError> {
+        self.authority
+            .lock()
+            .map(|guard| guard.clone())
+            .map_err(|_| PortError::OutcomeUnknown)
+    }
+
+    fn clock_now_closure(&self) -> impl FnOnce() -> Result<u64, PortError> + Send + 'static {
+        let clock = self.clock_handle();
+        move || u64::try_from(clock.now_ms()?).map_err(|_| PortError::Busy)
+    }
+
+    /// Run one lifecycle background round and report whether any non-foreground
+    /// pending lifecycle operations remain to be reconciled.
+    pub fn lifecycle_background_round_status(
+        &self,
+        refresh: impl FnOnce() -> Result<(), PortError>,
+    ) -> BackgroundRoundStatus {
+        self.lifecycle_background_round(refresh);
+        let (lock_ok, batch_ok, total_pending, background_pending) = match self.shared_authority() {
+            Ok(mut auth) => match crate::AuthorityPort::lifecycle_dispatch_batch(&mut auth) {
+                Ok(pending) => {
+                    let total = pending.len();
+                    let background = pending
+                        .iter()
+                        .filter(|intent| {
+                            !self.is_foreground_reconciling(&intent.request.binding.session)
+                        })
+                        .count();
+                    (true, true, total, background)
+                }
+                Err(_) => (true, false, 0, 0),
+            },
+            Err(_) => (false, false, 0, 0),
+        };
+        let has_pending =
+            decide_lifecycle_background_pending(lock_ok, batch_ok, background_pending);
+        let all_foreground_owned =
+            lock_ok && batch_ok && total_pending > 0 && background_pending == 0;
+        BackgroundRoundStatus {
+            has_pending,
+            all_foreground_owned,
+        }
+    }
+
+    /// Run one lifecycle background round and report whether any non-foreground
+    /// pending lifecycle operations remain to be reconciled.
     pub fn lifecycle_background_round_has_pending(
         &self,
         refresh: impl FnOnce() -> Result<(), PortError>,
     ) -> bool {
-        self.lifecycle_background_round(refresh);
-        let (lock_ok, batch_ok, pending_count) = match self.authority.lock() {
-            Ok(mut auth) => match crate::AuthorityPort::lifecycle_dispatch_batch(&mut *auth) {
-                Ok(pending) => (true, true, pending.len()),
-                Err(_) => (true, false, 0),
-            },
-            Err(_) => (false, false, 0),
-        };
-        decide_lifecycle_background_pending(lock_ok, batch_ok, pending_count)
+        self.lifecycle_background_round_status(refresh).has_pending
     }
 
     /// # Errors
@@ -93,9 +145,7 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
     ) -> Result<PublicAcceptance, PortError> {
         let owner = tenant_id(owner)?;
         let intent = self
-            .authority
-            .lock()
-            .map_err(|_| PortError::OutcomeUnknown)?
+            .shared_authority()?
             .accept_public_destroy(&owner, session, request)?;
         self.notify_session_state_changed(&intent.request.binding.session);
         self.wake_lifecycle();
@@ -114,10 +164,12 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
             self.create_lifecycle_with_retry(
                 &request.parameters,
                 || {
-                    self.authority
-                        .lock()
-                        .map_err(|_| PortError::OutcomeUnknown)?
-                        .accept_public_create(&owner, request, (&self.config).into(), || self.now())
+                    self.shared_authority()?.accept_public_create(
+                        &owner,
+                        request,
+                        (&self.config).into(),
+                        self.clock_now_closure(),
+                    )
                 },
                 || self.snapshot(),
             )
@@ -143,20 +195,16 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
                 &owner,
                 parent_session,
                 || {
-                    self.authority
-                        .lock()
-                        .map_err(|_| PortError::OutcomeUnknown)?
-                        .accept_public_fork(
-                            &owner,
-                            parent_session.clone(),
-                            request,
-                            (&self.config).into(),
-                            || self.now(),
-                        )
+                    self.shared_authority()?.accept_public_fork(
+                        &owner,
+                        parent_session.clone(),
+                        request,
+                        (&self.config).into(),
+                        self.clock_now_closure(),
+                    )
                 },
                 || {
-                    self.authority
-                        .lock()
+                    self.shared_authority()
                         .ok()?
                         .parent_fork_resources(&owner, parent_session)
                 },
@@ -188,17 +236,12 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
         request: &PublicUnloadRequest,
     ) -> Result<PublicAcceptance, PortError> {
         let owner = tenant_id(owner)?;
-        if let Some(intent) = self
-            .authority
-            .lock()
-            .map_err(|_| PortError::OutcomeUnknown)?
-            .replay_public_unload_in_scope(
-                &owner,
-                session,
-                request,
-                &self.whole_machine_branch_lifecycle,
-            )?
-        {
+        if let Some(intent) = self.shared_authority()?.replay_public_unload_in_scope(
+            &owner,
+            session,
+            request,
+            &self.whole_machine_branch_lifecycle,
+        )? {
             return Ok(acceptance(intent));
         }
         let deadline = self.reply_deadline()?;
@@ -215,16 +258,12 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
                     let error = cause.into_port();
                     // A duplicate may have committed while this observation was
                     // detached. Unknown authority never becomes a cached success.
-                    let replay = self
-                        .authority
-                        .lock()
-                        .map_err(|_| PortError::OutcomeUnknown)?
-                        .replay_public_unload_in_scope(
-                            &owner,
-                            session,
-                            request,
-                            &self.whole_machine_branch_lifecycle,
-                        )?;
+                    let replay = self.shared_authority()?.replay_public_unload_in_scope(
+                        &owner,
+                        session,
+                        request,
+                        &self.whole_machine_branch_lifecycle,
+                    )?;
                     let left = if replay.is_some() {
                         std::time::Duration::ZERO
                     } else {
@@ -325,10 +364,7 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
             UnloadAdmissionDecision::RejectConflict => Err(PortError::Conflict.into()),
             UnloadAdmissionDecision::AcceptFrozenResumed => {
                 let observation = self.current_resume_observation_before(&current, deadline)?;
-                let authority = self
-                    .authority
-                    .lock()
-                    .map_err(|_| PortError::OutcomeUnknown)?;
+                let authority = self.shared_authority()?;
                 let now = self.now()?;
                 Ok(authority.accept_frozen_branch_resumed_unload(
                     owner,
@@ -340,10 +376,7 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
             }
             UnloadAdmissionDecision::AcceptPublicResumed => {
                 let observation = self.current_resume_observation_before(&current, deadline)?;
-                let authority = self
-                    .authority
-                    .lock()
-                    .map_err(|_| PortError::OutcomeUnknown)?;
+                let authority = self.shared_authority()?;
                 let now = self.now()?;
                 Ok(authority.accept_public_resumed_unload(
                     owner,
@@ -356,10 +389,7 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
             UnloadAdmissionDecision::AcceptFrozenCreate => {
                 let observation = self.current_create_observation_before(&current, deadline)?;
                 let now = self.now()?;
-                let authority = self
-                    .authority
-                    .lock()
-                    .map_err(|_| PortError::OutcomeUnknown)?;
+                let authority = self.shared_authority()?;
                 Ok(authority.accept_frozen_branch_unload(
                     owner,
                     session,
@@ -371,10 +401,7 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
             UnloadAdmissionDecision::AcceptPublicCreate => {
                 let observation = self.current_create_observation_before(&current, deadline)?;
                 let now = self.now()?;
-                let authority = self
-                    .authority
-                    .lock()
-                    .map_err(|_| PortError::OutcomeUnknown)?;
+                let authority = self.shared_authority()?;
                 Ok(authority.accept_public_unload(owner, session, request, &observation, now)?)
             }
         }
@@ -396,10 +423,12 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
                 &owner,
                 session,
                 || {
-                    self.authority
-                        .lock()
-                        .map_err(|_| PortError::OutcomeUnknown)?
-                        .accept_public_resume(&owner, session, request, || self.now())
+                    self.shared_authority()?.accept_public_resume(
+                        &owner,
+                        session,
+                        request,
+                        self.clock_now_closure(),
+                    )
                 },
                 || self.snapshot(),
             )
@@ -421,8 +450,7 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
         );
         let owner = tenant_id(owner)?;
         let prepared = self
-            .authority
-            .lock()
+            .shared_authority()
             .map_err(|_| query_lock_error(DiagnosticStage::LifecycleQueryLookup))?
             .begin_lifecycle_query(&owner, session, || self.now())
             .inspect_err(|error| {
@@ -481,9 +509,7 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
                     return self.query_resumed(owner, session, intent, deadline);
                 }
                 return self
-                    .authority
-                    .lock()
-                    .map_err(|_| PortError::OutcomeUnknown)?
+                    .shared_authority()?
                     .query_public_lifecycle(owner, session);
             }
         }
@@ -497,8 +523,7 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
         if self.should_defer_projection_until_recorded(phase, intent) {
             self.wake_lifecycle();
             return self
-                .authority
-                .lock()
+                .shared_authority()
                 .map_err(|_| query_lock_error(DiagnosticStage::LifecycleQueryResult))?
                 .query_public_lifecycle(owner, session)
                 .inspect_err(|error| {
@@ -527,8 +552,7 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
         }
         // Creating is a logical acceptance; Unloading/Terminating report only
         // the current intent. The authority refuses historical-only Running.
-        self.authority
-            .lock()
+        self.shared_authority()
             .map_err(|_| query_lock_error(DiagnosticStage::LifecycleQueryResult))?
             .query_public_lifecycle(owner, session)
             .inspect_err(|error| {
@@ -556,11 +580,10 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
             CurrentCreateReadiness::Refused { .. }
         ) {
             let mut authority = self
-                .authority
-                .lock()
+                .shared_authority()
                 .map_err(|_| query_lock_error(DiagnosticStage::LifecycleQueryResult))?;
             match crate::AuthorityPort::accept_lifecycle_create_refusal(
-                &mut *authority,
+                &mut authority,
                 &observation,
             ) {
                 Ok(_) => {
@@ -587,11 +610,10 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
             return Err(PortError::Busy);
         };
         let mut authority = self
-            .authority
-            .lock()
+            .shared_authority()
             .map_err(|_| query_lock_error(DiagnosticStage::LifecycleQueryResult))?;
         match crate::AuthorityPort::accept_lifecycle_create_observation(
-            &mut *authority,
+            &mut authority,
             &observation,
         ) {
             Ok(()) => {
@@ -761,58 +783,26 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         expected_version: u64,
     ) -> Result<(), PortError> {
         let shared = self
-            .authority
-            .lock()
-            .map_err(|_| PortError::OutcomeUnknown)?
-            .frozen_lifecycle_authority()
+            .shared_business_authority()?
             .ok_or(PortError::NotFound)?;
-        #[allow(clippy::items_after_statements)]
-        const RECENT_UNLOAD_GRACE_MS: u64 = 60_000;
-        #[allow(clippy::items_after_statements)]
-        const RESUME_CAPACITY_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(8);
-        #[allow(clippy::items_after_statements)]
-        const INITIAL_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
-        #[allow(clippy::items_after_statements)]
-        const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_millis(200);
-
-        let mut deadline: Option<Instant> = None;
-        let mut backoff = INITIAL_BACKOFF;
-        loop {
-            let seen_seq = self.lifecycle_state_seq();
-            let now_ms = self.now()?;
-            match shared.accept_internal_auto_resume(owner, session, expected_version, now_ms) {
-                Ok(_) => {
-                    self.notify_session_state_changed(session);
-                    self.wake_lifecycle();
-                    return Ok(());
-                }
-                Err(PortError::QuotaExceeded) if self.observer_active() => {
-                    let should_retry = self.snapshot().is_ok_and(|state| {
-                        should_retry_resume_after_quota_exceeded(
-                            &state,
-                            owner,
-                            session,
-                            now_ms,
-                            RECENT_UNLOAD_GRACE_MS,
-                        )
-                    });
-                    if !should_retry {
-                        return Err(PortError::QuotaExceeded);
-                    }
-                    let dl = *deadline
-                        .get_or_insert_with(|| Instant::now() + RESUME_CAPACITY_RETRY_WINDOW);
-                    let now = Instant::now();
-                    if now >= dl {
-                        return Err(PortError::QuotaExceeded);
-                    }
-                    self.request_observation_refresh();
-                    self.wake_observer();
-                    self.wait_for_lifecycle_state_change(seen_seq, (dl - now).min(backoff));
-                    backoff = (backoff * 2).min(MAX_BACKOFF);
-                }
-                Err(error) => return Err(error),
-            }
-        }
+        let _ = self.retry_capacity_blocking(
+            || {
+                let now_ms = self.now()?;
+                shared.accept_internal_auto_resume(owner, session, expected_version, now_ms)
+            },
+            |now_ms| {
+                self.snapshot().is_ok_and(|state| {
+                    should_retry_resume_after_quota_exceeded(
+                        &state,
+                        owner,
+                        session,
+                        now_ms,
+                        RECENT_UNLOAD_GRACE_MS,
+                    )
+                })
+            },
+        )?;
+        Ok(())
     }
 }
 
@@ -839,6 +829,47 @@ impl<H: HostPort, T: TemplateProvider> LifecyclePort for CenterPort<SharedBusine
     ) -> Result<PublicAcceptance, PortError> {
         self.application().create_lifecycle(owner, &request)
     }
+    fn create_lifecycle_once(
+        &self,
+        owner: &str,
+        request: PublicCreateRequest,
+    ) -> Result<PublicAcceptance, PortError> {
+        let started = timing_log_enabled().then(Instant::now);
+        let result = (|| {
+            let owner = tenant_id(owner)?;
+            let intent = self
+                .application()
+                .shared_authority()?
+                .accept_public_create(
+                    &owner,
+                    &request,
+                    (&self.application().config).into(),
+                    self.application().clock_now_closure(),
+                )?;
+            self.application()
+                .notify_session_state_changed(&intent.request.binding.session);
+            self.application().wake_lifecycle();
+            Ok(acceptance(intent))
+        })();
+        log_timing("create_lifecycle", started, result.is_ok());
+        result
+    }
+    fn is_create_quota_retryable(&self, _owner: &str, request: &PublicCreateRequest) -> bool {
+        if !self.application().observer_active() {
+            return false;
+        }
+        let Ok(now_ms) = self.application().now() else {
+            return false;
+        };
+        self.application().snapshot().is_ok_and(|state| {
+            should_retry_create_after_quota_exceeded(
+                &state,
+                request.parameters.resources,
+                now_ms,
+                RECENT_UNLOAD_GRACE_MS,
+            )
+        })
+    }
     fn fork_lifecycle(
         &self,
         owner: &str,
@@ -847,6 +878,57 @@ impl<H: HostPort, T: TemplateProvider> LifecyclePort for CenterPort<SharedBusine
     ) -> Result<PublicAcceptance, PortError> {
         self.application()
             .fork_lifecycle(owner, &parent_session, &request)
+    }
+    fn fork_lifecycle_once(
+        &self,
+        owner: &str,
+        parent_session: SessionId,
+        request: PublicForkRequest,
+    ) -> Result<PublicAcceptance, PortError> {
+        let started = timing_log_enabled().then(Instant::now);
+        let result = (|| {
+            let owner = tenant_id(owner)?;
+            let intent = self.application().shared_authority()?.accept_public_fork(
+                &owner,
+                parent_session,
+                &request,
+                (&self.application().config).into(),
+                self.application().clock_now_closure(),
+            )?;
+            self.application()
+                .notify_session_state_changed(&intent.request.binding.session);
+            self.application().wake_lifecycle();
+            Ok(acceptance(intent))
+        })();
+        log_timing("fork_lifecycle", started, result.is_ok());
+        result
+    }
+    fn is_fork_quota_retryable(&self, owner: &str, parent_session: &SessionId) -> bool {
+        if !self.application().observer_active() {
+            return false;
+        }
+        let Ok(owner) = tenant_id(owner) else {
+            return false;
+        };
+        let Ok(now_ms) = self.application().now() else {
+            return false;
+        };
+        let Some(resources) = self
+            .application()
+            .shared_authority()
+            .ok()
+            .and_then(|auth| auth.parent_fork_resources(&owner, parent_session))
+        else {
+            return false;
+        };
+        self.application().snapshot().is_ok_and(|state| {
+            should_retry_create_after_quota_exceeded(
+                &state,
+                resources,
+                now_ms,
+                RECENT_UNLOAD_GRACE_MS,
+            )
+        })
     }
     fn unload_lifecycle(
         &self,
@@ -902,10 +984,13 @@ impl<H: HostPort, T: TemplateProvider> LifecyclePort for CenterPort<SharedBusine
         let owner = tenant_id(owner)?;
         let intent = self
             .application()
-            .authority
-            .lock()
-            .map_err(|_| PortError::OutcomeUnknown)?
-            .accept_public_resume(&owner, &session, &request, || self.application().now())?;
+            .shared_authority()?
+            .accept_public_resume(
+                &owner,
+                &session,
+                &request,
+                self.application().clock_now_closure(),
+            )?;
         self.application()
             .notify_session_state_changed(&intent.request.binding.session);
         self.application().wake_lifecycle();
@@ -922,7 +1007,13 @@ impl<H: HostPort, T: TemplateProvider> LifecyclePort for CenterPort<SharedBusine
             return false;
         };
         self.application().snapshot().is_ok_and(|state| {
-            should_retry_resume_after_quota_exceeded(&state, &owner, session, now_ms, 60_000)
+            should_retry_resume_after_quota_exceeded(
+                &state,
+                &owner,
+                session,
+                now_ms,
+                RECENT_UNLOAD_GRACE_MS,
+            )
         })
     }
     fn request_observer_refresh(&self) {
@@ -950,11 +1041,51 @@ impl<H: HostPort, T: TemplateProvider> LifecyclePort for CenterPort<SharedBusine
 }
 
 impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H, T> {
+    fn retry_capacity_blocking<F, C>(
+        &self,
+        mut attempt_accept: F,
+        mut should_retry_at: C,
+    ) -> Result<PublicAcceptance, PortError>
+    where
+        F: FnMut() -> Result<AcceptedLifecycleIntent, PortError>,
+        C: FnMut(u64) -> bool,
+    {
+        let mut deadline: Option<Instant> = None;
+        let mut backoff = CAPACITY_RETRY_INITIAL_BACKOFF;
+        loop {
+            let seen_seq = self.lifecycle_state_seq();
+            match attempt_accept() {
+                Ok(intent) => {
+                    self.notify_session_state_changed(&intent.request.binding.session);
+                    self.wake_lifecycle();
+                    return Ok(acceptance(intent));
+                }
+                Err(PortError::QuotaExceeded) if self.observer_active() => {
+                    let now_ms = self.now()?;
+                    if !should_retry_at(now_ms) {
+                        return Err(PortError::QuotaExceeded);
+                    }
+                    let dl =
+                        *deadline.get_or_insert_with(|| Instant::now() + CAPACITY_RETRY_WINDOW);
+                    let now = Instant::now();
+                    if now >= dl {
+                        return Err(PortError::QuotaExceeded);
+                    }
+                    self.request_observation_refresh();
+                    self.wake_observer();
+                    self.wait_for_lifecycle_state_change(seen_seq, (dl - now).min(backoff));
+                    backoff = (backoff * 2).min(CAPACITY_RETRY_MAX_BACKOFF);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     pub(crate) fn fork_lifecycle_with_retry<F, R, S>(
         &self,
         _owner: &sandproof_protocol::TenantId,
         _parent_session: &SessionId,
-        mut attempt_accept: F,
+        attempt_accept: F,
         parent_resources: R,
         snapshot_state: S,
     ) -> Result<PublicAcceptance, PortError>
@@ -963,170 +1094,65 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         R: Fn() -> Option<sandproof_protocol::internal::lifecycle::Resources>,
         S: Fn() -> Result<sandproof_center_core::CenterState, PortError>,
     {
-        const RECENT_UNLOAD_GRACE_MS: u64 = 60_000;
-        const CAPACITY_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(8);
-        const INITIAL_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
-        const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_millis(200);
-
-        let mut deadline: Option<Instant> = None;
-        let mut backoff = INITIAL_BACKOFF;
-        loop {
-            let seen_seq = self.lifecycle_state_seq();
-            match attempt_accept() {
-                Ok(intent) => {
-                    self.notify_session_state_changed(&intent.request.binding.session);
-                    self.wake_lifecycle();
-                    return Ok(acceptance(intent));
-                }
-                Err(PortError::QuotaExceeded) if self.observer_active() => {
-                    let now_ms = self.now()?;
-                    let Some(resources) = parent_resources() else {
-                        return Err(PortError::QuotaExceeded);
-                    };
-                    let should_retry = snapshot_state().is_ok_and(|state| {
-                        should_retry_create_after_quota_exceeded(
-                            &state,
-                            resources,
-                            now_ms,
-                            RECENT_UNLOAD_GRACE_MS,
-                        )
-                    });
-                    if !should_retry {
-                        return Err(PortError::QuotaExceeded);
-                    }
-                    let dl =
-                        *deadline.get_or_insert_with(|| Instant::now() + CAPACITY_RETRY_WINDOW);
-                    let now = Instant::now();
-                    if now >= dl {
-                        return Err(PortError::QuotaExceeded);
-                    }
-                    self.request_observation_refresh();
-                    self.wake_observer();
-                    self.wait_for_lifecycle_state_change(seen_seq, (dl - now).min(backoff));
-                    backoff = (backoff * 2).min(MAX_BACKOFF);
-                }
-                Err(error) => return Err(error),
-            }
-        }
+        self.retry_capacity_blocking(attempt_accept, |now_ms| {
+            let Some(resources) = parent_resources() else {
+                return false;
+            };
+            snapshot_state().is_ok_and(|state| {
+                should_retry_create_after_quota_exceeded(
+                    &state,
+                    resources,
+                    now_ms,
+                    RECENT_UNLOAD_GRACE_MS,
+                )
+            })
+        })
     }
 
     pub(crate) fn create_lifecycle_with_retry<F, S>(
         &self,
         parameters: &sandproof_protocol::lifecycle::CreateParameters,
-        mut attempt_accept: F,
+        attempt_accept: F,
         snapshot_state: S,
     ) -> Result<PublicAcceptance, PortError>
     where
         F: FnMut() -> Result<AcceptedLifecycleIntent, PortError>,
         S: Fn() -> Result<sandproof_center_core::CenterState, PortError>,
     {
-        const RECENT_UNLOAD_GRACE_MS: u64 = 60_000;
-        const CAPACITY_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(8);
-        const INITIAL_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
-        const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_millis(200);
-
-        let mut deadline: Option<Instant> = None;
-        let mut backoff = INITIAL_BACKOFF;
-        loop {
-            let seen_seq = self.lifecycle_state_seq();
-            match attempt_accept() {
-                Ok(intent) => {
-                    self.notify_session_state_changed(&intent.request.binding.session);
-                    self.wake_lifecycle();
-                    return Ok(acceptance(intent));
-                }
-                Err(PortError::QuotaExceeded) if self.observer_active() => {
-                    let now_ms = self.now()?;
-                    let should_retry = snapshot_state().is_ok_and(|state| {
-                        should_retry_create_after_quota_exceeded(
-                            &state,
-                            parameters.resources,
-                            now_ms,
-                            RECENT_UNLOAD_GRACE_MS,
-                        )
-                    });
-                    if !should_retry {
-                        return Err(PortError::QuotaExceeded);
-                    }
-                    let dl =
-                        *deadline.get_or_insert_with(|| Instant::now() + CAPACITY_RETRY_WINDOW);
-                    let now = Instant::now();
-                    if now >= dl {
-                        return Err(PortError::QuotaExceeded);
-                    }
-                    self.request_observation_refresh();
-                    self.wake_observer();
-                    self.wait_for_lifecycle_state_change(seen_seq, (dl - now).min(backoff));
-                    backoff = (backoff * 2).min(MAX_BACKOFF);
-                }
-                Err(error) => return Err(error),
-            }
-        }
+        self.retry_capacity_blocking(attempt_accept, |now_ms| {
+            snapshot_state().is_ok_and(|state| {
+                should_retry_create_after_quota_exceeded(
+                    &state,
+                    parameters.resources,
+                    now_ms,
+                    RECENT_UNLOAD_GRACE_MS,
+                )
+            })
+        })
     }
 
     pub(crate) fn resume_lifecycle_with_retry<F, S>(
         &self,
         owner: &sandproof_protocol::TenantId,
         session: &SessionId,
-        mut attempt_accept: F,
+        attempt_accept: F,
         snapshot_state: S,
     ) -> Result<PublicAcceptance, PortError>
     where
         F: FnMut() -> Result<AcceptedLifecycleIntent, PortError>,
         S: Fn() -> Result<sandproof_center_core::CenterState, PortError>,
     {
-        #[allow(clippy::items_after_statements)]
-        const RECENT_UNLOAD_GRACE_MS: u64 = 60_000;
-        #[allow(clippy::items_after_statements)]
-        const RESUME_CAPACITY_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(8);
-        #[allow(clippy::items_after_statements)]
-        const INITIAL_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
-        #[allow(clippy::items_after_statements)]
-        const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_millis(200);
-
-        let mut deadline: Option<Instant> = None;
-        let mut backoff = INITIAL_BACKOFF;
-        loop {
-            let seen_seq = self.lifecycle_state_seq();
-            match attempt_accept() {
-                Ok(intent) => {
-                    self.notify_session_state_changed(&intent.request.binding.session);
-                    self.wake_lifecycle();
-                    return Ok(acceptance(intent));
-                }
-                Err(PortError::QuotaExceeded) if self.observer_active() => {
-                    let now_ms = self.now()?;
-                    // Single unlocked snapshot (avoids double Redis fetch under the outer
-                    // authority mutex): retry ONLY when the session was recently unloaded
-                    // and its target node currently reports zero free execution slots
-                    // while having configured capacity (i.e. stale observation lag after
-                    // PR-6 fast-commit unload). Genuinely full hosts fail fast in 0 ms.
-                    let should_retry = snapshot_state().is_ok_and(|state| {
-                        should_retry_resume_after_quota_exceeded(
-                            &state,
-                            owner,
-                            session,
-                            now_ms,
-                            RECENT_UNLOAD_GRACE_MS,
-                        )
-                    });
-                    if !should_retry {
-                        return Err(PortError::QuotaExceeded);
-                    }
-                    let dl = *deadline
-                        .get_or_insert_with(|| Instant::now() + RESUME_CAPACITY_RETRY_WINDOW);
-                    let now = Instant::now();
-                    if now >= dl {
-                        return Err(PortError::QuotaExceeded);
-                    }
-                    self.request_observation_refresh();
-                    self.wake_observer();
-                    self.wait_for_lifecycle_state_change(seen_seq, (dl - now).min(backoff));
-                    backoff = (backoff * 2).min(MAX_BACKOFF);
-                }
-                Err(error) => return Err(error),
-            }
-        }
+        self.retry_capacity_blocking(attempt_accept, |now_ms| {
+            snapshot_state().is_ok_and(|state| {
+                should_retry_resume_after_quota_exceeded(
+                    &state,
+                    owner,
+                    session,
+                    now_ms,
+                    RECENT_UNLOAD_GRACE_MS,
+                )
+            })
+        })
     }
 }
 
@@ -1174,8 +1200,8 @@ pub(crate) fn should_retry_resume_after_quota_exceeded(
                 if &node.identity != target_node || node.limit.instances == 0 {
                     return false;
                 }
-                let slots_lagging = reserved.instances < node.limit.instances
-                    && node.effective_free_execution_slots() == 0;
+                let slots_lagging =
+                    reserved.instances < node.limit.instances && node.free_execution_slots == 0;
                 let resources_lagging = create_resources.is_some_and(|req| {
                     let cpu_lagging = reserved.cpu.saturating_add(req.cpu) <= node.limit.cpu
                         && node.free.cpu < req.cpu;

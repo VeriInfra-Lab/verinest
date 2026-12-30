@@ -67,7 +67,11 @@ impl SharedBusinessAuthority {
             return Err(PortError::Conflict);
         }
         let digest = receipt_digest(receipt)?;
-        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let mut authority = self
+            .0
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?;
         authority.snapshot_envelope().map_err(authority_error)?;
         authority
             .decide(|current| {
@@ -114,7 +118,11 @@ impl SharedBusinessAuthority {
         if node != &resume.request.binding.node {
             return Err(PortError::Conflict);
         }
-        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let mut authority = self
+            .0
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?;
         let current = authority.snapshot_envelope().map_err(authority_error)?;
         let selection = permit(&current, resume, now_ms).map_err(authority_error)?;
         if selection.expired {
@@ -208,7 +216,11 @@ impl SharedBusinessAuthority {
             return Err(PortError::Conflict);
         }
         let digest = receipt_digest(receipt)?;
-        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let mut authority = self
+            .0
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?;
         authority.snapshot_envelope().map_err(authority_error)?;
         authority
             .decide(|current| {
@@ -289,7 +301,11 @@ impl SharedBusinessAuthority {
         } else {
             receipt_digest(&("branch-resume-selected-v1", receipt, restored_routes))?
         };
-        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let mut authority = self
+            .0
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?;
         authority.snapshot_envelope().map_err(authority_error)?;
         authority
             .decide(|current| {
@@ -370,50 +386,52 @@ impl SharedBusinessAuthority {
         observation: &UnloadObservation,
         now_ms: u64,
     ) -> Result<(), AuthorityError> {
-        let unload = &observation.request;
-        let mut authority = self
-            .0
-            .lock()
-            .map_err(|_| AuthorityError::RecoveryRequired)?;
-        let current = authority.snapshot_envelope()?;
-        let frozen = current
-            .metadata
-            .branch_batches
-            .as_ref()
-            .and_then(|batches| batches.frozen_unload(unload));
-        if frozen.is_some_and(|row| row.capture_receipt.is_none())
-            && (observation.outcome.unloaded().is_some()
-                || observation.outcome.continued().is_some())
-        {
-            // A base-VM observation cannot prove that all old branch pins thawed.
-            return Err(DecisionError::Conflict.into());
-        }
-        let center = current
-            .center
-            .accept_lifecycle_unload_observation(observation, now_ms)?;
-        if center == current.center {
-            return Ok(());
-        }
-        authority.decide(|_| Ok((current.with_center(center), ())))
+        let observation = observation.clone();
+        self.decide_batch(move |current| {
+            let unload = &observation.request;
+            let frozen = current
+                .metadata
+                .branch_batches
+                .as_ref()
+                .and_then(|batches| batches.frozen_unload(unload));
+            if frozen.is_some_and(|row| row.capture_receipt.is_none())
+                && (observation.outcome.unloaded().is_some()
+                    || observation.outcome.continued().is_some())
+            {
+                // A base-VM observation cannot prove that all old branch pins thawed.
+                return Err(DecisionError::Conflict.into());
+            }
+            let center = current
+                .center
+                .accept_lifecycle_unload_observation(&observation, now_ms)?;
+            if center == current.center {
+                return Ok(sandproof_center_store::authority::BatchDecision::NoWrite(()));
+            }
+            Ok(sandproof_center_store::authority::BatchDecision::Commit(
+                current.with_center(center),
+                (),
+            ))
+        })
     }
 
     pub(super) fn commit_resume_observation(
         &self,
         observation: &ResumeObservation,
     ) -> Result<(), AuthorityError> {
-        let mut authority = self
-            .0
-            .lock()
-            .map_err(|_| AuthorityError::RecoveryRequired)?;
-        let current = authority.snapshot_envelope()?;
-        guard_resume_publication(&current, observation)?;
-        let center = current
-            .center
-            .accept_lifecycle_resume_observation(observation)?;
-        if center == current.center {
-            return Ok(());
-        }
-        authority.decide(|_| Ok((current.with_center(center), ())))
+        let observation = observation.clone();
+        self.decide_batch(move |current| {
+            guard_resume_publication(current, &observation)?;
+            let center = current
+                .center
+                .accept_lifecycle_resume_observation(&observation)?;
+            if center == current.center {
+                return Ok(sandproof_center_store::authority::BatchDecision::NoWrite(()));
+            }
+            Ok(sandproof_center_store::authority::BatchDecision::Commit(
+                current.with_center(center),
+                (),
+            ))
+        })
     }
 }
 

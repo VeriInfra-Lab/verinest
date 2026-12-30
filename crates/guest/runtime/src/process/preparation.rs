@@ -330,7 +330,6 @@ impl CommandPreparation {
 
 fn check_ready(ready: [u8; 4], rejection: &mut Option<PreparationRejection>) -> io::Result<()> {
     *rejection = match &ready {
-        crate::worker::CWD_MISSING => Some(PreparationRejection::MissingCwd),
         crate::worker::ENVIRONMENT_NUL => Some(PreparationRejection::EnvironmentNul),
         crate::worker::ARGUMENT_NUL => Some(PreparationRejection::ArgumentNul),
         _ => None,

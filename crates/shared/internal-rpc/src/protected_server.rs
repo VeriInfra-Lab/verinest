@@ -176,10 +176,7 @@ async fn serve_accepted_connection<H: ProtectedHttp>(
                         .send(Some(tokio::time::Instant::now() + limits.request_timeout));
                 }
                 let response = handler.respond(peer, request, streaming).await;
-                if !*streaming_reset.borrow() {
-                    let _ = req_deadline_tx.send(None);
-                }
-                response
+                wrap_streaming_response(response, streaming_reset, req_deadline_tx)
             }
         });
         let idle_timeout = limits
@@ -227,5 +224,135 @@ async fn serve_accepted_connection<H: ProtectedHttp>(
             Ok(()) = req_deadline_rx.changed() => {},
             () = sleep_fut => break Err(TransportError::Deadline),
         }
+    }
+}
+
+/// Immediately clears `streaming = false` (releasing the connection's
+/// `stream_connections` semaphore permit) and disarms the prior request deadline
+/// as soon as a streaming response body finishes or drops on a kept-alive connection.
+fn wrap_streaming_response(
+    response: Result<Response<Body>, Infallible>,
+    streaming: watch::Sender<bool>,
+    req_deadline_tx: watch::Sender<Option<tokio::time::Instant>>,
+) -> Result<Response<Body>, Infallible> {
+    if !*streaming.borrow() {
+        let _ = req_deadline_tx.send(None);
+        return response;
+    }
+    match response {
+        Ok(resp) if hyper::body::Body::is_end_stream(resp.body()) => {
+            let _ = req_deadline_tx.send(None);
+            let _ = streaming.send_if_modified(|flag| {
+                let was = *flag;
+                *flag = false;
+                was
+            });
+            Ok(resp)
+        }
+        Ok(resp) => Ok(resp.map(|body| {
+            Body::new(ResetStreamingOnDrop {
+                inner: body,
+                streaming,
+                req_deadline_tx,
+                active: true,
+            })
+        })),
+        Err(infallible) => match infallible {},
+    }
+}
+
+struct ResetStreamingOnDrop {
+    inner: Body,
+    streaming: watch::Sender<bool>,
+    req_deadline_tx: watch::Sender<Option<tokio::time::Instant>>,
+    active: bool,
+}
+
+impl ResetStreamingOnDrop {
+    fn reset(&mut self) {
+        if self.active {
+            self.active = false;
+            let _ = self.req_deadline_tx.send(None);
+            let _ = self.streaming.send_if_modified(|flag| {
+                let was = *flag;
+                *flag = false;
+                was
+            });
+        }
+    }
+}
+
+impl hyper::body::Body for ResetStreamingOnDrop {
+    type Data = hyper::body::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        let poll = std::pin::Pin::new(&mut self.inner).poll_frame(cx);
+        if matches!(poll, std::task::Poll::Ready(None | Some(Err(_)))) {
+            self.reset();
+        }
+        poll
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl Drop for ResetStreamingOnDrop {
+    fn drop(&mut self) {
+        self.reset();
+    }
+}
+
+#[cfg(test)]
+mod reset_streaming_tests {
+    use super::*;
+    use http_body_util::BodyExt;
+
+    #[tokio::test]
+    async fn reset_streaming_on_drop_clears_flag_on_stream_end_and_early_drop() {
+        // 1) Normal stream end clears streaming=false immediately.
+        let (stream_tx, stream_rx) = watch::channel(true);
+        let (deadline_tx, deadline_rx) = watch::channel(Some(tokio::time::Instant::now()));
+        let wrapped = Body::new(ResetStreamingOnDrop {
+            inner: Body::from("chunk"),
+            streaming: stream_tx,
+            req_deadline_tx: deadline_tx,
+            active: true,
+        });
+        assert!(*stream_rx.borrow());
+        let bytes = wrapped.collect().await.unwrap().to_bytes();
+        assert_eq!(bytes.as_ref(), b"chunk");
+        assert!(
+            !*stream_rx.borrow(),
+            "streaming flag must reset to false as soon as response body finishes"
+        );
+        assert!(deadline_rx.borrow().is_none());
+
+        // 2) Early drop before reading all frames also resets streaming=false immediately.
+        let (drop_stream_send, drop_stream_watch) = watch::channel(true);
+        let (drop_deadline_send, drop_deadline_watch) =
+            watch::channel(Some(tokio::time::Instant::now()));
+        let wrapped_drop = Body::new(ResetStreamingOnDrop {
+            inner: Body::from("unread"),
+            streaming: drop_stream_send,
+            req_deadline_tx: drop_deadline_send,
+            active: true,
+        });
+        assert!(*drop_stream_watch.borrow());
+        drop(wrapped_drop);
+        assert!(
+            !*drop_stream_watch.borrow(),
+            "streaming flag must reset to false immediately on body drop"
+        );
+        assert!(drop_deadline_watch.borrow().is_none());
     }
 }

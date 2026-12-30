@@ -45,21 +45,14 @@ pub struct HostStatus {
     /// by the pure core.
     pub free: Resources,
     /// Conservative physical execution slots available for existing sessions
-    /// (such as `Resume`) that already hold a retention lane. When absent from
-    /// legacy payloads, callers fall back to `free.instances`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub free_execution_slots: Option<u64>,
+    /// (such as `Resume`) that already hold a retention lane
+    /// (`free.instances <= free_execution_slots <= limit.instances`).
+    pub free_execution_slots: u64,
     /// Running sandboxes whose configured idle timeout has elapsed with zero active user leases.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub idle_candidates: Vec<HostIdleCandidate>,
 }
 impl HostStatus {
-    /// Physical execution slots available for resuming existing sessions.
-    #[must_use]
-    pub fn effective_free_execution_slots(&self) -> u64 {
-        self.free_execution_slots.unwrap_or(self.free.instances)
-    }
-
     /// # Errors
     /// Responses for a different node or generation cannot refresh registration.
     pub fn validate_for(&self, request: &StatusRequest) -> Result<(), TransportError> {
@@ -67,9 +60,7 @@ impl HostStatus {
         if self.node != request.node
             || self.retention_slots == 0
             || self.retention_slots > 4096
-            || self
-                .free_execution_slots
-                .is_some_and(|slots| slots < self.free.instances)
+            || self.free_execution_slots < self.free.instances
             || self.idle_candidates.len()
                 > usize::from(self.retention_slots).min(MAX_IDLE_CANDIDATES_PER_STATUS)
             || self.idle_candidates.iter().any(|candidate| {
@@ -110,7 +101,7 @@ mod tests {
             retention_slots: 2,
             observed_at_ms: 5_000,
             free: Resources::ZERO,
-            free_execution_slots: Some(1),
+            free_execution_slots: 1,
             idle_candidates: Vec::new(),
         }
     }

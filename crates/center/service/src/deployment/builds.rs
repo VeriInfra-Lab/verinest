@@ -53,8 +53,13 @@ impl PrivateBuildFile {
         if bindings.len() != 1
             || bindings[0].owner.is_some()
             || catalog
-                .resolve(public_owner, "base")
-                .map_or(true, |base| base.template_id == bindings[0].template_id)
+                .aliases
+                .values()
+                .any(|target| target == &bindings[0].template_id)
+            || !catalog.templates.iter().any(|candidate| {
+                candidate.template_id != bindings[0].template_id
+                    && candidate.owner.is_none_or(|owner| owner == public_owner)
+            })
         {
             return Err(AssemblyError::IncompleteTemplateRegistration);
         }

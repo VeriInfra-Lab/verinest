@@ -588,68 +588,80 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         let timing_started = std::env::var_os("SANDPROOF_TIMING_LOG")
             .is_some_and(|v| v == "1")
             .then(Instant::now);
-        let pending = self
-            .authority
-            .lock()
-            .map_err(|_| PortError::OutcomeUnknown)?
-            .lifecycle_dispatch_batch()
-            .map_err(authority_error)?;
+        let pending = if let Some(mut shared) = self.shared_business_authority()? {
+            shared.lifecycle_dispatch_batch().map_err(authority_error)?
+        } else {
+            self.authority
+                .lock()
+                .map_err(|_| PortError::OutcomeUnknown)?
+                .lifecycle_dispatch_batch()
+                .map_err(authority_error)?
+        };
         let pending_count = pending.len();
+        let background_pending: Vec<AcceptedLifecycleIntent> = pending
+            .into_iter()
+            .filter(|intent| !self.is_foreground_reconciling(&intent.request.binding.session))
+            .collect();
+        let pre_skipped = pending_count.saturating_sub(background_pending.len());
         let next = AtomicUsize::new(0);
-        let skipped_foreground = AtomicUsize::new(0);
-        let outcome = std::thread::scope(|scope| {
-            let mut workers = Vec::new();
-            let mut result = Ok(0usize);
-            // No decision lock is held while obtaining a slot or performing
-            // I/O. At most `lifecycle_dispatch_limit` actual calls exist across
-            // concurrent scans; the lease lives in the worker until its real exit.
-            for _ in 0..pending.len().min(self.lifecycle_dispatch_limit) {
-                let Ok(lease) = Arc::clone(&self.lifecycle_dispatch_slots).try_acquire_owned()
-                else {
-                    break;
-                };
-                let pending = &pending;
-                let next = &next;
-                let skipped_foreground = &skipped_foreground;
-                let work = std::thread::Builder::new().spawn_scoped(scope, move || {
-                    let _lease = lease;
-                    let mut completed = 0;
-                    while let Some(intent) = pending.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        if self.is_foreground_reconciling(&intent.request.binding.session) {
-                            skipped_foreground.fetch_add(1, Ordering::Relaxed);
-                            continue;
+        let skipped_foreground = AtomicUsize::new(pre_skipped);
+        let outcome = if background_pending.is_empty() {
+            Ok(0)
+        } else {
+            std::thread::scope(|scope| {
+                let mut workers = Vec::new();
+                let mut result = Ok(0usize);
+                // No decision lock is held while obtaining a slot or performing
+                // I/O. At most `lifecycle_dispatch_limit` actual calls exist across
+                // concurrent scans; the lease lives in the worker until its real exit.
+                for _ in 0..background_pending.len().min(self.lifecycle_dispatch_limit) {
+                    let Ok(lease) = Arc::clone(&self.lifecycle_dispatch_slots).try_acquire_owned()
+                    else {
+                        break;
+                    };
+                    let pending = &background_pending;
+                    let next = &next;
+                    let skipped_foreground = &skipped_foreground;
+                    let work = std::thread::Builder::new().spawn_scoped(scope, move || {
+                        let _lease = lease;
+                        let mut completed = 0;
+                        while let Some(intent) = pending.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            if self.is_foreground_reconciling(&intent.request.binding.session) {
+                                skipped_foreground.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
+                            // Use bounded Host event long-poll (capped by `safe_long_poll_wait_ms`)
+                            // when active pending items fit inside the dispatch worker budget,
+                            // eliminating 15 ms `wait_ms=0` spin polling without starving queued items.
+                            let wait_on_host = pending.len() <= self.lifecycle_dispatch_limit
+                                && self.lifecycle_observation_policy.is_some();
+                            completed += usize::from(self.reconcile_lifecycle_intent_with_wait(
+                                intent,
+                                self.reply_deadline()?,
+                                wait_on_host,
+                            )?);
                         }
-                        // Use bounded Host event long-poll (capped by `safe_long_poll_wait_ms`)
-                        // when active pending items fit inside the dispatch worker budget,
-                        // eliminating 15 ms `wait_ms=0` spin polling without starving queued items.
-                        let wait_on_host = pending.len() <= self.lifecycle_dispatch_limit
-                            && self.lifecycle_observation_policy.is_some();
-                        completed += usize::from(self.reconcile_lifecycle_intent_with_wait(
-                            intent,
-                            self.reply_deadline()?,
-                            wait_on_host,
-                        )?);
+                        Ok::<usize, PortError>(completed)
+                    });
+                    if let Ok(worker) = work {
+                        workers.push(worker);
+                    } else {
+                        result = Err(PortError::OutcomeUnknown);
+                        break;
                     }
-                    Ok::<usize, PortError>(completed)
-                });
-                if let Ok(worker) = work {
-                    workers.push(worker);
-                } else {
-                    result = Err(PortError::OutcomeUnknown);
-                    break;
                 }
-            }
-            // Always join all started work, including after another worker's
-            // error. Unknown commits do not abandon in-flight responsibility.
-            for worker in workers {
-                let completion = worker.join().unwrap_or(Err(PortError::OutcomeUnknown));
-                result = match (result, completion) {
-                    (Ok(total), Ok(completed)) => Ok(total + completed),
-                    (Err(error), _) | (_, Err(error)) => Err(error),
-                };
-            }
-            result
-        });
+                // Always join all started work, including after another worker's
+                // error. Unknown commits do not abandon in-flight responsibility.
+                for worker in workers {
+                    let completion = worker.join().unwrap_or(Err(PortError::OutcomeUnknown));
+                    result = match (result, completion) {
+                        (Ok(total), Ok(completed)) => Ok(total + completed),
+                        (Err(error), _) | (_, Err(error)) => Err(error),
+                    };
+                }
+                result
+            })
+        };
         if let Some(t0) = timing_started
             && pending_count > 0
         {
@@ -661,15 +673,6 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             );
         }
         outcome
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn reconcile_lifecycle_intent(
-        &self,
-        intent: &AcceptedLifecycleIntent,
-        deadline: Instant,
-    ) -> Result<bool, PortError> {
-        self.reconcile_lifecycle_intent_with_wait(intent, deadline, true)
     }
 
     pub(crate) fn should_defer_projection_until_recorded(
@@ -851,11 +854,14 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                 Err(error) => Err(authority_error(error)),
             };
         }
-        let saved = self
-            .authority
-            .lock()
-            .map_err(|_| PortError::OutcomeUnknown)?
-            .accept_lifecycle_create_observation(observation);
+        let saved = if let Some(mut shared) = self.shared_business_authority()? {
+            shared.accept_lifecycle_create_observation(observation)
+        } else {
+            self.authority
+                .lock()
+                .map_err(|_| PortError::OutcomeUnknown)?
+                .accept_lifecycle_create_observation(observation)
+        };
         // The temporary decision guard above is dropped before the Host ACK.
         // A saved applied result remains queryable if its confirmation is lost.
         match saved {
@@ -1016,11 +1022,14 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         let Some(observation) = observation else {
             return Ok(false);
         };
-        let saved = self
-            .authority
-            .lock()
-            .map_err(|_| PortError::OutcomeUnknown)?
-            .accept_lifecycle_unload_observation(&observation, self.now()?);
+        let saved = if let Some(mut shared) = self.shared_business_authority()? {
+            shared.accept_lifecycle_unload_observation(&observation, self.now()?)
+        } else {
+            self.authority
+                .lock()
+                .map_err(|_| PortError::OutcomeUnknown)?
+                .accept_lifecycle_unload_observation(&observation, self.now()?)
+        };
         match saved {
             Ok(()) => {
                 self.evict_recorded_lifecycle_intent(intent);
@@ -1137,11 +1146,14 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         };
         // Persist the actual completed fact BEFORE sending any result
         // confirmation. Unknown CAS prevents the acknowledgement call.
-        let saved = self
-            .authority
-            .lock()
-            .map_err(|_| PortError::OutcomeUnknown)?
-            .accept_lifecycle_terminal_observation(&result, self.now()?);
+        let saved = if let Some(mut shared) = self.shared_business_authority()? {
+            shared.accept_lifecycle_terminal_observation(&result, self.now()?)
+        } else {
+            self.authority
+                .lock()
+                .map_err(|_| PortError::OutcomeUnknown)?
+                .accept_lifecycle_terminal_observation(&result, self.now()?)
+        };
         let (observe_saved, observe_err) = match saved {
             Ok(()) => {
                 self.evict_recorded_lifecycle_intent(intent);
@@ -1545,7 +1557,7 @@ mod long_poll_tests {
                 mode: NodeMode::Accepting,
                 healthy_until_ms: u64::MAX,
                 free: res(4),
-                free_execution_slots: None,
+                free_execution_slots: 4,
                 templates: vec![AvailableTemplate {
                     revision: tpl.revision().clone(),
                     digest: tpl.digest(),

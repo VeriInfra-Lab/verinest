@@ -397,7 +397,13 @@ impl RegistryMetadata {
         )
     }
 
-    pub(crate) fn with_registered_checkpoint_versions(
+    /// Register one or more whole-root checkpoint writer versions alongside
+    /// optional per-owner retention overrides in the protected ledger.
+    ///
+    /// # Errors
+    /// Rejects unregistered templates, mismatched rootfs digests, invalid
+    /// material descriptors, or invalid owner retention overrides.
+    pub fn with_registered_checkpoint_versions(
         self,
         limits: CheckpointLimits,
         templates: Vec<ResourceId>,
@@ -407,15 +413,10 @@ impl RegistryMetadata {
         )>,
         owner_retention: Vec<CheckpointOwnerRetention>,
     ) -> Result<Self, PortError> {
-        const MEMCG_KERNEL: &str =
-            "389fe460c1fafe67ad8af33be30e96ef23c5e85cd6462049f28c85ddb833499e";
-        const MEMCG_KERNEL_BYTES: u64 = 45_435_440;
         for (revision, material) in &registrations {
             let descriptor = self.artifact_binding(revision, material.template.as_bytes())?;
             if !templates.contains(revision)
                 || !material.valid()
-                || descriptor.kernel.sha256 != MEMCG_KERNEL
-                || descriptor.kernel.size_bytes != MEMCG_KERNEL_BYTES
                 || descriptor
                     .rootfs
                     .sha256

@@ -1,9 +1,7 @@
 //! Frozen derive shapes compare the public JSON contract before and after a
 //! translation-only refactor. They are test oracles, not production adapters.
-use sandproof_protocol::internal::{
-    ControlIdentity as ActualControlIdentity, NodeIdentity as ActualNodeIdentity, PositiveCounter,
-};
-use sandproof_protocol::{ContractError, DeploymentId, NodeId, OperationId, SandboxId, TenantId};
+use sandproof_protocol::internal::{NodeIdentity as ActualNodeIdentity, PositiveCounter};
+use sandproof_protocol::{ContractError, DeploymentId, NodeId, TenantId};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 macro_rules! derived_id {
@@ -29,8 +27,6 @@ macro_rules! derived_id {
 derived_id!(DerivedDeployment, DeploymentId);
 derived_id!(DerivedNode, NodeId);
 derived_id!(DerivedTenant, TenantId);
-derived_id!(DerivedSandbox, SandboxId);
-derived_id!(DerivedOperation, OperationId);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "u64", into = "u64")]
@@ -53,19 +49,6 @@ struct NodeIdentity {
     deployment_id: DerivedDeployment,
     node_id: DerivedNode,
     node_generation: DerivedCounter,
-}
-
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ControlIdentity {
-    protocol_version: u16,
-    node: NodeIdentity,
-    tenant_id: DerivedTenant,
-    sandbox_id: DerivedSandbox,
-    operation_id: DerivedOperation,
-    intent_version: DerivedCounter,
-    retention_slot: u16,
-    request_window: DerivedCounter,
 }
 
 fn check_result<A: Serialize, B: Serialize>(
@@ -116,7 +99,6 @@ fn check<A: Serialize + DeserializeOwned, B: Serialize + DeserializeOwned>(input
 }
 
 const NODE: &str = r#"{"deployment_id":"deployment-a","node_id":"node-a","node_generation":1}"#;
-const CONTROL: &str = r#"{"protocol_version":2,"node":{"deployment_id":"deployment-a","node_id":"node-a","node_generation":1},"tenant_id":"tenant-a","sandbox_id":"sandbox-a","operation_id":"operation-a","intent_version":1,"retention_slot":1,"request_window":1}"#;
 
 #[test]
 fn leaf_conversion_keeps_primitive_errors_and_all_identifier_bytes() {
@@ -189,18 +171,6 @@ fn complete_identity_keeps_object_and_sequence_shapes_and_wire_bytes() {
     ] {
         check::<ActualNodeIdentity, NodeIdentity>(input.as_bytes());
     }
-    for input in [
-        CONTROL.to_owned(),
-        r#"[2,["deployment-a","node-a",1],"tenant-a","sandbox-a","operation-a",1,1,1]"#.to_owned(),
-        CONTROL.replace("\"protocol_version\":2", "\"protocol_version\":65535"),
-        CONTROL.replace("\"retention_slot\":1", "\"retention_slot\":0"),
-        CONTROL.replace(
-            "\"intent_version\":1",
-            "\"intent_version\":18446744073709551615",
-        ),
-    ] {
-        check::<ActualControlIdentity, ControlIdentity>(input.as_bytes());
-    }
 }
 
 #[test]
@@ -223,23 +193,4 @@ fn identity_decode_preserves_first_error_and_does_not_preparse_later_fields() {
     for input in cases {
         check::<ActualNodeIdentity, NodeIdentity>(input.as_bytes());
     }
-    for input in [
-        "{}".to_owned(),
-        r#"{"protocol_version":65536,"unknown":?}"#.to_owned(),
-        r#"{"protocol_version":2,"protocol_version":?}"#.to_owned(),
-        CONTROL.replace("\"tenant-a\"", "\"../tenant\""),
-        CONTROL.replace("\"request_window\":1", "\"request_window\":0"),
-        CONTROL.replace("\"retention_slot\":1", "\"retention_slot\":65536"),
-        CONTROL.replace("\"node_generation\":1", "\"node_generation\":1.0"),
-    ] {
-        check::<ActualControlIdentity, ControlIdentity>(input.as_bytes());
-    }
-    let node_array = r#"["deployment-a","node-a",1]"#;
-    let fields = ["2", node_array, "\"t\"", "\"s\"", "\"o\"", "1", "1", "1"];
-    for count in 0..=fields.len() {
-        check::<ActualControlIdentity, ControlIdentity>(
-            format!("[{}]", fields[..count].join(",")).as_bytes(),
-        );
-    }
-    check::<ActualControlIdentity, ControlIdentity>(format!("[{},0]", fields.join(",")).as_bytes());
 }

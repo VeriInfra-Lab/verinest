@@ -141,7 +141,11 @@ impl SharedBusinessAuthority {
         writer_revision: Option<&ResourceId>,
         now_ms: u64,
     ) -> Result<Acceptance, PortError> {
-        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let mut authority = self
+            .0
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?;
         let current = authority.snapshot_envelope().map_err(authority_error)?;
         let ledger = current
             .metadata
@@ -345,7 +349,11 @@ impl SharedBusinessAuthority {
         request: &Request,
         now_ms: u64,
     ) -> Result<Acceptance, PortError> {
-        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let mut authority = self
+            .0
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?;
         authority.snapshot_envelope().map_err(authority_error)?;
         authority
             .decide(|current| {
@@ -434,7 +442,11 @@ impl SharedBusinessAuthority {
         use sandproof_controller_service::application::branching::BranchRelayPort;
         use sandproof_protocol::checkpoint::restore::{RestoreActivationPermit, RestorePoll};
 
-        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let mut authority = self
+            .0
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?;
         let current = authority.snapshot_envelope().map_err(authority_error)?;
         let ledger = current
             .metadata
@@ -498,7 +510,11 @@ impl SharedBusinessAuthority {
         receipt: &sandproof_protocol::checkpoint::restore::RestoreActivationReceipt,
         now_ms: u64,
     ) -> Result<(), PortError> {
-        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let mut authority = self
+            .0
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?;
         let current = authority.snapshot_envelope().map_err(authority_error)?;
         let ledger = current
             .metadata
@@ -550,7 +566,11 @@ impl SharedBusinessAuthority {
         request: &Request,
         now_ms: u64,
     ) -> Result<Acceptance, PortError> {
-        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let mut authority = self
+            .0
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?;
         let current = authority.snapshot_envelope().map_err(authority_error)?;
         let ledger = current
             .metadata
@@ -628,7 +648,11 @@ impl SharedBusinessAuthority {
         now_ms: Option<u64>,
         save_only: bool,
     ) -> Result<CheckpointPlan, PortError> {
-        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let mut authority = self
+            .0
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?;
         authority.snapshot_envelope().map_err(authority_error)?;
         authority
             .decide(|current| {
@@ -898,7 +922,11 @@ impl SharedBusinessAuthority {
         &self,
         change: impl FnOnce(&mut crate::checkpoint::CheckpointLedger) -> Result<R, DecisionError>,
     ) -> Result<R, PortError> {
-        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let mut authority = self
+            .0
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?;
         authority.snapshot_envelope().map_err(authority_error)?;
         authority
             .decide(|current| {
@@ -1123,7 +1151,11 @@ impl SharedBusinessAuthority {
         proof: &DispatchedRestoreTerminalReceipt,
         now_ms: u64,
     ) -> Result<(), PortError> {
-        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let mut authority = self
+            .0
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?;
         let mut next = authority.snapshot_envelope().map_err(authority_error)?;
         let ledger = next
             .metadata
@@ -1189,7 +1221,11 @@ impl SharedBusinessAuthority {
         let evidence = serde_json::to_vec(&("restore-ended-before-prepare-v1", proof))
             .map_err(|_| PortError::Invalid)?;
         let evidence = RestoreExitDigest::from_sha256(Sha256::digest(evidence).into());
-        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let mut authority = self
+            .0
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?;
         let current = authority.snapshot_envelope().map_err(authority_error)?;
         let ledger = current
             .metadata
@@ -1250,7 +1286,11 @@ impl SharedBusinessAuthority {
         if &dispatch.carrier.node != host || *evidence.as_bytes() == [0; 32] {
             return Err(PortError::Conflict);
         }
-        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let mut authority = self
+            .0
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?;
         let current = authority.snapshot_envelope().map_err(authority_error)?;
         let ledger = current
             .metadata
@@ -1321,7 +1361,11 @@ impl SharedBusinessAuthority {
         if &call.dispatch.carrier.node != host || !call.accepts(receipt) {
             return Err(PortError::Conflict);
         }
-        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let mut authority = self
+            .0
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?;
         let current = authority.snapshot_envelope().map_err(authority_error)?;
         let ledger = current
             .metadata
@@ -1440,84 +1484,17 @@ impl SharedBusinessAuthority {
         {
             return Err(PortError::Conflict);
         }
-        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let mut authority = self
+            .0
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?;
         let current = authority.snapshot_envelope().map_err(authority_error)?;
-        let ledger = current
-            .metadata
-            .checkpoints
-            .as_ref()
-            .ok_or(PortError::NotFound)?;
-        let record = ledger
-            .find(&receipt.plan.operation)
-            .ok_or(PortError::NotFound)?;
-        // An unselected original session needs the typed no-Prepare receipt.
-        // Derived branches and post-refusal cleanup keep their existing path.
-        if matches!(&record.plan().allocation, Allocation::Restore { execution }
-            if matches!(execution.target, TargetId::Original { .. }))
-            && record.work().position == crate::checkpoint::WorkPosition::Claimed
-            && matches!(
-                receipt.disposition,
-                HostDisposition::Cleaned {
-                    reason: sandproof_protocol::checkpoint::Failure::TargetEnded,
-                    ..
-                }
-            )
-        {
-            return Err(PortError::Conflict);
-        }
-        if record.plan().historical.is_some() {
-            return Err(PortError::Conflict);
-        }
-        if matches!(receipt.disposition, HostDisposition::Adopted { .. })
-            && !record.accepts_save_material(whole_root)
-        {
-            return Err(PortError::Conflict);
-        }
-        if record
-            .is_duplicate(receipt)
-            .map_err(|error| authority_error(error.into()))?
-        {
+        let Some(result_expires_at_ms) =
+            validate_checkpoint_observation(&current, receipt, whole_root, now_ms)?
+        else {
             return Ok(());
-        }
-        if matches!(receipt.plan.allocation, Allocation::Save { .. })
-            && matches!(
-                receipt.disposition,
-                HostDisposition::CleaningUp { .. } | HostDisposition::Cleaned { .. }
-            )
-        {
-            return Err(PortError::Conflict);
-        }
-        if matches!(
-            receipt.disposition,
-            HostDisposition::Prepared { .. }
-                | HostDisposition::Activated { .. }
-                | HostDisposition::ForkRouted { .. }
-        ) {
-            if let Some(expected) = target(&receipt.plan.request.action) {
-                let (host, _, version) =
-                    live_target(&current, &receipt.plan.operation.owner, expected, now_ms)?;
-                if host != receipt.plan.host || Some(version) != receipt.plan.lifecycle_version {
-                    return Err(PortError::Conflict);
-                }
-            }
-            if let Allocation::Fork { placement } = &receipt.plan.allocation {
-                require_fork_carrier(&current, &receipt.plan, placement, now_ms)?;
-            }
-        }
-        // A Save adoption proves already copied, immutable host bytes. Its
-        // exact claimed receipt can arrive after the original VM has ended.
-        // That evidence grants no new capture, execution, or route permission.
-        if matches!(receipt.disposition, HostDisposition::Adopted { .. })
-            && receipt
-                .plan
-                .checkpoint_expires_at_ms
-                .is_some_and(|deadline| now_ms >= deadline)
-        {
-            return Err(PortError::Conflict);
-        }
-        let result_expires_at_ms = now_ms
-            .checked_add(ledger.limits().result_retention_ms)
-            .ok_or(PortError::Invalid)?;
+        };
         authority
             .decide(|confirmed| {
                 let mut next = confirmed.clone();
@@ -1602,7 +1579,11 @@ impl SharedBusinessAuthority {
             &crate::checkpoint::Record,
         ) -> Result<Option<crate::checkpoint::Record>, DecisionError>,
     ) -> Result<(), PortError> {
-        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let mut authority = self
+            .0
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?;
         let current = authority.snapshot_envelope().map_err(authority_error)?;
         let ledger = current
             .metadata
@@ -2026,4 +2007,89 @@ fn live_target(
         create.template_revision.clone(),
         version,
     ))
+}
+
+fn validate_checkpoint_observation(
+    current: &Envelope,
+    receipt: &CheckpointReceipt,
+    whole_root: Option<WholeRootSaveMaterial>,
+    now_ms: u64,
+) -> Result<Option<u64>, PortError> {
+    let ledger = current
+        .metadata
+        .checkpoints
+        .as_ref()
+        .ok_or(PortError::NotFound)?;
+    let record = ledger
+        .find(&receipt.plan.operation)
+        .ok_or(PortError::NotFound)?;
+    // An unselected original session needs the typed no-Prepare receipt.
+    // Derived branches and post-refusal cleanup keep their existing path.
+    if matches!(&record.plan().allocation, Allocation::Restore { execution }
+        if matches!(execution.target, TargetId::Original { .. }))
+        && record.work().position == crate::checkpoint::WorkPosition::Claimed
+        && matches!(
+            receipt.disposition,
+            HostDisposition::Cleaned {
+                reason: sandproof_protocol::checkpoint::Failure::TargetEnded,
+                ..
+            }
+        )
+    {
+        return Err(PortError::Conflict);
+    }
+    if record.plan().historical.is_some() {
+        return Err(PortError::Conflict);
+    }
+    if matches!(receipt.disposition, HostDisposition::Adopted { .. })
+        && !record.accepts_save_material(whole_root)
+    {
+        return Err(PortError::Conflict);
+    }
+    if record
+        .is_duplicate(receipt)
+        .map_err(|error| authority_error(error.into()))?
+    {
+        return Ok(None);
+    }
+    if matches!(receipt.plan.allocation, Allocation::Save { .. })
+        && matches!(
+            receipt.disposition,
+            HostDisposition::CleaningUp { .. } | HostDisposition::Cleaned { .. }
+        )
+    {
+        return Err(PortError::Conflict);
+    }
+    if matches!(
+        receipt.disposition,
+        HostDisposition::Prepared { .. }
+            | HostDisposition::Activated { .. }
+            | HostDisposition::ForkRouted { .. }
+    ) {
+        if let Some(expected) = target(&receipt.plan.request.action) {
+            let (host, _, version) =
+                live_target(current, &receipt.plan.operation.owner, expected, now_ms)?;
+            if host != receipt.plan.host || Some(version) != receipt.plan.lifecycle_version {
+                return Err(PortError::Conflict);
+            }
+        }
+        if let Allocation::Fork { placement } = &receipt.plan.allocation {
+            require_fork_carrier(current, &receipt.plan, placement, now_ms)?;
+        }
+    }
+    // A Save adoption proves already copied, immutable host bytes. Its
+    // exact claimed receipt can arrive after the original VM has ended.
+    // That evidence grants no new capture, execution, or route permission.
+    if matches!(receipt.disposition, HostDisposition::Adopted { .. })
+        && receipt
+            .plan
+            .checkpoint_expires_at_ms
+            .is_some_and(|deadline| now_ms >= deadline)
+    {
+        return Err(PortError::Conflict);
+    }
+    let result_expires_at_ms = now_ms
+        .checked_add(ledger.limits().result_retention_ms)
+        .ok_or(PortError::Invalid)?;
+    Ok(Some(result_expires_at_ms))
 }

@@ -74,5 +74,5 @@ pub use http::initialization_routes;
 pub use metadata::{MetadataLimits, MmdsClient};
 pub use session::{
     AuthPermit, Defaults, InitLimits, Metadata, MetadataSource, ServiceError, Session,
-    wall_clock_date_args,
+    StrictSystemEffects, SystemEffects, wall_clock_date_args,
 };

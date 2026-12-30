@@ -275,7 +275,7 @@ impl CenterState {
                 healthy_until_ms: node.healthy_until_ms,
                 protocol_version: node.protocol_version,
                 free: node.free,
-                free_execution_slots: node.effective_free_execution_slots(),
+                free_execution_slots: node.free_execution_slots,
             })
     }
 

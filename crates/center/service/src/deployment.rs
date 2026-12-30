@@ -125,16 +125,11 @@ struct CheckpointSaveFile {
     scope: sandproof_protocol::ResourceId,
     storage_bytes: std::num::NonZeroU64,
     isolated_validation: sandproof_protocol::checkpoint::host::IsolatedSaveValidation,
-    #[serde(default)]
-    whole_root_material: Option<sandproof_protocol::checkpoint::host::WholeRootSaveMaterial>,
     historical_fork: Option<crate::CheckpointHistoricalForkPolicy>,
     #[serde(default)]
     allow_restore: bool,
     #[serde(default)]
     allow_conditional_close: bool,
-    #[serde(default)]
-    registered_whole_root: Option<RegisteredWholeRoot>,
-    #[serde(default)]
     registered_whole_roots: Vec<RegisteredWholeRoot>,
 }
 
@@ -290,10 +285,22 @@ fn clients(
         .collect()
 }
 
+fn bind_address_permitted(bind: SocketAddr, allow_non_loopback_bind: bool) -> bool {
+    if bind.port() == 0 {
+        return false;
+    }
+    let ip = bind.ip();
+    if ip.is_loopback() {
+        return true;
+    }
+    // Even with allow_non_loopback_bind=true, reject unspecified wildcards
+    // (0.0.0.0 / ::) and multicast; require an explicit private NIC IP.
+    allow_non_loopback_bind && !ip.is_unspecified() && !ip.is_multicast()
+}
+
 fn application_config(file: &DeploymentFile) -> Result<CenterConfig, AssemblyError> {
     let invalid = || AssemblyError::InvalidConfiguration;
-    if !(file.bind.ip().is_loopback() || file.allow_non_loopback_bind)
-        || file.bind.port() == 0
+    if !bind_address_permitted(file.bind, file.allow_non_loopback_bind)
         || file.max_timeout_secs < DEFAULT_TIMEOUT_SECS
         || file.expiry_scan_ms == 0
         || file.expiry_scan_ms > 86_400_000
@@ -309,6 +316,7 @@ fn application_config(file: &DeploymentFile) -> Result<CenterConfig, AssemblyErr
             node.registration.healthy_until_ms != 0
                 || node.registration.free
                     != sandproof_protocol::internal::lifecycle::Resources::ZERO
+                || node.registration.free_execution_slots != 0
                 || !node.registration.templates.is_empty()
         })
         || file.bounds.operations_per_sandbox < 4
@@ -552,7 +560,7 @@ fn validate_checkpoint_isolation(file: &DeploymentFile) -> Result<(), AssemblyEr
         if grant.deployment != file.deployment_id
             || !matches!(file.credentials.as_slice(), [credential] if credential.tenant == grant.tenant.get())
             || !matches!(file.tenants.as_slice(), [budget] if budget.tenant.as_str() == tenant)
-            || !(file.bind.ip().is_loopback() || file.allow_non_loopback_bind)
+            || !bind_address_permitted(file.bind, file.allow_non_loopback_bind)
             || (saved.allow_conditional_close && file.branching.is_none())
             || saved.historical_fork.as_ref().is_some_and(|history| {
                 file.branching.as_ref().is_none_or(|branching| {
@@ -605,31 +613,15 @@ fn registered_whole_roots(
     saved: &mut CheckpointSaveFile,
 ) -> Result<Vec<RegisteredWholeRoot>, AssemblyError> {
     let invalid = || AssemblyError::InvalidConfiguration;
-    let mut registered = std::mem::take(&mut saved.registered_whole_roots);
-    if let Some(single) = saved.registered_whole_root.take() {
-        if !registered.is_empty() {
-            return Err(invalid());
-        }
-        registered.push(single);
-    }
+    let registered = std::mem::take(&mut saved.registered_whole_roots);
     let descriptor_digest = saved.isolated_validation.descriptor_digest;
-    match (saved.scope.as_str(), saved.whole_root_material.take()) {
-        (WHOLE_ROOT_SCOPE, Some(material)) if material.template == descriptor_digest => {
-            if registered.is_empty() {
-                registered.push(RegisteredWholeRoot {
-                    revision: saved.revision.clone(),
-                    material,
-                    whole_machine_tool: None,
-                });
-            } else if !registered
-                .iter()
-                .any(|entry| entry.revision == saved.revision && entry.material == material)
-            {
-                return Err(invalid());
-            }
-        }
-        (_, None) if crate::checkpoint::legacy_workspace_scope(&saved.scope) => {}
-        _ => return Err(invalid()),
+    if saved.scope.as_str() != WHOLE_ROOT_SCOPE
+        || registered.is_empty()
+        || !registered.iter().any(|entry| {
+            entry.revision == saved.revision && entry.material.template == descriptor_digest
+        })
+    {
+        return Err(invalid());
     }
     Ok(registered)
 }

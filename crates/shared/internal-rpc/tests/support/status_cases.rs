@@ -18,23 +18,28 @@ fn status_requires_explicit_bounded_protected_retention_capacity() {
         retention_slots: 2,
         observed_at_ms: 1234,
         free: Resources::ZERO,
-        free_execution_slots: Some(1),
+        free_execution_slots: 1,
         idle_candidates: Vec::new(),
     };
     assert!(valid.validate_for(&request).is_ok());
-    assert_eq!(valid.effective_free_execution_slots(), 1);
+    assert_eq!(valid.free_execution_slots, 1);
     let mut bad_exec = valid.clone();
     bad_exec.free.instances = 2;
-    bad_exec.free_execution_slots = Some(1);
+    bad_exec.free_execution_slots = 1;
     assert!(bad_exec.validate_for(&request).is_err());
     for slots in [0, 4097] {
         let mut invalid = valid.clone();
         invalid.retention_slots = slots;
         assert!(invalid.validate_for(&request).is_err());
     }
-    let mut encoded = serde_json::to_value(valid).unwrap();
-    encoded.as_object_mut().unwrap().remove("retention_slots");
-    assert!(serde_json::from_value::<HostStatus>(encoded).is_err());
+    for required_field in ["retention_slots", "free_execution_slots"] {
+        let mut encoded = serde_json::to_value(&valid).unwrap();
+        encoded.as_object_mut().unwrap().remove(required_field);
+        assert!(
+            serde_json::from_value::<HostStatus>(encoded).is_err(),
+            "missing required field {required_field} must fail closed"
+        );
+    }
 }
 impl StatusReceiver for Observed {
     async fn status(&self, request: StatusRequest) -> Result<HostStatus, ReceiveError> {
@@ -44,7 +49,7 @@ impl StatusReceiver for Observed {
             retention_slots: 2,
             observed_at_ms: 1234,
             free: Resources::ZERO,
-            free_execution_slots: None,
+            free_execution_slots: 0,
             idle_candidates: Vec::new(),
         })
     }

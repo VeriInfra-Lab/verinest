@@ -52,7 +52,13 @@ pub fn execute(command: Command) -> Result<(), &'static str> {
         }
         Command::Serve(path) => {
             let inputs = load(&path)?;
+            let admission_limits = inputs.admission.limits();
+            let max_blocking_threads = admission_limits
+                .max_pending_requests
+                .saturating_add(admission_limits.control_reserve)
+                .saturating_add(64);
             let runtime = tokio::runtime::Builder::new_multi_thread()
+                .max_blocking_threads(max_blocking_threads)
                 .enable_all()
                 .build()
                 .map_err(|_| "center execution runtime unavailable")?;

@@ -13,18 +13,12 @@ use sandproof_internal::status::{HostIdleCandidate, HostStatus};
 use sandproof_protocol::internal::{NodeIdentity, lifecycle::Resources};
 use std::{
     sync::{
-        Arc, OnceLock,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
 use tokio::runtime::Handle;
-
-static IDLE_DISPATCH_INFLIGHT: OnceLock<Arc<AtomicBool>> = OnceLock::new();
-
-fn idle_dispatch_inflight() -> &'static Arc<AtomicBool> {
-    IDLE_DISPATCH_INFLIGHT.get_or_init(|| Arc::new(AtomicBool::new(false)))
-}
 
 struct InflightGuard(Arc<AtomicBool>);
 
@@ -80,6 +74,7 @@ pub fn refresh<T: TemplateProvider>(
     hosts: &RegisteredHosts,
     policy: NodeObservationPolicy,
     runtime: &Handle,
+    idle_inflight: &Arc<AtomicBool>,
 ) -> Result<(), PortError> {
     // The fresh bounded authority supplies the exact registered generations;
     // HTTP never supplies a destination or a replacement node list.
@@ -102,7 +97,7 @@ pub fn refresh<T: TemplateProvider>(
                 idle_batches,
                 policy,
                 runtime,
-                idle_dispatch_inflight(),
+                idle_inflight,
                 move |node_identity, candidate| {
                     app.process_idle_candidates(node_identity, std::slice::from_ref(candidate));
                 },
@@ -120,7 +115,7 @@ fn refresh_with<S, U, D>(
 ) -> Result<(), PortError>
 where
     S: Fn(&NodeIdentity) -> Result<HostStatus, PortError>,
-    U: FnMut(&NodeIdentity, u64, Resources, Option<u64>) -> Result<(), PortError>,
+    U: FnMut(&NodeIdentity, u64, Resources, u64) -> Result<(), PortError>,
     D: FnOnce(Vec<(NodeIdentity, Vec<HostIdleCandidate>)>),
 {
     let mut idle_batches = Vec::new();
@@ -146,7 +141,7 @@ where
             accepted.is_some(),
         );
         let (healthy_until, free, free_execution_slots) =
-            accepted.unwrap_or((0, Resources::ZERO, None));
+            accepted.unwrap_or((0, Resources::ZERO, 0));
         // An unavailable host affects its veto only; a shared commit fault
         // aborts the scan so no old observation can authorize later admission.
         update_capacity(&node.identity, healthy_until, free, free_execution_slots)?;
@@ -168,16 +163,15 @@ fn accepted_observation(
     policy: NodeObservationPolicy,
     before: u64,
     after: u64,
-) -> Option<(u64, Resources, Option<u64>)> {
+) -> Option<(u64, Resources, u64)> {
     policy
         .healthy_until(before, after, status.observed_at_ms)
         .filter(|_| {
             status.node == node.identity
                 && status.retention_slots == node.retention_slots
                 && status.free.fits(node.limit)
-                && status.free_execution_slots.is_none_or(|slots| {
-                    status.free.instances <= slots && slots <= node.limit.instances
-                })
+                && status.free.instances <= status.free_execution_slots
+                && status.free_execution_slots <= node.limit.instances
         })
         .map(|healthy_until| (healthy_until, status.free, status.free_execution_slots))
 }
@@ -213,7 +207,7 @@ mod tests {
             mode: NodeMode::Accepting,
             healthy_until_ms: 0,
             free: Resources::ZERO,
-            free_execution_slots: None,
+            free_execution_slots: 0,
             templates: vec![],
             protocol_version: INTERNAL_PROTOCOL_VERSION,
         };
@@ -222,7 +216,7 @@ mod tests {
             retention_slots: 2,
             observed_at_ms: 150,
             free: limit,
-            free_execution_slots: Some(limit.instances),
+            free_execution_slots: limit.instances,
             idle_candidates: Vec::new(),
         };
         let policy = NodeObservationPolicy {
@@ -231,7 +225,7 @@ mod tests {
         };
         assert_eq!(
             accepted_observation(&node, &status, policy, 100, 200),
-            Some((1100, limit, Some(2)))
+            Some((1100, limit, 2))
         );
         // Full retention lanes (free.instances = 0) with available physical execution slot
         // must be accepted and propagated for Resume admission.
@@ -240,7 +234,7 @@ mod tests {
                 instances: 0,
                 ..limit
             },
-            free_execution_slots: Some(1),
+            free_execution_slots: 1,
             ..status.clone()
         };
         assert_eq!(
@@ -251,11 +245,11 @@ mod tests {
                     instances: 0,
                     ..limit
                 },
-                Some(1)
+                1
             ))
         );
         // Contradictory execution-slot claims (below free.instances or above limit.instances) reject.
-        for bad_exec in [Some(1), Some(3)] {
+        for bad_exec in [1, 3] {
             let mut invalid = status.clone();
             invalid.free_execution_slots = bad_exec;
             assert_eq!(
@@ -294,7 +288,7 @@ mod tests {
             mode: NodeMode::Accepting,
             healthy_until_ms: 0,
             free: Resources::ZERO,
-            free_execution_slots: None,
+            free_execution_slots: 0,
             templates: vec![],
             protocol_version: INTERNAL_PROTOCOL_VERSION,
         };
@@ -329,7 +323,7 @@ mod tests {
             retention_slots: 4,
             observed_at_ms: now().unwrap(),
             free: limit,
-            free_execution_slots: Some(limit.instances),
+            free_execution_slots: limit.instances,
             idle_candidates: candidates.to_vec(),
         }
     }

@@ -227,7 +227,9 @@ async fn confirmed_material_corruption_waits_for_original_reader_before_failure(
             Arc::new(app),
             CheckpointSavePolicy {
                 writer_revision: None,
-                scope: "workspace".try_into().unwrap(),
+                scope: sandproof_protocol::checkpoint::host::WHOLE_ROOT_SCOPE
+                    .try_into()
+                    .unwrap(),
                 storage_bytes: 100.try_into().unwrap(),
                 historical_fork: None,
                 allow_restore: false,

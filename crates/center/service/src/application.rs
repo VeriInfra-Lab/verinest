@@ -11,7 +11,7 @@ use sandproof_controller_service::{CreateNetworking, CreateOptions};
 use sandproof_protocol::internal::NodeIdentity;
 use sandproof_protocol::{SandboxId, TenantId};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
@@ -20,6 +20,40 @@ use std::{
 };
 
 const MAX_RECORDED_LIFECYCLE_INTENTS: usize = 512;
+
+#[derive(Default)]
+struct BoundedRecordedIntents {
+    set: HashSet<RecordedIntentKey>,
+    order: VecDeque<RecordedIntentKey>,
+}
+
+impl BoundedRecordedIntents {
+    fn contains(&self, key: &RecordedIntentKey) -> bool {
+        self.set.contains(key)
+    }
+
+    fn insert(&mut self, key: RecordedIntentKey) {
+        if self.set.contains(&key) {
+            return;
+        }
+        while self.set.len() >= MAX_RECORDED_LIFECYCLE_INTENTS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            } else {
+                self.set.clear();
+                break;
+            }
+        }
+        self.set.insert(key.clone());
+        self.order.push_back(key);
+    }
+
+    fn remove(&mut self, key: &RecordedIntentKey) {
+        if self.set.remove(key) {
+            self.order.retain(|existing| existing != key);
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct RecordedIntentKey {
@@ -106,7 +140,7 @@ pub struct CenterApplication<A: AuthorityPort, H: HostPort, T: TemplateProvider>
     lifecycle_state_notify: Arc<tokio::sync::Notify>,
     lifecycle_session_notifiers: Arc<Mutex<HashMap<String, Weak<tokio::sync::Notify>>>>,
     foreground_reconciling: Arc<Mutex<HashMap<String, usize>>>,
-    recorded_lifecycle_intents: Mutex<HashSet<RecordedIntentKey>>,
+    recorded_lifecycle_intents: Mutex<BoundedRecordedIntents>,
     observer_active: Arc<AtomicBool>,
     force_observation_refresh: Arc<AtomicBool>,
     branch_wakeup: Arc<tokio::sync::Notify>,
@@ -152,7 +186,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             lifecycle_state_notify: Arc::new(tokio::sync::Notify::new()),
             lifecycle_session_notifiers: Arc::new(Mutex::new(HashMap::new())),
             foreground_reconciling: Arc::new(Mutex::new(HashMap::new())),
-            recorded_lifecycle_intents: Mutex::new(HashSet::new()),
+            recorded_lifecycle_intents: Mutex::new(BoundedRecordedIntents::default()),
             observer_active: Arc::new(AtomicBool::new(false)),
             force_observation_refresh: Arc::new(AtomicBool::new(false)),
             branch_wakeup: Arc::new(tokio::sync::Notify::new()),
@@ -282,7 +316,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         let key = RecordedIntentKey::from_intent(intent);
         self.recorded_lifecycle_intents
             .lock()
-            .is_ok_and(|set| set.contains(&key))
+            .is_ok_and(|recorded| recorded.contains(&key))
     }
 
     pub(crate) fn mark_lifecycle_intent_recorded(
@@ -290,11 +324,8 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         intent: &sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
     ) {
         let key = RecordedIntentKey::from_intent(intent);
-        if let Ok(mut set) = self.recorded_lifecycle_intents.lock() {
-            if set.len() >= MAX_RECORDED_LIFECYCLE_INTENTS {
-                set.clear();
-            }
-            set.insert(key);
+        if let Ok(mut recorded) = self.recorded_lifecycle_intents.lock() {
+            recorded.insert(key);
         }
     }
 
@@ -303,8 +334,8 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         intent: &sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
     ) {
         let key = RecordedIntentKey::from_intent(intent);
-        if let Ok(mut set) = self.recorded_lifecycle_intents.lock() {
-            set.remove(&key);
+        if let Ok(mut recorded) = self.recorded_lifecycle_intents.lock() {
+            recorded.remove(&key);
         }
     }
 
@@ -401,18 +432,57 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
     pub(crate) fn now(&self) -> Result<u64, PortError> {
         u64::try_from(self.clock.now_ms()?).map_err(|_| PortError::Busy)
     }
+    pub(crate) fn clock_handle(&self) -> Arc<dyn Clock> {
+        Arc::clone(&self.clock)
+    }
+    pub(crate) fn shared_business_authority(
+        &self,
+    ) -> Result<Option<crate::business::SharedBusinessAuthority>, PortError> {
+        self.authority
+            .lock()
+            .map(|guard| guard.frozen_lifecycle_authority())
+            .map_err(|_| PortError::OutcomeUnknown)
+    }
     /// # Errors
     /// Every successful view is durably confirmed during this call.
     pub fn snapshot(&self) -> Result<CenterState, PortError> {
+        let shared = self
+            .authority
+            .lock()
+            .map_err(|_| {
+                diagnostics::emit(
+                    DiagnosticStage::AuthoritySnapshotLock,
+                    DiagnosticFailure::Authority(AuthorityError::RecoveryRequired),
+                );
+                PortError::Busy
+            })?
+            .frozen_lifecycle_authority();
+        if let Some(shared) = shared {
+            return shared.snapshot().map(|env| env.center);
+        }
         self.authority
             .lock()
-            .map_err(|_| PortError::Busy)?
+            .map_err(|_| {
+                diagnostics::emit(
+                    DiagnosticStage::AuthoritySnapshotLock,
+                    DiagnosticFailure::Authority(AuthorityError::RecoveryRequired),
+                );
+                PortError::Busy
+            })?
             .snapshot()
             .map_err(authority_error)
     }
     /// # Errors
     /// Visibility and lifetime are read from the SAME durable business view.
     pub fn public_snapshot(&self) -> Result<crate::PublicSnapshot, PortError> {
+        if let Some(mut shared) = self
+            .authority
+            .lock()
+            .map_err(|_| PortError::Busy)?
+            .frozen_lifecycle_authority()
+        {
+            return shared.public_snapshot().map_err(authority_error);
+        }
         self.authority
             .lock()
             .map_err(|_| PortError::Busy)?
@@ -529,11 +599,14 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             timeout,
             (&self.config).into(),
         )?;
-        let admitted = self
-            .authority
-            .lock()
-            .map_err(|_| PortError::Busy)?
-            .create_current(&tenant, &parameters, (&self.config).into(), now);
+        let admitted = if let Some(mut shared) = self.shared_business_authority()? {
+            shared.create_current(&tenant, &parameters, (&self.config).into(), now)
+        } else {
+            self.authority
+                .lock()
+                .map_err(|_| PortError::Busy)?
+                .create_current(&tenant, &parameters, (&self.config).into(), now)
+        };
         // Drop the decision guard before diagnostic output, as for host I/O.
         let request = admitted.inspect_err(|error| {
             diagnostics::emit(
@@ -568,7 +641,11 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             deadline,
         )?;
         let now = self.now()?;
-        let request = {
+        let request = if let Some(mut shared) = self.shared_business_authority()? {
+            shared
+                .renew_current(&tenant, &sandbox, duration, true, now)
+                .map_err(authority_error)?
+        } else {
             let mut authority = self.authority.lock().map_err(|_| PortError::Busy)?;
             authority
                 .renew_current(&tenant, &sandbox, duration, true, now)
@@ -585,11 +662,17 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         let tenant = tenant_id(tenant)?;
         let sandbox: SandboxId = sandbox.try_into().map_err(|_| PortError::NotFound)?;
         if seconds <= 0 {
-            self.authority
-                .lock()
-                .map_err(|_| PortError::Busy)?
-                .destroy_current(&tenant, &sandbox)
-                .map_err(authority_error)?;
+            if let Some(mut shared) = self.shared_business_authority()? {
+                shared
+                    .destroy_current(&tenant, &sandbox)
+                    .map_err(authority_error)?;
+            } else {
+                self.authority
+                    .lock()
+                    .map_err(|_| PortError::Busy)?
+                    .destroy_current(&tenant, &sandbox)
+                    .map_err(authority_error)?;
+            }
             self.notify_session_state_changed(
                 &sandproof_protocol::lifecycle::SessionId::from_protocol_id(sandbox),
             );
@@ -603,7 +686,17 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             deadline,
         )?;
         let now = self.now()?;
-        let request = {
+        let request = if let Some(mut shared) = self.shared_business_authority()? {
+            shared
+                .renew_current(
+                    &tenant,
+                    &sandbox,
+                    u64::try_from(seconds).map_err(|_| PortError::Invalid)?,
+                    false,
+                    now,
+                )
+                .map_err(authority_error)?
+        } else {
             let mut authority = self.authority.lock().map_err(|_| PortError::Busy)?;
             authority
                 .renew_current(
@@ -636,7 +729,11 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             }
             return res;
         }
-        let request = {
+        let request = if let Some(mut shared) = self.shared_business_authority()? {
+            shared
+                .destroy_current(&tenant, &sandbox)
+                .map_err(authority_error)?
+        } else {
             let mut authority = self
                 .authority
                 .lock()
@@ -868,5 +965,44 @@ mod scaling_tests {
         assert_eq!(derive_lifecycle_dispatch_limit(32), 32);
         assert_eq!(derive_lifecycle_dispatch_limit(64), 64);
         assert_eq!(derive_lifecycle_dispatch_limit(128), 64);
+    }
+
+    #[test]
+    fn bounded_recorded_intents_evicts_fifo_without_clearing_recent_entries() {
+        let mut cache = BoundedRecordedIntents::default();
+        let make_key = |seq: u64| RecordedIntentKey {
+            deployment_id: "dep".to_owned(),
+            node_id: "host-a".to_owned(),
+            node_generation: 1,
+            session: format!("sb-{seq}"),
+            accepted_version: 1,
+            key_deployment: "dep".to_owned(),
+            key_owner: "1".to_owned(),
+            key_window: 1,
+            key_sequence: seq,
+        };
+        for seq in 1..=(MAX_RECORDED_LIFECYCLE_INTENTS as u64) {
+            cache.insert(make_key(seq));
+        }
+        assert_eq!(cache.set.len(), MAX_RECORDED_LIFECYCLE_INTENTS);
+        assert_eq!(cache.order.len(), MAX_RECORDED_LIFECYCLE_INTENTS);
+
+        // Inserting one beyond the cap must evict ONLY the oldest entry (seq=1),
+        // never wiping the other 511 entries.
+        cache.insert(make_key(MAX_RECORDED_LIFECYCLE_INTENTS as u64 + 1));
+        assert_eq!(cache.set.len(), MAX_RECORDED_LIFECYCLE_INTENTS);
+        assert!(!cache.contains(&make_key(1)));
+        assert!(cache.contains(&make_key(2)));
+        assert!(cache.contains(&make_key(MAX_RECORDED_LIFECYCLE_INTENTS as u64 + 1)));
+
+        // Duplicate insert does not double-count or evict anything.
+        cache.insert(make_key(2));
+        assert_eq!(cache.set.len(), MAX_RECORDED_LIFECYCLE_INTENTS);
+        assert!(cache.contains(&make_key(2)));
+
+        // Explicit remove evicts cleanly and preserves remaining entries.
+        cache.remove(&make_key(2));
+        assert!(!cache.contains(&make_key(2)));
+        assert_eq!(cache.set.len(), MAX_RECORDED_LIFECYCLE_INTENTS - 1);
     }
 }
