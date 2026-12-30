@@ -601,9 +601,9 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             let mut workers = Vec::new();
             let mut result = Ok(0usize);
             // No decision lock is held while obtaining a slot or performing
-            // I/O. At most four actual calls exist across concurrent scans;
-            // the lease lives in the worker until its real exit.
-            for _ in 0..pending.len().min(4) {
+            // I/O. At most `lifecycle_dispatch_limit` actual calls exist across
+            // concurrent scans; the lease lives in the worker until its real exit.
+            for _ in 0..pending.len().min(self.lifecycle_dispatch_limit) {
                 let Ok(lease) = Arc::clone(&self.lifecycle_dispatch_slots).try_acquire_owned()
                 else {
                     break;
@@ -622,8 +622,8 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                         // Use bounded Host event long-poll (capped by `safe_long_poll_wait_ms`)
                         // when active pending items fit inside the dispatch worker budget,
                         // eliminating 15 ms `wait_ms=0` spin polling without starving queued items.
-                        let wait_on_host =
-                            pending.len() <= 4 && self.lifecycle_observation_policy.is_some();
+                        let wait_on_host = pending.len() <= self.lifecycle_dispatch_limit
+                            && self.lifecycle_observation_policy.is_some();
                         completed += usize::from(self.reconcile_lifecycle_intent_with_wait(
                             intent,
                             self.reply_deadline()?,

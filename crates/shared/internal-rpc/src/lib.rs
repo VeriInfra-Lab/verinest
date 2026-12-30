@@ -46,6 +46,7 @@ pub(crate) const HTTP_HEADER_BUFFER_BYTES: usize = 8192;
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     pub(crate) max_connections: usize,
+    pub(crate) control_connections: usize,
     pub(crate) handshake_timeout: Duration,
     pub(crate) request_timeout: Duration,
 }
@@ -54,6 +55,16 @@ impl Limits {
     #[must_use]
     pub const fn max_connections(&self) -> usize {
         self.max_connections
+    }
+    /// Guaranteed isolated control-plane RPC connection reserve (`status`,
+    /// `probe`, lifecycle intents) that long-running `stream_data` cannot consume.
+    #[must_use]
+    pub const fn control_connections(&self) -> usize {
+        self.control_connections
+    }
+    #[must_use]
+    pub const fn shared_single_slot(&self) -> bool {
+        self.max_connections == 1
     }
     /// # Errors
     /// Rejects zero/oversized budgets and handshake deadlines beyond the call.
@@ -69,11 +80,30 @@ impl Limits {
         {
             return Err(TransportError::Configuration);
         }
+        let control_connections = if max_connections == 1 {
+            1
+        } else {
+            (max_connections / 4).max(1)
+        };
         Ok(Self {
             max_connections,
+            control_connections,
             handshake_timeout,
             request_timeout,
         })
+    }
+    /// Override the guaranteed isolated control-plane RPC connection reserve.
+    /// # Errors
+    /// Rejects zero or oversized reserves.
+    pub fn with_control_connections(
+        mut self,
+        control_connections: usize,
+    ) -> Result<Self, TransportError> {
+        if !(1..=8192).contains(&control_connections) {
+            return Err(TransportError::Configuration);
+        }
+        self.control_connections = control_connections;
+        Ok(self)
     }
 }
 

@@ -367,14 +367,14 @@ impl InternalClient {
         );
         request.headers_mut().remove(hyper::header::CONNECTION);
         let permit = Arc::new(
-            Arc::clone(&self.calls)
+            Arc::clone(&self.stream_calls)
                 .try_acquire_owned()
                 .map_err(|_| TransportError::Overloaded)?,
         );
         let (mut sender, connection) = if let Some(pair) = self.checkout_stream_connection().await {
             pair
         } else {
-            self.trim_pool_for_new_connection().await;
+            self.trim_stream_pool_for_new_connection().await;
             let connection_deadline =
                 max_deadline.min(Instant::now() + self.limits.request_timeout);
             timeout_at(connection_deadline, self.data_connection())

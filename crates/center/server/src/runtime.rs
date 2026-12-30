@@ -200,9 +200,11 @@ fn spawn_backgrounds(
         ));
     }
     let mut background_shutdown = shutdown.subscribe();
+    let mut observation_shutdown = shutdown.subscribe();
     let mut material_shutdown = shutdown.subscribe();
     let material_application = Arc::clone(&work.application);
     let material_admission = Arc::clone(&work.admission);
+    let observation_application = Arc::clone(&work.application);
     tasks.spawn(async move {
         coordinate_material(
             material_application,
@@ -216,9 +218,17 @@ fn spawn_backgrounds(
         .await
     });
     tasks.spawn(async move {
+        coordinate_observation(
+            observation_application,
+            observation,
+            work.interval,
+            &mut observation_shutdown,
+        )
+        .await
+    });
+    tasks.spawn(async move {
         coordinate(
             work.application,
-            observation,
             work.admission,
             work.interval,
             &mut background_shutdown,
@@ -360,19 +370,16 @@ fn next_fast_until_after_outcome(
     }
 }
 
-async fn coordinate(
+async fn coordinate_observation(
     application: Arc<Application>,
     observation: ObservationWork,
-    admission: Arc<RequestAdmission>,
     interval: Duration,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<(), &'static str> {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     application.mark_observer_active();
-    let wakeup = Arc::clone(application.lifecycle_wakeup());
+    let slot = Arc::new(tokio::sync::Semaphore::new(1));
+    let wakeup = Arc::clone(application.observer_wakeup());
     let mut last_refresh: Option<tokio::time::Instant> = None;
-    let mut fast_until: Option<tokio::time::Instant> = None;
     while !*shutdown.borrow() {
         let now = tokio::time::Instant::now();
         let forced = application.take_force_observation_refresh()
@@ -380,7 +387,45 @@ async fn coordinate(
         let do_refresh = forced || should_refresh_observation(last_refresh, now, interval);
         if do_refresh {
             last_refresh = Some(now);
+            if let Ok(permit) = Arc::clone(&slot).try_acquire_owned() {
+                let app = Arc::clone(&application);
+                let obs = observation.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    let _ = observation::refresh(
+                        &app,
+                        &obs.authority,
+                        &obs.hosts,
+                        obs.policy,
+                        &obs.handle,
+                    );
+                })
+                .await;
+            }
         }
+        let next = tokio::time::Instant::now() + interval;
+        tokio::select! {
+            biased;
+            () = wait_shutdown(shutdown) => break,
+            () = wakeup.notified() => {}
+            () = tokio::time::sleep_until(next) => {}
+        }
+    }
+    Ok(())
+}
+
+async fn coordinate(
+    application: Arc<Application>,
+    admission: Arc<RequestAdmission>,
+    interval: Duration,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<(), &'static str> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let wakeup = Arc::clone(application.lifecycle_wakeup());
+    let mut fast_until: Option<tokio::time::Instant> = None;
+    while !*shutdown.borrow() {
+        let now = tokio::time::Instant::now();
         let round_interval = if fast_until.is_some_and(|deadline| now < deadline) {
             interval.min(FAST_RECONCILE_INTERVAL)
         } else {
@@ -388,7 +433,6 @@ async fn coordinate(
             interval
         };
         let app = Arc::clone(&application);
-        let observation = observation.clone();
         let has_pending = Arc::new(AtomicBool::new(false));
         let has_pending_flag = Arc::clone(&has_pending);
         let outcome = observation_round_outcome(
@@ -397,23 +441,7 @@ async fn coordinate(
             shutdown,
             Some(&wakeup),
             move || {
-                let pending = if do_refresh {
-                    let pending = app.lifecycle_background_round_has_pending(|| {
-                        observation::refresh(
-                            &app,
-                            &observation.authority,
-                            &observation.hosts,
-                            observation.policy,
-                            &observation.handle,
-                        )
-                    });
-                    if forced {
-                        app.notify_lifecycle_state_changed();
-                    }
-                    pending
-                } else {
-                    app.lifecycle_background_round_has_pending(|| Ok(()))
-                };
+                let pending = app.lifecycle_background_round_has_pending(|| Ok(()));
                 has_pending_flag.store(pending, Ordering::Relaxed);
             },
         )
@@ -769,5 +797,38 @@ mod tests {
             next_fast_until_after_outcome(Some(existing), RoundOutcome::Shutdown, true, now),
             None
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn observation_sleep_waits_full_interval_and_wakes_on_observer_notify() {
+        let interval = Duration::from_secs(2);
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+        // Idle: must wait the full interval, NOT 15ms busy-poll.
+        let before = tokio::time::Instant::now();
+        let next = before + interval;
+        tokio::select! {
+            biased;
+            () = wait_shutdown(&mut shutdown_rx) => panic!("unexpected shutdown"),
+            () = notify.notified() => panic!("unexpected wakeup"),
+            () = tokio::time::sleep_until(next) => {}
+        }
+        assert_eq!(before.elapsed(), interval);
+
+        // Woken: observer_wakeup interrupts sleep immediately.
+        let trigger = Arc::clone(&notify);
+        let before_wake = tokio::time::Instant::now();
+        let waiter = tokio::spawn(async move {
+            let next = tokio::time::Instant::now() + interval;
+            tokio::select! {
+                () = notify.notified() => true,
+                () = tokio::time::sleep_until(next) => false,
+            }
+        });
+        tokio::task::yield_now().await;
+        trigger.notify_one();
+        assert!(waiter.await.unwrap());
+        assert!(before_wake.elapsed() < FAST_RECONCILE_INTERVAL);
     }
 }

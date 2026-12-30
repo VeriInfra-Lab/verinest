@@ -342,7 +342,7 @@ async fn blocking<T: Send + 'static>(
         .try_acquire(class)
         .ok_or(ApiFailure::AdmissionLimit)?;
     let joined = tokio::task::spawn_blocking(move || {
-        let _lease = lease;
+        let _lease = admission::enter_request_lease(lease);
         work()
     })
     .await;

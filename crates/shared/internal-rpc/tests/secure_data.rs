@@ -992,3 +992,82 @@ async fn streaming_keep_alive_closes_dirty_and_rejected_streams() {
     let _ = stop_tx.send(());
     let _ = task.await;
 }
+
+#[tokio::test]
+async fn sixty_four_long_streams_never_starve_control_probe() {
+    let certs = tls::certificates();
+    let limits = Limits::new(64, Duration::from_secs(2), Duration::from_secs(5)).unwrap();
+    assert_eq!(limits.max_connections(), 64);
+    assert_eq!(limits.control_connections(), 16);
+    let senders = Arc::new(Mutex::new(Vec::new()));
+    let server = InternalServer::new(
+        ServerTls::new(
+            certs.host.material(),
+            vec![certs.ca.der().clone()],
+            vec![certs.center.pin()],
+        )
+        .unwrap(),
+        wire::node("host-a"),
+        limits,
+        sandproof_internal::diagnostic::RejectTemplateCache::new(Streams(Arc::clone(&senders))),
+    )
+    .with_center_peer(
+        sandproof_internal::lifecycle::CenterPeerRegistration::new(
+            center(),
+            wire::node("host-a"),
+            vec![certs.center.pin()],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let client = InternalClient::new(
+        ClientTls::new(
+            certs.center.material(),
+            vec![certs.ca.der().clone()],
+            vec![certs.host.pin()],
+        )
+        .unwrap(),
+        RegisteredEndpoint::new(address, "host.test".into(), wire::node("host-a")).unwrap(),
+        limits,
+    );
+    let (stop, shutdown) = oneshot::channel();
+    let task = tokio::spawn(async move { server.serve(listener, shutdown).await });
+
+    // Saturate all 64 stream_data slots simultaneously.
+    let mut responses = Vec::with_capacity(64);
+    for _ in 0..64 {
+        let resp = client
+            .stream_data(&identity(), data_request(), Arc::new(()), max_deadline())
+            .await
+            .expect("all 64 stream_data slots must be usable");
+        responses.push(resp);
+    }
+    assert_eq!(client.active_stream_calls(), 64);
+    assert_eq!(client.active_control_calls(), 0);
+
+    // 65th stream_data must fail closed with Overloaded.
+    assert!(matches!(
+        client
+            .stream_data(&identity(), data_request(), Arc::new(()), max_deadline())
+            .await,
+        Err(TransportError::Overloaded)
+    ));
+
+    // Control probe must still succeed immediately with zero starvation!
+    let probe = ProbeRequest {
+        protocol_version: sandproof_protocol::internal::INTERNAL_PROTOCOL_VERSION,
+        node: wire::node("host-a"),
+        request_id: "heartbeat-during-64-streams".try_into().unwrap(),
+    };
+    client
+        .probe(&probe)
+        .await
+        .expect("control RPC must never be starved by 64 long streams");
+
+    drop(responses);
+    idle_client(&client).await;
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}

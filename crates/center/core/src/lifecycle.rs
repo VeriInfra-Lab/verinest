@@ -600,18 +600,13 @@ impl CenterState {
             .saturating_add(self.lifecycle_required_bytes())
     }
     pub(crate) fn lifecycle_required_bytes(&self) -> usize {
-        usize::from(self.bounds.max_sandboxes)
-            .saturating_mul(
-                usize::from(self.bounds.operations_per_sandbox)
-                    .saturating_mul(
-                        (self.bounds.max_options_bytes as usize)
-                            .saturating_mul(8)
-                            .saturating_add(32768),
-                    )
-                    .saturating_add(8192),
-            )
-            .saturating_add(self.tenants.len().saturating_mul(2 * 512))
-            .saturating_add(usize::from(self.bounds.max_sandboxes).saturating_mul(256))
+        // Bounds::required_block_bytes() already reserves every sandbox row,
+        // Create options (submission + intent), operations, receipts, lanes,
+        // and fork snapshot pins. Only lifecycle request windows and tenant
+        // metadata remain outside Bounds.
+        self.tenants
+            .len()
+            .saturating_mul(2 * 512)
             .saturating_add(8192)
     }
     #[must_use]
@@ -645,6 +640,13 @@ impl CenterState {
                     retained.retention_started_at_ms.is_some()
                         && record.terminal_confirmation.is_some()
                 }) {
+                    return None;
+                }
+                if matches!(
+                    operation.intent.request.operation,
+                    LifecycleOperation::Destroy {}
+                ) && self.has_active_fork_pins_for(&operation.intent.request.binding.session)
+                {
                     return None;
                 }
                 Some(operation.intent.clone())

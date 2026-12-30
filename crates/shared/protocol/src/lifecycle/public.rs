@@ -136,4 +136,7 @@ pub struct PublicSessionView {
     pub unload_outcome: Option<super::UnloadOutcome>,
     /// Original Create outcome, retained independently of the current Destroy.
     pub create_refusal: Option<super::CreateRefusalReason>,
+    /// Whether this session's configured idle policy permits automatic resume.
+    #[serde(default)]
+    pub auto_resume: bool,
 }

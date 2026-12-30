@@ -403,6 +403,7 @@ pub struct InternalServer<H> {
     node: NodeIdentity,
     limits: Limits,
     connections: Arc<Semaphore>,
+    total_connections: usize,
     handler: Arc<H>,
     lifecycle: Option<crate::lifecycle::CenterPeerRegistration>,
 }
@@ -414,6 +415,7 @@ impl<H> Clone for InternalServer<H> {
             node: self.node.clone(),
             limits: self.limits,
             connections: Arc::clone(&self.connections),
+            total_connections: self.total_connections,
             handler: Arc::clone(&self.handler),
             lifecycle: self.lifecycle.clone(),
         }
@@ -425,11 +427,19 @@ impl<H: LifecycleReceiver + DataReceiver + ValidationReceiver + CacheReceiver + 
 {
     #[must_use]
     pub fn new(tls: ServerTls, node: NodeIdentity, limits: Limits, handler: H) -> Self {
+        let total_connections = if limits.shared_single_slot() {
+            1
+        } else {
+            limits
+                .max_connections
+                .saturating_add(limits.control_connections())
+        };
         Self {
             tls,
             node,
             limits,
-            connections: Arc::new(Semaphore::new(limits.max_connections)),
+            connections: Arc::new(Semaphore::new(total_connections)),
+            total_connections,
             handler: Arc::new(handler),
             lifecycle: None,
         }
@@ -452,7 +462,8 @@ impl<H: LifecycleReceiver + DataReceiver + ValidationReceiver + CacheReceiver + 
     /// Diagnostic occupancy, not an authorization or lifecycle observation.
     #[must_use]
     pub fn active_connections(&self) -> usize {
-        self.limits.max_connections - self.connections.available_permits()
+        self.total_connections
+            .saturating_sub(self.connections.available_permits())
     }
 
     /// Accept with no waiting semaphore queue, including before TLS/header read.

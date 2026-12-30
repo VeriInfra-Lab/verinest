@@ -32,7 +32,7 @@ use std::{
     time::Duration,
 };
 
-const CONFIG_BYTES: usize = 1024 * 1024;
+const CONFIG_BYTES: usize = 16 * 1024 * 1024;
 const TLS_FILE_BYTES: usize = 64 * 1024;
 mod artifacts;
 mod builds;
@@ -153,6 +153,8 @@ struct DeploymentFile {
     deployment_id: DeploymentId,
     center_id: CenterId,
     bind: SocketAddr,
+    #[serde(default)]
+    allow_non_loopback_bind: bool,
     domain: String,
     credentials: Vec<CredentialFile>,
     data_token_key: PathBuf,
@@ -164,7 +166,8 @@ struct DeploymentFile {
     expiry_scan_ms: u64,
     node_observation: NodeObservationPolicy,
     public_ipv4_enabled: bool,
-    request_admission: RequestAdmissionLimits,
+    #[serde(default)]
+    request_admission: Option<RequestAdmissionLimits>,
     data_transfer: TransferLimits,
     redis: RedisFile,
     tls: TlsFile,
@@ -289,7 +292,7 @@ fn clients(
 
 fn application_config(file: &DeploymentFile) -> Result<CenterConfig, AssemblyError> {
     let invalid = || AssemblyError::InvalidConfiguration;
-    if !file.bind.ip().is_loopback()
+    if !(file.bind.ip().is_loopback() || file.allow_non_loopback_bind)
         || file.bind.port() == 0
         || file.max_timeout_secs < DEFAULT_TIMEOUT_SECS
         || file.expiry_scan_ms == 0
@@ -445,7 +448,10 @@ impl CenterAssemblyInputs {
             return Err(invalid());
         }
         file.data_transfer.validate().map_err(|_| invalid())?;
-        let admission = RequestAdmission::new(file.request_admission).map_err(|_| invalid())?;
+        let admission_limits = file
+            .request_admission
+            .unwrap_or_else(|| RequestAdmissionLimits::for_max_sandboxes(file.bounds.max_sandboxes));
+        let admission = RequestAdmission::new(admission_limits).map_err(|_| invalid())?;
         validate_checkpoint_isolation(&file)?;
         let credentials = credentials(file.credentials, &file.tenants)?;
         let token_key = data_token_key(&file.data_token_key, owner)?;
@@ -546,7 +552,7 @@ fn validate_checkpoint_isolation(file: &DeploymentFile) -> Result<(), AssemblyEr
         if grant.deployment != file.deployment_id
             || !matches!(file.credentials.as_slice(), [credential] if credential.tenant == grant.tenant.get())
             || !matches!(file.tenants.as_slice(), [budget] if budget.tenant.as_str() == tenant)
-            || !file.bind.ip().is_loopback()
+            || !(file.bind.ip().is_loopback() || file.allow_non_loopback_bind)
             || (saved.allow_conditional_close && file.branching.is_none())
             || saved.historical_fork.as_ref().is_some_and(|history| {
                 file.branching.as_ref().is_none_or(|branching| {

@@ -72,7 +72,7 @@ pub(super) struct ClosingIo<I> {
     abandoned: Arc<AtomicBool>,
     remaining: usize,
     grace: std::time::Duration,
-    deadline: Instant,
+    idle_rx: tokio::sync::watch::Receiver<Instant>,
     timer: Option<Pin<Box<Sleep>>>,
     write_shutdown: bool,
     buffer: [u8; 1024],
@@ -83,7 +83,7 @@ impl<I> ClosingIo<I> {
         inner: I,
         abandoned: Arc<AtomicBool>,
         limits: Limits,
-        deadline: Instant,
+        idle_rx: tokio::sync::watch::Receiver<Instant>,
     ) -> Self {
         Self {
             inner,
@@ -91,7 +91,7 @@ impl<I> ClosingIo<I> {
             // Reuse explicit transport budgets, never enlarge a request limit.
             remaining: limits.buffer_bytes,
             grace: limits.header_timeout,
-            deadline,
+            idle_rx,
             timer: None,
             write_shutdown: false,
             buffer: [0; 1024],
@@ -142,10 +142,10 @@ impl<I: AsyncRead + AsyncWrite + Unpin> AsyncWrite for ClosingIo<I> {
             return Poll::Ready(Ok(()));
         }
         let timer = this.timer.get_or_insert_with(|| {
-            let until = Instant::now()
-                .checked_add(this.grace)
-                .unwrap_or(this.deadline)
-                .min(this.deadline);
+            // Grant a fresh per-rejection grace window so keep-alive connections
+            // active past the original accept-time timeout do not immediately fail.
+            let fallback = *this.idle_rx.borrow();
+            let until = Instant::now().checked_add(this.grace).unwrap_or(fallback);
             Box::pin(tokio::time::sleep_until(until))
         });
         // Yield even when a producer keeps the socket permanently readable.

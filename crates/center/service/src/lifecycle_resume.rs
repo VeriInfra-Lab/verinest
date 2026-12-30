@@ -263,6 +263,7 @@ impl<H: HostPort, T: TemplateProvider>
                         ) {
                             return Err(PortError::Busy);
                         }
+                        let auto_resume = authority.public_lifecycle_auto_resume(owner, session);
                         return Ok(sandproof_protocol::lifecycle::PublicSessionView {
                             session: session.clone(),
                             operation: current.request.binding.key,
@@ -270,6 +271,7 @@ impl<H: HostPort, T: TemplateProvider>
                             phase: sandproof_protocol::lifecycle::PublicSessionPhase::Running,
                             unload_outcome: None,
                             create_refusal: None,
+                            auto_resume,
                         });
                     }
                 }
