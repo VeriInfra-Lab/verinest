@@ -813,7 +813,13 @@ impl PrewarmPool {
                 self.lock_inner().quarantined.push(entry);
                 return Err(err);
             }
-            let disk_meta = self.read_trusted_meta(&entry.shell_dir)?;
+            let disk_meta = match self.read_trusted_meta(&entry.shell_dir) {
+                Ok(meta) => meta,
+                Err(err) => {
+                    self.lock_inner().quarantined.push(entry);
+                    return Err(err);
+                }
+            };
             if disk_meta.ever_bound_to_tenant
                 || disk_meta.state != PrewarmSlotState::ReadyFresh
                 || disk_meta.shell_id != entry.shell_id
@@ -845,8 +851,11 @@ impl PrewarmPool {
                 }
                 return Err(err);
             }
-            if entry.shell_dir.exists() {
-                fs::remove_dir_all(&entry.shell_dir)?;
+            if entry.shell_dir.exists()
+                && let Err(err) = fs::remove_dir_all(&entry.shell_dir)
+            {
+                self.lock_inner().quarantined.push(entry);
+                return Err(err.into());
             }
             reclaimed = reclaimed.saturating_add(1);
         }

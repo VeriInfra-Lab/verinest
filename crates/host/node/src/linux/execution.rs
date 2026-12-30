@@ -643,10 +643,9 @@ impl LinuxWorker {
             return Err("fork launch target forbids restore and hot fan-out pins".into());
         }
         let template = secret
-            .template
-            .as_ref()
+            .boot_template()?
             .ok_or("fork launch target requires sealed template binding")?;
-        self.validate_template(template)?;
+        self.validate_template(&template)?;
         self.vm_uid(vm)?;
         self.require_fence(sandbox, epoch, false)?;
         let request_memory_mib = template.resources.memory_mib;
@@ -673,7 +672,7 @@ impl LinuxWorker {
         let runtime = self.runtime(sandbox, vm)?;
         let expected_devices = runtime.boot_plan_digest()?;
         let expected_compatibility = super::full_capture::expected_compatibility(
-            template,
+            &template,
             expected_devices,
             expected_tool,
             profile.epoch.registration().policy,

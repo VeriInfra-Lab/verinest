@@ -5,13 +5,21 @@ use sandproof_controller_service::WorkerTransportError;
 use sandproof_protocol::{WorkAction, WorkOutcome, WorkReceipt};
 use std::{fs, os::unix::fs::MetadataExt, path::PathBuf};
 
+#[cfg(any(test, debug_assertions))]
 mod restore_gate;
+#[cfg(any(test, debug_assertions))]
 pub(crate) use restore_gate::RestoreActivationGate;
+#[cfg(any(test, debug_assertions))]
 mod capture_cancel;
+#[cfg(any(test, debug_assertions))]
 pub(super) use capture_cancel::CaptureCancelGate;
+#[cfg(any(test, debug_assertions))]
 mod capture_copy;
+#[cfg(any(test, debug_assertions))]
 pub(crate) use capture_copy::CaptureCopyGate;
+#[cfg(any(test, debug_assertions))]
 mod material_retirement;
+#[cfg(any(test, debug_assertions))]
 pub(super) use material_retirement::after_material_delete;
 
 #[cfg(debug_assertions)]
