@@ -588,6 +588,18 @@ impl<H: ControllerHost> ControllerApplication<H> {
                                     stutter_receipt.outcome,
                                     WorkOutcome::ObservedSuccess(_)
                                 );
+                                // A speculative preview (`outbox_id.is_none()`) has not been
+                                // durably dispatched in SQLite `outbox` yet and only runs
+                                // idempotent/read-only stuttering steps. On any non-success
+                                // (such as `WorkOutcome::Unknown`), stop accumulating without
+                                // pushing it into `batch` so `preceding_receipt` and prior
+                                // successes commit cleanly and the next turn executes the
+                                // durable FIFO `outbox` row directly (recording any persistent
+                                // failure/unknown receipt cleanly without stranding an
+                                // uncommitted speculative action).
+                                if !is_success && outbox_id.is_none() {
+                                    break;
+                                }
                                 let next_sim = if is_success {
                                     simulate_dispatch_and_complete(
                                         &sim_world,

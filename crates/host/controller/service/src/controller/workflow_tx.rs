@@ -231,41 +231,35 @@ fn claim_matching_ready_in_tx(
     active_host_epoch: Option<&crate::capture::HostEpochObservation>,
     expected_action: &WorkAction<core::EffectId>,
 ) -> Result<Option<WorkAction<core::EffectId>>, JournalError> {
-    let rows = {
-        let mut query = transaction.prepare(
-            "SELECT id, action_json FROM outbox WHERE sandbox_id=?1 AND dispatch_state='ready' ORDER BY id",
-        )?;
-        query
-            .query_map([expected_action.identity.sandbox.as_str()], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?
-    };
-    let mut matched: Option<(i64, WorkAction<core::EffectId>)> = None;
-    for (id, json) in rows {
-        let action: WorkAction<core::EffectId> = serde_json::from_slice(&json)?;
-        action.identity.validate_version()?;
-        let same_binding = action.identity.protocol_version
-            == expected_action.identity.protocol_version
-            && action.identity.owner == expected_action.identity.owner
-            && action.identity.sandbox == expected_action.identity.sandbox
-            && action.identity.operation == expected_action.identity.operation
-            && action.identity.epoch == expected_action.identity.epoch
-            && action.identity.generation == expected_action.identity.generation
-            && action.identity.attempt == expected_action.identity.attempt
-            && action.identity.resource == expected_action.identity.resource
-            && action.command == expected_action.command;
-        if same_binding {
-            if matched.is_some() {
-                return Ok(None);
-            }
-            matched = Some((id, action));
-        }
-    }
-    let Some((outbox_id, action)) = matched else {
+    let world = transaction.world();
+    // Strict FIFO outbox invariant: a speculative batch item may bind ONLY to
+    // the FIRST claimable `ready` outbox row for this sandbox, never jumping
+    // over an earlier claimable barrier (such as `ActivateVm` before
+    // `ApplyFilePolicy`).
+    let Some((outbox_id, action, _)) = select_claimable_in_conn(
+        transaction,
+        active_host_epoch,
+        &world,
+        Some(expected_action.command.command().sandbox()),
+        false,
+        None,
+    )?
+    else {
         return Ok(None);
     };
-    let world = transaction.world();
+    let same_binding = action.identity.protocol_version
+        == expected_action.identity.protocol_version
+        && action.identity.owner == expected_action.identity.owner
+        && action.identity.sandbox == expected_action.identity.sandbox
+        && action.identity.operation == expected_action.identity.operation
+        && action.identity.epoch == expected_action.identity.epoch
+        && action.identity.generation == expected_action.identity.generation
+        && action.identity.attempt == expected_action.identity.attempt
+        && action.identity.resource == expected_action.identity.resource
+        && action.command == expected_action.command;
+    if !same_binding {
+        return Ok(None);
+    }
     let mut sw_mut = (Vec::new(), 0_u64);
     let Some(input) = check_action_claimable(
         transaction,
@@ -361,6 +355,84 @@ pub(super) fn preview_ready_stutter_action_in_conn(
     )
 }
 
+fn speculative_action_for_effect(
+    namespace: &str,
+    sandbox: core::SandboxId,
+    record: &core::SandboxRecord,
+    operation: core::Operation,
+    effect: &core::EffectId,
+) -> Result<WorkAction<core::EffectId>, JournalError> {
+    let generation = match effect.command() {
+        core::Command::PrepareVm { generation, .. }
+        | core::Command::AbortPrepare { generation, .. }
+        | core::Command::ConfigureNetwork { generation, .. }
+        | core::Command::ApplyFilePolicy { generation, .. }
+        | core::Command::ActivateVm { generation, .. }
+        | core::Command::FreezeVm { generation, .. }
+        | core::Command::SealSnapshot { generation, .. }
+        | core::Command::CommitSnapshot { generation, .. }
+        | core::Command::StopVm { generation, .. }
+        | core::Command::CleanupVm { generation, .. }
+        | core::Command::CleanupSlot { generation, .. } => *generation,
+        core::Command::InstallFence { .. } => record.generation,
+    };
+    Ok(WorkAction {
+        identity: sandproof_protocol::ActionIdentity {
+            protocol_version: sandproof_protocol::PROTOCOL_VERSION,
+            owner: super::identity::owner_id(record.owner)?,
+            sandbox: super::identity::sandbox_id(namespace, sandbox)?,
+            operation: super::identity::operation_id(
+                namespace,
+                core::OperationKey {
+                    sandbox,
+                    operation: operation.id,
+                },
+            )?,
+            epoch: effect.command().epoch().unwrap_or(record.epoch),
+            generation,
+            logical_action: sandproof_protocol::LogicalActionId::try_from("speculative-0")?,
+            attempt: effect.attempt,
+            resource: super::identity::resource(namespace, effect.command())?,
+        },
+        command: effect.clone(),
+    })
+}
+
+fn speculative_command_preconditions_met(
+    simulated_world: &core::World,
+    sandbox: core::SandboxId,
+    record: &core::SandboxRecord,
+    command: &core::Command,
+) -> bool {
+    match command {
+        core::Command::CleanupVm { .. } => true,
+        core::Command::CleanupSlot { .. } => simulated_world
+            .resource_index(sandbox)
+            .vms
+            .iter()
+            .all(|vm| {
+                simulated_world
+                    .vm_record(*vm)
+                    .is_some_and(|row| row.status == core::VmStatus::Reclaimed)
+            }),
+        core::Command::ConfigureNetwork {
+            policy: core::NetworkPolicy::DenyAll,
+            ..
+        } => record
+            .current_vm
+            .and_then(|vm| simulated_world.vm_record(vm))
+            .is_some_and(|row| row.status == core::VmStatus::Prepared),
+        // On Resume (`restore.rs:observe_running_file_policy`), `ApplyFilePolicy`
+        // strictly requires `LoadedSnapshotState::Running` (i.e. AFTER `ActivateVm`
+        // completes and transitions `VmStatus::Prepared -> VmStatus::Executing`).
+        core::Command::ApplyFilePolicy { .. } => record
+            .current_vm
+            .and_then(|vm| simulated_world.vm_record(vm))
+            .is_some_and(|row| row.status == core::VmStatus::Executing),
+        _ => false,
+    }
+}
+
 fn preview_speculative_stutter_action_in_conn(
     tx: &rusqlite::Connection,
     namespace: &str,
@@ -376,57 +448,31 @@ fn preview_speculative_stutter_action_in_conn(
     let Some(operation) = record.current_operation else {
         return Ok(None);
     };
-    for effect in simulated_world.effect_ids() {
+    // `simulated_world.effect_ids()` is stored as a prepended cons-list (newest
+    // first), so `.iter().rev()` matches `identity::new_actions` and SQLite
+    // `outbox ORDER BY id` exact FIFO enqueue order (`worker::prepare_resources`
+    // enqueues `ConfigureNetwork -> ActivateVm -> ApplyFilePolicy`). Stop at the
+    // FIRST claimable `Committed` effect for `sandbox`: never jump over an
+    // earlier claimable barrier (such as `ActivateVm`, `PrepareVm`,
+    // `ConfigureNetwork(Ipv4)`, `StopVm`, `SealSnapshot`, or `CommitSnapshot`).
+    for effect in simulated_world.effect_ids().iter().rev() {
         if effect.command().sandbox() != sandbox || excluded_commands.contains(effect) {
             continue;
         }
         if simulated_world.effect_status(effect) != Some(core::EffectStatus::Committed) {
             continue;
         }
-        if !matches!(
-            effect.command(),
-            core::Command::CleanupVm { .. }
-                | core::Command::CleanupSlot { .. }
-                | core::Command::ApplyFilePolicy { .. }
-                | core::Command::ConfigureNetwork {
-                    policy: core::NetworkPolicy::DenyAll,
-                    ..
-                }
-        ) {
+        let action = speculative_action_for_effect(namespace, sandbox, record, operation, effect)?;
+        if check_action_claimable(tx, active_host_epoch, simulated_world, &action, false, None)?
+            .is_none()
+        {
             continue;
         }
-        let generation = match effect.command() {
-            core::Command::CleanupVm { generation, .. }
-            | core::Command::CleanupSlot { generation, .. }
-            | core::Command::ApplyFilePolicy { generation, .. }
-            | core::Command::ConfigureNetwork { generation, .. } => *generation,
-            _ => record.generation,
-        };
-        let action = WorkAction {
-            identity: sandproof_protocol::ActionIdentity {
-                protocol_version: sandproof_protocol::PROTOCOL_VERSION,
-                owner: super::identity::owner_id(record.owner)?,
-                sandbox: super::identity::sandbox_id(namespace, sandbox)?,
-                operation: super::identity::operation_id(
-                    namespace,
-                    core::OperationKey {
-                        sandbox,
-                        operation: operation.id,
-                    },
-                )?,
-                epoch: effect.command().epoch().unwrap_or(record.epoch),
-                generation,
-                logical_action: sandproof_protocol::LogicalActionId::try_from("speculative-0")?,
-                attempt: effect.attempt,
-                resource: super::identity::resource(namespace, effect.command())?,
-            },
-            command: effect.clone(),
-        };
-        if check_action_claimable(tx, active_host_epoch, simulated_world, &action, false, None)?
-            .is_some()
+        if speculative_command_preconditions_met(simulated_world, sandbox, record, effect.command())
         {
             return Ok(Some((None, action, has_branch_freeze)));
         }
+        return Ok(None);
     }
     Ok(None)
 }

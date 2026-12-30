@@ -167,6 +167,11 @@ struct MatrixState {
     saw_ipv4_configure_network: bool,
     restore_deny_all_calls: usize,
     plain_exec_deny_all_calls: usize,
+    enforce_restore_running_file_policy: bool,
+    restore_snapshot_running: bool,
+    restore_host_invariant_faults: usize,
+    restore_command_order: Vec<&'static str>,
+    fail_first_speculative_restore_network_unknown: bool,
     user_payload_bytes: Vec<u8>,
     sealed_payload_bytes: Option<Vec<u8>>,
     committed_payload_bytes: Option<Vec<u8>>,
@@ -465,6 +470,7 @@ impl WorkExecution for MatrixHost {
         Ok(Self::receipt(action, None))
     }
 
+    #[allow(clippy::too_many_lines)]
     fn execute_lifecycle_restore_action(
         &self,
         action: &WorkAction<core::EffectId>,
@@ -491,6 +497,62 @@ impl WorkExecution for MatrixHost {
         ) {
             st.saw_ipv4_configure_network = true;
         }
+        if st.enforce_restore_running_file_policy {
+            let label = match action.command.command() {
+                core::Command::PrepareVm { .. } => Some("PrepareVm"),
+                core::Command::ConfigureNetwork { .. } => Some("ConfigureNetwork"),
+                core::Command::ActivateVm { .. } => Some("ActivateVm"),
+                core::Command::ApplyFilePolicy { .. } => Some("ApplyFilePolicy"),
+                _ => None,
+            };
+            if let Some(label) = label {
+                st.restore_command_order.push(label);
+            }
+            if matches!(
+                action.command.command(),
+                core::Command::ConfigureNetwork { .. }
+            ) && st.fail_first_speculative_restore_network_unknown
+            {
+                st.fail_first_speculative_restore_network_unknown = false;
+                return Ok(WorkReceipt {
+                    identity: action.identity.clone(),
+                    outcome: WorkOutcome::Unknown {
+                        reason: sandproof_protocol::UnknownReason::ObservationUnavailable,
+                        last_observation: None,
+                    },
+                });
+            }
+            if matches!(
+                action.command.command(),
+                core::Command::ConfigureNetwork { .. }
+            ) && st.restore_snapshot_running
+            {
+                st.restore_host_invariant_faults =
+                    st.restore_host_invariant_faults.saturating_add(1);
+                return Ok(WorkReceipt {
+                    identity: action.identity.clone(),
+                    outcome: WorkOutcome::Unknown {
+                        reason: sandproof_protocol::UnknownReason::ObservationUnavailable,
+                        last_observation: None,
+                    },
+                });
+            }
+            if matches!(
+                action.command.command(),
+                core::Command::ApplyFilePolicy { .. }
+            ) && !st.restore_snapshot_running
+            {
+                st.restore_host_invariant_faults =
+                    st.restore_host_invariant_faults.saturating_add(1);
+                return Ok(WorkReceipt {
+                    identity: action.identity.clone(),
+                    outcome: WorkOutcome::Unknown {
+                        reason: sandproof_protocol::UnknownReason::ObservationUnavailable,
+                        last_observation: None,
+                    },
+                });
+            }
+        }
         if st.take_before(cut) {
             let ungraceful = st.maybe_abort_ungraceful();
             drop(st);
@@ -500,6 +562,13 @@ impl WorkExecution for MatrixHost {
             return Err(WorkerTransportError::ConnectionLost);
         }
         st.mark_command_executed(action.command.command());
+        if st.enforce_restore_running_file_policy {
+            match action.command.command() {
+                core::Command::PrepareVm { .. } => st.restore_snapshot_running = false,
+                core::Command::ActivateVm { .. } => st.restore_snapshot_running = true,
+                _ => {}
+            }
+        }
         if st.take_after(cut) {
             let ungraceful = st.maybe_abort_ungraceful();
             drop(st);
@@ -674,6 +743,12 @@ impl WorkRecovery for MatrixHost {
                     partial: None,
                 },
             });
+        }
+        if matches!(command, core::Command::ApplyFilePolicy { .. })
+            && st.enforce_restore_running_file_policy
+            && !st.restore_snapshot_running
+        {
+            return None;
         }
         st.is_command_observed(command).then(|| {
             let source = self.base.0.lock().unwrap().source.clone();
@@ -3729,4 +3804,130 @@ fn speculative_resume_configure_network_deny_all_uses_restore_world_override() {
         plain_calls, 0,
         "Resume ConfigureNetwork(DenyAll) must NEVER fall through to plain host.execute()"
     );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn resume_enforces_activate_before_apply_file_policy_without_host_invariant_livelock() {
+    for inject_speculative_unknown in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("controller.db");
+        let base = base_state();
+        let matrix = Arc::new(Mutex::new(MatrixState {
+            user_payload_bytes: PAYLOAD.to_vec(),
+            enforce_restore_running_file_policy: true,
+            fail_first_speculative_restore_network_unknown: inject_speculative_unknown,
+            ..MatrixState::default()
+        }));
+        let create = local::request();
+        let context = local::context();
+        let resume = make_resume_intent(&create);
+        let app = open_app_with_tx_inputs(
+            &db,
+            Arc::clone(&base),
+            Arc::clone(&matrix),
+            true,
+            false,
+            4,
+            16,
+        );
+        app.record_lifecycle_intent(&create, &context).unwrap();
+        app.establish_lifecycle_host_epoch().unwrap();
+        let sandbox = app
+            .advance_lifecycle_create_with_verification(
+                &create,
+                &context,
+                Some(local::fixture::template()),
+                local::fixture::compute(),
+                None,
+            )
+            .unwrap()
+            .local
+            .unwrap()
+            .sandbox;
+        let unload = prepare_unload(&app, &base, &create);
+        assert!(
+            app.advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
+                .unwrap()
+        );
+        for _ in 0..8 {
+            if app.pending_workflows().unwrap().is_empty() {
+                break;
+            }
+            app.advance_current_workflow(sandbox).unwrap();
+        }
+        {
+            let mut st = matrix.lock().unwrap();
+            st.physical_prepared = false;
+            st.physical_networked = false;
+            st.physical_activated = false;
+            st.physical_file_policy = false;
+            st.restore_snapshot_running = false;
+            st.restore_command_order.clear();
+            st.restore_host_invariant_faults = 0;
+        }
+        app.record_lifecycle_intent(&resume, &context).unwrap();
+        for _ in 0..12 {
+            if app
+                .lifecycle_pending_resumes(&resume.request.binding.node)
+                .unwrap()
+                .is_empty()
+            {
+                break;
+            }
+            app.advance_recorded_lifecycle_resume(
+                &resume,
+                &resume.request.binding.node,
+                local::fixture::compute(),
+            )
+            .unwrap();
+            app.advance_current_workflow(sandbox).unwrap();
+        }
+        assert!(
+            app.lifecycle_pending_resumes(&resume.request.binding.node)
+                .unwrap()
+                .is_empty(),
+            "Resume must complete cleanly without livelock (inject_speculative_unknown={inject_speculative_unknown})"
+        );
+        let (faults, order) = {
+            let st = matrix.lock().unwrap();
+            (
+                st.restore_host_invariant_faults,
+                st.restore_command_order.clone(),
+            )
+        };
+        assert_eq!(
+            faults, 0,
+            "Resume must incur 0 HostInvariant faults (order={order:?}, inject_speculative_unknown={inject_speculative_unknown})"
+        );
+        let expected_order: &[&str] = if inject_speculative_unknown {
+            &[
+                "PrepareVm",
+                "ConfigureNetwork",
+                "ConfigureNetwork",
+                "ActivateVm",
+                "ApplyFilePolicy",
+            ]
+        } else {
+            &[
+                "PrepareVm",
+                "ConfigureNetwork",
+                "ActivateVm",
+                "ApplyFilePolicy",
+            ]
+        };
+        assert_eq!(
+            order.as_slice(),
+            expected_order,
+            "Resume must execute ConfigureNetwork while Paused and ApplyFilePolicy strictly AFTER ActivateVm"
+        );
+        let observed = app.observe_lifecycle_resume(&resume, &context).unwrap();
+        assert!(
+            matches!(
+                observed.readiness,
+                sandproof_protocol::lifecycle::CurrentResumeReadiness::Observed { .. }
+            ),
+            "Resume must be Observed after completion: {observed:?}"
+        );
+    }
 }
