@@ -2121,6 +2121,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines, reason = "end-to-end H-2 prewarm pool test")]
     fn peek_and_claim_by_id_and_unlaunched_intent_shell_collection() {
         let dir = tempfile::tempdir().unwrap();
         let chroot = dir.path().join("chroot");
@@ -2236,7 +2237,11 @@ mod tests {
         let reclaimed = pool
             .reclaim_unbound_prewarm_shells(&BTreeSet::new(), &BTreeSet::new())
             .unwrap();
-        assert_eq!(reclaimed, 1);
+        // Both id1 (unbound ReadyFresh) and id2 (Claimed but referenced by a
+        // valid unlaunched prepare-intent.json) are cleanly reclaimed.
+        assert_eq!(reclaimed, 2);
+        assert!(!netns.join(&id1).exists());
+        assert!(!chroot.join(".prewarm").join(&id1).exists());
         assert!(!netns.join(&id2).exists());
         assert!(!chroot.join(".prewarm").join(&id2).exists());
         assert_eq!(MAX_PREWARM_POOL_SIZE, 256);

@@ -909,7 +909,7 @@ fn h1_staging_record_unlaunched_crash_survives_audit_host_slot() {
                 &mut NeverCrash,
             )
             .unwrap(),
-        DispatchResult::Completed { .. }
+        DispatchResult::ReceiptRecorded(_)
     ));
     let (slot_ctx, _) = journal.host_slot_inventory().unwrap()[0];
     journal
