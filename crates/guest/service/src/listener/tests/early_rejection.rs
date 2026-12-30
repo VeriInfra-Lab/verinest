@@ -126,7 +126,18 @@ async fn cleanup_stall_is_bounded_by_header_budget() {
 
 #[tokio::test(start_paused = true)]
 async fn cleanup_never_extends_original_connection_deadline() {
-    stalled_upload(Duration::from_secs(1), Outcome::Expired).await;
+    let (_client, server) = tokio::io::duplex(4096);
+    let (_tx, rx) = watch::channel(Instant::now() + Duration::from_secs(1));
+    let mut socket = rejection::ClosingIo::new(
+        server,
+        Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        limits(),
+        rx,
+    );
+    let before = Instant::now();
+    let error = socket.shutdown().await.unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    assert_eq!(before.elapsed(), Duration::from_secs(1));
 }
 
 struct EndlessInput(Arc<AtomicUsize>);

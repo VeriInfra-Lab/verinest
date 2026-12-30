@@ -355,11 +355,11 @@ where
         };
         tokio::select! {
             biased;
-            result = &mut connection => return outcome(&result),
             () = wait_stop => {
                 shutting_down = true;
                 connection.as_mut().graceful_shutdown();
             }
+            result = &mut connection => return outcome(&result),
             Ok(()) = idle_rx.changed() => {}
             () = active_changed.notified() => {}
             () = idle_sleep => return Outcome::Expired,

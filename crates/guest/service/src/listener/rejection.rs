@@ -168,10 +168,14 @@ impl<I: AsyncRead + AsyncWrite + Unpin> AsyncWrite for ClosingIo<I> {
             return Poll::Ready(Ok(()));
         }
         let timer = this.timer.get_or_insert_with(|| {
-            // Grant a fresh per-rejection grace window so keep-alive connections
-            // active past the original accept-time timeout do not immediately fail.
-            let fallback = *this.idle_rx.borrow();
-            let until = Instant::now().checked_add(this.grace).unwrap_or(fallback);
+            // Grant a fresh per-rejection grace window capped by the current
+            // idle deadline (which on keep-alive connections past 2x timeout
+            // is >= now + header_timeout, yet never extends an earlier deadline).
+            let current_deadline = *this.idle_rx.borrow();
+            let until = Instant::now()
+                .checked_add(this.grace)
+                .unwrap_or(current_deadline)
+                .min(current_deadline);
             Box::pin(tokio::time::sleep_until(until))
         });
         // Yield even when a producer keeps the socket permanently readable.

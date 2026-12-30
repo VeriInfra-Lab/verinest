@@ -198,10 +198,6 @@ impl ExecutionDeadline {
 /// Default per-subscriber output buffer (`>= 16 MiB`) for async backpressure.
 pub const DEFAULT_OUTPUT_BUFFER_BYTES: usize = 16 * 1024 * 1024;
 
-const fn default_output_buffer_bytes() -> usize {
-    DEFAULT_OUTPUT_BUFFER_BYTES
-}
-
 /// Explicit component limits, not production defaults or total RAM bounds.
 /// A record slot covers its owner and every retained handle/subscription.
 #[derive(Clone, Copy, Debug, serde::Deserialize)]
@@ -211,13 +207,24 @@ pub struct OwnerLimits {
     pub subscribers: usize,
     pub queued_chunks: usize,
     /// Per subscriber, includes a chunk already returned to its caller until
-    /// that `CommandOutput` is dropped. Defaults to `DEFAULT_OUTPUT_BUFFER_BYTES` (`16 MiB`).
-    #[serde(default = "default_output_buffer_bytes")]
+    /// that `CommandOutput` is dropped. Configure at least the process chunk size.
     pub output_bytes: usize,
     /// Maximum borrowed slice passed to one pipe/PTY write, not a per-RPC
     /// acceptance limit. HTTP admission separately bounds the complete decoded
     /// request and retains its capacity through dispatch and cancellation.
     pub input_chunk_bytes: usize,
+}
+
+impl Default for OwnerLimits {
+    fn default() -> Self {
+        Self {
+            records: 64,
+            subscribers: 4,
+            queued_chunks: 64,
+            output_bytes: DEFAULT_OUTPUT_BUFFER_BYTES,
+            input_chunk_bytes: 64 * 1024,
+        }
+    }
 }
 
 impl OwnerLimits {
