@@ -11,11 +11,12 @@ use sandbox_controller_core::maintenance::slots::{
 use sandbox_runtime::{RetirementManifest, RuntimeRouteSnapshot, RuntimeRouteState};
 use sandproof_controller_service::application::branching::BranchRelayPort;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::os::unix::{
     ffi::OsStrExt,
     fs::{DirBuilderExt, MetadataExt},
 };
+use std::sync::Mutex;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
