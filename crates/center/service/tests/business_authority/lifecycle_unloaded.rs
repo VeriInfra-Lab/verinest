@@ -1106,18 +1106,24 @@ async fn transitional_lifecycle_write_and_query_trigger_nonblocking_wakeup() {
         .await
         .expect("unload acceptance should wake lifecycle loop");
 
-    // Querying while still Unloading triggers a non-blocking wakeup.
+    // Querying while still Unloading triggers a non-blocking observer wakeup.
     let pending = app.query_lifecycle("8", &session).unwrap();
     assert_eq!(pending.phase, PublicSessionPhase::Unloading);
-    tokio::time::timeout(Duration::from_millis(50), app.lifecycle_wakeup().notified())
+    tokio::time::timeout(Duration::from_millis(50), app.observer_wakeup().notified())
         .await
-        .expect("transitional Unloading query should wake lifecycle loop");
+        .expect("transitional Unloading query should wake observer loop");
 
     // Once settled to Unloaded, querying no longer triggers spurious wakeups.
     *host.unloaded.lock().unwrap() = Some(observation);
     app.reconcile_once().unwrap();
     let settled = app.query_lifecycle("8", &session).unwrap();
     assert_eq!(settled.phase, PublicSessionPhase::Unloaded);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(15), app.observer_wakeup().notified())
+            .await
+            .is_err(),
+        "settled Unloaded query must not wake observer loop"
+    );
     assert!(
         tokio::time::timeout(Duration::from_millis(15), app.lifecycle_wakeup().notified())
             .await

@@ -237,7 +237,9 @@ async fn public_delete_replays_the_redis_cutoff_and_retains_the_storage_charge()
             Arc::new(application.with_clock(Arc::new(FixedClock))),
             CheckpointSavePolicy {
                 writer_revision: None,
-                scope: "workspace".try_into().unwrap(),
+                scope: sandproof_protocol::checkpoint::host::WHOLE_ROOT_SCOPE
+                    .try_into()
+                    .unwrap(),
                 storage_bytes: 100.try_into().unwrap(),
                 historical_fork: None,
                 allow_restore: false,
@@ -329,7 +331,9 @@ fn checkpoint_router_with_clock(
             Arc::new(application.with_clock(clock)),
             CheckpointSavePolicy {
                 writer_revision: None,
-                scope: "workspace".try_into().unwrap(),
+                scope: sandproof_protocol::checkpoint::host::WHOLE_ROOT_SCOPE
+                    .try_into()
+                    .unwrap(),
                 storage_bytes: 100.try_into().unwrap(),
                 historical_fork: Some(sandproof_center_service::CheckpointHistoricalForkPolicy {
                     trust_domain: "training".try_into().unwrap(),

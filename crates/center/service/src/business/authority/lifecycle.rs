@@ -35,7 +35,12 @@ impl SharedBusinessAuthority {
         session: &SessionId,
         now: impl FnOnce() -> Result<u64, PortError>,
     ) -> Result<LifecycleQuery, PortError> {
-        let current = self.snapshot()?;
+        let mut authority = self
+            .0
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?;
+        let current = authority.snapshot_envelope().map_err(authority_error)?;
         let record = public_record(&current, owner, session)?;
         if record.phase() != SessionPhase::Unloaded {
             return Ok(LifecycleQuery::Current {
@@ -62,22 +67,15 @@ impl SharedBusinessAuthority {
             if next == current.center {
                 return public_view(record);
             }
-            let owner = owner.clone();
-            let session = session.clone();
-            self.decide_batch(move |confirmed| {
-                let expired = confirmed.center.terminate_expired(now_ms)?;
-                if expired == confirmed.center {
-                    let record =
-                        public_record(confirmed, &owner, &session).map_err(to_authority)?;
+            authority
+                .decide(|confirmed| {
+                    // The same inner mutex has remained held since confirmation.
+                    let updated = confirmed.with_center(next);
+                    let record = public_record(&updated, owner, session).map_err(to_authority)?;
                     let view = public_view(record).map_err(to_authority)?;
-                    return Ok(BatchDecision::NoWrite(view));
-                }
-                let updated = confirmed.with_center(expired);
-                let record = public_record(&updated, &owner, &session).map_err(to_authority)?;
-                let view = public_view(record).map_err(to_authority)?;
-                Ok(BatchDecision::Commit(updated, view))
-            })
-            .map_err(authority_error)
+                    Ok((updated, view))
+                })
+                .map_err(authority_error)
         })()
         .inspect_err(|error| {
             diagnostics::emit(
