@@ -943,9 +943,9 @@ impl PrewarmPool {
             Ok(_) => {
                 let meta_path = shell_dir.join(PREWARM_META_FILE);
                 match fs::symlink_metadata(&meta_path) {
-                    Ok(_) => self.read_trusted_meta(shell_dir).is_ok_and(|meta| {
-                        meta.shell_id == shell_id && meta.netns_name == shell_id
-                    }),
+                    Ok(_) => self
+                        .read_trusted_meta(shell_dir)
+                        .is_ok_and(|meta| meta.shell_id == shell_id && meta.netns_name == shell_id),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
                     Err(_) => false,
                 }

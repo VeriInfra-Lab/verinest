@@ -213,7 +213,13 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .transpose()?;
         inner
             .journal
-            .settle_build_anchor(owner, &request.request_window, id, sandbox, &mut self.crash_injector())
+            .settle_build_anchor(
+                owner,
+                &request.request_window,
+                id,
+                sandbox,
+                &mut self.crash_injector(),
+            )
             .map_err(map_journal)?;
         // Pin deletion is durable before trying physical release. A lost release
         // acknowledgement keeps its own Releasing state and is retried normally.

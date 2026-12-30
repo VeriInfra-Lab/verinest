@@ -3784,7 +3784,10 @@ mod tests {
         let cache = TemplateBundleDigestCache::default();
         assert!(cache.capacity() >= 64);
         assert_eq!(TemplateBundleDigestCache::with_capacity(4).capacity(), 64);
-        assert_eq!(TemplateBundleDigestCache::with_capacity(128).capacity(), 128);
+        assert_eq!(
+            TemplateBundleDigestCache::with_capacity(128).capacity(),
+            128
+        );
 
         let root_tmp = tempfile::tempdir().unwrap();
         let make_key = |vcpus: u8, mem: u32, kernel: &str, rootfs: &str| {

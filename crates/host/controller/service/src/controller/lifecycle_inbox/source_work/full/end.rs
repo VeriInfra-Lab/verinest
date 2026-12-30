@@ -335,7 +335,12 @@ impl ControllerJournal {
             if !revoked {
                 return Err(JournalError::UnresolvedAction);
             }
-            if probe.capture.as_ref().and_then(|c| c.end.as_ref()).is_some() {
+            if probe
+                .capture
+                .as_ref()
+                .and_then(|c| c.end.as_ref())
+                .is_some()
+            {
                 return set_end(&mut probe, None);
             }
         }
@@ -364,7 +369,11 @@ impl ControllerJournal {
         {
             return Err(JournalError::UnresolvedAction);
         }
-        let already_ended = record.capture.as_ref().and_then(|c| c.end.as_ref()).is_some();
+        let already_ended = record
+            .capture
+            .as_ref()
+            .and_then(|c| c.end.as_ref())
+            .is_some();
         let receipt = set_end(&mut sources.records[index], observation)?;
         if already_ended {
             return Ok(receipt);

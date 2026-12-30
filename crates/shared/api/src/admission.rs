@@ -159,12 +159,11 @@ pub fn without_current_request_permit<R>(work: impl FnOnce() -> R) -> R {
                     return;
                 }
                 if let Ok(guard) = lease.permit_released.0.lock() {
-                    let _ = lease
-                        .permit_released
-                        .1
-                        .wait_timeout_while(guard, std::time::Duration::from_millis(25), |cur| {
-                            *cur == seq
-                        });
+                    let _ = lease.permit_released.1.wait_timeout_while(
+                        guard,
+                        std::time::Duration::from_millis(25),
+                        |cur| *cur == seq,
+                    );
                 } else {
                     std::thread::yield_now();
                 }

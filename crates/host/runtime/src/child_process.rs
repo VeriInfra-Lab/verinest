@@ -14,10 +14,8 @@ use std::{
 
 mod preparation;
 mod reaper;
-pub use reaper::{
-    DEFAULT_MIN_HELPERS, configure_reaper_capacity_for_slots, derive_max_helpers,
-};
 use reaper::Slot;
+pub use reaper::{DEFAULT_MIN_HELPERS, configure_reaper_capacity_for_slots, derive_max_helpers};
 
 /// Trusted operation policy, not a client-selected guest command budget.
 #[derive(Clone, Copy, Debug)]

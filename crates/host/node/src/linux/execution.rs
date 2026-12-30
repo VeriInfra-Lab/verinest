@@ -1239,7 +1239,9 @@ fn fork_memory_compatible(
     let Some(expected_memory) = u64::from(request_memory_mib).checked_mul(1_048_576) else {
         return false;
     };
-    expected_memory > 0 && expected_memory <= profile_memory_max && fork_memory_bytes == expected_memory
+    expected_memory > 0
+        && expected_memory <= profile_memory_max
+        && fork_memory_bytes == expected_memory
 }
 
 /// Derive template `/snapshot/load` timeout from request VM memory and host
@@ -1834,8 +1836,14 @@ mod template_snapshot_prepare_tests {
         assert!(!fork_memory_compatible(16384, 16384 * mib, 8192 * mib));
         assert!(!fork_memory_compatible(0, 0, 8192 * mib));
 
-        assert_eq!(derive_template_load_timeout(512, 8), Duration::from_secs(31));
+        assert_eq!(
+            derive_template_load_timeout(512, 8),
+            Duration::from_secs(31)
+        );
         assert!(derive_template_load_timeout(8192, 64) > derive_template_load_timeout(512, 8));
-        assert_eq!(derive_template_load_timeout(65536, 4096), Duration::from_secs(300));
+        assert_eq!(
+            derive_template_load_timeout(65536, 4096),
+            Duration::from_secs(300)
+        );
     }
 }

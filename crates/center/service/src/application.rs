@@ -131,7 +131,8 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
     ) -> Result<Self, PortError> {
         config.validate()?;
         let initial_state = authority.snapshot().map_err(authority_error)?;
-        let lifecycle_dispatch_limit = derive_lifecycle_dispatch_limit(initial_state.bounds().max_sandboxes);
+        let lifecycle_dispatch_limit =
+            derive_lifecycle_dispatch_limit(initial_state.bounds().max_sandboxes);
         Ok(Self {
             authority: Mutex::new(authority),
             hosts,

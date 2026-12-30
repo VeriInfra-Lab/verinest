@@ -265,7 +265,10 @@ fn executable_cache_hits_only_when_allowed_and_invalidates_on_change() {
     );
 
     let sentinel = [0xAA_u8; 32];
-    cache.lock().unwrap().insert(stamp1.immutable_key(), sentinel);
+    cache
+        .lock()
+        .unwrap()
+        .insert(stamp1.immutable_key(), sentinel);
     let (hit, hit_stamp) =
         measure_cached_in(&mut File::open(&path).unwrap(), 1024, true, owner, &cache).unwrap();
     assert_eq!(hit, sentinel);
@@ -332,7 +335,10 @@ fn readonly_0440_caches_while_owner_writable_0644_does_not_when_strict() {
     );
 
     let sentinel = [0x55_u8; 32];
-    cache.lock().unwrap().insert(stamp.immutable_key(), sentinel);
+    cache
+        .lock()
+        .unwrap()
+        .insert(stamp.immutable_key(), sentinel);
     let (hit, _) = measure_cached_in(
         &mut File::open(&ro_path).unwrap(),
         1024,

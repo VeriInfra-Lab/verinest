@@ -140,7 +140,8 @@ mod tests {
     #[test]
     fn fork_init_payload_omits_parent_defaults_and_empty_env_vars() {
         let empty = BTreeMap::new();
-        let payload = fork_init_payload_with_reseed("tok-fork", &empty, Some(123), Some("deadbeef"));
+        let payload =
+            fork_init_payload_with_reseed("tok-fork", &empty, Some(123), Some("deadbeef"));
         let obj = payload.as_object().unwrap();
         assert_eq!(obj["accessToken"], "tok-fork");
         assert_eq!(obj["timestampUnixMs"], 123);

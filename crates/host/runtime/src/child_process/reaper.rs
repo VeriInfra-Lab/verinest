@@ -145,9 +145,7 @@ mod tests {
             pending: Mutex::new(Vec::with_capacity(cap)),
             wake: Condvar::new(),
         });
-        let mut slots: Vec<_> = (0..cap)
-            .map(|_| Slot::reserve(&reaper).unwrap())
-            .collect();
+        let mut slots: Vec<_> = (0..cap).map(|_| Slot::reserve(&reaper).unwrap()).collect();
         assert!(Slot::reserve(&reaper).is_err());
         let child = Command::new("/bin/sh")
             .args(["-c", "IFS= read -r line"])

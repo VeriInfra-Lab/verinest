@@ -1047,7 +1047,13 @@ mod tests {
         assert_eq!(env.get("PARENT_ONLY").map(String::as_str), Some("keep"));
         assert_eq!(env.get("SHARED").map(String::as_str), Some("from-child"));
         assert_eq!(env.get("CHILD_ONLY").map(String::as_str), Some("added"));
-        assert_eq!(env.get("E2B_SANDBOX_ID").map(String::as_str), Some("child-9"));
-        assert_eq!(env.get("E2B_TEMPLATE_ID").map(String::as_str), Some("tpl-1"));
+        assert_eq!(
+            env.get("E2B_SANDBOX_ID").map(String::as_str),
+            Some("child-9")
+        );
+        assert_eq!(
+            env.get("E2B_TEMPLATE_ID").map(String::as_str),
+            Some("tpl-1")
+        );
     }
 }

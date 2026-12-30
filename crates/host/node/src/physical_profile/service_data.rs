@@ -32,10 +32,9 @@ pub(super) fn derive_scan_deadline(total_inodes: u64, pool_slots: u64) -> Durati
 }
 
 pub(super) fn validate(profile: &PhysicalStorageProfile, device: u64, trusted: bool) -> Result {
-    let total_inodes = profile
-        .service_data
-        .iter()
-        .fold(0_u64, |acc, service| acc.saturating_add(service.inode_budget));
+    let total_inodes = profile.service_data.iter().fold(0_u64, |acc, service| {
+        acc.saturating_add(service.inode_budget)
+    });
     let pool_slots = profile
         .pools
         .iter()

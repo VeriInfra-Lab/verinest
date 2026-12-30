@@ -3358,7 +3358,12 @@ fn configure_network_ipv4_ungraceful_abort_cuts_converge_without_leaks() {
             0,
         )
         .unwrap();
-        let phase = journal.world().unwrap().sandbox_record(sandbox).unwrap().phase;
+        let phase = journal
+            .world()
+            .unwrap()
+            .sandbox_record(sandbox)
+            .unwrap()
+            .phase;
         assert!(
             matches!(phase, core::Phase::Running | core::Phase::Destroyed),
             "ConfigureNetwork(Ipv4) {cut:?}: must recover to Running or Destroyed, got {phase:?}"

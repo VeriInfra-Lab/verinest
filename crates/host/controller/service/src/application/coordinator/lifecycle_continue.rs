@@ -1,7 +1,5 @@
 //! Same original application owner; short decisions and lock-free physical calls.
-use super::{
-    ApplicationError, ControllerApplication, ControllerHost, core, map_journal,
-};
+use super::{ApplicationError, ControllerApplication, ControllerHost, core, map_journal};
 use crate::capture::{OriginalContinuePermit, OriginalContinueWorkRequest};
 use sandproof_protocol::lifecycle::{AcceptedLifecycleIntent, AuthenticatedCenterContext};
 use sandproof_protocol::{WorkAction, WorkOutcome, WorkReceipt};

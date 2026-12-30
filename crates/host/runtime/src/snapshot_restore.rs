@@ -93,8 +93,7 @@ pub const DEFAULT_RESTORE_PREFETCH_DISK_BYTES: u64 = 0;
 
 static RESTORE_PREFETCH_MEMORY_BYTES: AtomicU64 =
     AtomicU64::new(DEFAULT_RESTORE_PREFETCH_MEMORY_BYTES);
-static RESTORE_PREFETCH_DISK_BYTES: AtomicU64 =
-    AtomicU64::new(DEFAULT_RESTORE_PREFETCH_DISK_BYTES);
+static RESTORE_PREFETCH_DISK_BYTES: AtomicU64 = AtomicU64::new(DEFAULT_RESTORE_PREFETCH_DISK_BYTES);
 
 /// Configure optional restore `fadvise(WILLNEED)` prefetch byte windows.
 /// Passing `0` disables prefetching (the default).

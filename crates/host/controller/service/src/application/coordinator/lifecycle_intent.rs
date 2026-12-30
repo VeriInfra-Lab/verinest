@@ -1,7 +1,7 @@
 //! Current intents enter the original application owner, journal and host workflow.
 use super::{
-    ApplicationError, ControllerApplication, ControllerHost, Inner, JournalError,
-    map_admission, map_journal,
+    ApplicationError, ControllerApplication, ControllerHost, Inner, JournalError, map_admission,
+    map_journal,
 };
 use crate::{
     InternalTemplate, LifecycleWorkState, template_registry::CandidateVerification,
@@ -346,9 +346,10 @@ impl<H: ControllerHost> ControllerApplication<H> {
         {
             return Err(JournalError::UnresolvedAction);
         }
-        let closed = inner
-            .journal
-            .close_lifecycle_window(request, context, &mut self.crash_injector())?;
+        let closed =
+            inner
+                .journal
+                .close_lifecycle_window(request, context, &mut self.crash_injector())?;
         if let Some(local) = local {
             inner.branch_data_pins.remove(&local.sandbox.0);
         }
@@ -370,9 +371,12 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .journal
             .lifecycle_work_state(intent, context)
             .map_err(map_journal)?;
-        let result = inner
-            .journal
-            .apply_lifecycle_renew(intent, context, now_ms, &mut self.crash_injector());
+        let result = inner.journal.apply_lifecycle_renew(
+            intent,
+            context,
+            now_ms,
+            &mut self.crash_injector(),
+        );
         let shortening_to_expired = matches!(
             intent.request.operation,
             LifecycleOperation::Renew {
@@ -596,9 +600,13 @@ impl<H: ControllerHost> ControllerApplication<H> {
             // receipt in this process, consume the one-shot marker to skip the
             // redundant `setns` second Guest `/files` probe for `ApplyFilePolicy`
             // while still probing `ActivateVm` live.
-            let skip_fresh_file_policy_probe = candidate.view.local.zip(candidate.view.native.as_ref()).is_some_and(
-                |(local, native)| {
-                    if let Some(&(generation, epoch)) = inner.fresh_file_policy_activations.get(&local.sandbox.0)
+            let skip_fresh_file_policy_probe = candidate
+                .view
+                .local
+                .zip(candidate.view.native.as_ref())
+                .is_some_and(|(local, native)| {
+                    if let Some(&(generation, epoch)) =
+                        inner.fresh_file_policy_activations.get(&local.sandbox.0)
                         && generation == native.generation
                         && epoch == native.epoch
                     {
@@ -607,8 +615,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                     } else {
                         false
                     }
-                },
-            );
+                });
             (
                 candidate,
                 std::sync::Arc::clone(&inner.host),
@@ -625,7 +632,10 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 .map(|(index, action)| {
                     let command = action.command.command();
                     if skip_fresh_file_policy_probe
-                        && matches!(command, sandbox_controller_core::Command::ApplyFilePolicy { .. })
+                        && matches!(
+                            command,
+                            sandbox_controller_core::Command::ApplyFilePolicy { .. }
+                        )
                         && let Some(cached) = candidate.verified_receipt::<H::Evidence>(index)
                     {
                         return Some(cached);
@@ -701,10 +711,12 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .inner
             .lock()
             .map_err(|_| JournalError::ControllerBusy)?;
-        let result =
-            inner
-                .journal
-                .record_lifecycle_with_roster(intent, context, roster, &mut self.crash_injector());
+        let result = inner.journal.record_lifecycle_with_roster(
+            intent,
+            context,
+            roster,
+            &mut self.crash_injector(),
+        );
         match data_revocation(&intent.request.operation, &result) {
             DataRevocation::None => {}
             DataRevocation::Sandbox(sandbox) => inner.revoke_data(sandbox),
@@ -802,7 +814,11 @@ impl<H: ControllerHost> ControllerApplication<H> {
                     }
                     return inner
                         .journal
-                        .refuse_lifecycle_create_capacity(&request, context, &mut self.crash_injector())
+                        .refuse_lifecycle_create_capacity(
+                            &request,
+                            context,
+                            &mut self.crash_injector(),
+                        )
                         .map_err(map_journal);
                 }
             };

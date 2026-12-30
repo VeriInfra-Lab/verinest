@@ -1038,7 +1038,15 @@ pub(super) fn validate_commit(
         }
         sql_base.bytes = estimated_bytes;
     }
-    match validate_with_usage(connection, world, &policy, cap, &host, sql_base, &base.owned) {
+    match validate_with_usage(
+        connection,
+        world,
+        &policy,
+        cap,
+        &host,
+        sql_base,
+        &base.owned,
+    ) {
         Ok(()) => {}
         Err(JournalError::MaintenanceCapacity) => {
             return validate_and_snapshot(connection, world);

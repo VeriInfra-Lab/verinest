@@ -1,8 +1,6 @@
 //! Original Resume admission and action routing; slow Host work stays outside
 //! the shared application lock and original `SQLite` decision transaction.
-use super::{
-    ApplicationError, ControllerApplication, ControllerHost, core, map_journal,
-};
+use super::{ApplicationError, ControllerApplication, ControllerHost, core, map_journal};
 use crate::application::branching::{
     BranchResumeMemberReceipt, BranchResumePermit, BranchResumeReceipt,
 };

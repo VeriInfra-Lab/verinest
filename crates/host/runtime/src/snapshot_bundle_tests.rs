@@ -910,20 +910,32 @@ fn take_for_open_is_non_destructive_and_capacity_scales_with_retention() {
         .unwrap();
 
     // Two consecutive/concurrent Cache opens must BOTH hit without removing the entry.
-    let (first, _) =
-        BundleMeasurements::take_for_open(&slot, key, DigestScheme::LinearSha256, Measurements::Cache)
-            .unwrap();
-    let (second, _) =
-        BundleMeasurements::take_for_open(&slot, key, DigestScheme::LinearSha256, Measurements::Cache)
-            .unwrap();
+    let (first, _) = BundleMeasurements::take_for_open(
+        &slot,
+        key,
+        DigestScheme::LinearSha256,
+        Measurements::Cache,
+    )
+    .unwrap();
+    let (second, _) = BundleMeasurements::take_for_open(
+        &slot,
+        key,
+        DigestScheme::LinearSha256,
+        Measurements::Cache,
+    )
+    .unwrap();
     assert!(first.is_some());
     assert!(second.is_some());
 
     // Failure invalidation still removes the entry immediately.
     BundleMeasurements::record_failure(&slot, key);
-    let (after_fail, _) =
-        BundleMeasurements::take_for_open(&slot, key, DigestScheme::LinearSha256, Measurements::Cache)
-            .unwrap();
+    let (after_fail, _) = BundleMeasurements::take_for_open(
+        &slot,
+        key,
+        DigestScheme::LinearSha256,
+        Measurements::Cache,
+    )
+    .unwrap();
     assert!(after_fail.is_none());
 }
 

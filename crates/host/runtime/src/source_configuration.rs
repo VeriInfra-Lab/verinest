@@ -148,11 +148,7 @@ fn is_cache_eligible_for_owner(
 /// Shared immutable read-only kernel check accepting either:
 /// - `required_uid:0 0o444` (host `bootstrap/kernel` hardlinked across all VM slots), or
 /// - `required_uid:vm_gid 0o440` (per-group read-only kernel).
-fn is_shared_readonly_kernel_metadata(
-    metadata: &Metadata,
-    required_uid: u32,
-    vm_gid: u32,
-) -> bool {
+fn is_shared_readonly_kernel_metadata(metadata: &Metadata, required_uid: u32, vm_gid: u32) -> bool {
     let mode = metadata.mode() & 0o7777;
     metadata.uid() == required_uid
         && ((metadata.gid() == 0 && mode == 0o444) || (metadata.gid() == vm_gid && mode == 0o440))

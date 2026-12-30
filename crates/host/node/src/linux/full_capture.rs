@@ -373,10 +373,12 @@ impl LinuxWorker {
                         &source_proc,
                         original.limits.max_kernel_bytes,
                     )
-                    .map(|(stamp, sha256)| super::capture_worker::VerifiedKernelDigest {
-                        stamp,
-                        sha256,
-                    })
+                    .map(
+                        |(stamp, sha256)| super::capture_worker::VerifiedKernelDigest {
+                            stamp,
+                            sha256,
+                        },
+                    )
             });
         super::capture_worker::PreparedCaptureWorker::prepare(
             gate,

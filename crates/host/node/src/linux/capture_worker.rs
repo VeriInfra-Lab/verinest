@@ -529,9 +529,7 @@ impl CaptureWorkerJob {
             id,
             original,
             crate::source_observation::runtime_limits(&self.source.limits)?,
-            self.verified_kernel
-                .as_ref()
-                .map(|v| (&v.stamp, &v.sha256)),
+            self.verified_kernel.as_ref().map(|v| (&v.stamp, &v.sha256)),
         )?;
         if measured.resource_id() != id || measured.source() != original {
             return Err("capture worker measured a different source".into());

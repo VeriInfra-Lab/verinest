@@ -34,9 +34,10 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 }
                 Err(error) => return Err(error),
             };
-            let accepted = inner
-                .journal
-                .accept_expiry(sandbox, operation, now, &mut self.crash_injector());
+            let accepted =
+                inner
+                    .journal
+                    .accept_expiry(sandbox, operation, now, &mut self.crash_injector());
             if accepted.is_ok()
                 || matches!(
                     accepted,
@@ -361,9 +362,11 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 &mut self.crash_injector(),
             )
         } else {
-            inner
-                .journal
-                .admit_create_with_options(create_request, admission, &mut self.crash_injector())
+            inner.journal.admit_create_with_options(
+                create_request,
+                admission,
+                &mut self.crash_injector(),
+            )
         }
         .map_err(map_admission)?;
         let context = FaultContext::instance(sandbox, Some(core::OperationId(1)));

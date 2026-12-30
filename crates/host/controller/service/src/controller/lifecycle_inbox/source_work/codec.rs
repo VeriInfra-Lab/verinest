@@ -311,8 +311,9 @@ pub(super) fn save(
     }
     // Existing responsibilities cannot be dropped by a general source update.
     // Check only the indexed 32-byte `work_key` column without decoding blobs.
-    let mut existing_keys_stmt = connection
-        .prepare("SELECT work_key FROM controller_source_work_records WHERE work_key IS NOT NULL")?;
+    let mut existing_keys_stmt = connection.prepare(
+        "SELECT work_key FROM controller_source_work_records WHERE work_key IS NOT NULL",
+    )?;
     for row in existing_keys_stmt.query_map([], |row| row.get::<_, Vec<u8>>(0))? {
         let existing_key = row?;
         let Ok(arr): Result<[u8; 32], _> = existing_key.try_into() else {
@@ -388,8 +389,8 @@ pub(super) fn save(
         let next_id = if max_id < max_rows_sql {
             max_id + 1
         } else {
-            let mut stmt = connection
-                .prepare("SELECT id FROM controller_source_work_records ORDER BY id")?;
+            let mut stmt =
+                connection.prepare("SELECT id FROM controller_source_work_records ORDER BY id")?;
             let mut expected = 1_i64;
             for row in stmt.query_map([], |row| row.get::<_, i64>(0))? {
                 let id = row?;

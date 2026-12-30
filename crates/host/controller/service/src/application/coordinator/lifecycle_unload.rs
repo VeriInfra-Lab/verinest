@@ -1,7 +1,6 @@
 //! One original recorded Unload, shared owner lock, and lock-free host I/O.
 use super::{
-    ApplicationError, ControllerApplication, ControllerHost, JournalError, core,
-    map_journal,
+    ApplicationError, ControllerApplication, ControllerHost, JournalError, core, map_journal,
 };
 use crate::SourceWorkRecord;
 use crate::capture::{CommittedCaptureExpectation, FullCaptureResult};

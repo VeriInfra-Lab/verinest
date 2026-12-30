@@ -163,7 +163,8 @@ async fn publish_single_target(
     if target.max_output_bytes == 0 {
         return None;
     }
-    let effective_deadline = deadline.or_else(|| Instant::now().checked_add(DEFAULT_BACKPRESSURE_WAIT));
+    let effective_deadline =
+        deadline.or_else(|| Instant::now().checked_add(DEFAULT_BACKPRESSURE_WAIT));
     let mut offset = 0;
     while offset < full.len() || (full.is_empty() && offset == 0) {
         let end = (offset + target.max_output_bytes).min(full.len());
@@ -220,7 +221,9 @@ async fn publish_to_targets(
     for target in targets {
         let shared = shared.map(Arc::clone);
         let full = Arc::clone(&full);
-        set.spawn(publish_single_target(target, shared, channel, full, deadline));
+        set.spawn(publish_single_target(
+            target, shared, channel, full, deadline,
+        ));
     }
     let mut failed = Vec::new();
     while let Some(joined) = set.join_next().await {
@@ -411,9 +414,15 @@ mod tests {
             max_output_bytes: 64,
         };
         assert!(
-            publish_to_targets(vec![slow_first], None, Channel::Stdout, b"one".to_vec(), None)
-                .await
-                .is_empty()
+            publish_to_targets(
+                vec![slow_first],
+                None,
+                Channel::Stdout,
+                b"one".to_vec(),
+                None
+            )
+            .await
+            .is_empty()
         );
 
         // Concurrent publish with deadline=None must deliver to fast immediately
@@ -444,13 +453,11 @@ mod tests {
             .expect("healthy subscriber must not wait for stalled sibling")
             .unwrap();
         assert_eq!(fast_chunk.bytes(), b"two");
-        let failed = tokio::time::timeout(
-            DEFAULT_BACKPRESSURE_WAIT + Duration::from_secs(2),
-            pub_task,
-        )
-        .await
-        .expect("deadline=None must never deadlock forever")
-        .unwrap();
+        let failed =
+            tokio::time::timeout(DEFAULT_BACKPRESSURE_WAIT + Duration::from_secs(2), pub_task)
+                .await
+                .expect("deadline=None must never deadlock forever")
+                .unwrap();
         assert_eq!(failed, vec![(1, Err(CommandError::Lagged))]);
         assert_eq!(slow_rx.recv().await.unwrap().bytes(), b"one");
     }

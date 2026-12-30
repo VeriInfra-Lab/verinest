@@ -813,21 +813,23 @@ impl LinuxWorker {
             let (loaded, prewarmed) = load_restore_with_prewarm(
                 &self.prewarm_pool,
                 |prewarm_shell_id, claim, release| {
-                    context.runtime.load_paused_snapshot_with_prewarm_intent_released(
-                        &context.name,
-                        stored.bundle(),
-                        &context.profile.layout,
-                        context.manifest,
-                        *context.work_digest.as_bytes(),
-                        sandbox_runtime::SnapshotRestoreOptions {
-                            timeout: context.profile.api_timeout,
-                            track_dirty_pages: self.config.enable_memory_diff,
-                            protected_boot_plan: context.protected_boot_plan,
-                        },
-                        prewarm_shell_id,
-                        claim,
-                        release,
-                    )
+                    context
+                        .runtime
+                        .load_paused_snapshot_with_prewarm_intent_released(
+                            &context.name,
+                            stored.bundle(),
+                            &context.profile.layout,
+                            context.manifest,
+                            *context.work_digest.as_bytes(),
+                            sandbox_runtime::SnapshotRestoreOptions {
+                                timeout: context.profile.api_timeout,
+                                track_dirty_pages: self.config.enable_memory_diff,
+                                protected_boot_plan: context.protected_boot_plan,
+                            },
+                            prewarm_shell_id,
+                            claim,
+                            release,
+                        )
                 },
             )?;
             if sandbox_runtime::timing_log_enabled() {

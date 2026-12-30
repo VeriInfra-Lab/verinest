@@ -309,7 +309,10 @@ async fn long_running_handler_outlives_idle_connection_timeout() {
     // Advance well past multiple connection_timeout windows (e.g. 10x = 100s).
     tokio::time::advance(conn_timeout * 10).await;
     tokio::task::yield_now().await;
-    assert!(!task.is_finished(), "active handler must not be cut by idle timeout");
+    assert!(
+        !task.is_finished(),
+        "active handler must not be cut by idle timeout"
+    );
     release.notify_one();
     let mut response = Vec::new();
     client.read_to_end(&mut response).await.unwrap();
@@ -349,9 +352,7 @@ async fn keep_alive_past_2x_timeout_gets_fresh_rejection_grace_and_idle_still_ex
     // Send a POST with an unread body; ClosingIo must get a fresh grace window
     // and complete cleanly rather than failing with stale accept-time TimedOut.
     client
-        .write_all(
-            b"POST /reject-unread HTTP/1.1\r\nHost: local\r\nContent-Length: 4\r\n\r\n",
-        )
+        .write_all(b"POST /reject-unread HTTP/1.1\r\nHost: local\r\nContent-Length: 4\r\n\r\n")
         .await
         .unwrap();
     tokio::time::advance(Duration::from_millis(500)).await;

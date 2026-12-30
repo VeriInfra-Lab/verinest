@@ -2446,8 +2446,8 @@ fn fork_lifecycle_with_retry_recovers_after_unload_and_releases_admission_permit
     let f = fixture();
     let created = f.app.create("1", command()).unwrap();
     let owner: sandproof_protocol::TenantId = "1".try_into().unwrap();
-    let sid = sandproof_protocol::lifecycle::SessionId::try_from(created.sandbox_id.as_str())
-        .unwrap();
+    let sid =
+        sandproof_protocol::lifecycle::SessionId::try_from(created.sandbox_id.as_str()).unwrap();
     let identity = f.app.snapshot().unwrap().nodes()[0].identity.clone();
     let prior_intent = f
         .app

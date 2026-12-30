@@ -30,9 +30,7 @@ pub use cgroup::clear_in_process_drained_cgroups_for_test;
 #[path = "cpu_domain.rs"]
 mod cpu_domain;
 use crate::child_process;
-use crate::snapshot_store::{
-    clone_template_file, matches_entry, require_same_xfs_mount,
-};
+use crate::snapshot_store::{clone_template_file, matches_entry, require_same_xfs_mount};
 #[path = "helper_gate.rs"]
 pub(crate) mod helper_gate;
 #[path = "jail.rs"]
@@ -53,6 +51,12 @@ mod save_backing;
 mod snapshot;
 #[path = "snapshot_restore.rs"]
 mod snapshot_restore;
+pub use crate::child_process::{
+    DEFAULT_MIN_HELPERS, configure_reaper_capacity_for_slots, derive_max_helpers,
+};
+pub use crate::snapshot_store::{
+    FileStamp, configure_bundle_cache_capacity_for_retention, derive_bundle_cache_capacity,
+};
 pub use snapshot_restore::template_create::{
     TEMPLATE_BUNDLE_CACHE_CAPACITY, TEMPLATE_MANIFEST_FILE, TEMPLATE_SEAL_INSTANCE_ID,
     TEMPLATE_SEAL_ZERO_HASH, TemplateBundleDigestCache, TemplateBundleInspection,
@@ -64,12 +68,6 @@ pub use snapshot_restore::{
     DEFAULT_RESTORE_PREFETCH_DISK_BYTES, DEFAULT_RESTORE_PREFETCH_MEMORY_BYTES,
     LoadedSnapshotObservation, LoadedSnapshotState, SnapshotRestoreOptions, UnloadedRestoreCleanup,
     configure_restore_prefetch_bytes, restore_prefetch_bytes,
-};
-pub use crate::child_process::{
-    DEFAULT_MIN_HELPERS, configure_reaper_capacity_for_slots, derive_max_helpers,
-};
-pub use crate::snapshot_store::{
-    FileStamp, configure_bundle_cache_capacity_for_retention, derive_bundle_cache_capacity,
 };
 #[cfg(feature = "experimental-uffd-balloon")]
 pub use snapshot_restore::{balloon, uffd};

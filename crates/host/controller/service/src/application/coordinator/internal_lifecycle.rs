@@ -1,8 +1,8 @@
 //! Internal intents enter the SAME application lock, host and recovery workflow.
 //! Reception is separate from execution; no remote low-level worker commands.
 use super::{
-    ApplicationError, ControllerApplication, ControllerHost, Inner, JournalError,
-    map_admission, map_journal, recover_locked, release_reclaimed_slots,
+    ApplicationError, ControllerApplication, ControllerHost, Inner, JournalError, map_admission,
+    map_journal, recover_locked, release_reclaimed_slots,
 };
 use crate::{
     CreateOptions, InternalAdmission, InternalTemplate, template_registry::CandidateVerification,
@@ -140,9 +140,10 @@ impl<H: ControllerHost> ControllerApplication<H> {
         }
         if let Intent::Renew { end_at_ms } = request.intent {
             let now_ms = self.clock.now_ms()?;
-            let result = inner
-                .journal
-                .apply_internal_renew(request, now_ms, &mut self.crash_injector());
+            let result =
+                inner
+                    .journal
+                    .apply_internal_renew(request, now_ms, &mut self.crash_injector());
             if end_at_ms <= u64::try_from(now_ms).map_err(|_| ApplicationError::Invalid)?
                 && (result.is_ok()
                     || matches!(
@@ -219,9 +220,10 @@ impl<H: ControllerHost> ControllerApplication<H> {
         else {
             return Ok(InternalAdmissionDecision::CapacityVeto);
         };
-        let decision = inner
-            .journal
-            .admit_internal_create(request, admission, &mut self.crash_injector());
+        let decision =
+            inner
+                .journal
+                .admit_internal_create(request, admission, &mut self.crash_injector());
         match decision {
             Ok(_) => Ok(InternalAdmissionDecision::Admitted),
             Err(crate::AdmissionError::QuotaExceeded) => {

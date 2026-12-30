@@ -84,7 +84,9 @@ fn future_envelope_explicitly_reserves_confirmations_and_every_retention_lane() 
     .unwrap();
     assert_eq!(scale_state.required_authority_bytes(), 20_313_088);
     assert!(scale_state.required_authority_bytes() < 64 * 1024 * 1024);
-    assert!(serde_json::to_vec(&scale_state).unwrap().len() < scale_state.required_authority_bytes());
+    assert!(
+        serde_json::to_vec(&scale_state).unwrap().len() < scale_state.required_authority_bytes()
+    );
     for slots in [0, b.max_sandboxes + 1] {
         let mut nodes = image.nodes.clone();
         nodes[0].retention_slots = slots;

@@ -3,9 +3,9 @@ use super::super::fault::{FaultContext, FaultKind, FaultRecord, FaultStage};
 use super::super::{HostSlots, LaunchConfiguration, WorkRecovery};
 use super::{
     ApplicationError, BTreeSet, Clock, ControllerApplication, ControllerHost, ControllerJournal,
-    DataLease, Inner, JournalError, RecoveryReport, WorkAction, WorkReceipt,
-    WorkerTransportError, core, data_credentials, finish_accepted_kill,
-    finish_admitted_create_timed, map_admission, map_journal, map_journal_at, same_secret, token,
+    DataLease, Inner, JournalError, RecoveryReport, WorkAction, WorkReceipt, WorkerTransportError,
+    core, data_credentials, finish_accepted_kill, finish_admitted_create_timed, map_admission,
+    map_journal, map_journal_at, same_secret, token,
 };
 
 use crate::workflow::finish_compensating_create_bound;

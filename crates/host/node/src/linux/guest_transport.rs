@@ -2321,8 +2321,8 @@ mod tests {
             Some(1000),
             Some("ef01"),
         );
-        let empty_bytes = build_activate_body(&serde_json::to_vec(&empty_json).unwrap(), "n2")
-            .unwrap();
+        let empty_bytes =
+            build_activate_body(&serde_json::to_vec(&empty_json).unwrap(), "n2").unwrap();
         let empty_parsed: serde_json::Value = serde_json::from_slice(&empty_bytes).unwrap();
         let empty_obj = empty_parsed.as_object().unwrap();
         assert_eq!(empty_obj["accessToken"], "tok-fork-empty");

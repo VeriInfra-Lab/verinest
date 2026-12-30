@@ -448,9 +448,9 @@ impl CenterAssemblyInputs {
             return Err(invalid());
         }
         file.data_transfer.validate().map_err(|_| invalid())?;
-        let admission_limits = file
-            .request_admission
-            .unwrap_or_else(|| RequestAdmissionLimits::for_max_sandboxes(file.bounds.max_sandboxes));
+        let admission_limits = file.request_admission.unwrap_or_else(|| {
+            RequestAdmissionLimits::for_max_sandboxes(file.bounds.max_sandboxes)
+        });
         let admission = RequestAdmission::new(admission_limits).map_err(|_| invalid())?;
         validate_checkpoint_isolation(&file)?;
         let credentials = credentials(file.credentials, &file.tenants)?;

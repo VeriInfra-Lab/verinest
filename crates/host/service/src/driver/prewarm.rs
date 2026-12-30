@@ -238,7 +238,8 @@ async fn run_prewarm_driver_inner<P: PrewarmPoolPort>(
                         }
                         Err(join_err) => {
                             if first_error.is_none() {
-                                first_error = Some(format!("prewarm spawn task failed: {join_err}"));
+                                first_error =
+                                    Some(format!("prewarm spawn task failed: {join_err}"));
                             }
                         }
                     }
