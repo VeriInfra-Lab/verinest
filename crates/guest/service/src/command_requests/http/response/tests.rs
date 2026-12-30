@@ -388,7 +388,7 @@ async fn each_frame_has_its_own_limit_without_capping_total_stream_output() {
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn start_and_connect_streams_survive_past_30s_ordinary_timeout_and_eof() {
     let ordinary = Duration::from_secs(30);
     for rpc in [Rpc::Start, Rpc::Connect] {
@@ -434,22 +434,29 @@ async fn start_and_connect_streams_survive_past_30s_ordinary_timeout_and_eof() {
                 .into_data()
                 .unwrap();
             assert_eq!(first[0], 0);
+            drop(first);
 
+            // Pause ONLY during the quiet wait (avoiding Tokio auto-advance
+            // racing `finite_body::prepare`'s `spawn_blocking` thread).
+            tokio::time::pause();
+            let pending_end = tokio::spawn(async move {
+                let frame = resp_body.frame().await;
+                (frame, resp_body)
+            });
+            tokio::task::yield_now().await;
             // Simulate `sleep 35` — silent past `commands.ordinary.timeout = 30s`.
-            let next_fut = std::pin::pin!(resp_body.frame());
-            tokio::select! {
-                _ = next_fut => panic!("unexpected frame or premature EOF before 35s"),
-                () = tokio::time::sleep(Duration::from_secs(35)) => {}
-            }
+            tokio::time::advance(Duration::from_secs(35)).await;
+            tokio::task::yield_now().await;
+            assert!(
+                !pending_end.is_finished(),
+                "stream must not expire or EOF at ordinary.timeout = 30s"
+            );
+            tokio::time::resume();
+
             tx.send(Ok(end_frame)).await.unwrap();
             drop(tx);
-            let end = resp_body
-                .frame()
-                .await
-                .unwrap()
-                .unwrap()
-                .into_data()
-                .unwrap();
+            let (end_frame_res, mut resp_body) = pending_end.await.unwrap();
+            let end = end_frame_res.unwrap().unwrap().into_data().unwrap();
             assert_eq!(end[0], 2);
             assert!(resp_body.frame().await.is_none());
         }
