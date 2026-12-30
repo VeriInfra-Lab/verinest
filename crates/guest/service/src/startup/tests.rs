@@ -481,7 +481,8 @@ async fn template_seal_sentinel_adopts_real_instance_once_and_pins_thereafter() 
         .await
         .unwrap()
         .into_parts();
-    let body_parent = serde_json::to_vec(&serde_json::json!({ "accessToken": "tok-parent" })).unwrap();
+    let body_parent =
+        serde_json::to_vec(&serde_json::json!({ "accessToken": "tok-parent" })).unwrap();
     session2.initialize(&body_parent).await.unwrap();
     assert!(session2.authorize(Some("tok-parent")).await.is_ok());
 
@@ -490,7 +491,8 @@ async fn template_seal_sentinel_adopts_real_instance_once_and_pins_thereafter() 
         session2.initialize(&body_parent).await,
         Err(ServiceError::Unauthenticated)
     ));
-    let body_child = serde_json::to_vec(&serde_json::json!({ "accessToken": "tok-child" })).unwrap();
+    let body_child =
+        serde_json::to_vec(&serde_json::json!({ "accessToken": "tok-child" })).unwrap();
     source2.set(TEMPLATE_SEAL_INSTANCE_ID, "sandproof-base", "tok-child");
     assert!(matches!(
         session2.initialize(&body_child).await,
@@ -563,9 +565,15 @@ async fn cold_booted_fork_activate_rotates_identity_through_pinned_metadata() {
     ));
     let permit = session.authorize(Some("tok-child")).await.unwrap();
     let defaults = permit.defaults();
-    assert_eq!(defaults.env.get("PARENT_KEY").map(String::as_str), Some("keep"));
+    assert_eq!(
+        defaults.env.get("PARENT_KEY").map(String::as_str),
+        Some("keep")
+    );
     assert_eq!(defaults.env.get("SHARED").map(String::as_str), Some("new"));
-    assert_eq!(defaults.env.get("CHILD_KEY").map(String::as_str), Some("set"));
+    assert_eq!(
+        defaults.env.get("CHILD_KEY").map(String::as_str),
+        Some("set")
+    );
     assert_eq!(
         defaults.env.get("E2B_SANDBOX_ID").map(String::as_str),
         Some("sb-child")

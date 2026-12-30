@@ -374,9 +374,9 @@ pub(in crate::controller) fn validate_cached_with_options(
                 .entries
                 .iter()
                 .find_map(|e| match &e.intent.request.operation {
-                    sandproof_protocol::lifecycle::LifecycleOperation::Create { create, .. } => {
-                        Some(create)
-                    }
+                    sandproof_protocol::lifecycle::LifecycleOperation::Create {
+                        create, ..
+                    } => Some(create),
                     _ => None,
                 })
                 .ok_or(JournalError::CorruptStore)?;

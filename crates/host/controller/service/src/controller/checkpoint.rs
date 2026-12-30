@@ -602,9 +602,7 @@ fn drain_covered(
     }
 }
 
-pub(super) fn validate_transaction(
-    tx: &WorldTransaction<'_>,
-) -> Result<(u64, u64), JournalError> {
+pub(super) fn validate_transaction(tx: &WorldTransaction<'_>) -> Result<(u64, u64), JournalError> {
     let owned_policy;
     let policy = if let Some(cached) = tx.cached_static_config() {
         &cached.maintenance

@@ -415,7 +415,8 @@ where
             let _active_guard = guard;
             let mut response = future.await.map_err(HandlerFailure)?;
             if is_connect_stream_response(&response) {
-                response = response.map(|body| Body::new(ActiveResponseBody::new(body, req_activity)));
+                response =
+                    response.map(|body| Body::new(ActiveResponseBody::new(body, req_activity)));
             }
             if observed.load(std::sync::atomic::Ordering::Acquire) {
                 // Never let unread bytes become another application request.

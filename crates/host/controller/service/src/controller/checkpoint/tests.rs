@@ -626,7 +626,8 @@ fn validate_candidate_commit_fails_closed_on_warm_memo_for_limits_bindings_and_c
     let host = bounded::config(conn).unwrap().unwrap();
 
     // Seed a warm memo whose byte size is well below max_checkpoint_bytes.
-    let memo = validate_candidate_commit(conn, &world, None, 0, Some((&policy, &host, NS))).unwrap();
+    let memo =
+        validate_candidate_commit(conn, &world, None, 0, Some((&policy, &host, NS))).unwrap();
     assert!(memo.exact_bytes > 0);
     // Warm fast path still succeeds when valid (both with and without cached_policy).
     let warm = validate_candidate_commit(conn, &world, Some(memo), 1, None).unwrap();
@@ -637,7 +638,13 @@ fn validate_candidate_commit_fails_closed_on_warm_memo_for_limits_bindings_and_c
     let mut tight_records = policy.clone();
     tight_records.max_records = 1;
     assert!(matches!(
-        validate_candidate_commit(conn, &world, Some(memo), 0, Some((&tight_records, &host, NS))),
+        validate_candidate_commit(
+            conn,
+            &world,
+            Some(memo),
+            0,
+            Some((&tight_records, &host, NS))
+        ),
         Err(JournalError::MaintenanceCapacity)
     ));
     let mut tight_refs = policy.clone();
@@ -655,11 +662,14 @@ fn validate_candidate_commit_fails_closed_on_warm_memo_for_limits_bindings_and_c
 
     // 4. Invalid binding in controller_host_slots must fail closed even when cached_policy=None.
     let (slot_pos, saved_slot): (i64, Vec<u8>) = conn
-        .query_row("SELECT position,context_json FROM controller_host_slots LIMIT 1", [], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
+        .query_row(
+            "SELECT position,context_json FROM controller_host_slots LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
         .unwrap();
-    conn.execute("DELETE FROM controller_host_slots", []).unwrap();
+    conn.execute("DELETE FROM controller_host_slots", [])
+        .unwrap();
     assert!(matches!(
         validate_candidate_commit(conn, &world, Some(memo), 0, None),
         Err(JournalError::CorruptStore)

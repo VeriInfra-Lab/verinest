@@ -66,7 +66,8 @@ impl CommittedWorld {
         if let Some(cached) = self.static_config.borrow().as_ref() {
             return Ok(cached.clone());
         }
-        let maintenance = super::checkpoint::config(connection)?.ok_or(JournalError::UnsupportedStore)?;
+        let maintenance =
+            super::checkpoint::config(connection)?.ok_or(JournalError::UnsupportedStore)?;
         let host = super::bounded::config(connection)?.ok_or(JournalError::CorruptStore)?;
         let namespace = super::checkpoint::namespace(connection)?;
         let loaded = StaticStoreConfig {

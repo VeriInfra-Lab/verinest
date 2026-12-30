@@ -1017,7 +1017,11 @@ pub(super) fn validate_commit(
     world: &core::World,
     snapshot: Option<SqlUsageSnapshot>,
     delta_changes: u64,
-    cached_policy: Option<(&checkpoint::MaintenanceConfig, &super::BoundedHostConfig, &str)>,
+    cached_policy: Option<(
+        &checkpoint::MaintenanceConfig,
+        &super::BoundedHostConfig,
+        &str,
+    )>,
 ) -> Result<SqlUsageSnapshot, JournalError> {
     let Some(base) = snapshot else {
         return validate_and_snapshot(connection, world);

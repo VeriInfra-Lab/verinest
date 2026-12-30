@@ -306,11 +306,7 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
                 .any(|scope| owner.as_str().parse::<u64>().ok() == Some(scope.tenant.get()))
                 && record.operations().first().is_some_and(|first| {
                     self.whole_machine_branch_lifecycle.iter().any(|scope| {
-                        crate::lifecycle_frozen::matches_frozen_create(
-                            scope,
-                            owner,
-                            first.intent(),
-                        )
+                        crate::lifecycle_frozen::matches_frozen_create(scope, owner, first.intent())
                     })
                 });
             let is_resumed = record.current_execution_origin().is_some_and(|origin| {

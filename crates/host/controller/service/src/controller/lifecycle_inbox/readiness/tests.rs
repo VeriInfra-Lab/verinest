@@ -537,7 +537,10 @@ fn drive_aborted_prepare(journal: &mut crate::ControllerJournal, sandbox: core::
         }
     }
     assert!(saw_prepare, "test must reach PrepareVm");
-    assert!(saw_abort, "test must drive AbortPrepare after PrepareVm failure");
+    assert!(
+        saw_abort,
+        "test must drive AbortPrepare after PrepareVm failure"
+    );
 }
 
 #[test]

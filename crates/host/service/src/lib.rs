@@ -365,26 +365,26 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         let app = Arc::clone(&self.application);
         let (observation, still_in_progress) = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let (observation, transient_not_running) = match app
-                .observe_lifecycle_resume_with_in_progress(&intent, &context)
-            {
-                Ok(value) => value,
-                Err(ref error)
-                    if park_on_transient_busy
-                        && (error.is_transient_busy()
-                            || matches!(error, JournalError::RevisionConflict)) =>
-                {
-                    let transient = sandproof_protocol::lifecycle::ResumeObservation {
-                        request: intent.clone(),
-                        current_request: intent,
-                        readiness: sandproof_protocol::lifecycle::CurrentResumeReadiness::NotRunning,
-                    };
-                    (transient, true)
-                }
-                Err(JournalError::Conflict) => return Err(ReceiveError::Conflict),
-                Err(JournalError::MaintenanceCapacity) => return Err(ReceiveError::Capacity),
-                Err(_) => return Err(ReceiveError::Unavailable),
-            };
+            let (observation, transient_not_running) =
+                match app.observe_lifecycle_resume_with_in_progress(&intent, &context) {
+                    Ok(value) => value,
+                    Err(ref error)
+                        if park_on_transient_busy
+                            && (error.is_transient_busy()
+                                || matches!(error, JournalError::RevisionConflict)) =>
+                    {
+                        let transient = sandproof_protocol::lifecycle::ResumeObservation {
+                            request: intent.clone(),
+                            current_request: intent,
+                            readiness:
+                                sandproof_protocol::lifecycle::CurrentResumeReadiness::NotRunning,
+                        };
+                        (transient, true)
+                    }
+                    Err(JournalError::Conflict) => return Err(ReceiveError::Conflict),
+                    Err(JournalError::MaintenanceCapacity) => return Err(ReceiveError::Capacity),
+                    Err(_) => return Err(ReceiveError::Unavailable),
+                };
             let still_in_progress = matches!(
                 observation.readiness,
                 sandproof_protocol::lifecycle::CurrentResumeReadiness::Pending

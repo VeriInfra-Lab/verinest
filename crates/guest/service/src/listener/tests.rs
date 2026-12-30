@@ -395,7 +395,9 @@ async fn silent_connect_stream_outlives_2_5x_idle_timeout_and_completes() {
             async move {
                 let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, io::Error>>(2);
                 tokio::spawn(async move {
-                    tx.send(Ok(Bytes::from_static(b"start-frame"))).await.unwrap();
+                    tx.send(Ok(Bytes::from_static(b"start-frame")))
+                        .await
+                        .unwrap();
                     sent_notify.notify_one();
                     final_wait.notified().await;
                     tx.send(Ok(Bytes::from_static(b"-final-frame")))
