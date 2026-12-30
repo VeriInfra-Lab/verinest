@@ -925,7 +925,7 @@ impl PrewarmPool {
                     || !meta.is_file()
                     || meta.uid() != self.trusted_owner =>
             {
-                false
+                return false;
             }
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -938,7 +938,7 @@ impl PrewarmPool {
                     || meta.uid() != self.trusted_owner
                     || meta.mode() & 0o077 != 0 =>
             {
-                return false;
+                false
             }
             Ok(_) => {
                 let meta_path = shell_dir.join(PREWARM_META_FILE);
