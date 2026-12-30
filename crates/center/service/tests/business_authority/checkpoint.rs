@@ -110,6 +110,28 @@ fn base_whole_root_material() -> sandproof_protocol::checkpoint::host::WholeRoot
     }
 }
 
+fn base_whole_root_material_version(
+    template_revision: &ResourceId,
+) -> sandproof_controller_service::CheckpointMaterialVersion {
+    let material = base_whole_root_material();
+    sandproof_controller_service::CheckpointMaterialVersion {
+        key: sandproof_controller_service::CheckpointMaterialVersionKey {
+            template_revision: template_revision.clone(),
+            template: material.template,
+            scope: sandproof_protocol::checkpoint::host::WHOLE_ROOT_SCOPE
+                .try_into()
+                .unwrap(),
+            tool: material.tool,
+        },
+        format: sandproof_controller_service::CheckpointMaterialFormat::WholeRootV1,
+        writer_runtime: material.writer_runtime,
+        base: material.base,
+        mount_rules: material.mount_rules,
+        capture_policy: material.capture_policy,
+        verified_readers: Vec::new(),
+    }
+}
+
 fn save_adoption_for(
     plan: &sandproof_center_service::checkpoint::CheckpointPlan,
     manifest: ContentDigest,
@@ -1588,6 +1610,12 @@ fn original_host_retirement_receipt_survives_reply_loss_and_settles_center_upper
             },
         )
         .unwrap();
+    journal
+        .register_checkpoint_material_version(
+            &material,
+            &base_whole_root_material_version(&original.template_revision),
+        )
+        .unwrap();
     let image = b"process".as_slice();
     let layer = b"layer".as_slice();
     let host_plan = HostCheckpointMaterialPlan {
@@ -1613,8 +1641,8 @@ fn original_host_retirement_receipt_survives_reply_loss_and_settles_center_upper
         logical_parent: None,
         physical_parents: vec![],
         files: [
-            ("image", CheckpointMaterialKind::ProcessImage, image),
-            ("layer", CheckpointMaterialKind::FileLayer, layer),
+            ("process", CheckpointMaterialKind::ProcessImage, image),
+            ("layer-00", CheckpointMaterialKind::FileLayer, layer),
         ]
         .into_iter()
         .map(|(name, kind, bytes)| CheckpointMaterialFile {
@@ -1746,7 +1774,12 @@ fn original_host_retirement_receipt_survives_reply_loss_and_settles_center_upper
         },
     };
     journal
-        .with_checkpoint_reader(&material, &reader, |_| Ok(()))
+        .with_versioned_checkpoint_reader(
+            &material,
+            &reader,
+            &[base_whole_root_material().writer_runtime],
+            |_, _| Ok(()),
+        )
         .unwrap();
     let delete = Request {
         sequence: 3.try_into().unwrap(),

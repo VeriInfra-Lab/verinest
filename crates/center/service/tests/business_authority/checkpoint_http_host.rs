@@ -45,6 +45,12 @@ impl Host {
                 },
             )
             .unwrap();
+        journal
+            .register_checkpoint_material_version(
+                &root,
+                &super::super::base_whole_root_material_version(&"base-r1".try_into().unwrap()),
+            )
+            .unwrap();
         Self {
             _directory: directory,
             root,
@@ -159,8 +165,8 @@ fn material_plan(intent: &SaveIntent) -> HostCheckpointMaterialPlan {
         logical_parent: None,
         physical_parents: Vec::new(),
         files: vec![
-            file("image", CheckpointMaterialKind::ProcessImage, IMAGE),
-            file("layer", CheckpointMaterialKind::FileLayer, LAYER),
+            file("process", CheckpointMaterialKind::ProcessImage, IMAGE),
+            file("layer-00", CheckpointMaterialKind::FileLayer, LAYER),
         ],
     }
 }
