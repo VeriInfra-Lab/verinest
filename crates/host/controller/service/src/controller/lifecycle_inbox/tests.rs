@@ -1107,8 +1107,6 @@ fn dirty_source_work_mutation_runs_targeted_validation_and_rejects_corruption() 
     .unwrap();
     let changes = tx.total_changes().saturating_sub(start);
     tx.note_dirty_source_work(&[1], changes);
-    tx.note_touched_unowned_table("controller_source_work_records");
-    tx.note_tracked_changes(changes);
     tx.commit().unwrap();
     let after_valid = super::codec::INBOX_FULL_LOADS.with(std::cell::Cell::get);
     assert_eq!(
@@ -1127,8 +1125,6 @@ fn dirty_source_work_mutation_runs_targeted_validation_and_rejects_corruption() 
     .unwrap();
     let changes = tx.total_changes().saturating_sub(start);
     tx.note_dirty_source_work(&[1], changes);
-    tx.note_touched_unowned_table("controller_source_work_records");
-    tx.note_tracked_changes(changes);
     let err = tx.commit().unwrap_err();
     assert!(
         matches!(err, JournalError::CorruptStore),

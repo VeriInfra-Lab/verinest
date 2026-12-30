@@ -886,8 +886,6 @@ impl ControllerJournal {
         };
         if !mutated_sw.0.is_empty() || mutated_sw.1 > 0 {
             transaction.note_dirty_source_work(&mutated_sw.0, mutated_sw.1);
-            transaction.note_touched_unowned_table("controller_source_work_records");
-            transaction.note_tracked_changes(mutated_sw.1);
         }
         crashes.hit(CrashPoint::BeforeDispatchClaim)?;
         storage::apply(&transaction, &self.namespace, input)?;

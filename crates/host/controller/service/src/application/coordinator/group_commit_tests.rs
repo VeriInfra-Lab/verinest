@@ -1239,3 +1239,209 @@ fn group_commit_leader_panic_wakes_all_followers_fail_closed_without_deadlock() 
         "readers must be marked poisoned after a leader panic"
     );
 }
+
+#[test]
+fn wal_read_service_same_hw_sha_commit_overlap_never_false_poisons_and_keeps_tamper_detection() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("controller.db");
+    let state = Arc::new(Mutex::new(State {
+        epoch: TestEpoch::Matching,
+        ..State::default()
+    }));
+    let app = Arc::new(open_sized_app(&db, state, 8, true));
+    app.establish_lifecycle_host_epoch().unwrap();
+
+    let ctx = fixture::context();
+    let intent = make_create_intent(1, "same-hw-sha-sess", "account-alpha");
+    app.record_lifecycle_intent(&intent, &ctx).unwrap();
+    let work = app
+        .advance_lifecycle_create_with_verification(
+            &intent,
+            &ctx,
+            Some(fixture::fixture::template()),
+            fixture::fixture::compute(),
+            None,
+        )
+        .unwrap();
+    let local = work.local.expect("sandbox admitted and running");
+
+    // Overlapping writer commits that update `controller_data_credentials`
+    // (advancing SQLite `PRAGMA data_version` WITHOUT changing `input_high_water`
+    // or `inbox_sha256`) alongside 4 concurrent WAL pool readers.
+    let generation: core::Generation = 1;
+    let done = Arc::new(AtomicBool::new(false));
+    let start_barrier = Arc::new(Barrier::new(5));
+
+    let writer_app = Arc::clone(&app);
+    let writer_done = Arc::clone(&done);
+    let writer_barrier = Arc::clone(&start_barrier);
+    let writer = std::thread::spawn(move || {
+        writer_barrier.wait();
+        for round in 1_u8..=80 {
+            writer_app
+                .writer
+                .submit_test_op(move |tx| {
+                    tx.execute(
+                        "UPDATE controller_data_credentials SET digest = ?1",
+                        [[round; 32].as_slice()],
+                    )?;
+                    Ok((true, Vec::new()))
+                })
+                .unwrap();
+        }
+        writer_done.store(true, Ordering::Release);
+    });
+
+    let mut readers = Vec::new();
+    for _ in 0..4 {
+        let reader_app = Arc::clone(&app);
+        let reader_done = Arc::clone(&done);
+        let reader_barrier = Arc::clone(&start_barrier);
+        readers.push(std::thread::spawn(move || {
+            reader_barrier.wait();
+            let mut reads = 0_usize;
+            while !reader_done.load(Ordering::Acquire) || reads < 40 {
+                let cred = reader_app
+                    .readers
+                    .check_original_observation_credential(local.sandbox, generation, true)
+                    .expect(
+                        "overlapping same-(hw, sha) commit must never false-poison with CorruptStore",
+                    );
+                assert!(cred.is_some());
+                reads += 1;
+            }
+        }));
+    }
+
+    writer.join().unwrap();
+    for r in readers {
+        r.join().unwrap();
+    }
+
+    // Subsequent idle reads across the entire pool must observe the final
+    // credential cleanly with zero false-positive `CorruptStore`.
+    for _ in 0..16 {
+        let cred = app
+            .readers
+            .check_original_observation_credential(local.sandbox, generation, true)
+            .expect("idle reads after same-(hw, sha) commits must stay healthy");
+        assert_eq!(cred, Some([80_u8; 32]));
+    }
+
+    // External tamper on a non-inbox, non-input table (`controller_data_credentials`)
+    // MUST still be caught immediately via `PRAGMA data_version` -> `CorruptStore`.
+    let external = rusqlite::Connection::open(&db).unwrap();
+    external
+        .execute(
+            "UPDATE controller_data_credentials SET digest = ?1",
+            [[0xEE_u8; 32].as_slice()],
+        )
+        .unwrap();
+    drop(external);
+    let err = app
+        .readers
+        .check_original_observation_credential(local.sandbox, generation, true)
+        .unwrap_err();
+    assert!(
+        matches!(err, JournalError::CorruptStore),
+        "external tamper after same-(hw, sha) commits must still trigger CorruptStore, got {err:?}"
+    );
+}
+
+#[test]
+fn group_commit_non_mutating_participant_after_rolled_back_mutation_never_returns_ok() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("controller.db");
+    let state = Arc::new(Mutex::new(State {
+        epoch: TestEpoch::Matching,
+        ..State::default()
+    }));
+    let app = Arc::new(open_sized_app(&db, state, 8, true));
+    app.establish_lifecycle_host_epoch().unwrap();
+
+    // Part A: P1 mutates `controller_lifecycle_inbox` and P2 replays the EXACT
+    // same intent (`mutated == false`) inside the same uncommitted wave;
+    // `BeforeCommit` crash rolls back the wave -> BOTH must fail closed!
+    app.writer.set_test_batch_bounds(Some(2), Some(32));
+    app.writer.set_crash_hook(Some(Arc::new(|point| {
+        if point == CrashPoint::BeforeCommit {
+            Err(JournalError::InjectedCrash(CrashPoint::BeforeCommit))
+        } else {
+            Ok(())
+        }
+    })));
+
+    let ctx = fixture::context();
+    let dup_intent = make_create_intent(1, "dup-before-commit", "account-alpha");
+    let barrier = Arc::new(Barrier::new(2));
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let app = Arc::clone(&app);
+        let ctx = ctx.clone();
+        let intent = dup_intent.clone();
+        let b = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            app.writer.record_lifecycle_with_roster(intent, ctx, None)
+        }));
+    }
+    for h in handles {
+        let err = h.join().unwrap().unwrap_err();
+        assert!(
+            matches!(err, JournalError::InjectedCrash(CrashPoint::BeforeCommit)),
+            "both mutating P1 and replaying P2 (mutated=false) must fail closed on BeforeCommit rollback, got {err:?}"
+        );
+    }
+
+    app.writer.set_crash_hook(None);
+    app.writer.set_test_batch_bounds(None, None);
+    assert!(
+        matches!(
+            app.readers.lifecycle_work_state(&dup_intent, &ctx),
+            Err(JournalError::Conflict)
+        ),
+        "rolled-back intent must not exist in committed projection"
+    );
+
+    // Part B: On `CorruptStore` during pre-commit validation, even a non-mutating
+    // participant that ran BEFORE the corrupting mutation MUST fail closed with
+    // `CorruptStore` (never returning `Ok`).
+    app.writer.set_test_batch_bounds(Some(2), Some(32));
+    let barrier_b = Arc::new(Barrier::new(2));
+    let corrupt_order = Arc::new(AtomicUsize::new(0));
+    let mut handles_b = Vec::new();
+    for _ in 0..2 {
+        let app = Arc::clone(&app);
+        let b = Arc::clone(&barrier_b);
+        let order = Arc::clone(&corrupt_order);
+        handles_b.push(std::thread::spawn(move || {
+            b.wait();
+            app.writer.submit_test_op(move |tx| {
+                let step = order.fetch_add(1, Ordering::SeqCst);
+                if step == 0 {
+                    // Pure read-only participant BEFORE any mutation.
+                    Ok((false, Vec::new()))
+                } else {
+                    // Corrupt `controller_lifecycle_inbox` SHA-256 so pre-commit
+                    // validation returns `JournalError::CorruptStore`.
+                    tx.execute(
+                        "UPDATE controller_lifecycle_inbox SET sha256 = ?1 WHERE id = 1",
+                        [[0xEE_u8; 32].as_slice()],
+                    )?;
+                    Ok((true, Vec::new()))
+                }
+            })
+        }));
+    }
+    for h in handles_b {
+        let err = h.join().unwrap().unwrap_err();
+        assert!(
+            matches!(err, JournalError::CorruptStore),
+            "ALL participants in a CorruptStore wave must fail closed, got {err:?}"
+        );
+    }
+    assert!(
+        matches!(app.readers.projection(), Err(JournalError::CorruptStore)),
+        "readers must be poisoned after CorruptStore validation error"
+    );
+}

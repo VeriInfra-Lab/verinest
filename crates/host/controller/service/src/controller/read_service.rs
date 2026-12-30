@@ -36,7 +36,7 @@ use std::time::Duration;
 
 const INITIAL_READ_POOL_SIZE: usize = 4;
 const MAX_READ_POOL_SIZE: usize = 8;
-const PROJECTION_HISTORY_CAP: usize = 16;
+const PROJECTION_HISTORY_CAP: usize = 32;
 
 pub(crate) type PrepareExecutionDetails = (
     CreateOptions,
@@ -88,7 +88,7 @@ impl CommittedProjection {
     }
 }
 
-fn read_inbox_sha256(connection: &Connection) -> Result<Option<[u8; 32]>, JournalError> {
+pub(super) fn read_inbox_sha256(connection: &Connection) -> Result<Option<[u8; 32]>, JournalError> {
     let exists: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='controller_lifecycle_inbox')",
         [],
@@ -174,6 +174,7 @@ struct ProjectionState {
     latest: Option<Arc<CommittedProjection>>,
     history: VecDeque<Arc<CommittedProjection>>,
     in_flight_commit_gen: u64,
+    in_flight_may_preserve_hw_sha: bool,
     published_commit_gen: u64,
     poisoned: bool,
 }
@@ -249,6 +250,7 @@ impl WalReadService {
                         latest: Some(proj),
                         history,
                         in_flight_commit_gen: commit_gen,
+                        in_flight_may_preserve_hw_sha: false,
                         published_commit_gen: commit_gen,
                         poisoned: false,
                     },
@@ -261,6 +263,7 @@ impl WalReadService {
                     latest: None,
                     history: VecDeque::new(),
                     in_flight_commit_gen: 0,
+                    in_flight_may_preserve_hw_sha: false,
                     published_commit_gen: 0,
                     poisoned: true,
                 },
@@ -287,12 +290,36 @@ impl WalReadService {
         }
     }
 
-    /// Called by `GroupCommitJournal` immediately before committing to `SQLite`.
+    /// Called by `ExclusiveJournalGuard` before holding the writer exclusively
+    /// (conservatively assumes the exclusive write may preserve `(hw, sha)`).
     pub(crate) fn begin_commit(&self, next_gen: u64) {
-        if let Ok(mut guard) = self.projection_state.lock()
-            && next_gen > guard.in_flight_commit_gen
-        {
-            guard.in_flight_commit_gen = next_gen;
+        if let Ok(mut guard) = self.projection_state.lock() {
+            if next_gen > guard.in_flight_commit_gen {
+                guard.in_flight_commit_gen = next_gen;
+            }
+            guard.in_flight_may_preserve_hw_sha = true;
+        }
+    }
+
+    /// Called by `GroupCommitJournal` immediately before `tx.commit()`, once
+    /// the transaction's post-mutation `(next_hw, next_inbox_sha)` is known.
+    /// When `(next_hw, next_inbox_sha)` does not match any entry in `history`,
+    /// concurrent WAL readers can safely match earlier `history` snapshots in
+    /// parallel with `fdatasync` without ambiguity or false `CorruptStore`.
+    pub(crate) fn begin_commit_with_key(
+        &self,
+        next_gen: u64,
+        next_hw: u64,
+        next_inbox_sha: Option<[u8; 32]>,
+    ) {
+        if let Ok(mut guard) = self.projection_state.lock() {
+            if next_gen > guard.in_flight_commit_gen {
+                guard.in_flight_commit_gen = next_gen;
+            }
+            guard.in_flight_may_preserve_hw_sha = guard
+                .history
+                .iter()
+                .any(|p| p.input_high_water == next_hw && p.inbox_sha256 == next_inbox_sha);
         }
     }
 
@@ -312,6 +339,9 @@ impl WalReadService {
             if commit_gen > guard.published_commit_gen {
                 guard.published_commit_gen = commit_gen;
             }
+            if guard.in_flight_commit_gen == guard.published_commit_gen {
+                guard.in_flight_may_preserve_hw_sha = false;
+            }
             self.projection_cv.notify_all();
         }
     }
@@ -320,6 +350,7 @@ impl WalReadService {
     pub(crate) fn abort_commit_clean(&self) {
         if let Ok(mut guard) = self.projection_state.lock() {
             guard.in_flight_commit_gen = guard.published_commit_gen;
+            guard.in_flight_may_preserve_hw_sha = false;
             self.projection_cv.notify_all();
         }
     }
@@ -332,6 +363,7 @@ impl WalReadService {
             guard.latest = None;
             guard.history.clear();
             guard.in_flight_commit_gen = guard.published_commit_gen;
+            guard.in_flight_may_preserve_hw_sha = false;
             self.projection_cv.notify_all();
         }
     }
@@ -407,6 +439,7 @@ impl WalReadService {
     /// hit cached `CommittedProjection` (`world`, `inbox`) in `O(1)` via
     /// `(input_high_water, inbox_sha256)`, and close the read transaction
     /// strictly before returning.
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn with_reader<R>(
         &self,
         mut f: impl FnMut(&Transaction<'_>, &CommittedProjection) -> Result<R, JournalError>,
@@ -414,8 +447,8 @@ impl WalReadService {
         let mut checked = self.checkout()?;
         let reader = checked.reader.as_mut().expect("checked out reader");
 
-        for attempt in 0..4 {
-            let start_pub = {
+        for attempt in 0..64 {
+            let (start_in_flight, start_pub) = {
                 let guard = self
                     .projection_state
                     .lock()
@@ -423,7 +456,7 @@ impl WalReadService {
                 if guard.poisoned {
                     return Err(JournalError::CorruptStore);
                 }
-                guard.published_commit_gen
+                (guard.in_flight_commit_gen, guard.published_commit_gen)
             };
 
             let tx = reader.conn.unchecked_transaction()?;
@@ -443,69 +476,18 @@ impl WalReadService {
                     drop(tx);
                     return Err(JournalError::CorruptStore);
                 }
-                // If our own writer has NOT started any commit since this
-                // connection last checked, any `PRAGMA data_version` advance
-                // proves an external writer modified the SQLite store.
-                if guard.in_flight_commit_gen == reader.last_writer_gen
-                    && dv != reader.last_data_version
-                {
-                    guard.poisoned = true;
-                    guard.latest = None;
-                    guard.history.clear();
-                    self.projection_cv.notify_all();
-                    drop(tx);
-                    return Err(JournalError::CorruptStore);
-                }
 
-                // Fast path (true SQLite WAL MVCC): check if this snapshot's
-                // `(hw, observed_inbox_sha)` ALREADY matches a published
-                // projection in `guard.history` WITHOUT blocking behind any
-                // in-flight writer commit!
-                let mut found = guard
-                    .history
-                    .iter()
-                    .rev()
-                    .find(|p| p.input_high_water == hw && p.inbox_sha256 == observed_inbox_sha)
-                    .cloned();
-                let mut waited_for_in_flight = false;
-                if found.is_none() {
-                    // Only wait if a writer commit is in flight (the rare race
-                    // where SQLite COMMIT finished microseconds before
-                    // `publish_projection` pushed to `guard.history`).
-                    while guard.in_flight_commit_gen > guard.published_commit_gen && !guard.poisoned
-                    {
-                        waited_for_in_flight = true;
-                        guard = self
-                            .projection_cv
-                            .wait(guard)
-                            .map_err(|_| JournalError::ControllerBusy)?;
-                    }
-                    if guard.poisoned {
-                        drop(tx);
-                        return Err(JournalError::CorruptStore);
-                    }
-                    found = guard
-                        .history
-                        .iter()
-                        .rev()
-                        .find(|p| p.input_high_water == hw && p.inbox_sha256 == observed_inbox_sha)
-                        .cloned();
-                }
-                if found.is_some() {
-                    found
-                } else {
-                    let ring_moved = waited_for_in_flight
-                        || guard.published_commit_gen > start_pub
-                        || guard
-                            .history
-                            .front()
-                            .is_some_and(|oldest| oldest.writer_commit_gen > start_pub);
-                    if ring_moved && attempt < 3 {
-                        None
-                    } else {
-                        // Writer was idle and neither `input_high_water` nor
-                        // `inbox_sha256` matches any published projection ->
-                        // external store tampering.
+                let quiescent = start_in_flight == start_pub
+                    && guard.in_flight_commit_gen == start_in_flight
+                    && guard.published_commit_gen == start_pub;
+
+                if quiescent {
+                    // Writer was completely idle before AND after snapshot
+                    // acquisition, so `tx` is provably reading at `guard.latest`
+                    // (`start_pub`). Any `data_version` advance on a connection
+                    // already at `start_pub` proves an external writer modified
+                    // the SQLite store.
+                    if reader.last_writer_gen == start_pub && dv != reader.last_data_version {
                         guard.poisoned = true;
                         guard.latest = None;
                         guard.history.clear();
@@ -513,12 +495,96 @@ impl WalReadService {
                         drop(tx);
                         return Err(JournalError::CorruptStore);
                     }
+                    let Some(latest) = guard.latest.as_ref() else {
+                        guard.poisoned = true;
+                        guard.history.clear();
+                        self.projection_cv.notify_all();
+                        drop(tx);
+                        return Err(JournalError::CorruptStore);
+                    };
+                    if latest.writer_commit_gen == start_pub
+                        && latest.input_high_water == hw
+                        && latest.inbox_sha256 == observed_inbox_sha
+                    {
+                        Some(Arc::clone(latest))
+                    } else {
+                        // Writer was quiescent yet `(hw, inbox_sha256)` does not
+                        // match `latest` -> external store tampering.
+                        guard.poisoned = true;
+                        guard.latest = None;
+                        guard.history.clear();
+                        self.projection_cv.notify_all();
+                        drop(tx);
+                        return Err(JournalError::CorruptStore);
+                    }
+                } else {
+                    // A writer commit overlapped snapshot acquisition. Only bind
+                    // directly to a history projection if:
+                    //   (a) either no writer commit is in flight, OR the in-flight
+                    //       commit is provably changing `(hw, inbox_sha256)` to a
+                    //       key absent from `history` (`!in_flight_may_preserve_hw_sha`),
+                    //   (b) `start_pub` has not been evicted from `history`, AND
+                    //   (c) `(hw, observed_inbox_sha)` uniquely matches a single
+                    //       projection in `history` with `writer_commit_gen >= start_pub`
+                    //       (so same-`(hw, sha)` commits like `data_credentials` /
+                    //       `source_work` can NEVER bind `last_writer_gen` ahead of
+                    //       `tx`'s actual SQLite snapshot or mismatch `proj`).
+                    let can_match_history = (guard.in_flight_commit_gen
+                        == guard.published_commit_gen
+                        || !guard.in_flight_may_preserve_hw_sha)
+                        && guard
+                            .history
+                            .front()
+                            .is_some_and(|oldest| oldest.writer_commit_gen <= start_pub);
+                    let mut unique_match: Option<Arc<CommittedProjection>> = None;
+                    if can_match_history {
+                        let mut matching_all = guard.history.iter().filter(|p| {
+                            p.input_high_water == hw && p.inbox_sha256 == observed_inbox_sha
+                        });
+                        if let Some(first) = matching_all.next()
+                            && matching_all.next().is_none()
+                            && first.writer_commit_gen >= start_pub
+                        {
+                            if first.writer_commit_gen == reader.last_writer_gen
+                                && dv != reader.last_data_version
+                            {
+                                guard.poisoned = true;
+                                guard.latest = None;
+                                guard.history.clear();
+                                self.projection_cv.notify_all();
+                                drop(tx);
+                                return Err(JournalError::CorruptStore);
+                            }
+                            unique_match = Some(Arc::clone(first));
+                        }
+                    }
+
+                    if unique_match.is_some() {
+                        unique_match
+                    } else {
+                        // Drop `tx` BEFORE waiting on `projection_cv` so WAL frames
+                        // are never pinned while waiting for an in-flight commit.
+                        drop(tx);
+                        while guard.in_flight_commit_gen > guard.published_commit_gen
+                            && !guard.poisoned
+                        {
+                            guard = self
+                                .projection_cv
+                                .wait(guard)
+                                .map_err(|_| JournalError::ControllerBusy)?;
+                        }
+                        if guard.poisoned {
+                            return Err(JournalError::CorruptStore);
+                        }
+                        if attempt + 1 < 64 {
+                            continue;
+                        }
+                        return Err(JournalError::ControllerBusy);
+                    }
                 }
             };
 
             let Some(proj) = matched_proj else {
-                // Concurrent writer moved the WAL while we opened `tx`; close
-                // this snapshot immediately and retry at the fresh snapshot.
                 drop(tx);
                 continue;
             };

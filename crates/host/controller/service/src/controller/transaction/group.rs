@@ -152,6 +152,7 @@ impl From<AdmissionError> for GroupWriteError {
 
 struct StagedSuccess {
     mutated: bool,
+    observed_prior_mutation: bool,
     post_commit: Vec<PostCommitEffect>,
     on_uncertain: Vec<PostCommitEffect>,
 }
@@ -325,12 +326,15 @@ struct GroupQueue<E> {
 struct BatchUnwindGuard<'a, E> {
     slots: Vec<Arc<BatchSlot<E>>>,
     readers: &'a WalReadService,
+    armed: bool,
 }
 
 impl<E> Drop for BatchUnwindGuard<'_, E> {
     fn drop(&mut self) {
-        if std::thread::panicking() {
-            self.readers.mark_poisoned();
+        if self.armed {
+            if std::thread::panicking() {
+                self.readers.mark_poisoned();
+            }
             for slot in &self.slots {
                 slot.deliver_if_pending(JournalError::ControllerBusy);
             }
@@ -341,12 +345,16 @@ impl<E> Drop for BatchUnwindGuard<'_, E> {
 struct LeaderGuard<'a, E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> {
     group: &'a GroupCommitJournal<E>,
     journal: Option<ControllerJournal>,
+    armed: bool,
 }
 
 impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> Drop
     for LeaderGuard<'_, E>
 {
     fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
         if let Ok(mut queue) = self.group.queue.lock() {
             if let Some(journal) = self.journal.take() {
                 queue.journal = Some(journal);
@@ -468,6 +476,7 @@ where
                 GroupWriteValue::WorkState(state),
                 StagedSuccess {
                     mutated,
+                    observed_prior_mutation: false,
                     post_commit,
                     on_uncertain,
                 },
@@ -490,6 +499,7 @@ where
                 GroupWriteValue::WorkState(state),
                 StagedSuccess {
                     mutated,
+                    observed_prior_mutation: false,
                     post_commit: Vec::new(),
                     on_uncertain: Vec::new(),
                 },
@@ -502,6 +512,7 @@ where
                 GroupWriteValue::WorkState(state),
                 StagedSuccess {
                     mutated,
+                    observed_prior_mutation: false,
                     post_commit: Vec::new(),
                     on_uncertain: Vec::new(),
                 },
@@ -542,6 +553,7 @@ where
                 GroupWriteValue::WorkflowBatch(outcome),
                 StagedSuccess {
                     mutated: should_commit,
+                    observed_prior_mutation: false,
                     post_commit,
                     on_uncertain: Vec::new(),
                 },
@@ -578,6 +590,7 @@ where
                 GroupWriteValue::Renew((state, effective_end)),
                 StagedSuccess {
                     mutated,
+                    observed_prior_mutation: false,
                     post_commit,
                     on_uncertain,
                 },
@@ -598,6 +611,7 @@ where
                 GroupWriteValue::Unit,
                 StagedSuccess {
                     mutated,
+                    observed_prior_mutation: false,
                     post_commit: vec![PostCommitEffect::ClearSandboxRuntime(*sandbox)],
                     on_uncertain: Vec::new(),
                 },
@@ -610,6 +624,7 @@ where
                 GroupWriteValue::ConfirmedTerminal(confirmed),
                 StagedSuccess {
                     mutated,
+                    observed_prior_mutation: false,
                     post_commit: Vec::new(),
                     on_uncertain: Vec::new(),
                 },
@@ -630,6 +645,7 @@ where
                 GroupWriteValue::ClosedWindow(closed),
                 StagedSuccess {
                     mutated,
+                    observed_prior_mutation: false,
                     post_commit,
                     on_uncertain: Vec::new(),
                 },
@@ -642,6 +658,7 @@ where
                 GroupWriteValue::Unit,
                 StagedSuccess {
                     mutated,
+                    observed_prior_mutation: false,
                     post_commit,
                     on_uncertain: Vec::new(),
                 },
@@ -878,6 +895,7 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn submit_op(&self, op: GroupWriteOp<E>) -> Result<GroupWriteValue, GroupWriteError> {
         let slot = BatchSlot::new(op);
         let become_leader = {
@@ -905,6 +923,7 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
         let mut guard = LeaderGuard {
             group: self,
             journal: None,
+            armed: true,
         };
         {
             let mut queue = self
@@ -958,24 +977,31 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
             queue.crash_hook.clone()
         };
 
-        // Declared AFTER `guard` so on leader unwind every undelivered follower
-        // wakes fail-closed and `readers` is marked poisoned BEFORE `guard`
-        // restores `journal` and wakes the next queued waiter.
-        let unwind_guard = BatchUnwindGuard {
+        // Declared AFTER `guard` so on leader unwind (or error before disarm)
+        // every undelivered follower wakes fail-closed and `readers` is marked
+        // poisoned on panic BEFORE `guard` restores `journal` and wakes the
+        // next queued waiter.
+        let mut unwind_guard = BatchUnwindGuard {
             slots: batch.clone(),
             readers: self.readers.as_ref(),
+            armed: true,
         };
 
         let journal_mut = guard.journal.as_mut().expect("leader holds journal");
         let deferred = self.execute_batch(journal_mut, batch, crash_hook.as_ref());
 
-        if !deferred.is_empty()
-            && let Ok(mut queue) = self.queue.lock()
-        {
-            for p in deferred.into_iter().rev() {
-                queue.pending.push_front(QueueEntry::Batch(p));
+        if !deferred.is_empty() {
+            if let Ok(mut queue) = self.queue.lock() {
+                for p in deferred.into_iter().rev() {
+                    queue.pending.push_front(QueueEntry::Batch(p));
+                }
+            } else {
+                for p in deferred {
+                    p.deliver_if_pending(JournalError::ControllerBusy);
+                }
             }
         }
+        unwind_guard.armed = false;
         drop(unwind_guard);
         drop(guard);
         slot.take_done()
@@ -1009,7 +1035,15 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
             slot.wait_for_turn()?;
         }
 
-        let (journal, next_gen) = {
+        // Guard leadership immediately so any error or unwind before
+        // `ExclusiveJournalGuard` is returned restores `journal` and hands off
+        // `writer_active` to the next queued waiter.
+        let mut leader_guard = LeaderGuard {
+            group: self,
+            journal: None,
+            armed: true,
+        };
+        let next_gen = {
             let mut queue = self
                 .queue
                 .lock()
@@ -1017,14 +1051,22 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
             let commit_gen = queue.next_commit_gen;
             queue.next_commit_gen = queue.next_commit_gen.saturating_add(1);
             let journal = queue.journal.take().ok_or(JournalError::ControllerBusy)?;
-            (journal, commit_gen)
+            leader_guard.journal = Some(journal);
+            commit_gen
         };
-        let before_changes = journal.journal.connection.total_changes();
-        let before_epoch = journal.active_host_epoch.clone();
+        let (before_changes, before_epoch) = {
+            let journal = leader_guard.journal.as_ref().expect("leader holds journal");
+            (
+                journal.journal.connection.total_changes(),
+                journal.active_host_epoch.clone(),
+            )
+        };
         self.readers.begin_commit(next_gen);
+        let journal = leader_guard.journal.take();
+        leader_guard.armed = false;
         Ok(ExclusiveJournalGuard {
             group: self,
-            journal: Some(journal),
+            journal,
             next_gen,
             before_changes,
             before_epoch,
@@ -1099,7 +1141,6 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
         let batch_len = participants.len();
         let before_total_changes = journal.journal.connection.total_changes();
         let next_gen = self.alloc_commit_gen();
-        self.readers.begin_commit(next_gen);
 
         let finalize_no_commit = |journal: &ControllerJournal, readers: &WalReadService| {
             if journal.journal.connection.total_changes() > before_total_changes {
@@ -1176,6 +1217,7 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
             };
 
             let mut early: Option<BatchPhaseResult<E>> = None;
+            let mut batch_had_mutation = false;
             if batch_len == 1 {
                 let p = participants.into_iter().next().expect("batch len 1");
                 match run_slot(&p, &mut tx) {
@@ -1216,7 +1258,7 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
                         }
                     };
 
-                    if let Some(staged) = run_slot(&p, &mut tx) {
+                    if let Some(mut staged) = run_slot(&p, &mut tx) {
                         let (p_in, p_b) = match current_inputs_since(&tx, part_input_start) {
                             Ok(v) => v,
                             Err(err) => {
@@ -1281,6 +1323,10 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
                             });
                             break;
                         }
+                        staged.observed_prior_mutation = batch_had_mutation;
+                        if staged.mutated {
+                            batch_had_mutation = true;
+                        }
                         succeeded.push((p, staged));
                     } else {
                         if let Err(err) = tx.rollback_savepoint("sp_part", sp_snap) {
@@ -1322,6 +1368,16 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
                         deferred,
                     }
                 } else {
+                    match (
+                        allocators::input_high_water(&tx),
+                        super::super::read_service::read_inbox_sha256(&tx),
+                    ) {
+                        (Ok(next_hw), Ok(next_sha)) => {
+                            self.readers
+                                .begin_commit_with_key(next_gen, next_hw, next_sha);
+                        }
+                        _ => self.readers.begin_commit(next_gen),
+                    }
                     match tx.commit() {
                         Ok(()) => BatchPhaseResult::Committed {
                             succeeded,
@@ -1421,7 +1477,7 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
             } => {
                 finalize_no_commit(journal, &self.readers);
                 for (p, s) in succeeded {
-                    if s.mutated {
+                    if s.mutated || s.observed_prior_mutation {
                         p.deliver_journal_error(clone_journal_error(&err));
                     } else {
                         p.commit_staged();
@@ -1460,7 +1516,7 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
                     }
                     Err(err) => {
                         for (p, s) in succeeded {
-                            if s.mutated {
+                            if s.mutated || s.observed_prior_mutation {
                                 p.deliver_journal_error(clone_journal_error(&err));
                             } else {
                                 p.commit_staged();
@@ -1496,7 +1552,7 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
                     }
                 }
                 for (p, s) in succeeded {
-                    if s.mutated {
+                    if s.mutated || s.observed_prior_mutation {
                         p.deliver_journal_error(JournalError::CommitUncertain(clone_sqlite_error(
                             &err,
                         )));
@@ -1527,17 +1583,19 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
                 for (fp, fe) in failed_journal {
                     fp.deliver_journal_error(fe);
                 }
-                if mutating_count > 1 && !matches!(validation_err, JournalError::CorruptStore) {
+                if matches!(validation_err, JournalError::CorruptStore) {
+                    self.readers.mark_poisoned();
+                    for (p, _) in succeeded {
+                        p.deliver_journal_error(JournalError::CorruptStore);
+                    }
+                } else if mutating_count > 1 {
                     for (p, _) in succeeded {
                         p.clear_staged();
                         let _ = self.execute_batch(journal, vec![p], crash_hook);
                     }
                 } else {
-                    if matches!(validation_err, JournalError::CorruptStore) {
-                        self.readers.mark_poisoned();
-                    }
                     for (p, s) in succeeded {
-                        if s.mutated {
+                        if s.mutated || s.observed_prior_mutation {
                             p.deliver_journal_error(clone_journal_error(&validation_err));
                         } else {
                             p.commit_staged();
