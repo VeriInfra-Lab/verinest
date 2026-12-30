@@ -371,7 +371,8 @@ impl<'a> WorldTransaction<'a> {
         self.committed.invalidate_inbox();
         self.committed.invalidate_sql_usage();
         let next_usage = self.pending_sql_usage.take();
-        let next_inbox = std::mem::replace(&mut self.pending_verified_inbox, PendingInbox::Unverified);
+        let next_inbox =
+            std::mem::replace(&mut self.pending_verified_inbox, PendingInbox::Unverified);
         let mut cells = TransactionCells {
             committed: &self.committed.value,
             candidate: &self.candidate,
@@ -389,8 +390,7 @@ impl<'a> WorldTransaction<'a> {
                     .as_ref()
                     .map(|snap| snap.total_changes),
             ) {
-                *self.committed.verified_inbox.borrow_mut() =
-                    Some((changes, inbox.map(|b| *b)));
+                *self.committed.verified_inbox.borrow_mut() = Some((changes, inbox.map(|b| *b)));
             }
         } else {
             self.committed.invalidate_inbox();

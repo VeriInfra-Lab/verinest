@@ -985,7 +985,10 @@ fn h1_staging_record_unlaunched_crash_survives_audit_host_slot() {
 }
 
 #[test]
-#[allow(clippy::too_many_lines, reason = "end-to-end H-2 prewarm handoff reclaim test")]
+#[allow(
+    clippy::too_many_lines,
+    reason = "end-to-end H-2 prewarm handoff reclaim test"
+)]
 fn h2_unlaunched_prepare_intent_prewarm_handoff_survives_reclaim() {
     use sandproof_node::{
         PrewarmPool, PrewarmSlotState, PrewarmStartupAction,
@@ -1073,7 +1076,11 @@ fn h2_unlaunched_prepare_intent_prewarm_handoff_survives_reclaim() {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root_shell_id = format!("{}{ns}-{}", sandproof_node::PREWARM_PREFIX, std::process::id());
+        let root_shell_id = format!(
+            "{}{ns}-{}",
+            sandproof_node::PREWARM_PREFIX,
+            std::process::id()
+        );
         let root_dir = PathBuf::from(format!(
             "/run/sandproof-test-h2-{}-{nonce}",
             std::process::id()

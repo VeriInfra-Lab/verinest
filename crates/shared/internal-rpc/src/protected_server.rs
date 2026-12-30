@@ -172,9 +172,8 @@ async fn serve_accepted_connection<H: ProtectedHttp>(
                     was
                 });
                 if !is_first {
-                    let _ = req_deadline_tx.send(Some(
-                        tokio::time::Instant::now() + limits.request_timeout,
-                    ));
+                    let _ = req_deadline_tx
+                        .send(Some(tokio::time::Instant::now() + limits.request_timeout));
                 }
                 let response = handler.respond(peer, request, streaming).await;
                 if !*streaming_reset.borrow() {
@@ -183,7 +182,9 @@ async fn serve_accepted_connection<H: ProtectedHttp>(
                 response
             }
         });
-        let idle_timeout = limits.request_timeout.min(std::time::Duration::from_mins(1));
+        let idle_timeout = limits
+            .request_timeout
+            .min(std::time::Duration::from_mins(1));
         http1::Builder::new()
             .keep_alive(true)
             .max_headers(HTTP_MAX_HEADERS)
