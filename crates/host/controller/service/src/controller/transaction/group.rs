@@ -1096,34 +1096,34 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
                 err: JournalError,
                 current: Arc<BatchSlot<E>>,
                 succeeded: Vec<(Arc<BatchSlot<E>>, StagedSuccess)>,
-                failed_business: Vec<Arc<BatchSlot<E>>>,
+                failed_business: Vec<(Arc<BatchSlot<E>>, bool)>,
                 failed_journal: Vec<(Arc<BatchSlot<E>>, JournalError)>,
                 remaining: Vec<Arc<BatchSlot<E>>>,
             },
             SingleBusinessErr(Arc<BatchSlot<E>>),
             NoMutations {
                 succeeded: Vec<(Arc<BatchSlot<E>>, StagedSuccess)>,
-                failed_business: Vec<Arc<BatchSlot<E>>>,
+                failed_business: Vec<(Arc<BatchSlot<E>>, bool)>,
                 failed_journal: Vec<(Arc<BatchSlot<E>>, JournalError)>,
                 deferred: Vec<Arc<BatchSlot<E>>>,
             },
             BeforeCommitCrash {
                 err: JournalError,
                 succeeded: Vec<(Arc<BatchSlot<E>>, StagedSuccess)>,
-                failed_business: Vec<Arc<BatchSlot<E>>>,
+                failed_business: Vec<(Arc<BatchSlot<E>>, bool)>,
                 failed_journal: Vec<(Arc<BatchSlot<E>>, JournalError)>,
                 deferred: Vec<Arc<BatchSlot<E>>>,
             },
             Committed {
                 succeeded: Vec<(Arc<BatchSlot<E>>, StagedSuccess)>,
-                failed_business: Vec<Arc<BatchSlot<E>>>,
+                failed_business: Vec<(Arc<BatchSlot<E>>, bool)>,
                 failed_journal: Vec<(Arc<BatchSlot<E>>, JournalError)>,
                 deferred: Vec<Arc<BatchSlot<E>>>,
             },
             CommitUncertain {
                 err: rusqlite::Error,
                 succeeded: Vec<(Arc<BatchSlot<E>>, StagedSuccess)>,
-                failed_business: Vec<Arc<BatchSlot<E>>>,
+                failed_business: Vec<(Arc<BatchSlot<E>>, bool)>,
                 failed_journal: Vec<(Arc<BatchSlot<E>>, JournalError)>,
                 deferred: Vec<Arc<BatchSlot<E>>>,
             },
@@ -1131,7 +1131,7 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
                 err: JournalError,
                 mutating_count: usize,
                 succeeded: Vec<(Arc<BatchSlot<E>>, StagedSuccess)>,
-                failed_business: Vec<Arc<BatchSlot<E>>>,
+                failed_business: Vec<(Arc<BatchSlot<E>>, bool)>,
                 failed_journal: Vec<(Arc<BatchSlot<E>>, JournalError)>,
                 deferred: Vec<Arc<BatchSlot<E>>>,
             },
@@ -1188,7 +1188,7 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
             let batch_input_start = tx.input_start;
 
             let mut succeeded: Vec<(Arc<BatchSlot<E>>, StagedSuccess)> = Vec::new();
-            let mut failed_business: Vec<Arc<BatchSlot<E>>> = Vec::new();
+            let mut failed_business: Vec<(Arc<BatchSlot<E>>, bool)> = Vec::new();
             let mut failed_journal: Vec<(Arc<BatchSlot<E>>, JournalError)> = Vec::new();
             let mut deferred: Vec<Arc<BatchSlot<E>>> = Vec::new();
 
@@ -1340,7 +1340,7 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
                             });
                             break;
                         }
-                        failed_business.push(p);
+                        failed_business.push((p, batch_had_mutation));
                     }
                 }
             }
@@ -1434,16 +1434,29 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
                 failed_journal,
                 remaining,
             } => {
-                finalize_no_commit(journal, &self.readers);
+                let is_corrupt = matches!(err, JournalError::CorruptStore);
+                if is_corrupt {
+                    self.readers.mark_poisoned();
+                } else {
+                    finalize_no_commit(journal, &self.readers);
+                }
                 current.deliver_journal_error(clone_journal_error(&err));
                 for (sp, _) in succeeded {
                     sp.deliver_journal_error(clone_journal_error(&err));
                 }
-                for fp in failed_business {
-                    fp.deliver_staged_business_error();
+                for (fp, obs) in failed_business {
+                    if is_corrupt || obs {
+                        fp.deliver_journal_error(clone_journal_error(&err));
+                    } else {
+                        fp.deliver_staged_business_error();
+                    }
                 }
                 for (fp, fe) in failed_journal {
-                    fp.deliver_journal_error(fe);
+                    if is_corrupt {
+                        fp.deliver_journal_error(JournalError::CorruptStore);
+                    } else {
+                        fp.deliver_journal_error(fe);
+                    }
                 }
                 for rem in remaining {
                     rem.deliver_journal_error(clone_journal_error(&err));
@@ -1460,7 +1473,7 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
                 for (p, _) in succeeded {
                     p.commit_staged();
                 }
-                for fp in failed_business {
+                for (fp, _) in failed_business {
                     fp.deliver_staged_business_error();
                 }
                 for (fp, fe) in failed_journal {
@@ -1483,8 +1496,12 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
                         p.commit_staged();
                     }
                 }
-                for fp in failed_business {
-                    fp.deliver_staged_business_error();
+                for (fp, obs) in failed_business {
+                    if obs {
+                        fp.deliver_journal_error(clone_journal_error(&err));
+                    } else {
+                        fp.deliver_staged_business_error();
+                    }
                 }
                 for (fp, fe) in failed_journal {
                     fp.deliver_journal_error(fe);
@@ -1513,6 +1530,9 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
                         for (p, _) in succeeded {
                             p.commit_staged();
                         }
+                        for (fp, _) in failed_business {
+                            fp.deliver_staged_business_error();
+                        }
                     }
                     Err(err) => {
                         for (p, s) in succeeded {
@@ -1522,10 +1542,14 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
                                 p.commit_staged();
                             }
                         }
+                        for (fp, obs) in failed_business {
+                            if obs {
+                                fp.deliver_journal_error(clone_journal_error(&err));
+                            } else {
+                                fp.deliver_staged_business_error();
+                            }
+                        }
                     }
-                }
-                for fp in failed_business {
-                    fp.deliver_staged_business_error();
                 }
                 for (fp, fe) in failed_journal {
                     fp.deliver_journal_error(fe);
@@ -1560,8 +1584,14 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
                         p.commit_staged();
                     }
                 }
-                for fp in failed_business {
-                    fp.deliver_staged_business_error();
+                for (fp, obs) in failed_business {
+                    if obs {
+                        fp.deliver_journal_error(JournalError::CommitUncertain(
+                            clone_sqlite_error(&err),
+                        ));
+                    } else {
+                        fp.deliver_staged_business_error();
+                    }
                 }
                 for (fp, fe) in failed_journal {
                     fp.deliver_journal_error(fe);
@@ -1576,30 +1606,56 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
                 failed_journal,
                 deferred,
             } => {
-                finalize_no_commit(journal, &self.readers);
-                for fp in failed_business {
-                    fp.deliver_staged_business_error();
-                }
-                for (fp, fe) in failed_journal {
-                    fp.deliver_journal_error(fe);
-                }
                 if matches!(validation_err, JournalError::CorruptStore) {
                     self.readers.mark_poisoned();
                     for (p, _) in succeeded {
                         p.deliver_journal_error(JournalError::CorruptStore);
                     }
+                    for (fp, _) in failed_business {
+                        fp.deliver_journal_error(JournalError::CorruptStore);
+                    }
+                    for (fp, _) in failed_journal {
+                        fp.deliver_journal_error(JournalError::CorruptStore);
+                    }
                 } else if mutating_count > 1 {
+                    finalize_no_commit(journal, &self.readers);
+                    let mut retry_business = Vec::new();
+                    for (fp, obs) in failed_business {
+                        if obs {
+                            retry_business.push(fp);
+                        } else {
+                            fp.deliver_staged_business_error();
+                        }
+                    }
+                    for (fp, fe) in failed_journal {
+                        fp.deliver_journal_error(fe);
+                    }
                     for (p, _) in succeeded {
                         p.clear_staged();
                         let _ = self.execute_batch(journal, vec![p], crash_hook);
                     }
+                    for fp in retry_business {
+                        fp.clear_staged();
+                        let _ = self.execute_batch(journal, vec![fp], crash_hook);
+                    }
                 } else {
+                    finalize_no_commit(journal, &self.readers);
                     for (p, s) in succeeded {
                         if s.mutated || s.observed_prior_mutation {
                             p.deliver_journal_error(clone_journal_error(&validation_err));
                         } else {
                             p.commit_staged();
                         }
+                    }
+                    for (fp, obs) in failed_business {
+                        if obs {
+                            fp.deliver_journal_error(clone_journal_error(&validation_err));
+                        } else {
+                            fp.deliver_staged_business_error();
+                        }
+                    }
+                    for (fp, fe) in failed_journal {
+                        fp.deliver_journal_error(fe);
                     }
                 }
                 deferred

@@ -1445,3 +1445,102 @@ fn group_commit_non_mutating_participant_after_rolled_back_mutation_never_return
         "readers must be poisoned after CorruptStore validation error"
     );
 }
+
+#[test]
+fn group_commit_business_conflict_after_rolled_back_mutation_fails_closed_never_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("controller.db");
+    let state = Arc::new(Mutex::new(State {
+        epoch: TestEpoch::Matching,
+        ..State::default()
+    }));
+    let app = Arc::new(open_sized_app(&db, state, 8, true));
+    app.establish_lifecycle_host_epoch().unwrap();
+
+    // Part A: Two conflicting Create intents for the SAME session at version 1
+    // arrive in one wave hitting `BeforeCommit` crash. Whichever executes first
+    // mutates `tx`; the second observes the uncommitted write and fails with
+    // business `Conflict` (`failed_business` with `obs = true`). Because the
+    // wave rolls back on `BeforeCommit`, BOTH must fail closed with
+    // `InjectedCrash(BeforeCommit)` — NEVER a phantom permanent `Conflict`!
+    app.writer.set_test_batch_bounds(Some(2), Some(32));
+    app.writer.set_crash_hook(Some(Arc::new(|point| {
+        if point == CrashPoint::BeforeCommit {
+            Err(JournalError::InjectedCrash(CrashPoint::BeforeCommit))
+        } else {
+            Ok(())
+        }
+    })));
+
+    let ctx = fixture::context();
+    let intent_a = make_create_intent(1, "conflict-before-commit", "account-alpha");
+    let mut intent_b = intent_a.clone();
+    intent_b.request.binding.key.sequence = 99.try_into().unwrap();
+
+    let barrier = Arc::new(Barrier::new(2));
+    let mut handles = Vec::new();
+    for intent in [intent_a.clone(), intent_b.clone()] {
+        let app = Arc::clone(&app);
+        let ctx = ctx.clone();
+        let b = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            app.writer.record_lifecycle_with_roster(intent, ctx, None)
+        }));
+    }
+    for h in handles {
+        let err = h.join().unwrap().unwrap_err();
+        assert!(
+            matches!(err, JournalError::InjectedCrash(CrashPoint::BeforeCommit)),
+            "conflicting peer after rolled-back mutation must receive BeforeCommit crash, never Conflict, got {err:?}"
+        );
+    }
+
+    // Clear crash hook: neither intent was committed, so `intent_b` now succeeds cleanly.
+    app.writer.set_crash_hook(None);
+    app.writer.set_test_batch_bounds(None, None);
+    let recorded = app
+        .writer
+        .record_lifecycle_with_roster(intent_b.clone(), ctx.clone(), None)
+        .unwrap();
+    assert!(recorded.current && !recorded.terminal);
+
+    // Part B: On `ValidationErr(CorruptStore)`, even a `failed_business`
+    // participant that ran BEFORE the corrupting mutation MUST fail closed with
+    // `CorruptStore` rather than leaking its staged business error.
+    app.writer.set_test_batch_bounds(Some(2), Some(32));
+    let barrier_b = Arc::new(Barrier::new(2));
+    let order = Arc::new(AtomicUsize::new(0));
+    let mut handles_b = Vec::new();
+    for _ in 0..2 {
+        let app = Arc::clone(&app);
+        let b = Arc::clone(&barrier_b);
+        let order = Arc::clone(&order);
+        handles_b.push(std::thread::spawn(move || {
+            b.wait();
+            app.writer.submit_test_op(move |tx| {
+                let step = order.fetch_add(1, Ordering::SeqCst);
+                if step == 0 {
+                    Err(JournalError::Conflict)
+                } else {
+                    tx.execute(
+                        "UPDATE controller_lifecycle_inbox SET sha256 = ?1 WHERE id = 1",
+                        [[0xEE_u8; 32].as_slice()],
+                    )?;
+                    Ok((true, Vec::new()))
+                }
+            })
+        }));
+    }
+    for h in handles_b {
+        let err = h.join().unwrap().unwrap_err();
+        assert!(
+            matches!(err, JournalError::CorruptStore),
+            "failed_business participant in a CorruptStore wave must receive CorruptStore, got {err:?}"
+        );
+    }
+    assert!(
+        matches!(app.readers.projection(), Err(JournalError::CorruptStore)),
+        "readers must be poisoned after CorruptStore validation error"
+    );
+}
