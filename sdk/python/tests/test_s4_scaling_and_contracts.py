@@ -570,7 +570,10 @@ class S4SdkContractTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(dir="/tmp", prefix="vnsn-") as tmp:
             root = Path(tmp)
-            state_dir = root / "st"
+            # Ensure direct chroot_base exceeds 108-byte sun_path on BOTH Linux and macOS
+            # (on Linux /tmp is not symlinked to /private/tmp, so a short path stayed direct!).
+            deep = root / "deep-workspace-exceeding-linux-sun-path-limit"
+            state_dir = deep / "st"
             alias_dir = root / "al" / "12345678"
             target_dir = state_dir / "host" / "x"
             alias_dir.mkdir(parents=True)
@@ -603,7 +606,7 @@ class S4SdkContractTests(unittest.TestCase):
                 mock.patch("verinest.ops._ensure_bind_mount") as bm_spy,
             ):
                 meta_b = init_deployment(
-                    root / "st-b",
+                    deep / "st-b",
                     firecracker=Path("/usr/bin/firecracker"),
                     template_snapshot_dir=under_target,
                 )
@@ -622,7 +625,7 @@ class S4SdkContractTests(unittest.TestCase):
             ):
                 with self.assertRaisesRegex(OpsError, "template_snapshot_dir"):
                     init_deployment(
-                        root / "st-c",
+                        deep / "st-c",
                         firecracker=Path("/usr/bin/firecracker"),
                         template_snapshot_dir=outside,
                     )
