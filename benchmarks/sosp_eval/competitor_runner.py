@@ -24,8 +24,6 @@ import sys
 import tempfile
 import time
 from typing import Any, Protocol, Sequence
-import urllib.error
-import urllib.request
 
 EVAL_SCHEMA = "sandproof-sosp-eval-v1"
 
@@ -78,79 +76,6 @@ def _latency_summary_ms(samples: Sequence[float]) -> dict[str, Any]:
         "max": max(samples) if samples else None,
         "values": list(samples),
     }
-
-
-class HttpSandboxAdapter:
-    """Generic REST adapter template for E2B / OpenSandbox / CubeSandbox APIs."""
-
-    def __init__(
-        self,
-        system_name: str,
-        base_url: str,
-        *,
-        api_key: str | None = None,
-        template: str = "base",
-        timeout_seconds: float = 60.0,
-    ) -> None:
-        self.system_name = system_name
-        self.base_url = base_url.rstrip("/")
-        self.api_key = api_key or os.environ.get("SANDBOX_API_KEY", "")
-        self.template = template
-        self.timeout_seconds = timeout_seconds
-
-    def _request(self, method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
-        url = f"{self.base_url}{path}"
-        data = json.dumps(body).encode("utf-8") if body is not None else None
-        headers = {"Content-Type": "application/json", "Accept": "application/json"}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
-        req = urllib.request.Request(url, data=data, headers=headers, method=method)
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
-                raw = resp.read()
-                return json.loads(raw.decode("utf-8")) if raw else {}
-        except urllib.error.URLError as exc:
-            raise RuntimeError(f"{self.system_name} HTTP {method} {path} failed: {exc}") from exc
-
-    def create(self, instance_idx: int, spec: WorkloadSpec) -> str:
-        res = self._request(
-            "POST",
-            "/sandboxes",
-            {"template": self.template, "memory_mib": spec.memory_mib, "index": instance_idx},
-        )
-        return str(res.get("sandbox_id") or res.get("id"))
-
-    def pause_save(self, handle: str, spec: WorkloadSpec) -> dict[str, Any]:
-        res = self._request("POST", f"/sandboxes/{handle}/pause", {})
-        return {"snapshot_id": str(res.get("snapshot_id") or handle), "delta_bytes": res.get("delta_bytes")}
-
-    def resume_rollback(self, handle: str, snapshot_id: str, spec: WorkloadSpec) -> None:
-        self._request("POST", f"/sandboxes/{handle}/resume", {"snapshot_id": snapshot_id})
-
-    def measure_rss_bytes(self, handles: Sequence[str], spec: WorkloadSpec) -> int:
-        total = 0
-        for handle in handles:
-            res = self._request("GET", f"/sandboxes/{handle}/metrics")
-            total += int(res.get("rss_bytes", 0))
-        return total
-
-    def measure_disk_delta_bytes(self, handles: Sequence[str], spec: WorkloadSpec) -> int:
-        total = 0
-        for handle in handles:
-            res = self._request("GET", f"/sandboxes/{handle}/metrics")
-            total += int(res.get("disk_delta_bytes", 0))
-        return total
-
-    def verify_crash_recovery(self, handle: str, spec: WorkloadSpec) -> int:
-        res = self._request("POST", f"/sandboxes/{handle}/verify_probe", {"bytes": spec.crash_probe_bytes})
-        return int(res.get("lost_bytes", 0))
-
-    def cleanup(self, handles: Sequence[str]) -> None:
-        for handle in handles:
-            try:
-                self._request("DELETE", f"/sandboxes/{handle}")
-            except Exception:
-                pass
 
 
 class DockerCriuAdapter:
@@ -239,107 +164,6 @@ class DockerCriuAdapter:
     def cleanup(self, handles: Sequence[str]) -> None:
         for handle in handles:
             subprocess.run([self.docker_bin, "rm", "-f", handle], capture_output=True)
-
-
-class FirecrackerColdAdapter:
-    """Local Firecracker cold-boot baseline adapter template."""
-
-    def __init__(
-        self,
-        *,
-        firecracker_bin: str = "firecracker",
-        kernel_path: Path | None = None,
-        rootfs_path: Path | None = None,
-    ) -> None:
-        self.system_name = "Firecracker Cold"
-        self.firecracker_bin = firecracker_bin
-        self.kernel_path = kernel_path
-        self.rootfs_path = rootfs_path
-        self._procs: dict[str, tuple[subprocess.Popen[bytes], Path]] = {}
-
-    def create(self, instance_idx: int, spec: WorkloadSpec) -> str:
-        if self.kernel_path is None or self.rootfs_path is None:
-            raise RuntimeError("FirecrackerColdAdapter requires kernel_path and rootfs_path")
-        workdir = Path(tempfile.mkdtemp(prefix=f"fc-eval-{instance_idx}-"))
-        sock = workdir / "firecracker.sock"
-        cfg = workdir / "vm.json"
-        rootfs_copy = workdir / "rootfs.ext4"
-        shutil.copyfile(self.rootfs_path, rootfs_copy)
-        cfg.write_text(
-            json.dumps(
-                {
-                    "boot-source": {"kernel_image_path": str(self.kernel_path), "boot_args": "console=ttyS0 reboot=k panic=1 pci=off"},
-                    "drives": [{"drive_id": "rootfs", "path_on_host": str(rootfs_copy), "is_root_device": True, "is_read_only": False}],
-                    "machine-config": {"vcpu_count": 1, "mem_size_mib": spec.memory_mib},
-                }
-            )
-        )
-        proc = subprocess.Popen(
-            [self.firecracker_bin, "--api-sock", str(sock), "--config-file", str(cfg)],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        handle = f"fc-{proc.pid}"
-        self._procs[handle] = (proc, workdir)
-        return handle
-
-    def pause_save(self, handle: str, spec: WorkloadSpec) -> dict[str, Any]:
-        # Cold-start baseline has no incremental state save; models full stop/save.
-        proc, _ = self._procs[handle]
-        proc.terminate()
-        proc.wait(timeout=10)
-        return {"snapshot_id": handle}
-
-    def resume_rollback(self, handle: str, snapshot_id: str, spec: WorkloadSpec) -> None:
-        # Cold-start baseline must reboot from scratch.
-        _, workdir = self._procs[handle]
-        sock = workdir / "firecracker.sock"
-        sock.unlink(missing_ok=True)
-        proc = subprocess.Popen(
-            [self.firecracker_bin, "--api-sock", str(sock), "--config-file", str(workdir / "vm.json")],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        self._procs[handle] = (proc, workdir)
-
-    def measure_rss_bytes(self, handles: Sequence[str], spec: WorkloadSpec) -> int:
-        total = 0
-        for handle in handles:
-            proc, _ = self._procs[handle]
-            smaps = Path(f"/proc/{proc.pid}/smaps_rollup")
-            if smaps.exists():
-                for line in smaps.read_text().splitlines():
-                    if line.startswith("Rss:"):
-                        total += int(line.split()[1]) * 1024
-                        break
-        return total
-
-    def measure_disk_delta_bytes(self, handles: Sequence[str], spec: WorkloadSpec) -> int:
-        total = 0
-        for handle in handles:
-            _, workdir = self._procs[handle]
-            rootfs = workdir / "rootfs.ext4"
-            if rootfs.exists():
-                total += rootfs.stat().st_blocks * 512
-        return total
-
-    def verify_crash_recovery(self, handle: str, spec: WorkloadSpec) -> int:
-        proc, _ = self._procs[handle]
-        return 0 if proc.poll() is None else spec.crash_probe_bytes
-
-    def cleanup(self, handles: Sequence[str]) -> None:
-        for handle in handles:
-            item = self._procs.pop(handle, None)
-            if item is not None:
-                proc, workdir = item
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait()
-                shutil.rmtree(workdir, ignore_errors=True)
 
 
 class DryRunMockAdapter:
@@ -467,26 +291,10 @@ def run_benchmark(adapter: CompetitorAdapter, spec: WorkloadSpec) -> dict[str, A
     return result
 
 
-def build_adapter(
-    competitor: str,
-    *,
-    base_url: str = "http://127.0.0.1:8080",
-    api_key: str | None = None,
-    kernel_path: Path | None = None,
-    rootfs_path: Path | None = None,
-) -> CompetitorAdapter:
-    name_map = {
-        "e2b": "E2B",
-        "opensandbox": "OpenSandbox",
-        "cubesandbox": "CubeSandbox",
-    }
+def build_adapter(competitor: str) -> CompetitorAdapter:
     key = competitor.lower()
-    if key in name_map:
-        return HttpSandboxAdapter(name_map[key], base_url, api_key=api_key)
     if key == "docker-criu":
         return DockerCriuAdapter()
-    if key == "firecracker":
-        return FirecrackerColdAdapter(kernel_path=kernel_path, rootfs_path=rootfs_path)
     if key == "dry-run":
         return DryRunMockAdapter()
     raise ValueError(f"unknown competitor adapter: {competitor!r}")
@@ -496,7 +304,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--competitor",
-        choices=("e2b", "opensandbox", "cubesandbox", "docker-criu", "firecracker", "dry-run"),
+        choices=("docker-criu", "dry-run"),
         required=True,
     )
     parser.add_argument("--workload", default="stateful-worker")
@@ -504,9 +312,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--iterations", type=int, default=5)
     parser.add_argument("--memory-mib", type=int, default=128)
     parser.add_argument("--disk-write-mib", type=int, default=4)
-    parser.add_argument("--base-url", default="http://127.0.0.1:8080")
-    parser.add_argument("--kernel", type=Path, default=None)
-    parser.add_argument("--rootfs", type=Path, default=None)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
 
@@ -517,12 +322,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         memory_mib=args.memory_mib,
         disk_write_mib=args.disk_write_mib,
     )
-    adapter = build_adapter(
-        args.competitor,
-        base_url=args.base_url,
-        kernel_path=args.kernel,
-        rootfs_path=args.rootfs,
-    )
+    adapter = build_adapter(args.competitor)
     result = run_benchmark(adapter, spec)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")

@@ -1,17 +1,15 @@
-"""High-level VeriNest Python client for Mode 1 lifecycle & Mode 2 speculative branching."""
+"""High-level VeriNest Python client for Mode 1 sandbox lifecycle and data plane."""
 
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass, field
 import os
 import time
-from typing import Any, Callable, Iterable, Iterator
+from typing import Any, Callable, Iterable
 import urllib.parse
 
 from .protocol import (
     ACCESS_TOKEN_HEADER,
-    CHECKPOINT_PROTOCOL_VERSION,
     LIFECYCLE_PREFIX,
     LIFECYCLE_VERSION_HEADER,
     READYZ_PATH,
@@ -26,9 +24,6 @@ from .protocol import (
     ExecResult,
     HttpTransport,
     IdlePolicy,
-    OperationKey,
-    PromoteDiffManifest,
-    PromoteView,
     PublicAcceptance,
     ReadyStatus,
     RetryConfig,
@@ -53,25 +48,6 @@ def _path_segment(value: str, label: str = "identifier") -> str:
 def _basic_auth_header(user: str) -> str:
     encoded = base64.b64encode(f"{user}:".encode("utf-8")).decode("ascii")
     return f"Basic {encoded}"
-
-
-@dataclass
-class PromoteResult:
-    """Outcome of promoting a winning branch in a :class:`SpeculativeBatch`."""
-
-    winner: BranchHandle
-    closed_branches: list[str] = field(default_factory=list)
-    checkpoint: dict[str, Any] | None = None
-    restored_parent: dict[str, Any] | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "winner_branch_id": self.winner.sandbox_id,
-            "parent_id": self.winner.parent_id,
-            "closed_branches": list(self.closed_branches),
-            "checkpoint": self.checkpoint,
-            "restored_parent": self.restored_parent,
-        }
 
 
 class Sandbox:
@@ -350,6 +326,9 @@ class Sandbox:
             self.envd_access_token = None
         return view
 
+    def _auto_pause_enabled(self) -> bool:
+        return bool(self.auto_resume or self.idle_policy is not None)
+
     def resume(self, *, wait: bool = True, poll_timeout: float | None = None) -> Sandbox:
         """Resume an unloaded sandbox and refresh its envd access token."""
         resumed = self.client.resume(
@@ -357,6 +336,7 @@ class Sandbox:
             expected_version=self.current_version,
             wait=wait,
             poll_timeout=poll_timeout,
+            _auto_pause_retry=self._auto_pause_enabled(),
         )
         self.current_version = resumed.current_version
         self.phase = resumed.phase
@@ -410,6 +390,7 @@ class Sandbox:
             wait=wait,
             poll_timeout=poll_timeout,
             force_e2b_delete=force_e2b_delete,
+            _auto_pause_retry=self._auto_pause_enabled(),
         )
         self.envd_access_token = None
         if result is not None:
@@ -422,81 +403,6 @@ class Sandbox:
     def set_timeout(self, seconds: int) -> None:
         """Update remaining sandbox lifetime in seconds."""
         self.client.set_timeout(self.sandbox_id, seconds)
-
-    def speculate(
-        self,
-        count: int,
-        *,
-        checkpoint: str = "default",
-        wait: bool = True,
-        poll_timeout: float | None = None,
-        connect_branches: bool = True,
-    ) -> SpeculativeBatch:
-        """Mode 2: spawn ``count`` speculative branches from this sandbox."""
-        return self.client.start_branch_batch(
-            self.sandbox_id,
-            count=count,
-            checkpoint=checkpoint,
-            expected_version=self.current_version,
-            wait=wait,
-            poll_timeout=poll_timeout,
-            connect_branches=connect_branches,
-        )
-
-    def branch(
-        self,
-        *,
-        checkpoint: str = "default",
-        wait: bool = True,
-        poll_timeout: float | None = None,
-        connect: bool = True,
-    ) -> BranchHandle:
-        """Mode 2 convenience wrapper: spawn a single branch."""
-        batch = self.speculate(
-            count=1,
-            checkpoint=checkpoint,
-            wait=wait,
-            poll_timeout=poll_timeout,
-            connect_branches=connect,
-        )
-        if not batch.branches:
-            raise VeriNestProtocolError("branch batch returned no branches")
-        return batch.branches[0]
-
-    def promote(
-        self,
-        *,
-        winner_branch_id: int,
-        winner_snapshot_id: int,
-        diff_manifest: PromoteDiffManifest | None = None,
-        expected_accepted_version: int | None = None,
-        window: int | None = None,
-        sequence: int | None = None,
-        timeout: float | None = None,
-    ) -> PromoteView:
-        """Mode 2 -> Mode 1: durably promote a winning branch/snapshot into this sandbox."""
-        version = (
-            int(expected_accepted_version)
-            if expected_accepted_version is not None
-            else self.status().current_version
-        )
-        view = self.client.promote(
-            self.sandbox_id,
-            winner_branch_id=winner_branch_id,
-            winner_snapshot_id=winner_snapshot_id,
-            expected_accepted_version=version,
-            diff_manifest=diff_manifest,
-            window=window,
-            sequence=sequence,
-            timeout=timeout,
-        )
-        if view.state == "settled":
-            self.phase = "unloaded"
-            self.envd_access_token = None
-            self.current_version = view.mode1_commit_version
-        elif view.state == "mode1_committed" and view.mode1_commit_version > 0:
-            self.current_version = view.mode1_commit_version
-        return view
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -513,213 +419,6 @@ class Sandbox:
         if self.idle_policy is not None:
             out["idle_policy"] = self.idle_policy.to_dict()
         return out
-
-
-class BranchHandle(Sandbox):
-    """Handle to a Mode 2 branch inside a :class:`SpeculativeBatch`."""
-
-    def __init__(
-        self,
-        client: VeriNestClient,
-        *,
-        sandbox_id: str,
-        parent_id: str,
-        branch_index: int = 0,
-        target_precondition: dict[str, Any] | None = None,
-        template_id: str = "",
-        client_id: str = "",
-        envd_version: str = "",
-        envd_access_token: str | None = None,
-        domain: str = "",
-    ) -> None:
-        super().__init__(
-            client,
-            sandbox_id=sandbox_id,
-            template_id=template_id,
-            client_id=client_id,
-            envd_version=envd_version,
-            envd_access_token=envd_access_token,
-            domain=domain,
-            phase="running",
-        )
-        self.parent_id = parent_id
-        self.branch_index = branch_index
-        self.target_precondition = target_precondition
-        self.closed = False
-
-    def __repr__(self) -> str:
-        return (
-            f"BranchHandle(sandbox_id={self.sandbox_id!r}, "
-            f"parent_id={self.parent_id!r}, closed={self.closed!r})"
-        )
-
-    def close(self, *, wait: bool = True, poll_timeout: float | None = None) -> None:
-        """Revoke and release this branch."""
-        if self.closed:
-            return
-        self.client.close_branch(
-            self.sandbox_id,
-            expected_target=self.target_precondition,
-            wait=wait,
-            poll_timeout=poll_timeout,
-        )
-        self.closed = True
-        self.phase = "cleaned"
-        self.envd_access_token = None
-
-    def destroy(
-        self,
-        *,
-        wait: bool = True,
-        poll_timeout: float | None = None,
-        force_e2b_delete: bool = True,
-    ) -> SessionStatus | None:
-        self.close(wait=wait, poll_timeout=poll_timeout)
-        return None
-
-
-class SpeculativeBatch:
-    """Mode 2 batch of speculative branches derived from a parent sandbox or checkpoint."""
-
-    def __init__(
-        self,
-        client: VeriNestClient,
-        *,
-        parent_id: str,
-        operation: OperationKey,
-        checkpoint: str,
-        branches: list[BranchHandle],
-        state: str = "ready",
-    ) -> None:
-        self.client = client
-        self.parent_id = parent_id
-        self.operation = operation
-        self.checkpoint = checkpoint
-        self.branches = list(branches)
-        self.state = state
-        self.promoted_branch_id: str | None = None
-
-    def __len__(self) -> int:
-        return len(self.branches)
-
-    def __iter__(self) -> Iterator[BranchHandle]:
-        return iter(self.branches)
-
-    def __getitem__(self, index: int) -> BranchHandle:
-        return self.branches[index]
-
-    def __enter__(self) -> SpeculativeBatch:
-        return self
-
-    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
-        keep = {self.promoted_branch_id} if self.promoted_branch_id else set()
-        self.close_all(exclude=keep)
-
-    @property
-    def batch_id(self) -> str:
-        return f"{self.parent_id}:{self.operation.window}:{self.operation.sequence}"
-
-    def get(self, branch_id: str) -> BranchHandle:
-        for branch in self.branches:
-            if branch.sandbox_id == branch_id:
-                return branch
-        raise VeriNestNotFoundError(
-            f"branch {branch_id!r} does not belong to batch {self.batch_id!r}"
-        )
-
-    def promote(
-        self,
-        winner: str | BranchHandle,
-        *,
-        close_losers: bool = True,
-        restore_parent: bool = False,
-        parent_target: dict[str, Any] | None = None,
-        retention_ms: int | None = None,
-        poll_timeout: float | None = None,
-    ) -> PromoteResult:
-        """Promote a winning branch and clean up losing branches.
-
-        - In hot-branch mode (``restore_parent=False``), keeps ``winner`` active
-          and revokes all losing sibling branches via ``DELETE /sandboxes/{id}``
-          (or conditional checkpoint close when target preconditions are known).
-        - When ``restore_parent=True``, saves a persistent checkpoint from
-          ``winner`` and restores ``parent_target`` via
-          ``POST /sandproof/lifecycle/checkpoint-operations`` (raising
-          :class:`VeriNestUnsupportedError` if the server does not enable the
-          checkpoint extension).
-        """
-        winner_id = winner.sandbox_id if isinstance(winner, BranchHandle) else str(winner)
-        chosen = self.get(winner_id)
-        if chosen.closed:
-            raise VeriNestError(f"cannot promote already closed branch {winner_id!r}")
-
-        saved_checkpoint: dict[str, Any] | None = None
-        restored_parent: dict[str, Any] | None = None
-
-        if restore_parent:
-            if chosen.target_precondition is None or parent_target is None:
-                raise VeriNestUnsupportedError(
-                    "restore_parent=True requires checkpoint target preconditions for both "
-                    "winner and parent (requires server checkpoint_save extension)"
-                )
-            saved_checkpoint = self.client.save_checkpoint(
-                chosen.target_precondition["execution"],
-                version=int(chosen.target_precondition["version"]),
-                retention_ms=retention_ms,
-                wait=True,
-                poll_timeout=poll_timeout,
-            )
-            restored_parent = self.client.restore_checkpoint(
-                parent_target["execution"],
-                version=int(parent_target["version"]),
-                checkpoint_id=str(saved_checkpoint["checkpoint"]),
-                wait=True,
-                poll_timeout=poll_timeout,
-            )
-
-        closed_ids: list[str] = []
-        if close_losers:
-            closed_ids = self.close_all(exclude={chosen.sandbox_id})
-
-        self.promoted_branch_id = chosen.sandbox_id
-        return PromoteResult(
-            winner=chosen,
-            closed_branches=closed_ids,
-            checkpoint=saved_checkpoint,
-            restored_parent=restored_parent,
-        )
-
-    def close_all(self, *, exclude: set[str] | None = None) -> list[str]:
-        """Close all open branches in this batch except any IDs in ``exclude``."""
-        skip = exclude or set()
-        closed: list[str] = []
-        for branch in self.branches:
-            if branch.sandbox_id in skip or branch.closed:
-                continue
-            try:
-                branch.close()
-            except VeriNestNotFoundError:
-                branch.closed = True
-            closed.append(branch.sandbox_id)
-        return closed
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "batch_id": self.batch_id,
-            "parent_id": self.parent_id,
-            "checkpoint": self.checkpoint,
-            "operation": self.operation.to_dict(),
-            "state": self.state,
-            "promoted_branch_id": self.promoted_branch_id,
-            "branches": [
-                {
-                    "sandbox_id": b.sandbox_id,
-                    "branch_index": b.branch_index,
-                    "closed": b.closed,
-                }
-                for b in self.branches
-            ],
-        }
 
 
 class VeriNestClient:
@@ -742,7 +441,6 @@ class VeriNestClient:
         resolved_url = (
             base_url
             or os.environ.get("VERINEST_URL")
-            or os.environ.get("CERTIBOX_URL")
             or os.environ.get("SANDPROOF_URL")
             or DEFAULT_BASE_URL
         )
@@ -751,7 +449,6 @@ class VeriNestClient:
             if api_key is not None
             else (
                 os.environ.get("VERINEST_API_KEY")
-                or os.environ.get("CERTIBOX_API_KEY")
                 or os.environ.get("SANDPROOF_API_KEY")
                 or ""
             )
@@ -771,6 +468,7 @@ class VeriNestClient:
             sleep=sleep,
         )
         self.window_manager = WindowSequenceManager()
+        self._last_server_window: tuple[int, int | None] | None = None
 
     def close(self) -> None:
         """Close idle keep-alive connections held by the underlying transport."""
@@ -785,37 +483,6 @@ class VeriNestClient:
     def _effective_poll_timeout(self, poll_timeout: float | None) -> float:
         return self.default_poll_timeout if poll_timeout is None else float(poll_timeout)
 
-    @staticmethod
-    def _conflict_server_text(exc: VeriNestConflictError) -> str:
-        parts = [exc.reason or ""]
-        if isinstance(exc.body, dict):
-            if exc.body.get("message") is not None:
-                parts.append(str(exc.body.get("message")))
-            if exc.body.get("error") is not None:
-                parts.append(str(exc.body.get("error")))
-        elif isinstance(exc.body, str):
-            parts.append(exc.body)
-        return " ".join(parts).lower()
-
-    @classmethod
-    def _is_altered_replay_conflict(cls, exc: VeriNestConflictError) -> bool:
-        text = cls._conflict_server_text(exc)
-        return any(tok in text for tok in ("altered", "mismatch", "payload"))
-
-    @classmethod
-    def _is_sequence_window_conflict(cls, exc: VeriNestConflictError) -> bool:
-        if cls._is_altered_replay_conflict(exc):
-            return False
-        text = cls._conflict_server_text(exc)
-        return any(tok in text for tok in ("window", "sequence", "stale_window", "out_of_order"))
-
-    @classmethod
-    def _is_auto_pause_or_version_conflict(cls, exc: VeriNestConflictError) -> bool:
-        if cls._is_altered_replay_conflict(exc):
-            return False
-        text = cls._conflict_server_text(exc)
-        return any(tok in text for tok in ("auto_pause", "auto-pause", "unloaded", "paused"))
-
     def _submit_with_409_retry(
         self,
         submit: Callable[[int, int, int | None], Any],
@@ -823,42 +490,57 @@ class VeriNestClient:
         target_version: int | None,
         sandbox_id: str | None,
         explicit_version: bool,
+        auto_pause_retry: bool = False,
     ) -> Any:
-        """Submit a lifecycle mutation with safe single-retry handling for HTTP 409."""
+        """Submit a lifecycle mutation with strict single-retry handling for real HTTP 409.
+
+        ``sandproof-center`` emits generic ``{"code": 409, "message": "Conflict"}``
+        with no reason enum. Retry AT MOST ONCE and ONLY when read-only server state
+        proves a safe transient skew:
+          1. Request window rotated (``fresh_window != used_window``) OR server
+             ``next_sequence > used_seq + 1`` (concurrent client advanced sequence).
+          2. For auto-pause-enabled ``Sandbox`` handles (``resume`` / ``destroy`` /
+             ``__exit__``), read-only ``status()`` shows
+             ``phase in ("unloaded", "paused") and current_version == target_version + 1``.
+        All other 409s (altered replay, ``fork()`` on a ``Running`` parent, F11
+        ``Pause`` vs ``Destroy`` races) raise ``VeriNestConflictError`` immediately
+        without sending a second mutation request.
+        """
         used_window, used_seq = self._allocate_key()
         try:
             return submit(used_window, used_seq, target_version)
         except VeriNestConflictError as exc:
-            if self._is_altered_replay_conflict(exc):
-                raise
-            if self._is_sequence_window_conflict(exc):
-                self.window_manager.refresh_window(self.request_window)
-                retry_window, retry_seq = self._allocate_key()
-                return submit(retry_window, retry_seq, target_version)
-            if sandbox_id is not None and self._is_auto_pause_or_version_conflict(exc):
-                self.window_manager.refresh_window(self.request_window)
-                synced_version = self.status(sandbox_id).current_version
-                retry_window, retry_seq = self._allocate_key()
-                return submit(retry_window, retry_seq, synced_version)
-            # sandproof-center maps DecisionError::Stale (incl. rotated request_window)
-            # to a generic HTTP 409 with no reason/body tokens. Probe read-only
-            # request_window(); if the server rotated the window, retrying once with
-            # the same expected_version is safe against altered replay.
+            self._last_server_window = None
             try:
                 fresh_window = self.request_window()
             except VeriNestError:
                 raise exc from None
-            if fresh_window != used_window:
+            server_next_seq: int | None = None
+            if (
+                self._last_server_window is not None
+                and self._last_server_window[0] == fresh_window
+            ):
+                server_next_seq = self._last_server_window[1]
+            if fresh_window != used_window or (
+                server_next_seq is not None and server_next_seq > used_seq + 1
+            ):
                 retry_window, retry_seq = self._allocate_key()
                 return submit(retry_window, retry_seq, target_version)
-            if sandbox_id is not None and not explicit_version:
+            if (
+                auto_pause_retry
+                and sandbox_id is not None
+                and target_version is not None
+            ):
                 try:
-                    synced_version = self.status(sandbox_id).current_version
+                    st = self.status(sandbox_id)
                 except VeriNestError:
                     raise exc from None
-                if synced_version != target_version:
+                if (
+                    st.phase in ("unloaded", "paused")
+                    and st.current_version == target_version + 1
+                ):
                     retry_window, retry_seq = self._allocate_key()
-                    return submit(retry_window, retry_seq, synced_version)
+                    return submit(retry_window, retry_seq, st.current_version)
             raise
 
     def _mgmt_headers(self) -> dict[str, str]:
@@ -917,7 +599,18 @@ class VeriNestClient:
 
         def _check() -> tuple[bool, ReadyStatus | None]:
             status = self.readyz()
-            return status.ready and status.has_templates(req), status
+            if not req:
+                return status.ready, status
+            req_set = set(req)
+            ok = status.ready and any(
+                node.healthy
+                and node.role == "runtime"
+                and node.mode == "accepting"
+                and node.templates is not None
+                and req_set.issubset(node.templates)
+                for node in status.nodes
+            )
+            return ok, status
 
         desc = (
             f"cluster readiness with templates {list(req)} (/sandproof/readyz)"
@@ -952,7 +645,9 @@ class VeriNestClient:
             )
         raw_next_seq = data.get("next_sequence")
         next_seq = int(raw_next_seq) if isinstance(raw_next_seq, int) and not isinstance(raw_next_seq, bool) else None
-        return self.window_manager.set_window(int(window), next_sequence=next_seq)
+        resolved_window = self.window_manager.set_window(int(window), next_sequence=next_seq)
+        self._last_server_window = (resolved_window, next_seq)
+        return resolved_window
 
     def _allocate_key(self) -> tuple[int, int]:
         return self.window_manager.allocate(self.request_window)
@@ -1046,7 +741,7 @@ class VeriNestClient:
                 "options": list(_json.dumps(opts_obj, separators=(",", ":")).encode("utf-8")),
                 "startup_timeout_ms": min(timeout_ms, 300_000),
                 "timeout_ms": timeout_ms,
-                "max_lifetime_ms": max(timeout_ms, 3_600_000),
+                "max_lifetime_ms": timeout_ms,
             }
             return self.create_lifecycle(
                 lc_params,
@@ -1193,15 +888,15 @@ class VeriNestClient:
         )
         sb.current_version = view.current_version
         sb.phase = view.phase
-        try:
-            detail = self.get_detail(accepted.session)
-            sb.envd_access_token = detail.get("envdAccessToken")
-            sb.domain = str(detail.get("domain", ""))
-            sb.envd_version = str(detail.get("envdVersion", ""))
-            sb.template_id = str(detail.get("templateID", ""))
-            sb.client_id = str(detail.get("clientID", ""))
-        except VeriNestNotFoundError:
-            pass
+        detail = self.get_detail(accepted.session)
+        sb.envd_access_token = detail.get("envdAccessToken")
+        sb.domain = str(detail.get("domain", ""))
+        sb.envd_version = str(detail.get("envdVersion", ""))
+        sb.template_id = str(detail.get("templateID", ""))
+        sb.client_id = str(detail.get("clientID", ""))
+        lifecycle = detail.get("lifecycle")
+        if isinstance(lifecycle, dict) and "autoResume" in lifecycle:
+            sb.auto_resume = bool(lifecycle["autoResume"])
         return sb
 
     def connect(
@@ -1249,7 +944,7 @@ class VeriNestClient:
                 )
 
         lifecycle = detail.get("lifecycle") if isinstance(detail, dict) else None
-        auto_resume_flag = bool(lifecycle.get("auto_resume", False)) if isinstance(lifecycle, dict) else False
+        auto_resume_flag = bool(lifecycle.get("autoResume", False)) if isinstance(lifecycle, dict) else False
         sb = Sandbox(
             self,
             sandbox_id=str(detail.get("sandboxID", sandbox_id)),
@@ -1461,6 +1156,7 @@ class VeriNestClient:
         expected_version: int | None = None,
         wait: bool = True,
         poll_timeout: float | None = None,
+        _auto_pause_retry: bool = False,
     ) -> Sandbox:
         """Resume an unloaded sandbox via ``POST /sandproof/lifecycle/sessions/{id}/resume``."""
         effective_poll_timeout = self._effective_poll_timeout(poll_timeout)
@@ -1488,6 +1184,7 @@ class VeriNestClient:
             target_version=version,
             sandbox_id=sandbox_id,
             explicit_version=expected_version is not None,
+            auto_pause_retry=_auto_pause_retry,
         )
         accepted = PublicAcceptance.from_dict(accepted_raw)
         if not wait:
@@ -1531,18 +1228,15 @@ class VeriNestClient:
             phase=view.phase,
             auto_resume=view.auto_resume,
         )
-        try:
-            detail = self.get_detail(sandbox_id)
-            sb.envd_access_token = detail.get("envdAccessToken")
-            sb.domain = str(detail.get("domain", ""))
-            sb.envd_version = str(detail.get("envdVersion", ""))
-            sb.template_id = str(detail.get("templateID", ""))
-            sb.client_id = str(detail.get("clientID", ""))
-            lifecycle = detail.get("lifecycle")
-            if isinstance(lifecycle, dict) and "auto_resume" in lifecycle:
-                sb.auto_resume = bool(lifecycle["auto_resume"])
-        except VeriNestNotFoundError:
-            pass
+        detail = self.get_detail(sandbox_id)
+        sb.envd_access_token = detail.get("envdAccessToken")
+        sb.domain = str(detail.get("domain", ""))
+        sb.envd_version = str(detail.get("envdVersion", ""))
+        sb.template_id = str(detail.get("templateID", ""))
+        sb.client_id = str(detail.get("clientID", ""))
+        lifecycle = detail.get("lifecycle")
+        if isinstance(lifecycle, dict) and "autoResume" in lifecycle:
+            sb.auto_resume = bool(lifecycle["autoResume"])
         return sb
 
     def fork(
@@ -1672,18 +1366,15 @@ class VeriNestClient:
         sb.phase = view.phase
         if view.auto_resume:
             sb.auto_resume = True
-        try:
-            detail = self.get_detail(accepted.session)
-            sb.envd_access_token = detail.get("envdAccessToken")
-            sb.domain = str(detail.get("domain", ""))
-            sb.envd_version = str(detail.get("envdVersion", ""))
-            sb.template_id = str(detail.get("templateID", ""))
-            sb.client_id = str(detail.get("clientID", ""))
-            lifecycle = detail.get("lifecycle")
-            if isinstance(lifecycle, dict) and "auto_resume" in lifecycle:
-                sb.auto_resume = bool(lifecycle["auto_resume"])
-        except VeriNestNotFoundError:
-            pass
+        detail = self.get_detail(accepted.session)
+        sb.envd_access_token = detail.get("envdAccessToken")
+        sb.domain = str(detail.get("domain", ""))
+        sb.envd_version = str(detail.get("envdVersion", ""))
+        sb.template_id = str(detail.get("templateID", ""))
+        sb.client_id = str(detail.get("clientID", ""))
+        lifecycle = detail.get("lifecycle")
+        if isinstance(lifecycle, dict) and "autoResume" in lifecycle:
+            sb.auto_resume = bool(lifecycle["autoResume"])
         return sb
 
     def destroy(
@@ -1694,6 +1385,7 @@ class VeriNestClient:
         wait: bool = True,
         poll_timeout: float | None = None,
         force_e2b_delete: bool = False,
+        _auto_pause_retry: bool = False,
     ) -> SessionStatus | None:
         """Destroy a sandbox via lifecycle ``/destroy`` or ``DELETE /sandboxes/{id}``."""
         effective_poll_timeout = self._effective_poll_timeout(poll_timeout)
@@ -1731,6 +1423,7 @@ class VeriNestClient:
             target_version=version,
             sandbox_id=sandbox_id,
             explicit_version=expected_version is not None,
+            auto_pause_retry=_auto_pause_retry,
         )
         accepted = PublicAcceptance.from_dict(accepted_raw)
         if not wait:
@@ -1779,509 +1472,3 @@ class VeriNestClient:
             idempotent=False,
             expected_statuses=(204,),
         )
-
-    # ------------------------------------------------------------------
-    # Mode 2: Speculative branching & persistent checkpoint extensions
-    # ------------------------------------------------------------------
-
-    def start_branch_batch(
-        self,
-        parent_id: str,
-        *,
-        count: int,
-        checkpoint: str = "default",
-        expected_version: int | None = None,
-        wait: bool = True,
-        poll_timeout: float | None = None,
-        connect_branches: bool = True,
-    ) -> SpeculativeBatch:
-        """Spawn ``count`` speculative branches via ``POST /sandproof/lifecycle/sessions/{parent}/branch-batches``."""
-        effective_poll_timeout = self._effective_poll_timeout(poll_timeout)
-        if not isinstance(count, int) or count <= 0:
-            raise ValueError(f"branch count must be a positive integer, got {count!r}")
-        seg = _path_segment(parent_id, "parent_id")
-        version = self._resolve_expected_version(parent_id, expected_version)
-        window, sequence = self._allocate_key()
-        payload = {
-            "window": window,
-            "sequence": sequence,
-            "expected_version": version,
-            "checkpoint": checkpoint,
-            "count": count,
-        }
-        try:
-            _, _, batch_raw = self.transport.request_json(
-                "POST",
-                f"{LIFECYCLE_PREFIX}/sessions/{seg}/branch-batches",
-                headers=self._mgmt_headers(),
-                json_body=payload,
-                idempotent=True,
-                expected_statuses=(202,),
-            )
-        except VeriNestNotFoundError as exc:
-            # Distinguish missing parent from unmounted optional branching extension.
-            try:
-                self.status(parent_id)
-            except VeriNestNotFoundError:
-                raise exc from None
-            raise VeriNestUnsupportedError(
-                "branch-batches extension is not enabled on this server "
-                "(configure `branching` in center.json and `hot_fanout` in host.json)",
-                status_code=404,
-            ) from exc
-
-        op = OperationKey.from_dict(batch_raw["operation"])
-        result = batch_raw.get("result", {})
-        state = str(result.get("state", "pending"))
-
-        if wait and state in ("pending", "cleaning_up"):
-
-            def _poll_batch() -> tuple[bool, dict[str, Any] | None]:
-                latest = self.get_branch_batch(parent_id, op.window, op.sequence)
-                res = latest.get("result", {})
-                st = str(res.get("state", ""))
-                if st == "ready":
-                    return True, latest
-                if st in ("pending", "cleaning_up"):
-                    return False, None
-                reason = res.get("reason")
-                raise VeriNestError(
-                    f"branch batch {parent_id}:{op.window}:{op.sequence} failed "
-                    f"(state={st!r}, reason={reason!r})",
-                    reason=str(reason) if reason else None,
-                    body=latest,
-                )
-
-            batch_raw = poll_until(
-                _poll_batch,
-                timeout_s=effective_poll_timeout,
-                interval_s=self.poll_interval,
-                description=f"branch batch {parent_id}:{op.window}:{op.sequence}",
-                clock=self._clock,
-                sleep=self._sleep,
-            )
-            result = batch_raw.get("result", {})
-            state = str(result.get("state", "ready"))
-        elif state in ("failed", "retired"):
-            reason = result.get("reason")
-            raise VeriNestError(
-                f"branch batch {parent_id}:{op.window}:{op.sequence} did not succeed "
-                f"(state={state!r}, reason={reason!r})",
-                reason=str(reason) if reason else None,
-                body=batch_raw,
-            )
-
-        branch_ids = list(result.get("branches") or [])
-        handles = self._build_branch_handles(
-            parent_id=parent_id,
-            branch_ids=branch_ids,
-            preconditions=None,
-            connect=connect_branches,
-        )
-        return SpeculativeBatch(
-            self,
-            parent_id=parent_id,
-            operation=op,
-            checkpoint=checkpoint,
-            branches=handles,
-            state=state,
-        )
-
-    def get_branch_batch(self, parent_id: str, window: int, sequence: int) -> dict[str, Any]:
-        """Query ``GET /sandproof/lifecycle/sessions/{parent}/branch-batches/{window}/{sequence}``."""
-        seg = _path_segment(parent_id, "parent_id")
-        _, _, data = self.transport.request_json(
-            "GET",
-            f"{LIFECYCLE_PREFIX}/sessions/{seg}/branch-batches/{int(window)}/{int(sequence)}",
-            headers=self._mgmt_headers(),
-            idempotent=True,
-            expected_statuses=(200,),
-        )
-        return data
-
-    def _build_branch_handles(
-        self,
-        *,
-        parent_id: str,
-        branch_ids: list[str],
-        preconditions: list[dict[str, Any]] | None,
-        connect: bool,
-    ) -> list[BranchHandle]:
-        handles: list[BranchHandle] = []
-        for idx, branch_id in enumerate(branch_ids):
-            precondition = preconditions[idx] if preconditions and idx < len(preconditions) else None
-            if connect:
-                connected = self.connect(branch_id, renew=True)
-                handles.append(
-                    BranchHandle(
-                        self,
-                        sandbox_id=branch_id,
-                        parent_id=parent_id,
-                        branch_index=idx,
-                        target_precondition=precondition,
-                        template_id=connected.template_id,
-                        client_id=connected.client_id,
-                        envd_version=connected.envd_version,
-                        envd_access_token=connected.envd_access_token,
-                        domain=connected.domain,
-                    )
-                )
-            else:
-                handles.append(
-                    BranchHandle(
-                        self,
-                        sandbox_id=branch_id,
-                        parent_id=parent_id,
-                        branch_index=idx,
-                        target_precondition=precondition,
-                    )
-                )
-        return handles
-
-    def _submit_checkpoint_op(
-        self,
-        path: str,
-        action: dict[str, Any],
-        *,
-        wait: bool = True,
-        expected_completion: str | None = None,
-        poll_timeout: float | None = None,
-    ) -> tuple[OperationKey, dict[str, Any] | None]:
-        effective_poll_timeout = self._effective_poll_timeout(poll_timeout)
-        window, sequence = self._allocate_key()
-        payload = {
-            "protocol_version": CHECKPOINT_PROTOCOL_VERSION,
-            "window": window,
-            "sequence": sequence,
-            "action": action,
-        }
-        try:
-            _, _, accepted = self.transport.request_json(
-                "POST",
-                path,
-                headers=self._mgmt_headers(),
-                json_body=payload,
-                idempotent=True,
-                expected_statuses=(202,),
-            )
-        except VeriNestNotFoundError as exc:
-            raise VeriNestUnsupportedError(
-                f"checkpoint extension route {path} is not enabled on this server "
-                "(configure `checkpoint_save` in center.json)",
-                status_code=404,
-            ) from exc
-        op = OperationKey.from_dict(accepted["operation"])
-        if not wait:
-            return op, None
-
-        def _poll_op() -> tuple[bool, dict[str, Any] | None]:
-            view = self.get_checkpoint_operation(op.window, op.sequence)
-            outcome = view.get("outcome", {})
-            state = outcome.get("state")
-            if state == "ready":
-                completion = outcome.get("completion", {})
-                if expected_completion and completion.get("kind") != expected_completion:
-                    raise VeriNestProtocolError(
-                        f"expected checkpoint completion {expected_completion!r}, "
-                        f"got {completion.get('kind')!r}",
-                        body=view,
-                    )
-                return True, completion
-            if state in ("pending", "reconciling", "cleaning_up"):
-                return False, None
-            if state == "failed":
-                reason = outcome.get("reason")
-                raise VeriNestError(
-                    f"checkpoint operation {op.window}/{op.sequence} failed: {reason}",
-                    reason=str(reason) if reason else None,
-                    body=view,
-                )
-            raise VeriNestProtocolError(
-                f"unknown checkpoint operation state {state!r}",
-                body=view,
-            )
-
-        completion = poll_until(
-            _poll_op,
-            timeout_s=effective_poll_timeout,
-            interval_s=self.poll_interval,
-            description=f"checkpoint operation {op.window}/{op.sequence}",
-            clock=self._clock,
-            sleep=self._sleep,
-        )
-        return op, completion
-
-    def get_checkpoint_operation(self, window: int, sequence: int) -> dict[str, Any]:
-        """Query ``GET /sandproof/lifecycle/operations/{window}/{sequence}``."""
-        _, _, data = self.transport.request_json(
-            "GET",
-            f"{LIFECYCLE_PREFIX}/operations/{int(window)}/{int(sequence)}",
-            headers=self._mgmt_headers(),
-            idempotent=True,
-            expected_statuses=(200,),
-        )
-        return data
-
-    def get_checkpoint(self, checkpoint_id: str) -> dict[str, Any]:
-        """Query ``GET /sandproof/lifecycle/checkpoints/{id}``."""
-        seg = _path_segment(checkpoint_id, "checkpoint_id")
-        _, _, data = self.transport.request_json(
-            "GET",
-            f"{LIFECYCLE_PREFIX}/checkpoints/{seg}",
-            headers=self._mgmt_headers(),
-            idempotent=True,
-            expected_statuses=(200,),
-        )
-        return data
-
-    def save_checkpoint(
-        self,
-        target_execution: dict[str, Any],
-        *,
-        version: int,
-        retention_ms: int | None = None,
-        wait: bool = True,
-        poll_timeout: float | None = None,
-    ) -> dict[str, Any]:
-        """Save a persistent checkpoint via ``POST /sandproof/lifecycle/checkpoint-operations``."""
-        action = {
-            "kind": "checkpoint",
-            "expected": {"execution": target_execution, "version": int(version)},
-            "retention_ms": retention_ms,
-        }
-        op, completion = self._submit_checkpoint_op(
-            f"{LIFECYCLE_PREFIX}/checkpoint-operations",
-            action,
-            wait=wait,
-            expected_completion="saved",
-            poll_timeout=poll_timeout,
-        )
-        if completion is None:
-            return {"operation": op.to_dict()}
-        return completion["checkpoint"]
-
-    def restore_checkpoint(
-        self,
-        target_execution: dict[str, Any],
-        *,
-        version: int,
-        checkpoint_id: str,
-        wait: bool = True,
-        poll_timeout: float | None = None,
-    ) -> dict[str, Any]:
-        """Restore a target from a checkpoint via ``POST /sandproof/lifecycle/checkpoint-operations``."""
-        action = {
-            "kind": "restore",
-            "expected": {"execution": target_execution, "version": int(version)},
-            "checkpoint": checkpoint_id,
-        }
-        op, completion = self._submit_checkpoint_op(
-            f"{LIFECYCLE_PREFIX}/checkpoint-operations",
-            action,
-            wait=wait,
-            expected_completion="restored",
-            poll_timeout=poll_timeout,
-        )
-        if completion is None:
-            return {"operation": op.to_dict()}
-        return completion["current"]
-
-    def fork_checkpoint(
-        self,
-        checkpoint_id: str,
-        *,
-        count: int,
-        wait: bool = True,
-        poll_timeout: float | None = None,
-        connect_branches: bool = True,
-    ) -> SpeculativeBatch:
-        """Fork ``count`` branches from a saved checkpoint via ``POST /sandproof/lifecycle/checkpoints/{id}/branch-batches``."""
-        if not isinstance(count, int) or count <= 0:
-            raise ValueError(f"fork count must be a positive integer, got {count!r}")
-        seg = _path_segment(checkpoint_id, "checkpoint_id")
-        action = {
-            "kind": "fork",
-            "source": {"kind": "checkpoint", "checkpoint": checkpoint_id},
-            "count": count,
-        }
-        op, completion = self._submit_checkpoint_op(
-            f"{LIFECYCLE_PREFIX}/checkpoints/{seg}/branch-batches",
-            action,
-            wait=wait,
-            expected_completion="forked",
-            poll_timeout=poll_timeout,
-        )
-        if completion is None:
-            return SpeculativeBatch(
-                self,
-                parent_id=checkpoint_id,
-                operation=op,
-                checkpoint=checkpoint_id,
-                branches=[],
-                state="pending",
-            )
-        preconditions = list(completion.get("branches") or [])
-        branch_ids = [
-            str(item["execution"]["target"]["branch"])
-            for item in preconditions
-        ]
-        parent_id = (
-            str(preconditions[0]["execution"]["session"])
-            if preconditions
-            else checkpoint_id
-        )
-        handles = self._build_branch_handles(
-            parent_id=parent_id,
-            branch_ids=branch_ids,
-            preconditions=preconditions,
-            connect=connect_branches,
-        )
-        return SpeculativeBatch(
-            self,
-            parent_id=parent_id,
-            operation=op,
-            checkpoint=checkpoint_id,
-            branches=handles,
-            state="ready",
-        )
-
-    def close_branch(
-        self,
-        branch_id: str,
-        *,
-        expected_target: dict[str, Any] | None = None,
-        wait: bool = True,
-        poll_timeout: float | None = None,
-    ) -> None:
-        """Close a branch unconditionally via ``DELETE /sandboxes/{id}`` or conditionally via checkpoint-operations."""
-        if expected_target is not None:
-            try:
-                self._submit_checkpoint_op(
-                    f"{LIFECYCLE_PREFIX}/checkpoint-operations",
-                    {"kind": "close", "expected": expected_target},
-                    wait=wait,
-                    expected_completion="closed",
-                    poll_timeout=poll_timeout,
-                )
-                return
-            except VeriNestUnsupportedError:
-                pass
-        seg = _path_segment(branch_id, "branch_id")
-        self.transport.request_json(
-            "DELETE",
-            f"/sandboxes/{seg}",
-            headers=self._mgmt_headers(),
-            idempotent=True,
-            expected_statuses=(204,),
-        )
-
-    def delete_checkpoint(
-        self,
-        checkpoint_id: str,
-        *,
-        wait: bool = True,
-        poll_timeout: float | None = None,
-    ) -> None:
-        """Delete a published checkpoint via ``POST /sandproof/lifecycle/checkpoint-operations``."""
-        self._submit_checkpoint_op(
-            f"{LIFECYCLE_PREFIX}/checkpoint-operations",
-            {"kind": "delete", "checkpoint": checkpoint_id},
-            wait=wait,
-            expected_completion="deleted",
-            poll_timeout=poll_timeout,
-        )
-
-    def promote(
-        self,
-        session_id: str,
-        *,
-        winner_branch_id: int,
-        winner_snapshot_id: int,
-        expected_accepted_version: int,
-        diff_manifest: PromoteDiffManifest | None = None,
-        diff_digest: list[int] | None = None,
-        diff_bytes: int | None = None,
-        window: int | None = None,
-        sequence: int | None = None,
-        deployment: str | None = None,
-        owner: str | None = None,
-        timeout: float | None = None,
-    ) -> PromoteView:
-        """Mode 2 -> Mode 1: promote a winning branch/snapshot via ``POST /sandproof/lifecycle/sessions/{session}/promote``."""
-        seg = _path_segment(session_id, "session_id")
-        if (window is None) != (sequence is None):
-            raise ValueError("window and sequence must both be provided or both omitted")
-
-        if deployment is None or owner is None:
-            status_view = self.status(session_id)
-            if deployment is None:
-                deployment = status_view.operation.deployment
-            if owner is None:
-                owner = status_view.operation.owner
-
-        if window is None or sequence is None:
-            resolved_window, resolved_sequence = self._allocate_key()
-        else:
-            resolved_window = int(window)
-            resolved_sequence = int(sequence)
-
-        if diff_manifest is not None:
-            resolved_digest = (
-                list(diff_digest) if diff_digest is not None else diff_manifest.diff_digest()
-            )
-            resolved_bytes = (
-                int(diff_bytes) if diff_bytes is not None else diff_manifest.diff_bytes()
-            )
-        elif diff_digest is not None:
-            resolved_digest = list(diff_digest)
-            resolved_bytes = 0 if diff_bytes is None else int(diff_bytes)
-        else:
-            empty_manifest = PromoteDiffManifest()
-            resolved_digest = empty_manifest.diff_digest()
-            resolved_bytes = 0 if diff_bytes is None else int(diff_bytes)
-
-        if len(resolved_digest) != 32 or any(
-            isinstance(b, bool) or not isinstance(b, int) or not (0 <= b <= 255)
-            for b in resolved_digest
-        ):
-            raise ValueError("diff_digest must be a 32-element list of byte integers")
-
-        payload: dict[str, Any] = {
-            "key": {
-                "deployment": deployment,
-                "owner": owner,
-                "window": resolved_window,
-                "sequence": resolved_sequence,
-            },
-            "winner_branch_id": int(winner_branch_id),
-            "winner_snapshot_id": int(winner_snapshot_id),
-            "expected_accepted_version": int(expected_accepted_version),
-            "diff_digest": resolved_digest,
-            "diff_bytes": resolved_bytes,
-        }
-        if diff_manifest is not None:
-            payload["diff_manifest"] = diff_manifest.to_dict()
-
-        _, _, data = self.transport.request_json(
-            "POST",
-            f"{LIFECYCLE_PREFIX}/sessions/{seg}/promote",
-            headers=self._mgmt_headers(),
-            json_body=payload,
-            idempotent=True,
-            expected_statuses=(202,),
-            timeout=timeout,
-        )
-        return PromoteView.from_dict(data)
-
-    def query_promote(self, session_id: str, promote_key: str) -> PromoteView:
-        """Query promote state via ``GET /sandproof/lifecycle/sessions/{session}/promote/{promote_key}``."""
-        seg = _path_segment(session_id, "session_id")
-        key_seg = _path_segment(promote_key, "promote_key")
-        _, _, data = self.transport.request_json(
-            "GET",
-            f"{LIFECYCLE_PREFIX}/sessions/{seg}/promote/{key_seg}",
-            headers=self._mgmt_headers(),
-            idempotent=True,
-            expected_statuses=(200,),
-        )
-        return PromoteView.from_dict(data)

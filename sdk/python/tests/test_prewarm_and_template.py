@@ -161,7 +161,7 @@ class PrewarmAndTemplateConfigTests(unittest.TestCase):
         self.assertNotIn("prewarm_template", _collect_init_kwargs(args_up_default))
 
     def test_init_persists_prewarm_template_and_defaults_from_snapshot_dir(self):
-        with tempfile.TemporaryDirectory(dir="/tmp", prefix="vn-init-pw-") as tmp:
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="vnpw-") as tmp:
             tmp_path = Path(tmp)
             tpl_dir = tmp_path / "tpl"
             tpl_dir.mkdir()

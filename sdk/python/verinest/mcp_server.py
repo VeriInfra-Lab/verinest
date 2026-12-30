@@ -1,8 +1,8 @@
 """Native JSON-RPC 2.0 stdio MCP server for VeriNest.
 
-Exposes Mode 1 sandbox lifecycle/data operations and Mode 2 speculative
-branching/promotion over newline-delimited JSON-RPC 2.0 on stdin/stdout.
-All diagnostics go strictly to stderr so stdout remains valid JSON-RPC.
+Exposes Mode 1 sandbox lifecycle/data operations over newline-delimited
+JSON-RPC 2.0 on stdin/stdout. All diagnostics go strictly to stderr so stdout
+remains valid JSON-RPC.
 """
 
 from __future__ import annotations
@@ -11,8 +11,8 @@ import json
 import sys
 from typing import Any, TextIO
 
-from .client import BranchHandle, VeriNestClient, Sandbox, SpeculativeBatch
-from .protocol import PromoteDiffManifest, VeriNestError, VeriNestNotFoundError
+from .client import VeriNestClient, Sandbox
+from .protocol import VeriNestError, VeriNestNotFoundError
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
@@ -171,66 +171,6 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
-    {
-        "name": "sandbox_branch_speculate",
-        "description": (
-            "Mode 2: spawn N speculative branches from a running parent sandbox "
-            "using the server's branch-batches extension."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "count": {"type": "integer", "minimum": 1, "maximum": 64},
-                "sandbox_id": {"type": "string"},
-                "name": {"type": "string"},
-                "checkpoint": {"type": "string", "default": "default"},
-                "batch_name": {"type": "string"},
-            },
-            "required": ["count"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "sandbox_promote",
-        "description": (
-            "Mode 2: promote a winning branch from a speculative batch and cleanly "
-            "close losing sibling branches."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "winner_branch_id": {"type": "string"},
-                "batch_id": {"type": "string"},
-                "batch_name": {"type": "string"},
-                "close_losers": {"type": "boolean", "default": True},
-                "restore_parent": {"type": "boolean", "default": False},
-            },
-            "required": ["winner_branch_id"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "verinest_promote",
-        "description": (
-            "Mode 2 -> Mode 1: durably promote a winning branch/snapshot into a "
-            "Mode 1 sandbox with an optional canonical PromoteDiffManifest."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "sandbox_id": {"type": "string"},
-                "name": {"type": "string"},
-                "winner_branch_id": {"type": "integer", "minimum": 1},
-                "winner_snapshot_id": {"type": "integer", "minimum": 1},
-                "expected_accepted_version": {"type": "integer", "minimum": 1},
-                "diff_manifest": {"type": "object"},
-                "window": {"type": "integer", "minimum": 1},
-                "sequence": {"type": "integer", "minimum": 1},
-            },
-            "required": ["winner_branch_id", "winner_snapshot_id"],
-            "additionalProperties": False,
-        },
-    },
 ]
 
 
@@ -270,9 +210,6 @@ class VeriNestMcpServer:
         self._initialized = False
         self._named_sandboxes: dict[str, Sandbox] = {}
         self._sandboxes_by_id: dict[str, Sandbox] = {}
-        self._batches: dict[str, SpeculativeBatch] = {}
-        self._named_batches: dict[str, str] = {}
-        self._last_batch_id: str | None = None
 
     def _register_sandbox(self, sandbox: Sandbox, *, name: str | None = None) -> None:
         self._sandboxes_by_id[sandbox.sandbox_id] = sandbox
@@ -306,28 +243,6 @@ class VeriNestMcpServer:
 
         raise VeriNestNotFoundError(
             f"no active sandbox bound to name {alias!r}; call sandbox_create or pass sandbox_id"
-        )
-
-    def _resolve_batch(
-        self,
-        *,
-        batch_id: str | None,
-        batch_name: str | None,
-        winner_branch_id: str,
-    ) -> SpeculativeBatch:
-        if batch_id and batch_id in self._batches:
-            return self._batches[batch_id]
-        if batch_name and batch_name in self._named_batches:
-            resolved_id = self._named_batches[batch_name]
-            if resolved_id in self._batches:
-                return self._batches[resolved_id]
-        for batch in self._batches.values():
-            if any(b.sandbox_id == winner_branch_id for b in batch.branches):
-                return batch
-        if self._last_batch_id and self._last_batch_id in self._batches:
-            return self._batches[self._last_batch_id]
-        raise VeriNestNotFoundError(
-            f"no speculative batch found containing branch {winner_branch_id!r}"
         )
 
     def _call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -450,109 +365,6 @@ class VeriNestMcpServer:
             except VeriNestError as exc:
                 payload["readyz_error"] = str(exc)
             return payload
-
-        if name == "sandbox_branch_speculate":
-            count = args.get("count")
-            if not isinstance(count, int) or count <= 0:
-                raise ValueError("sandbox_branch_speculate requires positive integer 'count'")
-            sb = self._resolve_sandbox(
-                sandbox_id=args.get("sandbox_id"),
-                name=args.get("name"),
-                allow_auto_create=False,
-            )
-            checkpoint = str(args.get("checkpoint") or "default")
-            batch = sb.speculate(count=count, checkpoint=checkpoint)
-            self._batches[batch.batch_id] = batch
-            self._last_batch_id = batch.batch_id
-            batch_name = args.get("batch_name")
-            if isinstance(batch_name, str) and batch_name:
-                self._named_batches[batch_name] = batch.batch_id
-            for branch in batch.branches:
-                self._register_sandbox(branch)
-            return batch.to_dict()
-
-        if name == "sandbox_promote":
-            winner_id = args.get("winner_branch_id")
-            if not isinstance(winner_id, str) or not winner_id:
-                raise ValueError("sandbox_promote requires non-empty 'winner_branch_id'")
-            batch = self._resolve_batch(
-                batch_id=args.get("batch_id"),
-                batch_name=args.get("batch_name"),
-                winner_branch_id=winner_id,
-            )
-            result = batch.promote(
-                winner_id,
-                close_losers=bool(args.get("close_losers", True)),
-                restore_parent=bool(args.get("restore_parent", False)),
-            )
-            for closed_id in result.closed_branches:
-                self._sandboxes_by_id.pop(closed_id, None)
-            if isinstance(result.winner, BranchHandle):
-                self._register_sandbox(result.winner)
-            return result.to_dict()
-
-        if name == "verinest_promote":
-            winner_branch_id = args.get("winner_branch_id")
-            winner_snapshot_id = args.get("winner_snapshot_id")
-            if (
-                isinstance(winner_branch_id, bool)
-                or not isinstance(winner_branch_id, int)
-                or winner_branch_id <= 0
-            ):
-                raise ValueError(
-                    "verinest_promote requires positive integer 'winner_branch_id'"
-                )
-            if (
-                isinstance(winner_snapshot_id, bool)
-                or not isinstance(winner_snapshot_id, int)
-                or winner_snapshot_id <= 0
-            ):
-                raise ValueError(
-                    "verinest_promote requires positive integer 'winner_snapshot_id'"
-                )
-            expected_version = args.get("expected_accepted_version")
-            if expected_version is not None and (
-                isinstance(expected_version, bool)
-                or not isinstance(expected_version, int)
-                or expected_version <= 0
-            ):
-                raise ValueError(
-                    "verinest_promote 'expected_accepted_version' must be a positive integer"
-                )
-            window = args.get("window")
-            sequence = args.get("sequence")
-            if (window is None) != (sequence is None):
-                raise ValueError(
-                    "verinest_promote 'window' and 'sequence' must both be provided or both omitted"
-                )
-            if window is not None and (
-                isinstance(window, bool) or not isinstance(window, int) or window <= 0
-            ):
-                raise ValueError("verinest_promote 'window' must be a positive integer")
-            if sequence is not None and (
-                isinstance(sequence, bool) or not isinstance(sequence, int) or sequence <= 0
-            ):
-                raise ValueError("verinest_promote 'sequence' must be a positive integer")
-            raw_manifest = args.get("diff_manifest")
-            manifest = (
-                PromoteDiffManifest.from_dict(raw_manifest)
-                if raw_manifest is not None
-                else None
-            )
-            sb = self._resolve_sandbox(
-                sandbox_id=args.get("sandbox_id"),
-                name=args.get("name"),
-                allow_auto_create=False,
-            )
-            view = sb.promote(
-                winner_branch_id=winner_branch_id,
-                winner_snapshot_id=winner_snapshot_id,
-                diff_manifest=manifest,
-                expected_accepted_version=expected_version,
-                window=window,
-                sequence=sequence,
-            )
-            return view.to_dict()
 
         raise KeyError(f"unknown tool: {name}")
 

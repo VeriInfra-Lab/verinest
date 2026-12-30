@@ -1,11 +1,8 @@
 """VeriNest Python SDK, unified CLI, local ops bootstrapper, and stdio MCP server."""
 
 from .client import (
-    BranchHandle,
     VeriNestClient,
-    PromoteResult,
     Sandbox,
-    SpeculativeBatch,
 )
 from .protocol import (
     VeriNestAdmissionLimitError,
@@ -37,7 +34,6 @@ __version__ = "0.3.0"
 
 __all__ = [
     "__version__",
-    "BranchHandle",
     "VeriNestAdmissionLimitError",
     "VeriNestAuthError",
     "VeriNestCapacityError",
@@ -55,7 +51,6 @@ __all__ = [
     "IdlePolicy",
     "NodeReadyStatus",
     "OperationKey",
-    "PromoteResult",
     "PublicAcceptance",
     "ReadyStatus",
     "ResourceSnapshot",
@@ -64,5 +59,4 @@ __all__ = [
     "SandboxCounts",
     "SandboxSummary",
     "SessionStatus",
-    "SpeculativeBatch",
 ]

@@ -221,9 +221,14 @@ def guest_path(root, name):
 
 def install_platform(root, envd, busybox, dns_servers=None, *, rust_guest=None, commands=None):
     release = guest_path(root, "/etc/os-release")
+    if not release.exists():
+        release = guest_path(root, "/usr/lib/os-release")
     if release.stat().st_size > 8192:
         raise InvalidTemplate("os-release limit")
-    os_id = next((line[3:].strip('"') for line in release.read_text().splitlines() if line.startswith("ID=")), "")
+    os_id = next(
+        (line[3:].strip().strip('"\'') for line in release.read_text().splitlines() if line.startswith("ID=")),
+        "",
+    )
     if not os_id:
         raise InvalidTemplate("os-release missing ID field")
     passwd = guest_path(root, "/etc/passwd")

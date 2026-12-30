@@ -107,8 +107,16 @@ class CompleteRegistryFixtureTests(unittest.TestCase):
                     self.assertEqual((transfers['max_transfers'], transfers['max_transfers_per_vm'],
                                       transfers['control_reserve']), (8, expected, 1))
                     path=root / str(index) / 'host.json'
-                    path.write_text(json.dumps(dict(native=native,inbox={},internal={},
-                                                    template_cache={},artifact_source={})))
+                    path.write_text(json.dumps(dict(
+                        native=native,
+                        inbox={},
+                        protected_bootstrap_path="",
+                        source_observation={},
+                        capture={},
+                        internal={},
+                        template_cache={},
+                        artifact_source={},
+                    )))
                     path.chmod(0o600)
                 private=kwargs['private_builds']
                 self.assertEqual(private['policy'], {field:settings[1][field] for field in

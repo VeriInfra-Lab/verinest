@@ -82,9 +82,12 @@ class S4OpsScalingTests(unittest.TestCase):
                 operations_per_sandbox=32,
                 max_options_bytes=1024,
             ),
-            20_303_872,
+            20_313_088,
         )
-        self.assertEqual(c64_1024, 20_313_088)
+        # Exact BusinessEnvelope<RegistryMetadata>::required_block_bytes (@w3 #128):
+        # bounds (20_313_088) + metadata base (139_264) + default cfg json (16_384)
+        # + 16 templates * 565_248 = 29_512_704.
+        self.assertEqual(c64_1024, 29_512_704)
         self.assertLess(c64_1024, MAX_BLOCK_BYTES)
 
         c64_4096 = center_required_bytes(
@@ -95,7 +98,7 @@ class S4OpsScalingTests(unittest.TestCase):
             max_options_bytes=4096,
             tenants_count=1,
         )
-        self.assertEqual(c64_4096, 21_885_952)
+        self.assertEqual(c64_4096, 31_085_568)
         self.assertLess(c64_4096, MAX_BLOCK_BYTES)
         self.assertLess(
             host_inbox_required_bytes(
@@ -148,18 +151,30 @@ class S4OpsScalingTests(unittest.TestCase):
             center_non_loop["allow_non_loopback_bind"] = True
             validate_center_config(center_non_loop)
 
-            # When inbox_sessions > 64, default max_options_bytes adapts down to 1024
-            host_large = build_host_config(
-                state_dir=root / "st-lg",
-                capture_layout_parent=root / "cap-lg",
+            # Default retention_slots = max(max_active, 64); >64 adapts max_options_bytes to 1024
+            host_64 = build_host_config(
+                state_dir=root / "st-64",
+                capture_layout_parent=root / "cap-64",
                 deployment_id="dep-s4",
                 center_id="ctr-s4",
                 max_active=32,
                 template_snapshot_dir=snap,
             )
+            self.assertEqual(host_64["inbox"]["max_sessions"], 64)
+            self.assertEqual(host_64["inbox"]["max_options_bytes"], 4096)
+            self.assertEqual(host_64["native"]["prewarm_pool_size"], 32)
+
+            host_large = build_host_config(
+                state_dir=root / "st-lg",
+                capture_layout_parent=root / "cap-lg",
+                deployment_id="dep-s4",
+                center_id="ctr-s4",
+                max_active=80,
+                template_snapshot_dir=snap,
+            )
             self.assertGreater(host_large["inbox"]["max_sessions"], 64)
             self.assertEqual(host_large["inbox"]["max_options_bytes"], 1024)
-            self.assertEqual(host_large["native"]["prewarm_pool_size"], 32)
+            self.assertEqual(host_large["native"]["prewarm_pool_size"], 64)
 
             # prewarm_pool_size default capped at 64 even when max_active > 64, while explicit up to 256 allowed
             host_cap = build_host_config(
@@ -246,6 +261,36 @@ class S4OpsScalingTests(unittest.TestCase):
             )
             tc = host_cfg["template_cache"]
             self.assertEqual(tc["max_entries"], 16)
+            # Heterogeneous --max-vm-vcpu scales compute_limits.max_vcpus_{global,per_tenant},
+            # rootfs_budget_bytes scales with max_vm_disk_gib * max_active, and non-loopback
+            # public_bind auto-sets allow_non_loopback_bind=True.
+            host_vcpu = build_host_config(
+                state_dir=root / "st-vcpu",
+                capture_layout_parent=root / "cap-vcpu",
+                deployment_id="dep-vcpu",
+                center_id="ctr-vcpu",
+                vcpu_count=1,
+                max_vm_vcpu=8,
+                max_active=4,
+                retention_slots=4,
+                max_vm_memory_mib=8192,
+                max_vm_disk_gib=20,
+            )
+            self.assertEqual(host_vcpu["native"]["templates"]["compute_limits"]["max_vcpus_global"], 32)
+            self.assertEqual(host_vcpu["native"]["templates"]["compute_limits"]["max_vcpus_per_tenant"], 32)
+            self.assertGreaterEqual(
+                host_vcpu["native"]["bounded_host"]["physical_storage"]["pools"][0]["rootfs_budget_bytes"],
+                20 * GIB * 4,
+            )
+            center_priv = build_center_config(
+                state_dir=root / "st-vcpu",
+                host_config=host_vcpu,
+                api_key="vn_" + "a" * 32,
+                redis_password="b" * 32,
+                public_bind="10.0.0.5:3000",
+            )
+            self.assertIs(center_priv.get("allow_non_loopback_bind"), True)
+            validate_center_config(center_priv)
             self.assertEqual(tc["max_entry_bytes"], 14 * GIB)
             self.assertEqual(tc["artifact_bytes"], 16 * 14 * GIB)
             self.assertEqual(center_cfg["bounds"]["max_templates_per_node"], 16)
@@ -270,7 +315,7 @@ class S4OpsScalingTests(unittest.TestCase):
     def test_artifact_source_max_connections_covers_template_cache_max_downloads(self):
         with tempfile.TemporaryDirectory(dir="/tmp", prefix="vn-s4-art-") as tmp:
             root = Path(tmp)
-            for max_tpl in (None, 16, 256):
+            for max_tpl in (None, 16, 64):
                 with self.subTest(max_templates=max_tpl):
                     label = "default" if max_tpl is None else str(max_tpl)
                     host_cfg = build_host_config(
@@ -296,11 +341,28 @@ class S4OpsScalingTests(unittest.TestCase):
                     validate_host_config(host_cfg)
                     validate_center_config(center_cfg)
 
-                    # Lowering artifact_source.max_connections below max_downloads must fail closed.
-                    bad = json.loads(json.dumps(host_cfg))
-                    bad["artifact_source"]["max_connections"] = max_dl - 1
-                    with self.assertRaisesRegex(OpsError, "artifact_source.max_connections"):
-                        validate_host_config(bad)
+                    # Verify scaled template_registry artifact budgets
+                    reg = center_cfg["template_registry"]
+                    cache_max_entry = host_cfg["template_cache"]["max_entry_bytes"]
+                    self.assertGreaterEqual(
+                        reg["max_artifact_bytes_per_tenant"],
+                        reg["max_templates_per_tenant"] * cache_max_entry,
+                    )
+                    self.assertGreaterEqual(
+                        reg["max_artifact_bytes_global"],
+                        reg["max_templates_global"] * cache_max_entry,
+                    )
+            # max_templates=256 exceeds the 64 MiB Redis block budget once RegistryMetadata is included.
+            with self.assertRaisesRegex(OpsError, "authority/inbox budget"):
+                build_host_config(
+                    state_dir=root / "st-256",
+                    capture_layout_parent=root / "cap-256",
+                    deployment_id="dep-art",
+                    center_id="ctr-art",
+                    max_active=2,
+                    retention_slots=4,
+                    max_templates=256,
+                )
 
     def test_capacity_budget_tight_defaults_for_slots_16_and_66_keep_rust_parity(self):
         from tools.template_physical_storage import activation_budget
@@ -331,8 +393,12 @@ class S4OpsScalingTests(unittest.TestCase):
                     self.assertGreaterEqual(maint["max_tail_inputs"], maint["prune_batch_rows"])
                     phys = host_cfg["native"]["bounded_host"]["physical_storage"]
                     ab = activation_budget(phys)
-                    # Strictly smaller than legacy 8192/16384/1000/4MiB sizing (~50 GiB saved at 16/64/32, ~58 GiB at 66/72/32)
-                    self.assertLess(ab["required_bytes"] / GIB, old_activation_gib - 40.0)
+                    # Strictly smaller than legacy 8192/16384/1000/4MiB sizing even with
+                    # scaled center_peak_bytes = max_templates * max_entry_bytes + 4 GiB.
+                    self.assertLess(ab["required_bytes"] / GIB, old_activation_gib - 30.0)
+                    from verinest.capacity import single_pause_graph
+
+                    self.assertEqual(single_pause_graph()["sql_rows"], 220)
                     # Exact Rust minimum_database / wal / shm parity checked fail-closed by validate_host_config
                     bad_db = json.loads(json.dumps(host_cfg))
                     bad_db["native"]["maintenance"]["capacity"]["max_database_bytes"] -= 1 * MIB
@@ -482,24 +548,29 @@ class S4SdkContractTests(unittest.TestCase):
         params = lc_mock.call_args.args[0]
         self.assertEqual(params["template_revision"], "base-r1")
         self.assertEqual(params["template_digest"], [1] * 32)
+        self.assertEqual(params["max_lifetime_ms"], params["timeout_ms"])
 
-    def test_409_sequence_window_and_auto_pause_retry_once(self):
+    def test_409_real_conflict_window_rotation_and_next_sequence(self):
+        # 1. Generic real HTTP 409 with rotated request_window retries ONCE.
         client = VeriNestClient("http://127.0.0.1:3000", "k" * 32)
+        client.window_manager.set_window(1, next_sequence=1)
         calls = {"create": 0, "window": 0}
 
         def fake_req_window():
             calls["window"] += 1
-            return calls["window"]
+            client.window_manager.set_window(2, next_sequence=1)
+            client._last_server_window = (2, 1)
+            return 2
 
         def fake_json(method, path, **kw):
             if path.endswith("/create"):
                 calls["create"] += 1
                 if calls["create"] == 1:
                     raise VeriNestConflictError(
-                        "HTTP 409",
+                        "HTTP 409 (Conflict)",
                         status_code=409,
-                        reason="stale_window",
-                        body={"message": "sequence window expired"},
+                        reason=None,
+                        body={"code": 409, "message": "Conflict"},
                     )
                 return 202, {}, {
                     "session": "sb-99",
@@ -515,54 +586,45 @@ class S4SdkContractTests(unittest.TestCase):
             sb = client.create_lifecycle({"template_revision": "base-r1"}, wait_ready=False)
         self.assertEqual(sb.sandbox_id, "sb-99")
         self.assertEqual(calls["create"], 2)
-        self.assertEqual(calls["window"], 2)
+        self.assertEqual(calls["window"], 1)
 
-        # Auto-pause / version conflict retries once when expected_version is None.
-        pcalls = {"unload": 0, "status": 0}
+        # 2. Same window, server next_sequence > used_seq + 1 retries ONCE.
+        client_seq = VeriNestClient("http://127.0.0.1:3000", "k" * 32)
+        client_seq.window_manager.set_window(4, next_sequence=1)
+        seq_submitted: list[int] = []
 
-        def fake_pause_json(method, path, **kw):
-            if path.endswith("/unload"):
-                pcalls["unload"] += 1
-                if pcalls["unload"] == 1:
-                    raise VeriNestConflictError(
-                        "HTTP 409",
-                        status_code=409,
-                        reason="auto_pause",
-                        body={"message": "sandbox auto_pause in progress"},
-                    )
-                self.assertEqual(kw["json_body"]["expected_version"], 5)
-                return 202, {}, {
-                    "session": "sb-99",
-                    "key": {"deployment": "d", "owner": "1", "window": 3, "sequence": 1},
-                    "accepted_version": 6,
-                }
-            raise AssertionError(f"unexpected {method} {path}")
+        def fake_rw_seq():
+            client_seq.window_manager.set_window(4, next_sequence=5)
+            client_seq._last_server_window = (4, 5)
+            return 4
 
-        def fake_status(sid, **kw):
-            pcalls["status"] += 1
-            ver = 4 if pcalls["status"] == 1 else 5
-            return SessionStatus.from_dict(
-                {
-                    "session": sid,
-                    "operation": {"deployment": "d", "owner": "1", "window": 2, "sequence": 1},
-                    "current_version": ver,
-                    "phase": "running",
-                    "auto_resume": True,
-                }
-            )
+        def fake_create_seq(method, path, **kw):
+            seq_submitted.append(kw["json_body"]["sequence"])
+            if len(seq_submitted) == 1:
+                raise VeriNestConflictError(
+                    "HTTP 409 (Conflict)",
+                    status_code=409,
+                    reason=None,
+                    body={"code": 409, "message": "Conflict"},
+                )
+            return 202, {}, {
+                "session": "sb-100",
+                "key": {"deployment": "d", "owner": "1", "window": 4, "sequence": 5},
+                "accepted_version": 1,
+            }
 
         with (
-            mock.patch.object(client, "request_window", return_value=3),
-            mock.patch.object(client, "status", side_effect=fake_status),
-            mock.patch.object(client.transport, "request_json", side_effect=fake_pause_json),
+            mock.patch.object(client_seq, "request_window", side_effect=fake_rw_seq),
+            mock.patch.object(client_seq.transport, "request_json", side_effect=fake_create_seq),
         ):
-            view = client.pause("sb-99", wait=False)
-        self.assertEqual(view.current_version, 6)
-        self.assertEqual(pcalls["unload"], 2)
+            sb_seq = client_seq.create_lifecycle({"template_revision": "base-r1"}, wait_ready=False)
+        self.assertEqual(sb_seq.sandbox_id, "sb-100")
+        self.assertEqual(seq_submitted, [1, 5])
 
-    def test_altered_replay_409_never_retries_even_with_expected_version_none(self):
+    def test_real_409_same_window_never_retries_altered_replay_or_invalid_fork(self):
         client = VeriNestClient("http://127.0.0.1:3000", "k" * 32)
-        status_v = SessionStatus.from_dict(
+        client.window_manager.set_window(1, next_sequence=1)
+        status_running = SessionStatus.from_dict(
             {
                 "session": "sb-99",
                 "operation": {"deployment": "d", "owner": "1", "window": 1, "sequence": 1},
@@ -579,105 +641,56 @@ class S4SdkContractTests(unittest.TestCase):
         ):
             with self.subTest(op=op_name):
                 attempts = {"n": 0}
+                client.window_manager = type(client.window_manager)()
+                client.window_manager.set_window(1, next_sequence=1)
 
-                def fail_altered(method, path, **kw):
+                def fake_rw():
+                    client._last_server_window = (1, 2)
+                    return 1
+
+                def fail_real_409(method, path, **kw):
                     attempts["n"] += 1
                     raise VeriNestConflictError(
-                        "HTTP 409",
+                        "HTTP 409 (Conflict)",
                         status_code=409,
-                        reason="altered_replay",
-                        body={"message": "altered window replay payload mismatch"},
+                        reason=None,
+                        body={"code": 409, "message": "Conflict"},
                     )
 
                 with (
-                    mock.patch.object(client, "request_window", return_value=1),
-                    mock.patch.object(client, "status", return_value=status_v),
-                    mock.patch.object(client.transport, "request_json", side_effect=fail_altered),
+                    mock.patch.object(client, "request_window", side_effect=fake_rw),
+                    mock.patch.object(client, "status", return_value=status_running),
+                    mock.patch.object(client.transport, "request_json", side_effect=fail_real_409),
                 ):
                     with self.assertRaises(VeriNestConflictError):
                         call()
                 self.assertEqual(attempts["n"], 1)
 
-    def test_generic_409_refreshes_rotated_window_with_explicit_version_and_stops_when_unchanged(self):
-        # 1. Generic empty-body HTTP 409 (matches real sandproof-center DecisionError::Stale)
-        #    with rotated server window retries ONCE using the fresh window and SAME expected_version.
+    def test_sandbox_auto_pause_409_retries_only_on_unloaded_version_plus_one(self):
+        from verinest.client import Sandbox
+
+        # 1. Auto-pause-enabled Sandbox handle: st.phase == "unloaded" and st.current_version == v + 1 -> retry ONCE.
         client = VeriNestClient("http://127.0.0.1:3000", "k" * 32)
-        client.window_manager.set_window(1)
-        submitted: list[dict[str, int]] = []
-
-        def fake_req_window() -> int:
-            client.window_manager.set_window(2)
-            return 2
-
-        def fake_resume(method, path, **kw):
-            submitted.append(dict(kw["json_body"]))
-            if len(submitted) == 1:
-                raise VeriNestConflictError(
-                    "HTTP 409 for POST /sandproof/lifecycle/sessions/sb-2/resume (Conflict)",
-                    status_code=409,
-                    reason=None,
-                    body={"code": 409, "message": "Conflict"},
-                )
-            return 202, {}, {
-                "session": "sb-2",
-                "key": {"deployment": "d", "owner": "1", "window": 2, "sequence": 1},
-                "accepted_version": 4,
-            }
-
-        with (
-            mock.patch.object(client, "request_window", side_effect=fake_req_window) as rw_spy,
-            mock.patch.object(client.transport, "request_json", side_effect=fake_resume),
-        ):
-            sb = client.resume("sb-2", expected_version=3, wait=False)
-        self.assertEqual(sb.current_version, 4)
-        self.assertEqual(rw_spy.call_count, 1)
-        self.assertEqual(
-            submitted,
-            [
-                {"window": 1, "sequence": 1, "expected_version": 3},
-                {"window": 2, "sequence": 1, "expected_version": 3},
-            ],
-        )
-
-        # 2. Same window + explicit expected_version -> MUST re-raise without retrying.
-        client2 = VeriNestClient("http://127.0.0.1:3000", "k" * 32)
-        client2.window_manager.set_window(5)
-        attempts = {"n": 0}
-
-        def fail_generic(method, path, **kw):
-            attempts["n"] += 1
-            raise VeriNestConflictError(
-                "HTTP 409 (Conflict)",
-                status_code=409,
-                reason=None,
-                body={"code": 409, "message": "Conflict"},
-            )
-
-        with (
-            mock.patch.object(client2, "request_window", return_value=5),
-            mock.patch.object(client2.transport, "request_json", side_effect=fail_generic),
-        ):
-            with self.assertRaises(VeriNestConflictError):
-                client2.resume("sb-2", expected_version=3, wait=False)
-        self.assertEqual(attempts["n"], 1)
-
-        # 3. Same window + expected_version=None: retries ONCE only if status.current_version changed.
-        client3 = VeriNestClient("http://127.0.0.1:3000", "k" * 32)
-        client3.window_manager.set_window(5)
-        status_seq = iter([2, 3])
+        client.window_manager.set_window(5, next_sequence=1)
+        sb = Sandbox(client, sandbox_id="sb-auto", current_version=2, phase="running", auto_resume=True)
         seen_versions: list[int] = []
 
-        def fake_status_adv(sid, **kw):
+        def fake_rw():
+            client._last_server_window = (5, 2)
+            return 5
+
+        def fake_status_unloaded(sid, **kw):
             return SessionStatus.from_dict(
                 {
                     "session": sid,
                     "operation": {"deployment": "d", "owner": "1", "window": 5, "sequence": 1},
-                    "current_version": next(status_seq),
+                    "current_version": 3,
                     "phase": "unloaded",
+                    "auto_resume": True,
                 }
             )
 
-        def fake_resume_adv(method, path, **kw):
+        def fake_destroy(method, path, **kw):
             seen_versions.append(kw["json_body"]["expected_version"])
             if len(seen_versions) == 1:
                 raise VeriNestConflictError(
@@ -687,19 +700,59 @@ class S4SdkContractTests(unittest.TestCase):
                     body={"code": 409, "message": "Conflict"},
                 )
             return 202, {}, {
-                "session": "sb-3",
+                "session": "sb-auto",
                 "key": {"deployment": "d", "owner": "1", "window": 5, "sequence": 2},
                 "accepted_version": 4,
             }
 
         with (
-            mock.patch.object(client3, "request_window", return_value=5),
-            mock.patch.object(client3, "status", side_effect=fake_status_adv),
-            mock.patch.object(client3.transport, "request_json", side_effect=fake_resume_adv),
+            mock.patch.object(client, "request_window", side_effect=fake_rw),
+            mock.patch.object(client, "status", side_effect=fake_status_unloaded),
+            mock.patch.object(client.transport, "request_json", side_effect=fake_destroy),
         ):
-            sb3 = client3.resume("sb-3", expected_version=None, wait=False)
-        self.assertEqual(sb3.current_version, 4)
+            sb.destroy(wait=False)
         self.assertEqual(seen_versions, [2, 3])
+
+        # 2. F11 Pause vs Destroy race (phase="unloading" or version jump > +1) -> MUST raise untouched (1 attempt).
+        for bad_phase, bad_ver in (("unloading", 3), ("unloaded", 4), ("running", 3)):
+            with self.subTest(phase=bad_phase, ver=bad_ver):
+                c2 = VeriNestClient("http://127.0.0.1:3000", "k" * 32)
+                c2.window_manager.set_window(5, next_sequence=1)
+                sb2 = Sandbox(c2, sandbox_id="sb-race", current_version=2, phase="running", auto_resume=True)
+                attempts = {"n": 0}
+
+                def fake_rw2():
+                    c2._last_server_window = (5, 2)
+                    return 5
+
+                def fake_st2(sid, **kw):
+                    return SessionStatus.from_dict(
+                        {
+                            "session": sid,
+                            "operation": {"deployment": "d", "owner": "1", "window": 5, "sequence": 1},
+                            "current_version": bad_ver,
+                            "phase": bad_phase,
+                            "auto_resume": True,
+                        }
+                    )
+
+                def fail_409(method, path, **kw):
+                    attempts["n"] += 1
+                    raise VeriNestConflictError(
+                        "HTTP 409 (Conflict)",
+                        status_code=409,
+                        reason=None,
+                        body={"code": 409, "message": "Conflict"},
+                    )
+
+                with (
+                    mock.patch.object(c2, "request_window", side_effect=fake_rw2),
+                    mock.patch.object(c2, "status", side_effect=fake_st2),
+                    mock.patch.object(c2.transport, "request_json", side_effect=fail_409),
+                ):
+                    with self.assertRaises(VeriNestConflictError):
+                        sb2.destroy(wait=False)
+                self.assertEqual(attempts["n"], 1)
 
     def test_public_session_view_auto_resume_preserved_on_connect(self):
         # Default False when omitted

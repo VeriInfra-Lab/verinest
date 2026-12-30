@@ -20,66 +20,82 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
+import sys
 
-MIB = 1024 * 1024
-_physical_storage = _runpy.run_path(
-    str(Path(__file__).resolve().parents[2] / "tools/template_physical_storage.py")
-)
-_envelope = _physical_storage["envelope"]
-activation_budget = _physical_storage["activation_budget"]
+_SDK_PYTHON = str(Path(__file__).resolve().parents[2] / "sdk" / "python")
+if _SDK_PYTHON not in sys.path:
+    sys.path.insert(0, _SDK_PYTHON)
+
+from verinest import capacity as _vn_capacity
+
+MIB = _vn_capacity.MIB
+_envelope = _vn_capacity.physical_envelope
+activation_budget = _vn_capacity.physical_activation_budget
 
 
 def maintenance_profile(*,slots,inbox_sessions,checkpoint_tail_inputs):
     """Stage1 test DTO: size the retained N=8 graph for this producer's M.
 
-    Derived from controller/capacity.rs, not an admission authority. Original
-    Rust configuration/SQL/physical validation must still accept these inputs.
+    Derived from the unified ``verinest.capacity`` module (matching
+    ``controller/capacity.rs``), not an admission authority. Original Rust
+    configuration/SQL/physical validation must still accept these inputs.
     Conservatively charge 128 historical results for bytes; the original
     128 total active-plus-retired result guard remains unchanged.
     """
     if type(inbox_sessions) is not int or not 1<=inbox_sessions<=4096:
         raise ValueError('explicit original producer inbox session bound required')
     power=lambda value:1<<(value-1).bit_length()
-    rounded=lambda value:(value+MIB-1)//MIB*MIB
-    c=inbox_sessions;r=128;n=8;scalar=4096;input_bytes=8192
-    # N=8: current 16-logical/94-record/142-reference single_pause_graph
-    # times (N-2), plus 2*N*N plan references; includes original Continue.
-    records=564;references=980;copies=108;attempts=384;logical=96;sql_rows=1314
+    c=inbox_sessions;r=128;n=8;scalar=_vn_capacity.SCALAR_BYTES;input_bytes=8192
+    g=_vn_capacity.graph(n)
     policy_bytes=input_bytes-scalar
     base=1+slots+2
-    checkpoint=power((base+6+c*(records+references+2))*scalar
-        +c*copies*policy_bytes+r*(scalar+input_bytes+64))
+    checkpoint=power((base+6+c*(g['records']+g['references']+2))*scalar
+        +c*g['policy_copies']*policy_bytes+r*(scalar+input_bytes+64))
     source_rows=c*(n-2)
-    rows=max(4096,power(c*sql_rows+10+slots+r+source_rows+1))
+    rows=max(4096,power(c*g['sql_rows']+10+slots+r+source_rows+1))
     value_bytes=16*MIB;receipt_bytes=16384
-    lease=(attempts+logical)*(input_bytes+scalar)+3*attempts*receipt_bytes \
-        +4*input_bytes+3*65536+sql_rows*scalar
+    lease=_vn_capacity.sql_lease(g,max_input_bytes=input_bytes,max_receipt_bytes=receipt_bytes)
     # Actual shared producer limits: options=4096, profile=65536,
     # manifest=262144, raw work/configuration=65536 each. HOST24 keeps one
     # bounded SourceWork per row, including its explicit 4096-byte producer/
     # consumer release-fact reserve, not one growing global 16 MiB blob.
-    inbox=c*(4*4096+n*8192+2*262144+65536+4*8192)+8192
+    inbox=_vn_capacity.host_inbox_required_bytes(
+        max_sessions=c,
+        max_operations_per_session=n,
+        max_options_bytes=4096,
+        max_profile_bytes=65536,
+        max_manifest_bytes=262144,
+    )
     source_record=65536+4*65536+8192+131072+4*16384+4096+8192+4096
     sources=8192+source_rows*source_record+48+source_rows*80
     fixed=inbox+48+sources+(r+slots+32)*scalar
     sql_bytes=power(fixed+c*lease)
     tail_bytes=4*MIB;page=4096
-    minimum_database=8*(sql_bytes+2*checkpoint+2*tail_bytes) \
-        +(8*(rows+2*checkpoint_tail_inputs+2)+64)*page
-    database=power(minimum_database)
-    frame=page+24
-    wal=rounded(32+(database//page)*frame+65536+frame)
-    frames=(wal+frame-1)//frame
-    shm=rounded(max(1,(frames+4061)//4062)*32768)
     scratch=2*checkpoint
+    db_env=_vn_capacity.compute_sqlite_envelope(
+        max_sql_bytes=sql_bytes,
+        max_checkpoint_bytes=checkpoint,
+        max_tail_bytes=tail_bytes,
+        max_sql_rows=rows,
+        max_tail_inputs=checkpoint_tail_inputs,
+        checkpoint_scratch_bytes=scratch,
+        page=page,
+    )
+    database=power(db_env['minimum_database_bytes'])
+    # Recompute WAL/SHM against power-of-two database size.
+    frame=page+24
+    wal=((32+(database//page)*frame+65536+frame)+MIB-1)//MIB*MIB
+    frames=(wal+frame-1)//frame
+    shm=((max(1,(frames+4061)//4062)*32768)+MIB-1)//MIB*MIB
     capacity=dict(max_live_sandboxes=64,max_sql_rows=rows,max_sql_bytes=sql_bytes,
         max_sql_value_bytes=value_bytes,max_receipt_bytes=receipt_bytes,
-        max_transaction_inputs=4,max_transaction_bytes=32768,
+        max_transaction_inputs=_vn_capacity.DEFAULT_MAX_TRANSACTION_INPUTS,
+        max_transaction_bytes=_vn_capacity.DEFAULT_MAX_TRANSACTION_BYTES,
         max_database_bytes=database,max_wal_bytes=wal,max_shm_bytes=shm,
         checkpoint_scratch_bytes=scratch,max_online_storage_bytes=database+wal+shm+scratch)
     return dict(capacity=capacity,retention_ms=60000,max_operations_per_sandbox=n,
-        max_checkpoint_bytes=checkpoint,max_records=max(10000,power(base+c*records+r)),
-        max_references=max(1000000,power(c*(references+copies*policy_bytes)+r*policy_bytes)),
+        max_checkpoint_bytes=checkpoint,max_records=max(10000,power(base+c*g['records']+r)),
+        max_references=max(1000000,power(c*(g['references']+g['policy_copies']*policy_bytes)+r*policy_bytes)),
         max_tail_inputs=checkpoint_tail_inputs,max_tail_bytes=tail_bytes,
         max_input_bytes=input_bytes,prune_batch_rows=7),r
 
