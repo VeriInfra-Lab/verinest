@@ -163,6 +163,8 @@ struct MatrixState {
     reclaim_prepare_calls: usize,
     public_ipv4_ready: bool,
     saw_ipv4_configure_network: bool,
+    restore_deny_all_calls: usize,
+    plain_exec_deny_all_calls: usize,
     user_payload_bytes: Vec<u8>,
     sealed_payload_bytes: Option<Vec<u8>>,
     committed_payload_bytes: Option<Vec<u8>>,
@@ -472,6 +474,15 @@ impl WorkExecution for MatrixHost {
         if matches!(
             action.command.command(),
             core::Command::ConfigureNetwork {
+                policy: core::NetworkPolicy::DenyAll,
+                ..
+            }
+        ) {
+            st.restore_deny_all_calls = st.restore_deny_all_calls.saturating_add(1);
+        }
+        if matches!(
+            action.command.command(),
+            core::Command::ConfigureNetwork {
                 policy: core::NetworkPolicy::Ipv4 { .. },
                 ..
             }
@@ -506,6 +517,15 @@ impl WorkExecution for MatrixHost {
     ) -> Result<WorkReceipt<Self::Evidence>, WorkerTransportError> {
         let cut = classify_generic_command(action.command.command(), self.terminal_mode);
         let mut st = self.matrix.lock().unwrap();
+        if matches!(
+            action.command.command(),
+            core::Command::ConfigureNetwork {
+                policy: core::NetworkPolicy::DenyAll,
+                ..
+            }
+        ) {
+            st.plain_exec_deny_all_calls = st.plain_exec_deny_all_calls.saturating_add(1);
+        }
         if st.fail_prepare_for_abort
             && matches!(action.command.command(), core::Command::PrepareVm { .. })
         {
@@ -3478,5 +3498,93 @@ fn paused_fast_commit_reclaim_with_queued_destroy_dual_gen_abort() {
             .iter()
             .all(|(_, p)| *p == HostSlotPhase::Free),
         "dual-gen-paused-destroy: all host slots must be free"
+    );
+}
+
+#[test]
+fn speculative_resume_configure_network_deny_all_uses_restore_world_override() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("controller.db");
+    let base = base_state();
+    let matrix = Arc::new(Mutex::new(MatrixState {
+        user_payload_bytes: PAYLOAD.to_vec(),
+        ..MatrixState::default()
+    }));
+    let create = local::request();
+    let context = local::context();
+    let resume = make_resume_intent(&create);
+    let app = open_app_with_tx_inputs(
+        &db,
+        Arc::clone(&base),
+        Arc::clone(&matrix),
+        true,
+        false,
+        4,
+        16,
+    );
+    app.record_lifecycle_intent(&create, &context).unwrap();
+    app.establish_lifecycle_host_epoch().unwrap();
+    let sandbox = app
+        .advance_lifecycle_create_with_verification(
+            &create,
+            &context,
+            Some(local::fixture::template()),
+            local::fixture::compute(),
+            None,
+        )
+        .unwrap()
+        .local
+        .unwrap()
+        .sandbox;
+    let unload = prepare_unload(&app, &base, &create);
+    assert!(
+        app.advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
+            .unwrap()
+    );
+    for _ in 0..8 {
+        if app.pending_workflows().unwrap().is_empty() {
+            break;
+        }
+        let _ = app.advance_current_workflow(sandbox);
+    }
+    // Reset counters before Resume so only Resume's ConfigureNetwork(DenyAll) is counted.
+    {
+        let mut st = matrix.lock().unwrap();
+        st.restore_deny_all_calls = 0;
+        st.plain_exec_deny_all_calls = 0;
+    }
+    app.record_lifecycle_intent(&resume, &context).unwrap();
+    for _ in 0..8 {
+        if app
+            .lifecycle_pending_resumes(&resume.request.binding.node)
+            .unwrap()
+            .is_empty()
+        {
+            break;
+        }
+        let _ = app.advance_recorded_lifecycle_resume(
+            &resume,
+            &resume.request.binding.node,
+            local::fixture::compute(),
+        );
+        let _ = app.advance_current_workflow(sandbox);
+    }
+    assert!(
+        app.lifecycle_pending_resumes(&resume.request.binding.node)
+            .unwrap()
+            .is_empty(),
+        "Resume must complete cleanly"
+    );
+    let (restore_calls, plain_calls) = {
+        let st = matrix.lock().unwrap();
+        (st.restore_deny_all_calls, st.plain_exec_deny_all_calls)
+    };
+    assert_eq!(
+        restore_calls, 1,
+        "Resume ConfigureNetwork(DenyAll) must route through execute_lifecycle_restore_action"
+    );
+    assert_eq!(
+        plain_calls, 0,
+        "Resume ConfigureNetwork(DenyAll) must NEVER fall through to plain host.execute()"
     );
 }

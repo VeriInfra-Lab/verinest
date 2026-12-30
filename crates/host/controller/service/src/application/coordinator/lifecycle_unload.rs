@@ -402,7 +402,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         if let Some((work, permit)) = self.original_continue_execution_context(action)? {
             return Ok(host.execute_lifecycle_original_continue(action, &work, &permit));
         }
-        if let Some((work, permit)) = self.restore_execution_context(action)? {
+        if let Some((work, permit)) = self.restore_execution_context(action, world_override)? {
             return Ok(host.execute_lifecycle_restore_action(action, &work, permit.as_ref()));
         }
         if let Some(permit) = self.unlaunched_abort_permit(action)? {

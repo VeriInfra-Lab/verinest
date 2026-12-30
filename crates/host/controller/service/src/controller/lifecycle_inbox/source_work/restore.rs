@@ -902,6 +902,21 @@ impl ControllerJournal {
         &self,
         action: &WorkAction<core::EffectId>,
     ) -> Result<Option<RestoreWorkRequest>, JournalError> {
+        self.lifecycle_restore_action_work_in_world(action, None)
+    }
+
+    /// Like [`Self::lifecycle_restore_action_work`], but resolves
+    /// `world.logical_effect(&action.command.logical)` and validates the claim
+    /// against `world_override` when supplied (for speculatively previewed
+    /// stuttering steps such as `ConfigureNetwork(DenyAll)` coalesced right
+    /// after `PrepareVm` during `Resume` before `PrepareVm` commits to `SQLite`).
+    /// # Errors
+    /// Changed action origin, corrupt claims or missing material uses refuse.
+    pub fn lifecycle_restore_action_work_in_world(
+        &self,
+        action: &WorkAction<core::EffectId>,
+        world_override: Option<&core::World>,
+    ) -> Result<Option<RestoreWorkRequest>, JournalError> {
         if !matches!(
             action.command.command(),
             core::Command::PrepareVm {
@@ -913,7 +928,13 @@ impl ControllerJournal {
         ) {
             return Ok(None);
         }
-        let world = self.world()?;
+        let owned_world;
+        let world = if let Some(sim_world) = world_override {
+            sim_world
+        } else {
+            owned_world = self.world()?;
+            &owned_world
+        };
         let tx = self.journal.connection.unchecked_transaction()?;
         self.committed_world.check_identity(&tx)?;
         let sources = codec::load(&tx)?;
@@ -934,7 +955,7 @@ impl ControllerJournal {
         });
         let result = match record {
             Some(record) => {
-                validate_record(record, &world)?;
+                validate_record(record, world)?;
                 Some(work(record)?)
             }
             None => None,

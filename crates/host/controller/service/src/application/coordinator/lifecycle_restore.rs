@@ -228,11 +228,12 @@ impl<H: ControllerHost> ControllerApplication<H> {
     pub(super) fn restore_execution_context(
         &self,
         action: &WorkAction<core::EffectId>,
+        world_override: Option<&core::World>,
     ) -> Result<Option<RestoreExecution>, ApplicationError> {
         let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
         let Some(work) = inner
             .journal
-            .lifecycle_restore_action_work(action)
+            .lifecycle_restore_action_work_in_world(action, world_override)
             .map_err(map_journal)?
         else {
             return Ok(None);
@@ -248,7 +249,13 @@ impl<H: ControllerHost> ControllerApplication<H> {
         if !state.current || state.terminal {
             return Err(ApplicationError::OutcomeUnknown);
         }
-        let world = inner.journal.world().map_err(map_journal)?;
+        let owned_world;
+        let world = if let Some(sim_world) = world_override {
+            sim_world
+        } else {
+            owned_world = inner.journal.world().map_err(map_journal)?;
+            &owned_world
+        };
         let row = world
             .sandbox_record(action.command.command().sandbox())
             .ok_or(ApplicationError::OutcomeUnknown)?;
@@ -305,7 +312,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 return Ok(None);
             }
         }
-        let Some((work, Some(permit))) = self.restore_execution_context(action)? else {
+        let Some((work, Some(permit))) = self.restore_execution_context(action, None)? else {
             return Ok(None);
         };
         match host.execute_lifecycle_restore_action(action, &work, Some(&permit)) {
@@ -365,7 +372,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 return Ok(None);
             }
         }
-        let Some((work, None)) = self.restore_execution_context(action)? else {
+        let Some((work, None)) = self.restore_execution_context(action, None)? else {
             return Ok(None);
         };
         match host.continue_unlaunched_restore_prepare(action, &work)? {
