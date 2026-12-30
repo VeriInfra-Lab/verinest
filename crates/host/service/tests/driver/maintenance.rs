@@ -100,6 +100,7 @@ async fn idle_driver_retries_original_material_plan_after_restart_then_confirms_
 
 async fn independent_session_progresses(
     host: &HostLifecycle<local::TestHost>,
+    blocked_destroy: &AcceptedLifecycleIntent,
 ) -> AcceptedLifecycleIntent {
     let mut peer = second(current::request());
     peer.request.binding.key.owner = "2".try_into().unwrap();
@@ -117,7 +118,7 @@ async fn independent_session_progresses(
     assert_eq!(
         host.active_work(),
         1,
-        "the original physical delete still owns cleanup"
+        "the original physical delete still owns maintenance"
     );
     let ready = host
         .observe_create(peer.clone(), current::context())
@@ -127,6 +128,14 @@ async fn independent_session_progresses(
         ready.readiness,
         sandproof_protocol::lifecycle::CurrentCreateReadiness::Observed { .. }
     ));
+    assert_eq!(
+        host.observe_terminal(blocked_destroy.clone(), current::context())
+            .await
+            .unwrap()
+            .status,
+        TerminalStatus::Pending,
+        "blocked material delete must stay Pending while maintenance holds the pass"
+    );
     peer.accepted_version = 2;
     peer.request.binding.expected = ExpectedSession::Version(1);
     peer.request.binding.key.sequence = 2.try_into().unwrap();
@@ -140,7 +149,8 @@ async fn independent_session_progresses(
             .await
             .unwrap()
             .status,
-        TerminalStatus::Pending
+        TerminalStatus::Cleaned,
+        "unrelated terminal cleanup uses the decoupled terminal_cleanup pool without starving behind blocked maintenance"
     );
     peer
 }
@@ -177,7 +187,7 @@ async fn blocked_maintenance(cancel: bool) {
         1,
         "cancel/shutdown cannot refund actual blocking work"
     );
-    let peer = independent_session_progresses(&host).await;
+    let peer = independent_session_progresses(&host, &destroy).await;
     assert_eq!(
         physical.lock().unwrap().material_delete_plans.len(),
         1,

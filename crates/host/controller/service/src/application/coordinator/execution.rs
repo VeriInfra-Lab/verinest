@@ -1,10 +1,12 @@
 //! Short journal decisions, one physical executor per logical sandbox, and
 //! shared host calls outside the application lock. The outbox remains durable.
 use super::{
-    ApplicationError, ControllerApplication, ControllerHost, DataLease, Inner, core,
+    ApplicationError, ControllerApplication, ControllerHost, CoordinatorRuntime, DataLease, core,
     data_credentials, map_admission, map_journal, same_secret, stuttering, token,
 };
-use crate::controller::{FlushStutterRequest, StutterReceipt, WorkflowBatchOutcome};
+use crate::controller::{
+    FlushStutterOwned, PendingDataCredential, StutterReceipt, WorkflowBatchOutcome,
+};
 use sandproof_protocol::{WorkAction, WorkOutcome, WorkReceipt};
 use std::sync::{Arc, atomic::Ordering};
 
@@ -18,8 +20,8 @@ pub(super) struct ActiveSession<'a, H: ControllerHost> {
 }
 impl<H: ControllerHost> Drop for ActiveSession<'_, H> {
     fn drop(&mut self) {
-        if let Ok(mut inner) = self.application.inner.lock() {
-            inner.active_sessions.remove(&self.session);
+        if let Ok(mut rt) = self.application.runtime.lock() {
+            rt.active_sessions.remove(&self.session);
         }
     }
 }
@@ -27,8 +29,8 @@ impl<H: ControllerHost> Drop for ActiveSandbox<'_, H> {
     fn drop(&mut self) {
         // A host panic happens outside this mutex. Persistent Dispatched rows
         // remain unresolved even after this process-local occupancy disappears.
-        if let Ok(mut inner) = self.application.inner.lock() {
-            inner.active_sandboxes.remove(&self.sandbox);
+        if let Ok(mut rt) = self.application.runtime.lock() {
+            rt.active_sandboxes.remove(&self.sandbox);
         }
     }
 }
@@ -39,9 +41,8 @@ impl<H: ControllerHost> ControllerApplication<H> {
         intent: &sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
         context: &sandproof_protocol::lifecycle::AuthenticatedCenterContext,
     ) -> Result<Option<ActiveSession<'_, H>>, ApplicationError> {
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
-        let state = inner
-            .journal
+        let state = self
+            .readers
             .lifecycle_work_state(intent, context)
             .map_err(map_journal)?;
         if !state.current || state.terminal {
@@ -54,7 +55,8 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .as_protocol_id()
             .as_str()
             .to_owned();
-        if !inner.active_sessions.insert(session.clone()) {
+        let mut rt = self.runtime.lock().map_err(|_| ApplicationError::Busy)?;
+        if !rt.active_sessions.insert(session.clone()) {
             return Err(ApplicationError::Busy);
         }
         Ok(Some(ActiveSession {
@@ -67,7 +69,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
     /// # Errors
     /// Invalid time and uncertain storage stop the scan without dropping work.
     pub fn accept_due_work(&self) -> Result<(), ApplicationError> {
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let mut inner = self.lock_exclusive().map_err(map_journal)?;
         let now = self.clock.now_ms()?;
         let mut crashes = self.crash_injector();
         inner
@@ -94,28 +96,26 @@ impl<H: ControllerHost> ControllerApplication<H> {
         Ok(())
     }
 
-    fn workflow_cleanup_scan(
-        inner: &Inner<H>,
-    ) -> Result<Vec<(core::SandboxId, bool)>, ApplicationError> {
-        let world = inner.journal.world().map_err(map_journal)?;
+    fn workflow_cleanup_scan_from_projection(
+        proj: &crate::controller::CommittedProjection,
+    ) -> Vec<(core::SandboxId, bool)> {
+        let world = &proj.world;
         let reclaimed = world
             .sandbox_records()
             .iter()
             .filter_map(|(sandbox, _)| {
-                runtime_resources_reclaimed(&world, *sandbox).then_some(*sandbox)
+                runtime_resources_reclaimed(world, *sandbox).then_some(*sandbox)
             })
             .collect::<std::collections::BTreeSet<_>>();
-        let pending_release = inner
-            .journal
-            .host_slot_inventory()
-            .map_err(map_journal)?
-            .into_iter()
+        let pending_release = proj
+            .host_slots
+            .iter()
             .filter_map(|(context, phase)| {
-                (phase != core::maintenance::slots::HostSlotPhase::Free)
+                (*phase != core::maintenance::slots::HostSlotPhase::Free)
                     .then_some(context.binding.sandbox)
             })
             .collect::<std::collections::BTreeSet<_>>();
-        Ok(world
+        world
             .sandbox_records()
             .iter()
             .filter_map(|(sandbox, record)| {
@@ -132,7 +132,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 ((!is_reclaimed || is_pending_release) && record.phase != core::Phase::Running)
                     .then_some((*sandbox, is_cleanup))
             })
-            .collect())
+            .collect()
     }
 
     /// A finite scan of native responsibility; never a second authoritative
@@ -140,10 +140,12 @@ impl<H: ControllerHost> ControllerApplication<H> {
     /// # Errors
     /// Fenced or invalid authority refuses the complete scan.
     pub fn pending_workflows(&self) -> Result<Vec<(core::SandboxId, bool)>, ApplicationError> {
-        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
-        Ok(Self::workflow_cleanup_scan(&inner)?
+        let proj = self.readers.projection().map_err(map_journal)?;
+        let scanned = Self::workflow_cleanup_scan_from_projection(&proj);
+        let rt = self.runtime.lock().map_err(|_| ApplicationError::Busy)?;
+        Ok(scanned
             .into_iter()
-            .filter(|(sandbox, _)| !inner.active_sandboxes.contains(sandbox))
+            .filter(|(sandbox, _)| !rt.active_sandboxes.contains(sandbox))
             .collect())
     }
 
@@ -156,8 +158,8 @@ impl<H: ControllerHost> ControllerApplication<H> {
     pub fn cleanup_sandboxes(
         &self,
     ) -> Result<std::collections::BTreeSet<core::SandboxId>, ApplicationError> {
-        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
-        Ok(Self::workflow_cleanup_scan(&inner)?
+        let proj = self.readers.projection().map_err(map_journal)?;
+        Ok(Self::workflow_cleanup_scan_from_projection(&proj)
             .into_iter()
             .filter_map(|(sandbox, is_cleanup)| is_cleanup.then_some(sandbox))
             .collect())
@@ -167,9 +169,9 @@ impl<H: ControllerHost> ControllerApplication<H> {
         &self,
         sandbox: core::SandboxId,
     ) -> Result<ActiveSandbox<'_, H>, ApplicationError> {
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
-        inner.journal.world().map_err(map_journal)?;
-        if !inner.active_sandboxes.insert(sandbox) {
+        let _ = self.readers.projection().map_err(map_journal)?;
+        let mut rt = self.runtime.lock().map_err(|_| ApplicationError::Busy)?;
+        if !rt.active_sandboxes.insert(sandbox) {
             return Err(ApplicationError::Busy);
         }
         Ok(ActiveSandbox {
@@ -182,73 +184,52 @@ impl<H: ControllerHost> ControllerApplication<H> {
         &self,
         sandbox: core::SandboxId,
         host: &H,
-    ) -> Result<(), ApplicationError> {
-        let initial = {
-            let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
-            let world = inner.journal.world().map_err(map_journal)?;
-            let record = world
-                .sandbox_record(sandbox)
-                .ok_or(ApplicationError::NotFound)?;
-            if record.phase == core::Phase::Starting
-                && !inner.journal.startup_epoch_ready().map_err(map_journal)?
-            {
-                return Err(ApplicationError::Busy);
-            }
-            if let Some((context, _)) = inner
-                .journal
-                .host_slot_inventory()
-                .map_err(map_journal)?
-                .into_iter()
-                .find(|(context, phase)| {
-                    context.binding.sandbox == sandbox
-                        && *phase == core::maintenance::slots::HostSlotPhase::Occupied
-                })
-            {
-                // Slot binding has a small cross-position identity reservation;
-                // keep it serialized, never put launch/capture behind this lock.
-                host.bind_host_slot(
-                    &context,
-                    super::recovery::can_install_host_slot_binding(&world, sandbox),
-                )?;
-            }
-            if record.phase != core::Phase::Starting || record.terminal {
-                return Ok(());
-            }
-            let options = inner
-                .journal
-                .create_options(sandbox)
-                .map_err(map_admission)?;
-            let registered = inner
-                .journal
-                .data_credential(sandbox)
-                .map_err(map_journal)?;
-            let key = core::OperationKey {
-                sandbox,
-                operation: record
-                    .current_operation
-                    .ok_or(ApplicationError::OutcomeUnknown)?
-                    .id,
-            };
-            let unclaimed = world.effect_ids().iter().all(|effect| {
-                world
-                    .logical_effect(&effect.logical)
-                    .is_none_or(|logical| logical.origin != core::EffectOrigin::Operation(key))
-                    || world.effect_status(effect) == Some(core::EffectStatus::Committed)
-            });
-            let launch_target = inner
-                .journal
-                .lifecycle_launch_target(key)
-                .map_err(map_journal)?;
-            (
-                options,
-                registered,
-                unclaimed,
-                record.generation,
-                key,
-                launch_target,
-            )
+    ) -> Result<Option<PendingDataCredential>, ApplicationError> {
+        let proj = self.readers.projection().map_err(map_journal)?;
+        let world = &proj.world;
+        let record = world
+            .sandbox_record(sandbox)
+            .ok_or(ApplicationError::NotFound)?;
+        if record.phase == core::Phase::Starting && !proj.startup_epoch_ready() {
+            return Err(ApplicationError::Busy);
+        }
+        if let Some((context, _)) = proj.host_slots.iter().find(|(context, phase)| {
+            context.binding.sandbox == sandbox
+                && *phase == core::maintenance::slots::HostSlotPhase::Occupied
+        }) {
+            // Slot binding has a small cross-position identity reservation;
+            // serialize only slot binding without blocking readers or writer.
+            let _bind_guard = self
+                .slot_bind_lock
+                .lock()
+                .map_err(|_| ApplicationError::Busy)?;
+            host.bind_host_slot(
+                context,
+                super::recovery::can_install_host_slot_binding(world, sandbox),
+            )?;
+        }
+        if record.phase != core::Phase::Starting || record.terminal {
+            return Ok(None);
+        }
+        let key = core::OperationKey {
+            sandbox,
+            operation: record
+                .current_operation
+                .ok_or(ApplicationError::OutcomeUnknown)?
+                .id,
         };
-        let (options, registered, unclaimed, generation, key, launch_target) = initial;
+        let unclaimed = world.effect_ids().iter().all(|effect| {
+            world
+                .logical_effect(&effect.logical)
+                .is_none_or(|logical| logical.origin != core::EffectOrigin::Operation(key))
+                || world.effect_status(effect) == Some(core::EffectStatus::Committed)
+        });
+        let (options, registered, launch_target) = self
+            .readers
+            .prepare_execution_details(sandbox, key)
+            .map_err(map_admission)?;
+        let generation = record.generation;
+
         if registered.is_none() && !unclaimed {
             return Err(ApplicationError::OutcomeUnknown);
         }
@@ -266,81 +247,67 @@ impl<H: ControllerHost> ControllerApplication<H> {
         }
         let secret = host.token_for(sandbox, generation)?;
         let digest = data_credentials::digest(&secret)?;
-        self.register_prepared_credential(
-            key,
-            generation,
-            &options,
-            &launch_target,
-            digest,
-            unclaimed,
-        )
-    }
-
-    fn register_prepared_credential(
-        &self,
-        key: core::OperationKey,
-        generation: core::Generation,
-        options: &crate::CreateOptions,
-        launch_target: &crate::application::LifecycleLaunchTarget,
-        digest: [u8; 32],
-        unclaimed: bool,
-    ) -> Result<(), ApplicationError> {
-        let sandbox = key.sandbox;
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
-        if &inner
-            .journal
-            .create_options(sandbox)
-            .map_err(map_admission)?
-            != options
-        {
-            return Err(ApplicationError::OutcomeUnknown);
-        }
-        let world = inner.journal.world().map_err(map_journal)?;
-        if world.sandbox_record(sandbox).is_none_or(|record| {
-            record.generation != generation
-                || record
-                    .current_operation
-                    .is_none_or(|operation| operation.id != key.operation)
-        }) || inner
-            .journal
-            .lifecycle_launch_target(key)
-            .map_err(map_journal)?
-            != *launch_target
-        {
-            return Err(ApplicationError::OutcomeUnknown);
-        }
-        match inner
-            .journal
-            .data_credential(sandbox)
-            .map_err(map_journal)?
-        {
+        match registered {
             Some((stored_generation, stored))
                 if stored_generation == generation && same_secret(&stored, &digest) =>
             {
-                Ok(())
+                Ok(None)
             }
-            None if unclaimed => inner
-                .journal
-                .register_data_credential(sandbox, generation, digest, &mut self.crash_injector())
-                .map_err(map_journal),
+            None if unclaimed => Ok(Some(PendingDataCredential {
+                key,
+                generation,
+                options,
+                launch_target,
+                digest,
+                unclaimed,
+            })),
             Some(_) | None => Err(ApplicationError::OutcomeUnknown),
         }
     }
 
-    fn prepare_workflow_turn(&self, sandbox: core::SandboxId) -> Result<Arc<H>, ApplicationError> {
-        let host = {
-            let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+    fn prepare_workflow_turn(
+        &self,
+        sandbox: core::SandboxId,
+    ) -> Result<(Arc<H>, Option<PendingDataCredential>), ApplicationError> {
+        let host = Arc::clone(&self.host);
+        let needs_close_released = {
+            let proj = self.readers.projection().map_err(map_journal)?;
+            proj.world.sandbox_record(sandbox).is_some_and(|row| {
+                row.phase == core::Phase::Revoking && row.terminal && row.current_vm.is_none()
+            })
+        };
+        if needs_close_released {
+            let mut inner = self.lock_exclusive().map_err(map_journal)?;
             inner
                 .journal
                 .close_released_lifecycle_execution(sandbox, &mut self.crash_injector())
                 .map_err(map_journal)?;
-            Arc::clone(&inner.host)
-        };
+        }
         self.prepare_unload_drain(sandbox, host.as_ref())?;
-        self.prepare_execution(sandbox, host.as_ref())?;
-        self.reconcile_current_actions(sandbox, host.as_ref())?;
-        self.prepare_original_continue_if_ended(sandbox, host.as_ref())?;
-        Ok(host)
+        let pending_credential = self.prepare_execution(sandbox, host.as_ref())?;
+        let has_uncertain = {
+            let proj = self.readers.projection().map_err(map_journal)?;
+            proj.world.effect_ids().iter().any(|effect| {
+                effect.command().sandbox() == sandbox
+                    && matches!(
+                        proj.world.effect_status(effect),
+                        Some(core::EffectStatus::Dispatched | core::EffectStatus::OutcomeUnknown)
+                    )
+            })
+        };
+        if has_uncertain {
+            self.reconcile_current_actions(sandbox, host.as_ref())?;
+        }
+        let is_pausing = {
+            let proj = self.readers.projection().map_err(map_journal)?;
+            proj.world
+                .sandbox_record(sandbox)
+                .is_some_and(|row| !row.terminal && row.phase == core::Phase::Pausing)
+        };
+        if is_pausing {
+            self.prepare_original_continue_if_ended(sandbox, host.as_ref())?;
+        }
+        Ok((host, pending_credential))
     }
 
     /// One bounded turn for an original sandbox. Host I/O uses the same shared
@@ -354,22 +321,25 @@ impl<H: ControllerHost> ControllerApplication<H> {
         sandbox: core::SandboxId,
     ) -> Result<bool, ApplicationError> {
         let _active = self.acquire_sandbox(sandbox)?;
-        let host = self.prepare_workflow_turn(sandbox)?;
+        let (host, mut pending_credential) = self.prepare_workflow_turn(sandbox)?;
         let timing_enabled = workflow_timing_enabled();
         let mut sqlite_commits = 0_u64;
         let mut steps = 0_u64;
         let mut progressed = false;
 
-        // Check startup deadlines once per turn instead of on every loop iteration.
+        // Check startup deadlines once per turn via `CommittedProjection`;
+        // skip acquiring the writer completely when no startup is overdue.
         {
-            let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
             let now = self.clock.now_ms()?;
-            let aborted = inner
-                .journal
-                .abort_due_startups(now, &mut self.crash_injector())
-                .map_err(map_admission)?;
-            if aborted > 0 {
-                sqlite_commits = sqlite_commits.saturating_add(1);
+            if self.readers.has_due_startup(now).map_err(map_journal)? {
+                let mut inner = self.lock_exclusive().map_err(map_journal)?;
+                let aborted = inner
+                    .journal
+                    .abort_due_startups(now, &mut self.crash_injector())
+                    .map_err(map_admission)?;
+                if aborted > 0 {
+                    sqlite_commits = sqlite_commits.saturating_add(1);
+                }
             }
         }
 
@@ -383,17 +353,13 @@ impl<H: ControllerHost> ControllerApplication<H> {
             for _ in 0..128 {
                 steps = steps.saturating_add(1);
                 let (phase, terminal, max_tx_inputs, base_world) = {
-                    let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
-                    let world = inner.journal.world().map_err(map_journal)?;
-                    let max_tx_inputs = inner
-                        .journal
-                        .transaction_input_budget()
-                        .map_err(map_journal)?
-                        .effective_max_inputs();
-                    let (phase, terminal) = world
+                    let proj = self.readers.projection().map_err(map_journal)?;
+                    let max_tx_inputs = proj.transaction_input_budget().effective_max_inputs();
+                    let (phase, terminal) = proj
+                        .world
                         .sandbox_record(sandbox)
                         .map_or((core::Phase::Destroyed, true), |r| (r.phase, r.terminal));
-                    (phase, terminal, max_tx_inputs, world)
+                    (phase, terminal, max_tx_inputs, (*proj.world).clone())
                 };
 
                 if pending_barrier_receipt.is_none()
@@ -448,7 +414,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                     // flush `CommitSnapshot` before attempting to claim `StopVm`.
                     let needs_poll =
                         is_commit && stuttering::should_poll_capture_ends(phase, terminal) && {
-                            let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+                            let inner = self.lock_exclusive().map_err(map_journal)?;
                             inner
                                 .journal
                                 .lifecycle_capture_record(sandbox)
@@ -511,19 +477,15 @@ impl<H: ControllerHost> ControllerApplication<H> {
                                 pending_inputs = pending_inputs.saturating_add(1);
                             }
                             core::workflow::WorkflowStep::Claim => {
-                                let preview = {
-                                    let inner =
-                                        self.inner.lock().map_err(|_| ApplicationError::Busy)?;
-                                    inner
-                                        .journal
-                                        .preview_ready_stutter_action(
-                                            sandbox,
-                                            &sim_world,
-                                            &excluded_outbox_ids,
-                                            &excluded_commands,
-                                        )
-                                        .map_err(map_journal)?
-                                };
+                                let preview = self
+                                    .readers
+                                    .preview_ready_stutter_action(
+                                        sandbox,
+                                        &sim_world,
+                                        &excluded_outbox_ids,
+                                        &excluded_commands,
+                                    )
+                                    .map_err(map_journal)?;
                                 let Some((outbox_id, action, has_branch_freeze)) = preview else {
                                     break;
                                 };
@@ -673,39 +635,51 @@ impl<H: ControllerHost> ControllerApplication<H> {
 
                 let commit_started = timing_enabled.then(std::time::Instant::now);
                 let (outcome, fused_slot_ctx) = {
-                    let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
                     let slot_release_ctx =
                         if sim_hit_complete && runtime_resources_reclaimed(&sim_world, sandbox) {
-                            Self::known_exit_slot_release_candidate(&mut inner, sandbox)?
+                            self.known_exit_slot_release_candidate(sandbox)?
                         } else {
                             None
                         };
-                    let outcome = inner
-                        .journal
-                        .flush_stutter_batch_and_advance(
-                            &FlushStutterRequest {
+                    let had_pending_cred = pending_credential.clone();
+                    let had_preceding = preceding_receipt_ref.is_some();
+                    let batch_was_empty = batch.is_empty();
+                    let flush_res =
+                        self.writer
+                            .flush_stutter_batch_and_advance(FlushStutterOwned {
                                 sandbox,
-                                preceding_receipt: preceding_receipt_ref.as_ref(),
-                                batch: &batch,
+                                preceding_receipt: preceding_receipt_ref.take(),
+                                batch: std::mem::take(&mut batch),
                                 publish_running_ms: pub_ms,
                                 slot_release_ctx,
                                 allow_claim_next: allow_accumulate,
                                 claim_transition: decide_claim_transition,
-                            },
-                            &mut self.crash_injector(),
-                        )
-                        .map_err(map_journal)?;
+                                pending_credential: had_pending_cred.clone(),
+                            });
+                    let outcome = match flush_res {
+                        Ok(outcome) => outcome,
+                        Err(crate::JournalError::CredentialIndexPoisoned) => {
+                            if let Some(cred) = had_pending_cred {
+                                let mut inner = self.lock_exclusive().map_err(map_journal)?;
+                                inner
+                                    .journal
+                                    .register_data_credential(
+                                        sandbox,
+                                        cred.generation,
+                                        cred.digest,
+                                        &mut self.crash_injector(),
+                                    )
+                                    .map_err(map_journal)?;
+                            }
+                            return Err(ApplicationError::Busy);
+                        }
+                        Err(err) => return Err(map_journal(err)),
+                    };
                     if outcome.committed() {
                         sqlite_commits = sqlite_commits.saturating_add(1);
-                        if pub_ms.is_some()
-                            && let Ok(Some(marker)) =
-                                inner.journal.running_activation_marker(sandbox)
-                        {
-                            inner
-                                .fresh_file_policy_activations
-                                .insert(sandbox.0, marker);
-                        }
+                        pending_credential = None;
                     }
+                    let _ = (had_preceding, batch_was_empty);
                     (outcome, slot_release_ctx)
                 };
                 if let Some(started) = commit_started {
@@ -785,8 +759,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                             // A terminal sandbox may still have an unfinished original
                             // capture writer whose end must be observed before cleanup.
                             let had_end = {
-                                let inner =
-                                    self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+                                let inner = self.lock_exclusive().map_err(map_journal)?;
                                 inner
                                     .journal
                                     .lifecycle_capture_record(sandbox)
@@ -796,8 +769,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                             if had_end == Some(false) {
                                 self.observe_capture_ends(sandbox, host.as_ref())?;
                                 let has_end_now = {
-                                    let inner =
-                                        self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+                                    let inner = self.lock_exclusive().map_err(map_journal)?;
                                     inner
                                         .journal
                                         .lifecycle_capture_record(sandbox)
@@ -879,7 +851,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         // Reconciliation observes only original Dispatched/Unknown identities.
         // It cannot race an in-process worker: this turn owns the session gate.
         let uncertain = {
-            let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+            let inner = self.lock_exclusive().map_err(map_journal)?;
             inner
                 .journal
                 .uncertain_actions()
@@ -890,7 +862,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         };
         for action in uncertain {
             let (should_observe, unlaunched_abort_permit, phase, sandbox_terminal) = {
-                let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+                let inner = self.lock_exclusive().map_err(map_journal)?;
                 let world = inner.journal.world().map_err(map_journal)?;
                 let Some(record) = world.sandbox_record(sandbox) else {
                     continue;
@@ -923,7 +895,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 None
             };
             let Some(resolution) = ({
-                let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+                let inner = self.lock_exclusive().map_err(map_journal)?;
                 let world = inner.journal.world().map_err(map_journal)?;
                 super::crash_dispatch::resolve_crash_dispatch(
                     &inner.journal,
@@ -1047,7 +1019,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 super::crash_dispatch::CrashDispatchRoute::RejectInvalid => None,
             };
             if let Some(receipt) = receipt {
-                let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+                let mut inner = self.lock_exclusive().map_err(map_journal)?;
                 // complete loads the latest World and validates the full action.
                 // A terminal result can add physical facts, never grant access.
                 match inner.journal.reconcile_observed(&action, &receipt) {
@@ -1078,21 +1050,22 @@ impl<H: ControllerHost> ControllerApplication<H> {
         sqlite_commits: &mut u64,
         progressed: &mut bool,
     ) -> Result<(), ApplicationError> {
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
-        let outcome = inner
-            .journal
-            .flush_stutter_batch_and_advance(
-                &FlushStutterRequest {
-                    sandbox,
-                    preceding_receipt: Some(receipt),
-                    batch: &[],
-                    publish_running_ms: None,
-                    slot_release_ctx: None,
-                    allow_claim_next: false,
-                    claim_transition: decide_claim_transition,
-                },
-                &mut self.crash_injector(),
-            )
+        let owned_receipt: WorkReceipt<H::Evidence> = serde_json::from_slice(
+            &serde_json::to_vec(receipt).map_err(|_| ApplicationError::Busy)?,
+        )
+        .map_err(|_| ApplicationError::Busy)?;
+        let outcome = self
+            .writer
+            .flush_stutter_batch_and_advance(FlushStutterOwned {
+                sandbox,
+                preceding_receipt: Some(owned_receipt),
+                batch: Vec::new(),
+                publish_running_ms: None,
+                slot_release_ctx: None,
+                allow_claim_next: false,
+                claim_transition: decide_claim_transition,
+                pending_credential: None,
+            })
             .map_err(map_journal)?;
         if outcome.committed() {
             *sqlite_commits = sqlite_commits.saturating_add(1);
@@ -1104,31 +1077,27 @@ impl<H: ControllerHost> ControllerApplication<H> {
     // The caller owns ActiveSandbox. All checks remain against original state;
     // no local boolean is accepted as proof of physical release.
     fn known_exit_slot_release_candidate(
-        inner: &mut Inner<H>,
+        &self,
         sandbox: core::SandboxId,
     ) -> Result<Option<crate::HostSlotContext>, ApplicationError> {
-        let Some((context, _)) = inner
-            .journal
-            .host_slot_inventory()
-            .map_err(map_journal)?
-            .into_iter()
-            .find(|(c, p)| {
-                c.binding.sandbox == sandbox && *p != core::maintenance::slots::HostSlotPhase::Free
-            })
-        else {
+        let proj = self.readers.projection().map_err(map_journal)?;
+        let Some((context, _)) = proj.host_slots.iter().find(|(c, p)| {
+            c.binding.sandbox == sandbox && *p != core::maintenance::slots::HostSlotPhase::Free
+        }) else {
             return Ok(None);
         };
-        let watches_dropped = watches_revoked_and_empty(inner, sandbox);
-        let lease_sc = inner
-            .data_drains
-            .get(&sandbox.0)
-            .map(DataLease::strong_count);
-        let lease_unk = inner
-            .data_drains
-            .get(&sandbox.0)
-            .is_some_and(DataLease::is_unknown);
-        let release_pinned = inner
-            .journal
+        let (watches_dropped, lease_sc, lease_unk) = {
+            let rt = self.runtime.lock().map_err(|_| ApplicationError::Busy)?;
+            let watches = watches_revoked_and_empty(&rt, sandbox);
+            let sc = rt.data_drains.get(&sandbox.0).map(DataLease::strong_count);
+            let unk = rt
+                .data_drains
+                .get(&sandbox.0)
+                .is_some_and(DataLease::is_unknown);
+            (watches, sc, unk)
+        };
+        let release_pinned = self
+            .readers
             .host_slot_release_pinned(sandbox)
             .map_err(map_journal)?;
         if permits_slot_release_drain(
@@ -1139,7 +1108,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             false,
             release_pinned,
         ) {
-            Ok(Some(context))
+            Ok(Some(*context))
         } else {
             Ok(None)
         }
@@ -1152,11 +1121,20 @@ impl<H: ControllerHost> ControllerApplication<H> {
         host: &H,
         sqlite_commits: &mut u64,
     ) -> Result<bool, ApplicationError> {
+        {
+            let proj = self.readers.projection().map_err(map_journal)?;
+            if !runtime_resources_reclaimed(&proj.world, sandbox) {
+                return Ok(proj
+                    .world
+                    .sandbox_record(sandbox)
+                    .is_some_and(|r| r.phase == core::Phase::Running));
+            }
+        }
         let total_started = std::env::var_os("SANDPROOF_TIMING_LOG")
             .is_some_and(|v| v == "1")
             .then(std::time::Instant::now);
         let candidate = {
-            let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+            let mut inner = self.lock_exclusive().map_err(map_journal)?;
             let world = inner.journal.world().map_err(map_journal)?;
             if !runtime_resources_reclaimed(&world, sandbox) {
                 return Ok(world
@@ -1209,7 +1187,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         let drain_check_ms = drain_t0.map_or(0.0, |t0| t0.elapsed().as_secs_f64() * 1_000.0);
         let begin_t0 = total_started.map(|_| std::time::Instant::now());
         {
-            let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+            let mut inner = self.lock_exclusive().map_err(map_journal)?;
             let world = inner.journal.world().map_err(map_journal)?;
             let resources_reclaimed = runtime_resources_reclaimed(&world, sandbox);
             let watches_dropped = watches_revoked_and_empty(&inner, sandbox);
@@ -1294,12 +1272,13 @@ impl<H: ControllerHost> ControllerApplication<H> {
         sqlite_commits: &mut u64,
     ) -> Result<bool, ApplicationError> {
         let unloaded = {
-            let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
-            let world = inner.journal.world().map_err(map_journal)?;
-            if world
+            let proj = self.readers.projection().map_err(map_journal)?;
+            if proj
+                .world
                 .sandbox_record(sandbox)
                 .is_some_and(|r| r.phase == core::Phase::Paused && !r.terminal)
             {
+                let inner = self.lock_exclusive().map_err(map_journal)?;
                 let record = inner
                     .journal
                     .lifecycle_capture_record(sandbox)
@@ -1331,20 +1310,16 @@ impl<H: ControllerHost> ControllerApplication<H> {
         };
         let host_release_ms = host_t0.map_or(0.0, |t0| t0.elapsed().as_secs_f64() * 1_000.0);
         let confirm_t0 = total_started.map(|_| std::time::Instant::now());
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
-        if !local_routes_dropped(&inner, sandbox) {
-            return Err(ApplicationError::OutcomeUnknown);
+        {
+            let rt = self.runtime.lock().map_err(|_| ApplicationError::Busy)?;
+            if !local_routes_dropped(&rt, sandbox) {
+                return Err(ApplicationError::OutcomeUnknown);
+            }
         }
-        inner
-            .journal
-            .confirm_host_slot_release(context, backing.as_ref(), &mut self.crash_injector())
+        self.writer
+            .confirm_host_slot_release(sandbox, context, backing)
             .map_err(map_journal)?;
         *sqlite_commits = sqlite_commits.saturating_add(1);
-        inner.data_revocations.remove(&sandbox.0);
-        inner.restored_data_revocations.remove(&sandbox.0);
-        inner.data_drains.remove(&sandbox.0);
-        inner.original_data_drains.remove(&sandbox.0);
-        inner.branch_data_pins.remove(&sandbox.0);
         if let Some(t0) = total_started {
             let confirm_tx_ms =
                 confirm_t0.map_or(0.0, |start| start.elapsed().as_secs_f64() * 1_000.0);
@@ -1580,11 +1555,11 @@ pub(crate) fn permits_slot_release_drain(
     known_exit || host_routes_drained
 }
 
-pub(super) fn watches_revoked_and_empty<H: ControllerHost>(
-    inner: &Inner<H>,
+pub(super) fn watches_revoked_and_empty(
+    runtime: &CoordinatorRuntime,
     sandbox: core::SandboxId,
 ) -> bool {
-    inner
+    runtime
         .data_revocations
         .get(&sandbox.0)
         .is_none_or(|signals| {
@@ -1594,12 +1569,9 @@ pub(super) fn watches_revoked_and_empty<H: ControllerHost>(
         })
 }
 
-pub(super) fn local_routes_dropped<H: ControllerHost>(
-    inner: &Inner<H>,
-    sandbox: core::SandboxId,
-) -> bool {
-    watches_revoked_and_empty(inner, sandbox)
-        && inner
+pub(super) fn local_routes_dropped(runtime: &CoordinatorRuntime, sandbox: core::SandboxId) -> bool {
+    watches_revoked_and_empty(runtime, sandbox)
+        && runtime
             .data_drains
             .get(&sandbox.0)
             .is_none_or(DataLease::routes_dropped)

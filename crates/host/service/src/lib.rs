@@ -89,6 +89,25 @@ fn resume_observation_failure(category: &'static str) {
 const LONG_POLL_RECHECK_SLICE: std::time::Duration = std::time::Duration::from_millis(80);
 const CONTROL_ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// Internal poll outcome for `observe_resume_wait` so transient `SQLITE_BUSY` /
+/// `RevisionConflict` contention parks without ever fabricating an unauthenticated
+/// `ResumeObservation { readiness: NotRunning }`.
+enum ObservePoll {
+    Observed(Box<sandproof_protocol::lifecycle::ResumeObservation>, bool),
+    TransientBusy,
+}
+
+fn resolve_resume_wait_deadline(
+    last_observed: Option<sandproof_protocol::lifecycle::ResumeObservation>,
+) -> Result<sandproof_protocol::lifecycle::ResumeObservation, ReceiveError> {
+    if let Some(observation) = last_observed {
+        Ok(observation)
+    } else {
+        resume_observation_failure("WaitDeadlineTransientBusy");
+        Err(ReceiveError::Unavailable)
+    }
+}
+
 struct SessionNotifier {
     global: Arc<Notify>,
     sessions: std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<Notify>>>,
@@ -369,8 +388,15 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
         context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
     ) -> Result<(sandproof_protocol::lifecycle::ResumeObservation, bool), ReceiveError> {
-        self.observe_resume_with_in_progress_inner(intent, context, false)
-            .await
+        match self
+            .observe_resume_with_in_progress_inner(intent, context, false)
+            .await?
+        {
+            ObservePoll::Observed(observation, still_in_progress) => {
+                Ok((*observation, still_in_progress))
+            }
+            ObservePoll::TransientBusy => Err(ReceiveError::Unavailable),
+        }
     }
 
     async fn observe_resume_with_in_progress_inner(
@@ -378,7 +404,7 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
         context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
         park_on_transient_busy: bool,
-    ) -> Result<(sandproof_protocol::lifecycle::ResumeObservation, bool), ReceiveError> {
+    ) -> Result<ObservePoll, ReceiveError> {
         let permit = status_admission::observe(&self.observations, &self.observation_waiters)
             .await
             .map_err(|_| {
@@ -386,57 +412,57 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
                 ReceiveError::Capacity
             })?;
         let app = Arc::clone(&self.application);
-        let (observation, still_in_progress) = tokio::task::spawn_blocking(move || {
+        let poll = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let (observation, transient_not_running) =
-                match app.observe_lifecycle_resume_with_in_progress(&intent, &context) {
-                    Ok(value) => value,
-                    Err(ref error)
-                        if park_on_transient_busy
-                            && (error.is_transient_busy()
-                                || matches!(error, JournalError::RevisionConflict)) =>
-                    {
-                        let transient = sandproof_protocol::lifecycle::ResumeObservation {
-                            request: intent.clone(),
-                            current_request: intent,
-                            readiness:
-                                sandproof_protocol::lifecycle::CurrentResumeReadiness::NotRunning,
-                        };
-                        (transient, true)
-                    }
-                    Err(JournalError::Conflict) => {
-                        resume_observation_failure("JournalConflict");
-                        return Err(ReceiveError::Conflict);
-                    }
-                    Err(JournalError::MaintenanceCapacity) => {
-                        resume_observation_failure("JournalCapacity");
-                        return Err(ReceiveError::Capacity);
-                    }
-                    Err(JournalError::UnresolvedAction) => {
-                        resume_observation_failure("JournalUnresolvedAction");
-                        return Err(ReceiveError::Unavailable);
-                    }
-                    Err(ref error) if error.is_transient_busy() => {
-                        resume_observation_failure("JournalBusy");
-                        return Err(ReceiveError::Unavailable);
-                    }
-                    Err(_) => {
-                        resume_observation_failure("JournalUnavailable");
-                        return Err(ReceiveError::Unavailable);
-                    }
-                };
-            let still_in_progress = matches!(
-                observation.readiness,
-                sandproof_protocol::lifecycle::CurrentResumeReadiness::Pending
-            ) || transient_not_running;
-            Ok((observation, still_in_progress))
+            match app.observe_lifecycle_resume_with_in_progress(&intent, &context) {
+                Ok((observation, transient_not_running)) => {
+                    let still_in_progress = matches!(
+                        observation.readiness,
+                        sandproof_protocol::lifecycle::CurrentResumeReadiness::Pending
+                    ) || transient_not_running;
+                    Ok(ObservePoll::Observed(
+                        Box::new(observation),
+                        still_in_progress,
+                    ))
+                }
+                Err(ref error)
+                    if park_on_transient_busy
+                        && (error.is_transient_busy()
+                            || matches!(error, JournalError::RevisionConflict)) =>
+                {
+                    Ok(ObservePoll::TransientBusy)
+                }
+                Err(JournalError::Conflict) => {
+                    resume_observation_failure("JournalConflict");
+                    Err(ReceiveError::Conflict)
+                }
+                Err(JournalError::MaintenanceCapacity) => {
+                    resume_observation_failure("JournalCapacity");
+                    Err(ReceiveError::Capacity)
+                }
+                Err(JournalError::UnresolvedAction) => {
+                    resume_observation_failure("JournalUnresolvedAction");
+                    Err(ReceiveError::Unavailable)
+                }
+                Err(ref error) if error.is_transient_busy() => {
+                    resume_observation_failure("JournalBusy");
+                    Err(ReceiveError::Unavailable)
+                }
+                Err(_) => {
+                    resume_observation_failure("JournalUnavailable");
+                    Err(ReceiveError::Unavailable)
+                }
+            }
         })
         .await
         .map_err(|_| ReceiveError::Unavailable)??;
-        if still_in_progress {
+        if matches!(
+            poll,
+            ObservePoll::Observed(_, true) | ObservePoll::TransientBusy
+        ) {
             self.wake_driver();
         }
-        Ok((observation, still_in_progress))
+        Ok(poll)
     }
 
     /// Trusted assembly supplies the original fully configured application.
@@ -673,6 +699,12 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
                 Ok(false) | Err(ApplicationError::Busy) => report.unresolved_sandboxes += 1,
                 Err(error) => return Err(error),
             }
+        }
+        if report.workflows_completed > 0 {
+            self.notify_state_changed();
+        }
+        if report.workflows_completed > 0 || report.unresolved_sandboxes > 0 {
+            self.wake_driver();
         }
         Ok((report, ExpiryReport::default()))
     }
@@ -1079,6 +1111,7 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
         let session_notify =
             self.session_notify(intent.request.binding.session.as_protocol_id().as_str());
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+        let mut last_observed: Option<sandproof_protocol::lifecycle::ResumeObservation> = None;
         loop {
             let session_notified = session_notify.notified();
             let global_notified = self.session_notifier.global.notified();
@@ -1086,15 +1119,19 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
             tokio::pin!(global_notified);
             session_notified.as_mut().enable();
             global_notified.as_mut().enable();
-            let (observation, still_in_progress) = self
+            match self
                 .observe_resume_with_in_progress_inner(intent.clone(), context.clone(), true)
-                .await?;
-            if !still_in_progress {
-                return Ok(observation);
+                .await?
+            {
+                ObservePoll::Observed(observation, false) => return Ok(*observation),
+                ObservePoll::Observed(observation, true) => {
+                    last_observed = Some(*observation);
+                }
+                ObservePoll::TransientBusy => {}
             }
             let now = tokio::time::Instant::now();
             if now >= deadline {
-                return Ok(observation);
+                return resolve_resume_wait_deadline(last_observed);
             }
             let slice = (deadline - now).min(LONG_POLL_RECHECK_SLICE);
             let _ = tokio::time::timeout(slice, async {
@@ -2695,6 +2732,14 @@ mod long_poll_tests {
             app.lifecycle_session_for_sandbox(sandbox_controller_core::SandboxId(999))
                 .unwrap(),
             None
+        );
+    }
+
+    #[test]
+    fn t4_observe_resume_wait_deadline_without_db_read_never_fabricates_not_running() {
+        assert_eq!(
+            resolve_resume_wait_deadline(None),
+            Err(ReceiveError::Unavailable)
         );
     }
 }

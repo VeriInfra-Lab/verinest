@@ -22,8 +22,6 @@ const SQL: &str = "CREATE TABLE host_checkpoint_restore_fence (
     source_open INTEGER NOT NULL DEFAULT 0 CHECK(source_open IN (0,1))
 )";
 const ACTIVE: &str = "host_checkpoint_restore_fence_active";
-const LEGACY_ACTIVE_SQL: &str = "CREATE UNIQUE INDEX host_checkpoint_restore_fence_active
-    ON host_checkpoint_restore_fence(sandbox,generation) WHERE source_open=0";
 
 // Admission evaluates confirmed retirements under BEGIN IMMEDIATE. The index
 // still covers both active fences and permanent denials.
@@ -63,7 +61,6 @@ pub(super) fn configure(connection: &Connection) -> Result<bool, JournalError> {
     let branch = branch_schema(connection)?;
     let successor = successor_schema(connection)?;
     let trigger = exact_definition(connection, ACTIVE_TRIGGER, ACTIVE_TRIGGER_SQL)?;
-    let legacy = index_sql(connection)?.as_deref() == Some(LEGACY_ACTIVE_SQL);
     if !main {
         if branch || successor || trigger {
             return Err(JournalError::CorruptStore);
@@ -74,21 +71,14 @@ pub(super) fn configure(connection: &Connection) -> Result<bool, JournalError> {
     if !branch {
         connection.execute_batch(BRANCH_SQL)?;
     }
-    if legacy {
-        if successor || trigger {
-            return Err(JournalError::CorruptStore);
-        }
-        connection.execute_batch("DROP INDEX host_checkpoint_restore_fence_active")?;
-        connection.execute_batch(ACTIVE_SQL)?;
-    }
-    if successor != trigger || (main && !legacy && !successor) {
+    if successor != trigger || (main && !successor) {
         return Err(JournalError::CorruptStore);
     }
     if !successor {
         connection.execute_batch(SUCCESSOR_SQL)?;
         connection.execute_batch(ACTIVE_TRIGGER_SQL)?;
     }
-    Ok(!main || !branch || !successor || legacy)
+    Ok(!main || !branch || !successor)
 }
 
 fn has_schema(connection: &Connection) -> Result<bool, JournalError> {
@@ -102,7 +92,7 @@ fn has_schema(connection: &Connection) -> Result<bool, JournalError> {
             )
             .optional()?;
         match schema.as_deref() {
-            Some(actual) if actual == sql || (name == ACTIVE && actual == LEGACY_ACTIVE_SQL) => {
+            Some(actual) if actual == sql => {
                 found += 1;
             }
             Some(_) => return Err(JournalError::CorruptStore),
@@ -114,16 +104,6 @@ fn has_schema(connection: &Connection) -> Result<bool, JournalError> {
         2 => Ok(true),
         _ => Err(JournalError::CorruptStore),
     }
-}
-
-fn index_sql(connection: &Connection) -> Result<Option<String>, JournalError> {
-    Ok(connection
-        .query_row(
-            "SELECT sql FROM sqlite_master WHERE name=?1",
-            [ACTIVE],
-            |row| row.get(0),
-        )
-        .optional()?)
 }
 
 fn successor_schema(connection: &Connection) -> Result<bool, JournalError> {
@@ -291,6 +271,17 @@ fn original_ingress_closed(
     )?)
 }
 
+pub(in crate::controller) fn checkpoint_restore_ingress_closed_in_conn(
+    connection: &rusqlite::Connection,
+    sandbox: SandboxId,
+    generation: Generation,
+) -> Result<bool, JournalError> {
+    if !has_schema(connection)? {
+        return Ok(false);
+    }
+    original_ingress_closed(connection, sandbox, generation)
+}
+
 impl ControllerJournal {
     /// Read metadata from the same adopted row already verified under the
     /// restore gate. The manifest must remain the accepted one.
@@ -405,7 +396,7 @@ impl ControllerJournal {
         if source.is_some()
             && (!successor_schema(&tx)?
                 || !exact_definition(&tx, ACTIVE_TRIGGER, ACTIVE_TRIGGER_SQL)?
-                || index_sql(&tx)?.as_deref() != Some(ACTIVE_SQL))
+                || !exact_definition(&tx, ACTIVE, ACTIVE_SQL)?)
         {
             return Err(JournalError::UnsupportedStore);
         }

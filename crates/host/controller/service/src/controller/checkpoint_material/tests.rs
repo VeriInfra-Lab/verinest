@@ -845,12 +845,8 @@ fn legacy_digest_only_failed_row_fences_without_reissuing_or_certifying_replay()
     let failed = plan("old", 1);
     let connection = &journal.journal.connection;
     connection
-        .execute_batch("DROP TABLE host_checkpoint_material_failed")
-        .unwrap();
-    connection.execute_batch(failed::LEGACY_SQL).unwrap();
-    connection
         .execute(
-            "INSERT INTO host_checkpoint_material_failed VALUES(?1,?2,?3)",
+            "INSERT INTO host_checkpoint_material_failed(operation,checkpoint,digest,plan) VALUES(?1,?2,?3,NULL)",
             params![
                 failed.key().unwrap(),
                 failed.checkpoint.as_str(),

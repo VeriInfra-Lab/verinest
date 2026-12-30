@@ -122,8 +122,6 @@ pub(super) fn load_using<
     if !matches!(version, crate::LIFECYCLE_STORE_FORMAT_VERSION) {
         return Err(JournalError::CorruptStore);
     }
-    if effects.query_bool("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='controller_internal_inbox')")?
-    {return Err(JournalError::CorruptStore);}
     let cap =
         super::super::capacity::config_using(effects)?.ok_or(JournalError::UnsupportedStore)?;
     let (length, reserve): (i64, i64) = effects.query_i64_pair(
@@ -223,6 +221,17 @@ impl InboxSaveEffects for super::super::checkpoint::StandardConfigRead<'_> {
             digest,
         )
     }
+}
+
+pub(super) fn save_in_tx(
+    tx: &super::super::transaction::WorldTransaction<'_>,
+    inbox: &Inbox,
+) -> Result<(), JournalError> {
+    let before = tx.total_changes();
+    save(tx, inbox)?;
+    let delta = tx.total_changes().saturating_sub(before);
+    tx.note_dirty_lifecycle_inbox(delta);
+    Ok(())
 }
 
 pub(super) fn save(connection: &Connection, inbox: &Inbox) -> Result<(), JournalError> {

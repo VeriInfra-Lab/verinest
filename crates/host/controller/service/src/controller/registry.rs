@@ -61,6 +61,40 @@ pub(super) fn attach_validation(
     save(tx, &value)
 }
 
+pub(super) fn active_template_validation_sandboxes_in_conn(
+    connection: &rusqlite::Connection,
+    world: &core::World,
+) -> Result<Vec<u64>, JournalError> {
+    let version: i64 = connection.query_row(
+        "SELECT version FROM controller_meta WHERE id=1",
+        [],
+        |row| row.get(0),
+    )?;
+    let count: i64 = connection.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('template_publications','template_aliases','template_registry_meta')",
+        [],
+        |row| row.get(0),
+    )?;
+    let has_registry = match (version, count) {
+        (10 | 11 | crate::LIFECYCLE_STORE_FORMAT_VERSION, 3) => true,
+        (1..=9 | 11 | crate::LIFECYCLE_STORE_FORMAT_VERSION, 0) => false,
+        _ => return Err(JournalError::CorruptStore),
+    };
+    if !has_registry {
+        return Ok(Vec::new());
+    }
+    let mut statement = connection.prepare("SELECT record_json FROM template_publications")?;
+    let mut ids = Vec::new();
+    for bytes in statement.query_map([], |row| row.get::<_, Vec<u8>>(0))? {
+        let value = decode(&bytes?)?;
+        if let Some(id) = value.validation_sandbox {
+            ids.push(id);
+        }
+    }
+    let _ = world;
+    Ok(ids)
+}
+
 impl ControllerJournal {
     /// Internal validation identities are never exposed as user sandbox sessions.
     /// # Errors
@@ -113,20 +147,8 @@ impl ControllerJournal {
         )?;
         let count: i64 = self.journal.connection.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('template_publications','template_aliases','template_registry_meta')", [], |row| row.get(0))?;
         match (version, count) {
-            (
-                10
-                | 11
-                | crate::INTERNAL_INBOX_FORMAT_VERSION
-                | crate::LIFECYCLE_STORE_FORMAT_VERSION,
-                3,
-            ) => Ok(true),
-            (
-                1..=9
-                | 11
-                | crate::INTERNAL_INBOX_FORMAT_VERSION
-                | crate::LIFECYCLE_STORE_FORMAT_VERSION,
-                0,
-            ) => Ok(false),
+            (10 | 11 | crate::LIFECYCLE_STORE_FORMAT_VERSION, 3) => Ok(true),
+            (1..=9 | 11 | crate::LIFECYCLE_STORE_FORMAT_VERSION, 0) => Ok(false),
             _ => Err(JournalError::CorruptStore),
         }
     }

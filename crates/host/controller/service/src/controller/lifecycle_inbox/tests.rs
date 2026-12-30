@@ -654,7 +654,7 @@ fn v3_changed_full_request_foreign_context_and_old_native_admission_are_rejected
 }
 
 #[test]
-fn v3_empty_store_cannot_downgrade_into_the_old_inbox_or_create_without_epoch() {
+fn v3_empty_store_cannot_create_without_epoch() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
     let mut j = open(&path);
@@ -662,16 +662,6 @@ fn v3_empty_store_cannot_downgrade_into_the_old_inbox_or_create_without_epoch() 
     no_epoch.host_epoch = None;
     j.initialize_lifecycle_inbox(no_epoch, source_limits(), &mut NeverCrash)
         .unwrap();
-    let legacy = crate::InternalInboxConfig {
-        node: config().node,
-        max_sandboxes: 2,
-        operations_per_sandbox: 3,
-        max_options_bytes: 128,
-    };
-    assert!(matches!(
-        j.initialize_internal_inbox(legacy, &mut NeverCrash),
-        Err(JournalError::UnsupportedStore)
-    ));
     let version: i64 = j
         .journal
         .connection
@@ -1091,5 +1081,53 @@ fn pure_workflow_step_commit_skips_full_inbox_reload_and_sha256() {
         after_untracked,
         before + 1,
         "untracked DML must still trigger full inbox validation"
+    );
+}
+
+#[test]
+fn dirty_source_work_mutation_runs_targeted_validation_and_rejects_corruption() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("controller.db");
+    let mut j = initialize(&path);
+    let (_create_intent, local) = running_session(&mut j);
+    // Warm verified_inbox + sql_usage memos.
+    let _ = j.lifecycle_blocks_data_access(local.sandbox).unwrap();
+
+    // 1. Valid tracked `controller_source_work_records` mutation: runs O(1)
+    // targeted `validate_dirty_records` without triggering full inbox reload.
+    let before = super::codec::INBOX_FULL_LOADS.with(std::cell::Cell::get);
+    let reserve = i64::try_from(source_limits().required_bytes(1)).unwrap();
+    let tx = WorldTransaction::begin(&mut j.journal.connection, &j.committed_world).unwrap();
+    let start = tx.total_changes();
+    let valid_sha = sha2::Sha256::digest(b"null");
+    tx.execute(
+        "INSERT INTO controller_source_work_records(id, state_json, sha256, reserve_bytes, work_key) VALUES(1, ?1, ?2, ?3, NULL)",
+        rusqlite::params![b"null".as_slice(), valid_sha.as_slice(), reserve],
+    )
+    .unwrap();
+    let changes = tx.total_changes().saturating_sub(start);
+    tx.note_dirty_source_work(&[1], changes);
+    tx.commit().unwrap();
+    let after_valid = super::codec::INBOX_FULL_LOADS.with(std::cell::Cell::get);
+    assert_eq!(
+        after_valid, before,
+        "valid dirty source_work mutation should validate in O(1) without full inbox reload"
+    );
+
+    // 2. Corrupted SHA-256 on a dirty `controller_source_work_records` row MUST
+    // NEVER be skipped as non-inbox changes and MUST fail with `CorruptStore`.
+    let tx = WorldTransaction::begin(&mut j.journal.connection, &j.committed_world).unwrap();
+    let start = tx.total_changes();
+    tx.execute(
+        "UPDATE controller_source_work_records SET state_json=?1, sha256=?2, work_key=NULL WHERE id=1",
+        rusqlite::params![b"null".as_slice(), [0xEE_u8; 32].as_slice()],
+    )
+    .unwrap();
+    let changes = tx.total_changes().saturating_sub(start);
+    tx.note_dirty_source_work(&[1], changes);
+    let err = tx.commit().unwrap_err();
+    assert!(
+        matches!(err, JournalError::CorruptStore),
+        "corrupt dirty source_work row must fail pre-commit validation with CorruptStore, got {err:?}"
     );
 }

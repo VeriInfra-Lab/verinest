@@ -1,6 +1,6 @@
 //! Actual TLS, original facade/application and `SQLite`; no VM effects or KVM.
 #[allow(dead_code, reason = "shared original application fixture")]
-#[path = "../../controller/service/tests/support/internal_application.rs"]
+#[path = "../../controller/service/tests/support/test_host.rs"]
 mod local;
 #[path = "../../../shared/internal-rpc/tests/support/tls.rs"]
 mod tls;

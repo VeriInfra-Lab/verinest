@@ -47,6 +47,7 @@ pub(super) fn apply(
     if full_capacity && decision.next == world {
         return Ok(decision);
     }
+    let before_sql = transaction.total_changes();
     if let core::ControllerInput::Request(core::Request::Create(request)) = &stored.input {
         super::capacity::admit(transaction, request)?;
     }
@@ -72,6 +73,7 @@ pub(super) fn apply(
     allocators::record_accepted(transaction, &world, sandbox, operation.id)?;
     let sequence = allocators::next_sql(transaction, SqlId::Input)?;
     let public_sandbox = identity::sandbox_id(namespace, sandbox)?;
+    let public_sandbox_str = public_sandbox.as_str().to_owned();
     let revision: Option<i64> = transaction
         .query_row(
             "SELECT revision FROM sandboxes WHERE sandbox_id=?1",
@@ -104,6 +106,11 @@ pub(super) fn apply(
         params![sequence, serialized],
     )?;
     super::capacity::spend(transaction, sandbox, before)?;
+    let delta = transaction.total_changes().saturating_sub(before_sql);
+    transaction.note_touched_sandbox(&public_sandbox_str);
+    transaction.note_touched_unowned_table("controller_id_highwaters");
+    transaction.note_tracked_changes(delta);
+    transaction.note_non_inbox_changes(delta);
     transaction.advance(decision.next.clone());
     Ok(decision)
 }
@@ -146,10 +153,22 @@ pub(super) fn apply_maintenance(
         _ => None,
     };
     let before = super::capacity::cursors(transaction)?;
+    let before_sql = transaction.total_changes();
     let decision = append_maintenance(transaction, &transaction.world(), input)?;
     if let Some(sandbox) = sandbox {
         super::capacity::spend(transaction, sandbox, before)?;
+        let ns = if let Some(cfg) = transaction.cached_static_config() {
+            cfg.namespace.clone()
+        } else {
+            super::checkpoint::namespace(transaction)?
+        };
+        let sb_id = identity::sandbox_id(&ns, sandbox)?;
+        transaction.note_touched_sandbox(sb_id.as_str());
     }
+    let delta = transaction.total_changes().saturating_sub(before_sql);
+    transaction.note_touched_unowned_table("controller_id_highwaters");
+    transaction.note_tracked_changes(delta);
+    transaction.note_non_inbox_changes(delta);
     transaction.advance(decision.next.clone());
     Ok(decision)
 }

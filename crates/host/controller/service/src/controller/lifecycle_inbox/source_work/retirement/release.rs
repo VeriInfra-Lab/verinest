@@ -120,9 +120,9 @@ pub(in crate::controller) fn record_release(
     connection: &Connection,
     world: &core::World,
     witness: HostReleaseWitness,
-) -> Result<(), JournalError> {
+) -> Result<Vec<i64>, JournalError> {
     let Some(mut sources) = codec::load(connection)? else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     let mut changed = false;
     for record in &mut sources.records {
@@ -138,9 +138,10 @@ pub(in crate::controller) fn record_release(
         validate(record, world, allocators::input_high_water(connection)?)?;
     }
     if changed {
-        codec::save(connection, &sources, sources.max_sessions)?;
+        codec::save_returning_ids(connection, &sources, sources.max_sessions)
+    } else {
+        Ok(Vec::new())
     }
-    Ok(())
 }
 
 pub(super) fn complete(facts: &MaterialReleaseFacts, restored: bool) -> bool {

@@ -213,17 +213,29 @@ pub(super) fn record_release(
         context,
         input_sequence: sequence,
     };
+    let ns = namespace(tx)?;
+    let sb_public = super::super::identity::sandbox_id(&ns, context.binding.sandbox)?;
+    let b_wit = tx.total_changes();
     store_witness(tx, witness)?;
-    super::super::lifecycle_inbox::source_work::record_material_release(tx, &world, witness)?;
+    let d_wit = tx.total_changes().saturating_sub(b_wit);
+    tx.note_touched_sandbox(sb_public.as_str());
+    tx.note_tracked_changes(d_wit);
+    tx.note_non_inbox_changes(d_wit);
+    let b_sw = tx.total_changes();
+    let sw_ids =
+        super::super::lifecycle_inbox::source_work::record_material_release(tx, &world, witness)?;
+    let d_sw = tx.total_changes().saturating_sub(b_sw);
+    tx.note_dirty_source_work(&sw_ids, d_sw);
     if world
         .sandbox_record(context.binding.sandbox)
         .is_some_and(|row| row.terminal && row.phase == core::Phase::Destroyed)
     {
-        super::super::lifecycle_inbox::fork_pins::release_pin_tx(
-            tx,
-            &namespace(tx)?,
-            context.binding.sandbox,
-        )?;
+        let b_pin = tx.total_changes();
+        super::super::lifecycle_inbox::fork_pins::release_pin_tx(tx, &ns, context.binding.sandbox)?;
+        let d_pin = tx.total_changes().saturating_sub(b_pin);
+        tx.note_touched_sandbox(sb_public.as_str());
+        tx.note_tracked_changes(d_pin);
+        tx.note_non_inbox_changes(d_pin);
     }
     Ok(())
 }
@@ -233,11 +245,8 @@ fn pinned(
     world: &core::World,
     sandbox: core::SandboxId,
 ) -> Result<bool, JournalError> {
-    if super::super::internal_inbox::pinned(connection, sandbox)?
-        || (super::super::lifecycle_inbox::pinned(connection, sandbox)?
-            && !super::super::lifecycle_inbox::native_retirement::ready(
-                connection, world, sandbox,
-            )?)
+    if super::super::lifecycle_inbox::pinned(connection, sandbox)?
+        && !super::super::lifecycle_inbox::native_retirement::ready(connection, world, sandbox)?
     {
         return Ok(true);
     }

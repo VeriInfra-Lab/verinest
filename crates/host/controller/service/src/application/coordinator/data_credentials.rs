@@ -45,7 +45,7 @@ pub(super) fn register_original(
 }
 
 pub(super) fn verify_target<H: ControllerHost>(
-    inner: &Inner<H>,
+    inner: &Inner<'_, H>,
     sandbox: core::SandboxId,
     generation: core::Generation,
 ) -> Result<String, ApplicationError> {

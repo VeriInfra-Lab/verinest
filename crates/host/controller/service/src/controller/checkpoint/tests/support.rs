@@ -1,5 +1,6 @@
 use super::*;
-use crate::{AdmissionLimits, NeverCrash, finish_admitted_create, kill};
+use crate::controller::tests_support::{finish_admitted_create, kill};
+use crate::{AdmissionLimits, NeverCrash};
 use crate::{HostEvidence, WorkerTransportError};
 use sandproof_protocol::ResourceEvidence;
 use sandproof_protocol::ResourceRef;

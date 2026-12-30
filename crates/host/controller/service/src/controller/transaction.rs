@@ -4,37 +4,46 @@ use super::storage;
 use crate::JournalError;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use sandbox_controller_core::World;
-use std::{cell::RefCell, ops::Deref};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeSet,
+    ops::Deref,
+    sync::Arc,
+};
 
+pub(super) mod group;
 mod memo;
 mod sqlite_io;
 
 #[derive(Clone)]
-pub(super) struct StaticStoreConfig {
-    pub(super) maintenance: super::checkpoint::MaintenanceConfig,
-    pub(super) host: super::BoundedHostConfig,
-    pub(super) namespace: String,
+pub(crate) struct StaticStoreConfig {
+    pub(crate) maintenance: super::checkpoint::MaintenanceConfig,
+    pub(crate) host: super::BoundedHostConfig,
+    pub(crate) namespace: String,
 }
 
 pub(super) struct CommittedWorld {
-    value: RefCell<Option<World>>,
+    value: RefCell<Option<Arc<World>>>,
     // Cached immutable store config/namespace, invalidated on `invalidate()`
     // and whenever `PRAGMA data_version` changes.
     static_config: RefCell<Option<StaticStoreConfig>>,
     // Cached validated lifecycle inbox keyed by connection `total_changes()`.
     // Invalidated on every local transaction boundary and whenever
     // `PRAGMA data_version` or `CommittedWorld::invalidate` detects a change.
-    verified_inbox: RefCell<Option<(u64, Option<super::lifecycle_inbox::Inbox>)>>,
+    verified_inbox: RefCell<Option<(u64, Option<Arc<super::lifecycle_inbox::Inbox>>)>>,
     // Cached verified immutable `sandbox_create_options` sandbox IDs paired
     // with `verified_inbox`'s `total_changes()`.
-    verified_options: RefCell<Option<(u64, std::collections::BTreeSet<u64>)>>,
+    verified_options: RefCell<Option<(u64, BTreeSet<u64>)>>,
     // Cached incremental SQLite row/byte usage keyed by connection `total_changes()`.
-    // Full-table scans remain on cold boot, `audit`, and cache misses/misses after rollback.
+    // Full-table scans remain on cold boot, `audit`, DDL changes, and untracked writes.
     sql_usage_memo: RefCell<Option<super::capacity::SqlUsageSnapshot>>,
     // Cached conservative checkpoint encoded size memo keyed by `total_changes()`.
     candidate_memo: RefCell<Option<super::checkpoint::CandidateSizeMemo>>,
     // Cached `controller_inputs` tail summary keyed by `total_changes()`.
     tail_summary: RefCell<Option<super::checkpoint::TailSummary>>,
+    // WAL checkpoint tracking state so `PASSIVE` checkpoints trigger on new
+    // bytes written since the last completed checkpoint instead of a sticky `st_size`.
+    wal_checkpoint: Cell<super::capacity::WalCheckpointState>,
     // SQLite changes this connection-local value on another connection's
     // commit, including edits to old rows or SQL-only projections. It is not
     // a lease or an adversarial database-integrity/security mechanism.
@@ -48,15 +57,20 @@ fn data_version(connection: &Connection) -> Result<i64, JournalError> {
 impl CommittedWorld {
     pub(super) fn new(connection: &Connection, world: World) -> Result<Self, JournalError> {
         Ok(Self {
-            value: RefCell::new(Some(world)),
+            value: RefCell::new(Some(Arc::new(world))),
             static_config: RefCell::new(None),
             verified_inbox: RefCell::new(None),
             verified_options: RefCell::new(None),
             sql_usage_memo: RefCell::new(None),
             candidate_memo: RefCell::new(None),
             tail_summary: RefCell::new(None),
+            wal_checkpoint: Cell::new(super::capacity::WalCheckpointState::default()),
             data_version: data_version(connection)?,
         })
+    }
+
+    pub(super) fn wal_checkpoint_state(&self) -> &Cell<super::capacity::WalCheckpointState> {
+        &self.wal_checkpoint
     }
 
     pub(super) fn static_config(
@@ -111,12 +125,12 @@ impl CommittedWorld {
         if self.value.borrow().is_none() {
             let world = storage::load_world(connection)?;
             self.check_identity(connection)?;
-            *self.value.borrow_mut() = Some(world);
+            *self.value.borrow_mut() = Some(Arc::new(world));
         }
         Ok(())
     }
 
-    pub(super) fn world(&self, connection: &Connection) -> Result<World, JournalError> {
+    pub(super) fn world_arc(&self, connection: &Connection) -> Result<Arc<World>, JournalError> {
         self.ensure_ready(connection)?;
         self.value
             .borrow()
@@ -124,15 +138,8 @@ impl CommittedWorld {
             .ok_or(JournalError::CorruptStore)
     }
 
-    pub(super) fn with_world<R>(
-        &self,
-        connection: &Connection,
-        f: impl FnOnce(&World) -> R,
-    ) -> Result<R, JournalError> {
-        self.ensure_ready(connection)?;
-        let guard = self.value.borrow();
-        let world = guard.as_ref().ok_or(JournalError::CorruptStore)?;
-        Ok(f(world))
+    pub(super) fn world(&self, connection: &Connection) -> Result<World, JournalError> {
+        Ok((*self.world_arc(connection)?).clone())
     }
 
     pub(super) fn invalidate_inbox(&self) {
@@ -154,11 +161,11 @@ impl CommittedWorld {
         *self.tail_summary.borrow_mut() = None;
     }
 
-    pub(super) fn verified_inbox(
+    pub(super) fn verified_inbox_arc(
         &self,
         connection: &Connection,
         world: &World,
-    ) -> Result<Option<super::lifecycle_inbox::Inbox>, JournalError> {
+    ) -> Result<Option<Arc<super::lifecycle_inbox::Inbox>>, JournalError> {
         if !connection.is_autocommit() {
             self.invalidate();
             return Err(JournalError::CorruptStore);
@@ -175,7 +182,7 @@ impl CommittedWorld {
         }
         let tx = connection.unchecked_transaction()?;
         self.check_identity(&tx)?;
-        let inbox = super::lifecycle_inbox::validate_and_load(&tx, world)?;
+        let inbox = super::lifecycle_inbox::validate_and_load(&tx, world)?.map(Arc::new);
         self.check_identity(&tx)?;
         tx.commit()?;
         let after_changes = connection.total_changes();
@@ -187,6 +194,16 @@ impl CommittedWorld {
         Ok(inbox)
     }
 
+    pub(super) fn verified_inbox(
+        &self,
+        connection: &Connection,
+        world: &World,
+    ) -> Result<Option<super::lifecycle_inbox::Inbox>, JournalError> {
+        Ok(self
+            .verified_inbox_arc(connection, world)?
+            .map(|arc| (*arc).clone()))
+    }
+
     #[cfg(test)]
     pub(super) fn has_verified_inbox(&self) -> bool {
         self.verified_inbox.borrow().is_some()
@@ -196,23 +213,54 @@ impl CommittedWorld {
 #[derive(Clone)]
 enum PendingInbox {
     Unverified,
-    Verified(Option<Box<super::lifecycle_inbox::Inbox>>),
+    Verified(Option<Arc<super::lifecycle_inbox::Inbox>>),
+}
+
+/// Snapshot of in-memory `WorldTransaction` tracking state saved before
+/// executing a participant inside a `SQLite` `SAVEPOINT` so rolling back the
+/// savepoint restores both `Arc<World>` and all touched/dirty sets cleanly.
+pub(super) struct SavepointSnapshot {
+    candidate: Arc<World>,
+    sp_start_changes: u64,
+    touched_sandboxes: BTreeSet<String>,
+    touched_unowned_tables: BTreeSet<&'static str>,
+    tracked_sql_changes: u64,
+    needs_full_sql_rescan: bool,
+    non_inbox_changes: u64,
+    dirty_source_work_ids: BTreeSet<i64>,
+    dirty_source_work_changes: u64,
+    dirty_lifecycle_inbox: bool,
+    dirty_source_work_meta: bool,
 }
 
 pub(super) struct WorldTransaction<'a> {
     transaction: Option<Transaction<'a>>,
     committed: &'a CommittedWorld,
-    candidate: RefCell<Option<World>>,
+    candidate: RefCell<Option<Arc<World>>>,
     commit_timing: Option<CommitTiming>,
     pub(super) input_start: u64,
+    /// Optional `(max_inputs, max_bytes)` tail headroom for multi-participant
+    /// group-commit batches (where each individual participant already satisfied
+    /// `(cap.max_transaction_inputs, cap.max_transaction_bytes)` inside its savepoint).
+    batch_tail_headroom: Option<(u64, u64)>,
     start_changes: u64,
-    non_inbox_changes: std::cell::Cell<u64>,
+    rolled_back_changes: Cell<u64>,
+    had_rolled_back_savepoint: Cell<bool>,
+    touched_sandboxes: RefCell<BTreeSet<String>>,
+    touched_unowned_tables: RefCell<BTreeSet<&'static str>>,
+    tracked_sql_changes: Cell<u64>,
+    needs_full_sql_rescan: Cell<bool>,
+    non_inbox_changes: Cell<u64>,
+    dirty_source_work_ids: RefCell<BTreeSet<i64>>,
+    dirty_source_work_changes: Cell<u64>,
+    dirty_lifecycle_inbox: Cell<bool>,
+    dirty_source_work_meta: Cell<bool>,
     static_config: Option<StaticStoreConfig>,
     pending_sql_usage: Option<super::capacity::SqlUsageSnapshot>,
     pending_candidate_memo: Option<super::checkpoint::CandidateSizeMemo>,
     pending_tail_summary: Option<super::checkpoint::TailSummary>,
     pending_verified_inbox: PendingInbox,
-    pending_verified_options: std::collections::BTreeSet<u64>,
+    pending_verified_options: BTreeSet<u64>,
 }
 
 #[derive(Default)]
@@ -251,8 +299,8 @@ fn log_commit_timing(timing: Option<CommitTiming>, commit_started: Option<std::t
 }
 
 struct RestoreCandidate<'a> {
-    slot: &'a RefCell<Option<World>>,
-    value: Option<World>,
+    slot: &'a RefCell<Option<Arc<World>>>,
+    value: Option<Arc<World>>,
 }
 
 impl Drop for RestoreCandidate<'_> {
@@ -267,16 +315,16 @@ impl Drop for RestoreCandidate<'_> {
 // original candidate and decides when each operation occurs. No RefCell guard
 // survives a database callback; the original reentrant read behavior is kept.
 struct TransactionCells<'a> {
-    committed: &'a RefCell<Option<World>>,
-    candidate: &'a RefCell<Option<World>>,
+    committed: &'a RefCell<Option<Arc<World>>>,
+    candidate: &'a RefCell<Option<Arc<World>>>,
 }
 
-impl memo::Cells<World> for TransactionCells<'_> {
-    fn set_committed(&mut self, value: Option<World>) {
+impl memo::Cells<Arc<World>> for TransactionCells<'_> {
+    fn set_committed(&mut self, value: Option<Arc<World>>) {
         *self.committed.borrow_mut() = value;
     }
 
-    fn take_candidate(&mut self) -> Option<World> {
+    fn take_candidate(&mut self) -> Option<Arc<World>> {
         self.candidate.borrow_mut().take()
     }
 }
@@ -306,7 +354,7 @@ impl<'a> WorldTransaction<'a> {
         connection: &'a mut Connection,
         committed: &'a CommittedWorld,
     ) -> Result<Self, JournalError> {
-        let world = committed.world(connection)?;
+        let world = committed.world_arc(connection)?;
         let pre_changes = connection.total_changes();
         let saved_usage = committed
             .sql_usage_memo
@@ -357,14 +405,14 @@ impl<'a> WorldTransaction<'a> {
             *committed.tail_summary.borrow_mut() = None;
         }
         let input_start = super::allocators::input_high_water(&transaction)?;
-        Self::from_started_transaction(transaction, committed, input_start, world)
+        Self::from_started_transaction_arc(transaction, committed, input_start, world)
     }
 
-    pub(super) fn from_started_transaction(
+    pub(super) fn from_started_transaction_arc(
         transaction: Transaction<'a>,
         committed: &'a CommittedWorld,
         input_start: u64,
-        world: World,
+        world: Arc<World>,
     ) -> Result<Self, JournalError> {
         let start_changes = transaction.total_changes();
         let static_config = committed.static_config.borrow().clone();
@@ -385,7 +433,7 @@ impl<'a> WorldTransaction<'a> {
             .as_ref()
             .filter(|(c, _)| *c == start_changes)
             .map_or(PendingInbox::Unverified, |(_, inbox)| {
-                PendingInbox::Verified(inbox.clone().map(Box::new))
+                PendingInbox::Verified(inbox.clone())
             });
         let pending_verified_options = committed
             .verified_options
@@ -397,8 +445,19 @@ impl<'a> WorldTransaction<'a> {
         committed.invalidate_inbox();
         let guard = Self {
             input_start,
+            batch_tail_headroom: None,
             start_changes,
-            non_inbox_changes: std::cell::Cell::new(0),
+            rolled_back_changes: Cell::new(0),
+            had_rolled_back_savepoint: Cell::new(false),
+            touched_sandboxes: RefCell::new(BTreeSet::new()),
+            touched_unowned_tables: RefCell::new(BTreeSet::new()),
+            tracked_sql_changes: Cell::new(0),
+            needs_full_sql_rescan: Cell::new(false),
+            non_inbox_changes: Cell::new(0),
+            dirty_source_work_ids: RefCell::new(BTreeSet::new()),
+            dirty_source_work_changes: Cell::new(0),
+            dirty_lifecycle_inbox: Cell::new(false),
+            dirty_source_work_meta: Cell::new(false),
             transaction: Some(transaction),
             committed,
             candidate: RefCell::new(Some(world)),
@@ -415,6 +474,14 @@ impl<'a> WorldTransaction<'a> {
         Ok(guard)
     }
 
+    pub(super) fn set_batch_tail_headroom(&mut self, max_inputs: u64, max_bytes: u64) {
+        self.batch_tail_headroom = Some((max_inputs, max_bytes));
+    }
+
+    pub(super) fn batch_tail_headroom(&self) -> Option<(u64, u64)> {
+        self.batch_tail_headroom
+    }
+
     pub(super) fn cached_static_config(&self) -> Option<&StaticStoreConfig> {
         self.static_config.as_ref()
     }
@@ -423,12 +490,63 @@ impl<'a> WorldTransaction<'a> {
         self.pending_tail_summary = None;
     }
 
+    pub(super) fn world_arc(&self) -> Arc<World> {
+        Arc::clone(self.candidate.borrow().as_ref().expect("live candidate"))
+    }
+
     pub(super) fn world(&self) -> World {
-        self.candidate
-            .borrow()
+        (*self.world_arc()).clone()
+    }
+
+    pub(super) fn effective_delta_changes(&self) -> u64 {
+        self.transaction
             .as_ref()
-            .expect("live candidate")
-            .clone()
+            .expect("live transaction")
+            .total_changes()
+            .saturating_sub(self.start_changes)
+            .saturating_sub(self.rolled_back_changes.get())
+    }
+
+    pub(super) fn note_touched_sandbox(&self, sandbox_id: &str) {
+        self.touched_sandboxes
+            .borrow_mut()
+            .insert(sandbox_id.to_owned());
+    }
+
+    pub(super) fn note_touched_unowned_table(&self, table: &'static str) {
+        self.touched_unowned_tables.borrow_mut().insert(table);
+    }
+
+    pub(super) fn note_tracked_changes(&self, delta: u64) {
+        self.tracked_sql_changes
+            .set(self.tracked_sql_changes.get().saturating_add(delta));
+    }
+
+    pub(super) fn note_dirty_source_work(&self, ids: &[i64], sql_changes: u64) {
+        if !ids.is_empty() {
+            let mut set = self.dirty_source_work_ids.borrow_mut();
+            for &id in ids {
+                set.insert(id);
+            }
+            self.note_touched_unowned_table("controller_source_work_records");
+        }
+        if sql_changes > 0 {
+            self.dirty_source_work_changes.set(
+                self.dirty_source_work_changes
+                    .get()
+                    .saturating_add(sql_changes),
+            );
+            self.note_tracked_changes(sql_changes);
+            self.note_touched_unowned_table("controller_source_work_records");
+        }
+    }
+
+    pub(super) fn note_dirty_lifecycle_inbox(&self, sql_changes: u64) {
+        self.dirty_lifecycle_inbox.set(true);
+        self.note_touched_unowned_table("controller_lifecycle_inbox");
+        if sql_changes > 0 {
+            self.note_tracked_changes(sql_changes);
+        }
     }
 
     /// Record SQL row changes known to touch only non-inbox/non-source-work
@@ -439,10 +557,59 @@ impl<'a> WorldTransaction<'a> {
             .set(self.non_inbox_changes.get().saturating_add(delta));
     }
 
+    pub(super) fn begin_savepoint(&self, name: &str) -> Result<SavepointSnapshot, JournalError> {
+        let snap = SavepointSnapshot {
+            candidate: self.world_arc(),
+            sp_start_changes: self.total_changes(),
+            touched_sandboxes: self.touched_sandboxes.borrow().clone(),
+            touched_unowned_tables: self.touched_unowned_tables.borrow().clone(),
+            tracked_sql_changes: self.tracked_sql_changes.get(),
+            needs_full_sql_rescan: self.needs_full_sql_rescan.get(),
+            non_inbox_changes: self.non_inbox_changes.get(),
+            dirty_source_work_ids: self.dirty_source_work_ids.borrow().clone(),
+            dirty_source_work_changes: self.dirty_source_work_changes.get(),
+            dirty_lifecycle_inbox: self.dirty_lifecycle_inbox.get(),
+            dirty_source_work_meta: self.dirty_source_work_meta.get(),
+        };
+        self.execute_batch(&format!("SAVEPOINT {name};"))?;
+        Ok(snap)
+    }
+
+    pub(super) fn rollback_savepoint(
+        &self,
+        name: &str,
+        snap: SavepointSnapshot,
+    ) -> Result<(), JournalError> {
+        self.execute_batch(&format!(
+            "ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name};"
+        ))?;
+        let undone = self.total_changes().saturating_sub(snap.sp_start_changes);
+        self.rolled_back_changes
+            .set(self.rolled_back_changes.get().saturating_add(undone));
+        *self.candidate.borrow_mut() = Some(snap.candidate);
+        *self.touched_sandboxes.borrow_mut() = snap.touched_sandboxes;
+        *self.touched_unowned_tables.borrow_mut() = snap.touched_unowned_tables;
+        self.tracked_sql_changes.set(snap.tracked_sql_changes);
+        self.needs_full_sql_rescan.set(snap.needs_full_sql_rescan);
+        self.non_inbox_changes.set(snap.non_inbox_changes);
+        *self.dirty_source_work_ids.borrow_mut() = snap.dirty_source_work_ids;
+        self.dirty_source_work_changes
+            .set(snap.dirty_source_work_changes);
+        self.dirty_lifecycle_inbox.set(snap.dirty_lifecycle_inbox);
+        self.dirty_source_work_meta.set(snap.dirty_source_work_meta);
+        self.had_rolled_back_savepoint.set(true);
+        Ok(())
+    }
+
+    pub(super) fn release_savepoint(&self, name: &str) -> Result<(), JournalError> {
+        self.execute_batch(&format!("RELEASE SAVEPOINT {name};"))?;
+        Ok(())
+    }
+
     // Called only after storage::apply appended the accepted input and all
     // projections/actions. Every input in a multi-input transaction advances.
     pub(super) fn advance(&self, world: World) {
-        *self.candidate.borrow_mut() = Some(world);
+        *self.candidate.borrow_mut() = Some(Arc::new(world));
     }
 
     pub(super) fn execute_inbox_update(
@@ -451,15 +618,14 @@ impl<'a> WorldTransaction<'a> {
         bytes: &[u8],
         digest: &[u8],
     ) -> Result<usize, JournalError> {
+        let before = self.total_changes();
         let Some(transaction) = &mut self.transaction else {
             panic!("live transaction");
         };
-        Ok(sqlite_io::execute_blobs(
-            transaction,
-            statement,
-            bytes,
-            digest,
-        )?)
+        let rows = sqlite_io::execute_blobs(transaction, statement, bytes, digest)?;
+        let delta = transaction.total_changes().saturating_sub(before);
+        self.note_dirty_lifecycle_inbox(delta);
+        Ok(rows)
     }
 
     fn with_candidate_world<R>(
@@ -489,6 +655,13 @@ impl<'a> WorldTransaction<'a> {
         mut self,
         commit: impl FnOnce(Transaction<'a>) -> rusqlite::Result<()>,
     ) -> Result<(), JournalError> {
+        let effective_delta = self.effective_delta_changes();
+        let wal_path = self
+            .transaction
+            .as_ref()
+            .and_then(|tx| tx.path())
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned);
         self.committed.invalidate_inbox();
         self.committed.invalidate_sql_usage();
         *self.committed.candidate_memo.borrow_mut() = None;
@@ -509,8 +682,7 @@ impl<'a> WorldTransaction<'a> {
                 let changes = usage.total_changes;
                 *self.committed.sql_usage_memo.borrow_mut() = Some(usage);
                 if let PendingInbox::Verified(inbox) = next_inbox {
-                    *self.committed.verified_inbox.borrow_mut() =
-                        Some((changes, inbox.map(|b| *b)));
+                    *self.committed.verified_inbox.borrow_mut() = Some((changes, inbox));
                     *self.committed.verified_options.borrow_mut() = Some((changes, next_options));
                 }
             }
@@ -519,6 +691,13 @@ impl<'a> WorldTransaction<'a> {
             }
             if let Some(tail) = next_tail {
                 *self.committed.tail_summary.borrow_mut() = Some(tail);
+            }
+            if effective_delta > 0 {
+                super::capacity::record_wal_commit(
+                    self.committed.wal_checkpoint_state(),
+                    wal_path.as_deref(),
+                    effective_delta,
+                );
             }
         } else {
             self.committed.invalidate_inbox();
@@ -536,12 +715,7 @@ impl<'a> CommitEffects for WorldTransaction<'a> {
             .commit_timing
             .as_ref()
             .map(|_| std::time::Instant::now());
-        let delta_changes = self
-            .transaction
-            .as_ref()
-            .expect("live transaction")
-            .total_changes()
-            .saturating_sub(self.start_changes);
+        let delta_changes = self.effective_delta_changes();
         let prior = self.pending_candidate_memo.take();
         let static_config = self.static_config.clone();
         let result = self.with_candidate_world(|tx, world| {
@@ -571,20 +745,29 @@ impl<'a> CommitEffects for WorldTransaction<'a> {
             .commit_timing
             .as_ref()
             .map(|_| std::time::Instant::now());
-        let current_changes = self
-            .transaction
-            .as_ref()
-            .expect("live transaction")
-            .total_changes();
-        let delta = current_changes.saturating_sub(self.start_changes);
-        let untracked = delta.saturating_sub(self.non_inbox_changes.get());
+        let effective_delta = self.effective_delta_changes();
+        let untracked = effective_delta
+            .saturating_sub(self.non_inbox_changes.get())
+            .saturating_sub(self.dirty_source_work_changes.get());
+        let dirty_sw_ids = self.dirty_source_work_ids.borrow().clone();
+        let inbox_clean = !self.dirty_lifecycle_inbox.get() && !self.dirty_source_work_meta.get();
         let mut verified_options = std::mem::take(&mut self.pending_verified_options);
         let cached_ns = self.static_config.as_ref().map(|c| c.namespace.clone());
         let result = if untracked == 0
+            && inbox_clean
             && let PendingInbox::Verified(ref cached) = self.pending_verified_inbox.clone()
         {
             match cached {
                 Some(inbox) => self.with_candidate_world(|tx, world| {
+                    if !dirty_sw_ids.is_empty() {
+                        super::lifecycle_inbox::source_work::validate_dirty_records(
+                            tx,
+                            world,
+                            inbox,
+                            &dirty_sw_ids,
+                            cached_ns.as_deref(),
+                        )?;
+                    }
                     super::lifecycle_inbox::validate_cached_with_options(
                         tx,
                         world,
@@ -593,7 +776,30 @@ impl<'a> CommitEffects for WorldTransaction<'a> {
                         Some(&mut verified_options),
                     )
                 }),
-                None => Ok(()),
+                None if dirty_sw_ids.is_empty() => Ok(()),
+                None => {
+                    verified_options.clear();
+                    let loaded = self.with_candidate_world(|tx, world| {
+                        super::lifecycle_inbox::validate_and_load_with_options(
+                            tx,
+                            world,
+                            cached_ns.as_deref(),
+                            &mut verified_options,
+                        )
+                    });
+                    match loaded {
+                        Ok(inbox) => {
+                            self.pending_verified_inbox =
+                                PendingInbox::Verified(inbox.map(Arc::new));
+                            Ok(())
+                        }
+                        Err(error) => {
+                            self.pending_verified_inbox = PendingInbox::Unverified;
+                            verified_options.clear();
+                            Err(error)
+                        }
+                    }
+                }
             }
         } else {
             verified_options.clear();
@@ -607,7 +813,7 @@ impl<'a> CommitEffects for WorldTransaction<'a> {
             });
             match loaded {
                 Ok(inbox) => {
-                    self.pending_verified_inbox = PendingInbox::Verified(inbox.map(Box::new));
+                    self.pending_verified_inbox = PendingInbox::Verified(inbox.map(Arc::new));
                     Ok(())
                 }
                 Err(error) => {
@@ -629,19 +835,25 @@ impl<'a> CommitEffects for WorldTransaction<'a> {
             .commit_timing
             .as_ref()
             .map(|_| std::time::Instant::now());
-        let delta_changes = self
-            .transaction
-            .as_ref()
-            .expect("live transaction")
-            .total_changes()
-            .saturating_sub(self.start_changes);
+        let effective_delta = self.effective_delta_changes();
+        let tracked = self.tracked_sql_changes.get();
+        let needs_full_rescan = self.needs_full_sql_rescan.get();
+        let touched_sandboxes = self.touched_sandboxes.borrow().clone();
+        let touched_unowned = self.touched_unowned_tables.borrow().clone();
         let prior_snapshot = self.pending_sql_usage.take();
         let static_config = self.static_config.clone();
         let result = self.with_candidate_world(|tx, world| {
             let cached = static_config
                 .as_ref()
                 .map(|c| (&c.maintenance, &c.host, c.namespace.as_str()));
-            super::capacity::validate_commit(tx, world, prior_snapshot, delta_changes, cached)
+            let delta = super::capacity::CommitUsageDelta {
+                effective_delta_changes: effective_delta,
+                tracked_sql_changes: tracked,
+                needs_full_rescan,
+                touched_sandboxes: &touched_sandboxes,
+                touched_unowned_tables: &touched_unowned,
+            };
+            super::capacity::validate_commit(tx, world, prior_snapshot, &delta, cached)
         });
         let result = match result {
             Ok(next_snapshot) => {
@@ -690,7 +902,7 @@ impl<'a> CommitEffects for WorldTransaction<'a> {
         let timing = self.commit_timing.take();
         let commit_started = timing.as_ref().map(|_| std::time::Instant::now());
         #[cfg(test)]
-        if let Some(durable) = COMMIT_FAILURE.with(std::cell::Cell::take) {
+        if let Some(durable) = COMMIT_FAILURE.with(Cell::take) {
             let result = self.commit_with(|transaction| {
                 if durable {
                     transaction.commit()?;
@@ -738,7 +950,7 @@ impl Drop for WorldTransaction<'_> {
 // no injectable branch and does not reinterpret post-commit crash hooks.
 #[cfg(test)]
 thread_local! {
-    static COMMIT_FAILURE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static COMMIT_FAILURE: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 #[cfg(test)]

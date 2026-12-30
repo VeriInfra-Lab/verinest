@@ -23,7 +23,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             return Err(ApplicationError::Conflict);
         };
         {
-            let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+            let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
             let state = inner
                 .journal
                 .lifecycle_work_state(&request.resume, context)
@@ -46,7 +46,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             return Ok(None);
         };
         let (work, host) = {
-            let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+            let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
             let Some(work) = inner
                 .journal
                 .branch_cleanup_work(request, context)
@@ -69,7 +69,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             {
                 return Err(ApplicationError::Busy);
             }
-            (work, Arc::clone(&inner.host))
+            (work, Arc::clone(inner.host))
         };
         let core::Command::ActivateVm {
             sandbox,
@@ -93,7 +93,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             cleanup: request.clone(),
             removed: observed.durable_outcome,
         };
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         inner
             .journal
             .finish_branch_cleanup(&receipt, context, &work)

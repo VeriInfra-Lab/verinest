@@ -1059,7 +1059,16 @@ fn f5_terminal_resume_never_calls_continue_unlaunched_restore_prepare() {
     journal
         .record_lifecycle_intent(&stop, &v3::context(), &mut NeverCrash)
         .unwrap();
-    let _ = journal.apply(
+    assert!(
+        journal
+            .world()
+            .unwrap()
+            .sandbox_record(sandbox)
+            .unwrap()
+            .terminal,
+        "recording Destroy must mark the sandbox terminal"
+    );
+    let duplicate_kill = journal.apply(
         core::ControllerInput::Request(core::Request::Kill(core::KillRequest {
             actor: core::Actor::Tenant(owner),
             sandbox,
@@ -1067,12 +1076,20 @@ fn f5_terminal_resume_never_calls_continue_unlaunched_restore_prepare() {
         })),
         &mut NeverCrash,
     );
+    assert!(
+        matches!(duplicate_kill, Err(JournalError::UnresolvedAction)),
+        "duplicate Kill on already-terminal sandbox with unresolved prepare must return UnresolvedAction: {duplicate_kill:?}"
+    );
     drop(journal);
 
     let base_state = state(None);
     let calls = Arc::new(Mutex::new(Vec::new()));
     let app = open_f5_app(&path, base_state, Arc::clone(&calls), true);
-    let _ = app.advance_current_workflow(sandbox);
+    let adv = app.advance_current_workflow(sandbox);
+    assert!(
+        matches!(adv, Ok(_) | Err(crate::application::ApplicationError::Busy)),
+        "terminal sandbox cleanup advance must not hit unexpected corruption/fault: {adv:?}"
+    );
     assert!(
         calls.lock().unwrap().is_empty(),
         "terminal sandbox must never invoke continue_unlaunched_restore_prepare"

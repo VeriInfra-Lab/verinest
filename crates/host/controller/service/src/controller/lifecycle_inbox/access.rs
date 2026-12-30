@@ -280,7 +280,7 @@ impl ControllerJournal {
 
 // Shared by readonly observation, durable confirmation and retirement. This
 // exact native/provider condition cannot be supplied by a wire success flag.
-pub(super) fn destroy_cleaned(
+pub(in crate::controller) fn destroy_cleaned(
     connection: &rusqlite::Connection,
     world: &sandbox_controller_core::World,
     inbox: &super::model::Inbox,
@@ -330,7 +330,7 @@ pub(super) fn destroy_cleaned(
                     )
                 )
         });
-    Ok(no_extended_work && super::internal_inbox::native_cleaned(connection, world, local)?)
+    Ok(no_extended_work && super::admission::native_cleaned(connection, world, local)?)
 }
 
 impl ControllerJournal {
@@ -436,6 +436,77 @@ impl ControllerJournal {
         self.committed_world.check_identity(&tx)?;
         tx.commit()?;
         Ok(target)
+    }
+}
+
+pub(in crate::controller) fn lifecycle_launch_target_in_conn(
+    tx: &rusqlite::Connection,
+    world: &sandbox_controller_core::World,
+    namespace: &str,
+    inbox: Option<&super::model::Inbox>,
+    key: sandbox_controller_core::OperationKey,
+) -> Result<crate::application::LifecycleLaunchTarget, JournalError> {
+    use crate::application::LifecycleLaunchTarget;
+    let Some(inbox) = inbox else {
+        return Ok(LifecycleLaunchTarget::Unmanaged);
+    };
+    let Some(session) = inbox.sessions.iter().find(|session| {
+        session
+            .local
+            .is_some_and(|local| local.sandbox == key.sandbox)
+    }) else {
+        return Ok(LifecycleLaunchTarget::Unmanaged);
+    };
+    let entry = session
+        .entries
+        .iter()
+        .find(|entry| {
+            entry.intent.accepted_version == session.current_version
+                && entry.local_operation == Some(key.operation)
+        })
+        .filter(|_| !session.terminal && session.refusal.is_none())
+        .ok_or(JournalError::Conflict)?;
+    match &entry.intent.request.operation {
+        LifecycleOperation::Create {
+            target_incarnation,
+            fork_source: Some(_),
+            ..
+        } if session.incarnation == Some(*target_incarnation) => {
+            let target = super::fork_pins::load_launch_target(tx, namespace, key.sandbox)?
+                .ok_or(JournalError::CorruptStore)?;
+            Ok(LifecycleLaunchTarget::Fork(Box::new(target)))
+        }
+        LifecycleOperation::Create {
+            target_incarnation,
+            fork_source: None,
+            ..
+        } if session.incarnation == Some(*target_incarnation) => Ok(LifecycleLaunchTarget::Create(
+            create_workspace(&entry.intent)?,
+        )),
+        LifecycleOperation::Resume {
+            target_incarnation, ..
+        } if session.incarnation == Some(*target_incarnation) => {
+            let original = session
+                .entries
+                .iter()
+                .find(|entry| {
+                    matches!(
+                        entry.intent.request.operation,
+                        LifecycleOperation::Create { .. }
+                    )
+                })
+                .ok_or(JournalError::CorruptStore)?;
+            Ok(LifecycleLaunchTarget::Resume(
+                super::source_work::restore::launch_target(
+                    tx,
+                    world,
+                    &entry.intent,
+                    key,
+                    create_workspace(&original.intent)?,
+                )?,
+            ))
+        }
+        _ => Err(JournalError::Conflict),
     }
 }
 

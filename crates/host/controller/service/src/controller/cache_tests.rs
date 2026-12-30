@@ -603,63 +603,6 @@ fn foreign_historical_and_sql_only_commits_are_not_silently_reblessed() {
     }
 }
 
-#[test]
-fn old_and_new_generic_handles_cannot_write_controller_state() {
-    let dir = TempDir::new().unwrap();
-    let path = dir.path().join("controller.db");
-    let mut old = Journal {
-        connection: rusqlite::Connection::open(&path).unwrap(),
-    };
-    let mut j = crate::controller::tests_support::open(&path, NS).unwrap();
-    admit(&mut j, 1, &mut NeverCrash).unwrap();
-    assert!(matches!(
-        Journal::open(&path),
-        Err(JournalError::UnsupportedStore)
-    ));
-    let before = snapshot(&j);
-    let public = j.sandbox_id(core::SandboxId(1)).unwrap();
-    let write = crate::AcceptedWrite::<core::EffectId> {
-        owner: identity::owner_id(core::TenantId(1)).unwrap(),
-        sandbox: public,
-        operation: identity::operation_id(
-            NS,
-            core::OperationKey {
-                sandbox: core::SandboxId(1),
-                operation: core::OperationId(1),
-            },
-        )
-        .unwrap(),
-        expected_revision: Some(2),
-        sandbox_state: vec![],
-        operation_state: vec![],
-        actions: vec![],
-    };
-    assert!(matches!(
-        old.commit(&write, &mut NeverCrash),
-        Err(JournalError::UnsupportedStore)
-    ));
-    let mut calls = 0;
-    assert!(matches!(
-        old.dispatch_next(
-            &mut |a: &WorkAction<core::EffectId>| {
-                calls += 1;
-                Ok(success(a))
-            },
-            &mut NeverCrash
-        ),
-        Err(JournalError::UnsupportedStore)
-    ));
-    assert_eq!(calls, 0);
-    let a = j.claim_next(None, &mut NeverCrash).unwrap().unwrap();
-    assert!(matches!(
-        old.record_receipt(&success(&a)),
-        Err(JournalError::UnsupportedStore)
-    ));
-    assert_eq!(count(&j), 4);
-    assert_ne!(snapshot(&j), before); // Only the authorized controller claim.
-    parity(&j);
-}
-
 fn publication(id: char) -> crate::template_registry::Publication {
     use crate::{
         template_registry::{Publication, PublicationState},
@@ -759,7 +702,7 @@ fn every_registry_commit_preserves_world_but_queries_read_current_sql() {
     .unwrap();
     parity(&j);
     sql_only(&mut j, |j| j.mark_template_checked(1, &value.candidate_id));
-    crate::kill(
+    crate::controller::tests_support::kill(
         &mut j,
         core::KillRequest {
             actor: core::Actor::Tenant(core::TenantId(1)),

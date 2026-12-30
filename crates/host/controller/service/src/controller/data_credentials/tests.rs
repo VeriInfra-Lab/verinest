@@ -1,5 +1,6 @@
 use super::*;
-use crate::{NeverCrash, finish_admitted_create};
+use crate::NeverCrash;
+use crate::controller::tests_support::finish_admitted_create;
 use sandproof_protocol::{ResourceEvidence, ResourceRef, WorkAction, WorkOutcome, WorkReceipt};
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
@@ -70,7 +71,7 @@ fn start(journal: &mut ControllerJournal, id: u64) {
     .unwrap();
 }
 fn kill(journal: &mut ControllerJournal, id: u64) {
-    crate::kill(
+    crate::controller::tests_support::kill(
         journal,
         core::KillRequest {
             actor: core::Actor::Tenant(core::TenantId(1)),

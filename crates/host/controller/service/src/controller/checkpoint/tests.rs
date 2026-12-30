@@ -324,7 +324,7 @@ fn only_unsettled_template_validation_pins_release_and_retirement() {
                 &mut NeverCrash,
             )
             .unwrap();
-        crate::finish_admitted_create(
+        crate::controller::tests_support::finish_admitted_create(
             &mut journal,
             core::SandboxId(1),
             core::OperationId(1),
@@ -550,10 +550,6 @@ fn unchanged_foreign_write_and_single_writer_rules_apply_to_checkpoint_mode() {
     assert!(matches!(
         ControllerJournal::open_complete(&path, NS, host_config(4), maintenance_config(), 1000),
         Err(JournalError::ControllerBusy)
-    ));
-    assert!(matches!(
-        crate::Journal::open(&path),
-        Err(JournalError::UnsupportedStore)
     ));
     let external = Connection::open(&path).unwrap();
     external

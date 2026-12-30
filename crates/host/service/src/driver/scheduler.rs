@@ -595,7 +595,11 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
                                 retry_at = Some(tokio::time::Instant::now() + short_retry);
                             }
                         }
-                        Err(ApplicationError::Busy) => {},
+                        Err(ApplicationError::Busy) => {
+                            if short_retry < config.interval {
+                                retry_at = Some(tokio::time::Instant::now() + short_retry);
+                            }
+                        }
                         Err(error) => return Err(error),
                     }
                 }
@@ -607,7 +611,11 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
                                 retry_at = Some(tokio::time::Instant::now() + short_retry);
                             }
                         }
-                        Err(ApplicationError::Busy) => {},
+                        Err(ApplicationError::Busy) => {
+                            if short_retry < config.interval {
+                                retry_at = Some(tokio::time::Instant::now() + short_retry);
+                            }
+                        }
                         Err(error) => return Err(error),
                     }
                 }
@@ -619,7 +627,11 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
                                 retry_at = Some(tokio::time::Instant::now() + short_retry);
                             }
                         }
-                        Err(ApplicationError::Busy) => {},
+                        Err(ApplicationError::Busy) => {
+                            if short_retry < config.interval {
+                                retry_at = Some(tokio::time::Instant::now() + short_retry);
+                            }
+                        }
                         Err(error) => return Err(error),
                     }
                 }

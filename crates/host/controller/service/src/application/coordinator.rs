@@ -16,9 +16,9 @@ use std::{
 };
 
 #[cfg(feature = "contention-diagnostics")]
-use super::diagnostics::SerialMutex as Mutex;
+use super::diagnostics::{SerialGuard as RuntimeGuard, SerialMutex as Mutex};
 #[cfg(not(feature = "contention-diagnostics"))]
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard as RuntimeGuard};
 
 use crate::application::{
     ControllerHost, DataAccessPort, DataAuthorization, DataKind, DataLease, DataTarget,
@@ -67,9 +67,9 @@ pub use checkpoint_sdk_data::RestoredDataPermit;
 mod data_access;
 mod data_credentials;
 mod execution;
-mod internal_audit;
+#[cfg(test)]
+mod group_commit_tests;
 mod internal_health;
-mod internal_lifecycle;
 mod internal_validation;
 mod lifecycle;
 mod lifecycle_intent;
@@ -149,30 +149,44 @@ pub struct ApplicationConfig {
 /// Shared deterministic crash-hook callback type for fault-injection tests.
 type CrashHook = Arc<dyn Fn(crate::CrashPoint) -> Result<(), JournalError> + Send + Sync>;
 
-struct Inner<H: ControllerHost> {
-    journal: ControllerJournal,
-    host: Arc<H>,
-    active_sandboxes: BTreeSet<core::SandboxId>,
-    active_sessions: BTreeSet<String>,
-    data_revocations: BTreeMap<u64, Vec<watch::Sender<bool>>>,
+/// Pure in-memory coordinator state (occupied sandbox/session sets and `watch`
+/// revocation handles only; zero SQL or disk I/O).
+pub(super) struct CoordinatorRuntime {
+    pub(super) active_sandboxes: BTreeSet<core::SandboxId>,
+    pub(super) active_sessions: BTreeSet<String>,
+    pub(super) data_revocations: BTreeMap<u64, Vec<watch::Sender<bool>>>,
     restored_data_revocations: BTreeMap<u64, BTreeMap<u16, checkpoint_sdk_data::RestoredDataPins>>,
-    data_drains: BTreeMap<u64, DataLease>,
-    original_data_drains: BTreeMap<u64, DataLease>,
+    pub(super) data_drains: BTreeMap<u64, DataLease>,
+    pub(super) original_data_drains: BTreeMap<u64, DataLease>,
     branch_data_pins: BTreeMap<u64, BTreeMap<String, branching::BranchPins>>,
     /// One-shot fresh activation markers populated immediately after
     /// `PublishRunning` commits so the first `observe_create_wait` /
     /// `observe_resume_wait` skips the redundant `setns` second Guest `/files`
     /// probe while still probing `ActivateVm` live. Never persisted.
-    fresh_file_policy_activations: BTreeMap<u64, (core::Generation, core::Epoch)>,
-    crash_hook: Option<CrashHook>,
+    pub(super) fresh_file_policy_activations: BTreeMap<u64, (core::Generation, core::Epoch)>,
+    pub(super) crash_hook: Option<CrashHook>,
 }
 
-impl<H: ControllerHost> Inner<H> {
+impl CoordinatorRuntime {
+    fn new() -> Self {
+        Self {
+            active_sandboxes: BTreeSet::new(),
+            active_sessions: BTreeSet::new(),
+            data_revocations: BTreeMap::new(),
+            restored_data_revocations: BTreeMap::new(),
+            data_drains: BTreeMap::new(),
+            original_data_drains: BTreeMap::new(),
+            branch_data_pins: BTreeMap::new(),
+            fresh_file_policy_activations: BTreeMap::new(),
+            crash_hook: None,
+        }
+    }
+
     pub(super) fn crash_injector(&self) -> SharedCrashInjector {
         SharedCrashInjector(self.crash_hook.clone())
     }
 
-    fn revoke_branch_data(&self, sandbox: core::SandboxId) {
+    pub(super) fn revoke_branch_data(&self, sandbox: core::SandboxId) {
         if let Some(handles) = self.branch_data_pins.get(&sandbox.0) {
             for branch in handles.values() {
                 branch.revoke();
@@ -180,7 +194,7 @@ impl<H: ControllerHost> Inner<H> {
         }
     }
 
-    fn revoke_all_data(&self) {
+    pub(super) fn revoke_all_data(&self) {
         for signal in self.data_revocations.values().flatten() {
             signal.send_replace(true);
         }
@@ -198,7 +212,7 @@ impl<H: ControllerHost> Inner<H> {
         }
     }
 
-    fn revoke_data(&mut self, sandbox: core::SandboxId) {
+    pub(super) fn revoke_data_signals(&mut self, sandbox: core::SandboxId) {
         self.fresh_file_policy_activations.remove(&sandbox.0);
         self.revoke_branch_data(sandbox);
         if let Some(signals) = self.data_revocations.get(&sandbox.0) {
@@ -211,15 +225,66 @@ impl<H: ControllerHost> Inner<H> {
                 pin.revoke();
             }
         }
+    }
+
+    pub(super) fn clear_sandbox(&mut self, sandbox: core::SandboxId) {
+        self.data_revocations.remove(&sandbox.0);
+        self.restored_data_revocations.remove(&sandbox.0);
+        self.data_drains.remove(&sandbox.0);
+        self.original_data_drains.remove(&sandbox.0);
+        self.branch_data_pins.remove(&sandbox.0);
+    }
+}
+
+/// Exclusive writer + runtime view for cold-path operations that need both
+/// `&mut ControllerJournal` and `&mut CoordinatorRuntime`.
+///
+/// Field drop order is critical: `runtime` unlocks BEFORE `journal` publishes
+/// `CommittedProjection` and hands off leadership, guaranteeing strict
+/// `writer -> runtime` lock order with zero deadlock possibility.
+pub(super) struct Inner<'a, H: ControllerHost> {
+    pub(super) runtime: RuntimeGuard<'a, CoordinatorRuntime>,
+    pub(super) journal: crate::controller::ExclusiveJournalGuard<'a, H::Evidence>,
+    pub(super) host: &'a Arc<H>,
+}
+
+impl<H: ControllerHost> std::ops::Deref for Inner<'_, H> {
+    type Target = CoordinatorRuntime;
+
+    fn deref(&self) -> &Self::Target {
+        &self.runtime
+    }
+}
+
+impl<H: ControllerHost> std::ops::DerefMut for Inner<'_, H> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.runtime
+    }
+}
+
+impl<H: ControllerHost> Inner<'_, H> {
+    pub(super) fn revoke_data(&mut self, sandbox: core::SandboxId) {
+        self.runtime.revoke_data_signals(sandbox);
         self.host.teardown_data_relay_mux(sandbox);
     }
 }
 
-/// The mutex serializes current journal decisions and route admission. Each
-/// physical executor retains a separate session occupancy while using the same
-/// shared Host outside this lock. `SQLite` excludes a second writer process.
+/// Split coordinator architecture:
+/// - `host: Arc<H>`: shared physical executor outside every SQL lock
+/// - `runtime`: pure in-memory occupancy sets & `watch` revocation handles (0 SQL/disk I/O)
+/// - `readers: Arc<WalReadService>`: lock-free `CommittedProjection` reads + 4–8 conn WAL pool
+/// - `writer: GroupCommitJournal`: Flat-Combining Leader-Follower writer (`SAVEPOINT` batching)
+///
+/// Drop order: `readers` drops BEFORE `writer` so pooled read-only WAL
+/// connections close before `writer` closes `SQLite` and releases `.controller.lock`.
 pub struct ControllerApplication<H: ControllerHost> {
-    inner: Mutex<Inner<H>>,
+    pub(super) host: Arc<H>,
+    pub(super) runtime: Arc<Mutex<CoordinatorRuntime>>,
+    /// Serializes cross-position `host.bind_host_slot` without blocking SQL
+    /// readers, `runtime`, or `writer`.
+    pub(super) slot_bind_lock: std::sync::Mutex<()>,
+    pub(super) readers: Arc<crate::controller::WalReadService>,
+    pub(super) writer: crate::controller::GroupCommitJournal<H::Evidence>,
     config: ApplicationConfig,
     templates: Option<TemplateCatalog>,
     registry: Option<CandidateStore>,
@@ -387,20 +452,59 @@ fn map_admission(error: AdmissionError) -> ApplicationError {
 impl<H: ControllerHost> ControllerApplication<H> {
     #[must_use]
     pub fn new(journal: ControllerJournal, host: H, config: ApplicationConfig) -> Self {
+        let host = Arc::new(host);
+        let runtime = Arc::new(Mutex::new(CoordinatorRuntime::new()));
+        let db_path = journal.db_path().to_path_buf();
+        let initial_projection = journal.build_projection(0);
+        let readers = Arc::new(crate::controller::WalReadService::new(
+            db_path,
+            initial_projection,
+        ));
+        let post_runtime = Arc::clone(&runtime);
+        let post_host = Arc::clone(&host);
+        let on_post_commit: crate::controller::PostCommitCallback = Arc::new(move |effect| {
+            use crate::controller::PostCommitEffect;
+            match effect {
+                PostCommitEffect::RevokeSandbox(sandbox) => {
+                    if let Ok(mut rt) = post_runtime.lock() {
+                        rt.revoke_data_signals(sandbox);
+                    }
+                    post_host.teardown_data_relay_mux(sandbox);
+                }
+                PostCommitEffect::RevokeAll => {
+                    if let Ok(rt) = post_runtime.lock() {
+                        rt.revoke_all_data();
+                    }
+                }
+                PostCommitEffect::InsertFreshActivation(sandbox, generation, epoch) => {
+                    if let Ok(mut rt) = post_runtime.lock() {
+                        rt.fresh_file_policy_activations
+                            .insert(sandbox.0, (generation, epoch));
+                    }
+                }
+                PostCommitEffect::ClearSandboxRuntime(sandbox) => {
+                    if let Ok(mut rt) = post_runtime.lock() {
+                        rt.clear_sandbox(sandbox);
+                    }
+                }
+                PostCommitEffect::RemoveBranchPins(sandbox) => {
+                    if let Ok(mut rt) = post_runtime.lock() {
+                        rt.branch_data_pins.remove(&sandbox.0);
+                    }
+                }
+            }
+        });
+        let writer = crate::controller::GroupCommitJournal::new(
+            journal,
+            Arc::clone(&readers),
+            on_post_commit,
+        );
         Self {
-            inner: Mutex::new(Inner {
-                journal,
-                host: Arc::new(host),
-                active_sandboxes: BTreeSet::new(),
-                active_sessions: BTreeSet::new(),
-                data_revocations: BTreeMap::new(),
-                restored_data_revocations: BTreeMap::new(),
-                data_drains: BTreeMap::new(),
-                original_data_drains: BTreeMap::new(),
-                branch_data_pins: BTreeMap::new(),
-                fresh_file_policy_activations: BTreeMap::new(),
-                crash_hook: None,
-            }),
+            host,
+            runtime,
+            slot_bind_lock: std::sync::Mutex::new(()),
+            readers,
+            writer,
             config,
             templates: None,
             registry: None,
@@ -410,6 +514,22 @@ impl<H: ControllerHost> ControllerApplication<H> {
             crash_hook: None,
             last_advance_sqlite_commits: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// Acquire exclusive writer + runtime access for cold-path operations,
+    /// preserving strict `writer -> runtime` lock order and publishing a fresh
+    /// `CommittedProjection` automatically on drop.
+    pub(super) fn lock_exclusive(&self) -> Result<Inner<'_, H>, JournalError> {
+        let journal = self.writer.acquire_exclusive()?;
+        let runtime = self
+            .runtime
+            .lock()
+            .map_err(|_| JournalError::ControllerBusy)?;
+        Ok(Inner {
+            runtime,
+            journal,
+            host: &self.host,
+        })
     }
 
     /// Configured admission limits for this host application.
@@ -431,9 +551,10 @@ impl<H: ControllerHost> ControllerApplication<H> {
         mut self,
         hook: Arc<dyn Fn(crate::CrashPoint) -> Result<(), JournalError> + Send + Sync>,
     ) -> Self {
-        if let Ok(inner) = self.inner.get_mut() {
-            inner.crash_hook = Some(Arc::clone(&hook));
+        if let Ok(mut rt) = self.runtime.lock() {
+            rt.crash_hook = Some(Arc::clone(&hook));
         }
+        self.writer.set_crash_hook(Some(Arc::clone(&hook)));
         self.crash_hook = Some(hook);
         self
     }
@@ -447,6 +568,13 @@ impl<H: ControllerHost> ControllerApplication<H> {
     pub fn last_advance_sqlite_commits(&self) -> u64 {
         self.last_advance_sqlite_commits
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Total physical SQLite `fdatasync` commits performed by `GroupCommitJournal`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn physical_sqlite_commits(&self) -> u64 {
+        self.writer.physical_commit_count()
     }
 
     /// Inject a trusted deployment clock; never exposed through HTTP.
@@ -477,15 +605,14 @@ impl<H: ControllerHost> ControllerApplication<H> {
     /// # Errors
     /// Rejects a changed registry root, missing catalog, or overlapping static names.
     pub fn with_registry(mut self, store: CandidateStore) -> Result<Self, ApplicationError> {
-        physical_storage::validate_registry_configuration(
-            &self
-                .inner
-                .get_mut()
-                .map_err(|_| ApplicationError::Busy)?
-                .journal,
-            self.internal_build_vms,
-            store.config(),
-        )?;
+        {
+            let guard = self.writer.acquire_exclusive().map_err(map_journal)?;
+            physical_storage::validate_registry_configuration(
+                &guard,
+                self.internal_build_vms,
+                store.config(),
+            )?;
+        }
         let catalog = self.templates.as_ref().ok_or(ApplicationError::Invalid)?;
         if store.config().validation_timeout_secs > self.config.limits.max_timeout_secs
             || catalog
@@ -496,12 +623,12 @@ impl<H: ControllerHost> ControllerApplication<H> {
         {
             return Err(ApplicationError::Invalid);
         }
-        self.inner
-            .get_mut()
-            .map_err(|_| ApplicationError::Busy)?
-            .journal
-            .enable_template_registry(store.config())
-            .map_err(map_journal)?;
+        {
+            let mut guard = self.writer.acquire_exclusive().map_err(map_journal)?;
+            guard
+                .enable_template_registry(store.config())
+                .map_err(map_journal)?;
+        }
         self.registry = Some(store);
         Ok(self)
     }
@@ -517,25 +644,19 @@ impl<H: ControllerHost> ControllerApplication<H> {
     /// # Errors
     /// Rejects public pools, missing maintenance, or changed persistent settings.
     pub fn with_build_retry_windows(
-        mut self,
+        self,
         config: crate::BuildRetryConfig,
     ) -> Result<Self, ApplicationError> {
         if !self.internal_build_vms || self.registry.is_some() {
             return Err(ApplicationError::Invalid);
         }
-        physical_storage::validate_builder_configuration(
-            &self
-                .inner
-                .get_mut()
-                .map_err(|_| ApplicationError::Busy)?
-                .journal,
-        )?;
-        self.inner
-            .get_mut()
-            .map_err(|_| ApplicationError::Busy)?
-            .journal
-            .enable_build_retry_windows(config)
-            .map_err(map_journal)?;
+        {
+            let mut guard = self.writer.acquire_exclusive().map_err(map_journal)?;
+            physical_storage::validate_builder_configuration(&guard)?;
+            guard
+                .enable_build_retry_windows(config)
+                .map_err(map_journal)?;
+        }
         Ok(self)
     }
 }

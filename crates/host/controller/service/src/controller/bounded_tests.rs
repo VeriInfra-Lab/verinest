@@ -1,5 +1,6 @@
 use super::*;
-use crate::{AdmissionLimits, NeverCrash, finish_admitted_create, kill};
+use crate::controller::tests_support::{finish_admitted_create, kill};
+use crate::{AdmissionLimits, NeverCrash};
 use sandbox_controller_core::maintenance::slots::HostSlotPhase;
 use sandproof_protocol::ResourceRef;
 use serde::Deserialize;

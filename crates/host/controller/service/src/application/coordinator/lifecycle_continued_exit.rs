@@ -12,10 +12,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         context: &AuthenticatedCenterContext,
     ) -> Result<Option<ResumeObservation>, JournalError> {
         let (before, host) = {
-            let inner = self
-                .inner
-                .lock()
-                .map_err(|_| JournalError::ControllerBusy)?;
+            let inner = self.lock_exclusive()?;
             let now = self
                 .clock
                 .now_ms()
@@ -26,7 +23,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             if candidates.0.is_none() && candidates.1.is_none() {
                 return Ok(None);
             }
-            (candidates, Arc::clone(&inner.host))
+            (candidates, Arc::clone(inner.host))
         };
         let current_request = match (&before.0, &before.1) {
             (Some(candidate), None) => {
@@ -53,10 +50,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             }
             _ => return Err(JournalError::CorruptStore),
         };
-        let inner = self
-            .inner
-            .lock()
-            .map_err(|_| JournalError::ControllerBusy)?;
+        let inner = self.lock_exclusive()?;
         let now = self
             .clock
             .now_ms()

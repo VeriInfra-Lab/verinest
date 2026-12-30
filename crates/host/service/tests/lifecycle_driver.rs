@@ -244,7 +244,12 @@ async fn four_unavailable_entries_cannot_starve_the_fifth_real_create() {
         inbox,
     ));
     app.establish_lifecycle_host_epoch().unwrap();
-    let host = HostLifecycle::new(app.clone());
+    let host = {
+        let h = HostLifecycle::new(app.clone());
+        let mut scaling = h.scaling();
+        scaling.max_work = 4;
+        h.with_scaling(scaling)
+    };
     let mut requests = Vec::new();
     for index in 0..5 {
         let mut request = local::request();

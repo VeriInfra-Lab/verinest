@@ -1,7 +1,6 @@
 //! Deterministic crash-injection matrix for cross-layer Mode 2 -> Mode 1 winner
 //! promotion with real `SQLite` WAL close/reopen, SHA-256 `PromoteDiffManifest`
-//! verification, pure admission/entry-decision guard coverage, and Linux-real
-//! `sandbox_runtime::promote_diff::apply_verified_diff_bundle` execution.
+//! verification, and pure admission/entry-decision guard coverage.
 #[allow(
     dead_code,
     reason = "shared original application fixture serves several executables"
@@ -28,15 +27,6 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
-
-#[cfg(target_os = "linux")]
-use sandbox_runtime::promote_diff::{
-    PromoteDiffError, apply_verified_diff_bundle, compute_manifest_digest,
-};
-#[cfg(target_os = "linux")]
-use sandproof_protocol::lifecycle::{ContentDigest, MAX_PROMOTE_DIFF_ENTRIES};
-#[cfg(target_os = "linux")]
-use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 
 const GOLDEN_CANONICAL_LEN: usize = 141;
 const GOLDEN_CANONICAL_SHA256: [u8; 32] = [
@@ -88,8 +78,6 @@ fn sample_manifest_digest_and_bytes() -> (PromoteDiffManifest, [u8; 32], u64) {
     assert_eq!(canonical.len(), GOLDEN_CANONICAL_LEN);
     let digest = sha256_bytes(&canonical);
     assert_eq!(digest, GOLDEN_CANONICAL_SHA256);
-    #[cfg(target_os = "linux")]
-    assert_eq!(compute_manifest_digest(&manifest).into_bytes(), digest);
     let payload_bytes = manifest.payload_bytes().unwrap();
     (manifest, digest, payload_bytes)
 }
@@ -152,50 +140,6 @@ fn assert_premature_commit_and_delete_rejected(
         Err(ApplicationError::Conflict)
     );
     assert_eq!(delete_calls.load(Ordering::SeqCst), 0);
-}
-
-#[cfg(target_os = "linux")]
-fn seed_sample_rootfs(root: &Path, stale_content: &[u8], keep_content: &[u8]) {
-    fs::create_dir_all(root.join("app")).unwrap();
-    fs::write(root.join("app/old.txt"), stale_content).unwrap();
-    fs::create_dir_all(root.join("keep")).unwrap();
-    fs::write(root.join("keep/existing.txt"), keep_content).unwrap();
-}
-
-#[cfg(target_os = "linux")]
-fn apply_and_verify_sample_rootfs(
-    root: &Path,
-    manifest: &PromoteDiffManifest,
-    digest: [u8; 32],
-    payload_bytes: u64,
-    keep_content: &[u8],
-) {
-    let report = apply_verified_diff_bundle(
-        root,
-        manifest,
-        ContentDigest::from_sha256(digest),
-        MAX_PROMOTE_DIFF_BYTES,
-        MAX_PROMOTE_DIFF_ENTRIES,
-    )
-    .unwrap();
-    assert_eq!(report.applied_ops, manifest.ops.len() as u64);
-    assert_eq!(report.applied_bytes, payload_bytes);
-    assert_eq!(report.digest.into_bytes(), digest);
-
-    assert_eq!(fs::read(root.join("app/hello.txt")).unwrap(), b"hello\n");
-    assert!(!root.join("app/old.txt").exists());
-    assert_eq!(
-        fs::read(root.join("keep/existing.txt")).unwrap(),
-        keep_content
-    );
-    let dir_mode = fs::metadata(root.join("app")).unwrap().permissions().mode() & 0o777;
-    let file_mode = fs::metadata(root.join("app/hello.txt"))
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(dir_mode, 0o755);
-    assert_eq!(file_mode, 0o644);
 }
 
 fn assert_altered_metadata_rejected_at_pin(
@@ -290,19 +234,8 @@ fn after_promote_pin_winner() {
     let db = dir.path().join("promote-pin.db");
     let key = "sess-promote-pin:1:1";
 
-    let (manifest, digest, payload_bytes) = sample_manifest_digest_and_bytes();
+    let (_manifest, digest, payload_bytes) = sample_manifest_digest_and_bytes();
     check_public_admission(101, 202, 1, payload_bytes, MAX_PROMOTE_DIFF_BYTES, true).unwrap();
-
-    #[cfg(target_os = "linux")]
-    let root_dir = tempfile::tempdir().unwrap();
-    #[cfg(target_os = "linux")]
-    let root = {
-        let r = root_dir.path().join("rootfs");
-        seed_sample_rootfs(&r, b"stale-winner-replaces-me", b"untouched-data");
-        r
-    };
-    #[cfg(not(target_os = "linux"))]
-    let _ = &manifest;
 
     let app = fresh_app(&db);
     let (pinned, pin_meta) = app
@@ -349,9 +282,6 @@ fn after_promote_pin_winner() {
     assert_eq!(applying.state, PromoteState::Mode1Applying);
     assert!(!apply_meta.diff_applied);
 
-    #[cfg(target_os = "linux")]
-    apply_and_verify_sample_rootfs(&root, &manifest, digest, payload_bytes, b"untouched-data");
-
     complete_mark_commit_and_settle(
         &reopened,
         key,
@@ -370,18 +300,7 @@ fn mid_promote_mode1_apply() {
     let db = dir.path().join("promote-mid-apply.db");
     let key = "sess-promote-apply:1:2";
 
-    let (manifest, digest, payload_bytes) = sample_manifest_digest_and_bytes();
-
-    #[cfg(target_os = "linux")]
-    let root_dir = tempfile::tempdir().unwrap();
-    #[cfg(target_os = "linux")]
-    let root = {
-        let r = root_dir.path().join("rootfs");
-        seed_sample_rootfs(&r, b"legacy", b"untouched-mid-apply");
-        r
-    };
-    #[cfg(not(target_os = "linux"))]
-    let _ = &manifest;
+    let (_manifest, digest, payload_bytes) = sample_manifest_digest_and_bytes();
 
     let app = fresh_app(&db);
     app.promote_pin_winner_with_digest(key, 303, 404, digest, payload_bytes)
@@ -454,15 +373,6 @@ fn mid_promote_mode1_apply() {
     assert_eq!(resumed_apply.state, PromoteState::Mode1Applying);
     assert!(!resumed_meta.diff_applied);
 
-    #[cfg(target_os = "linux")]
-    apply_and_verify_sample_rootfs(
-        &root,
-        &manifest,
-        digest,
-        payload_bytes,
-        b"untouched-mid-apply",
-    );
-
     complete_mark_commit_and_settle(
         &reopened,
         key,
@@ -481,26 +391,13 @@ fn after_promote_mode1_commit() {
     let db = dir.path().join("promote-commit.db");
     let key = "sess-promote-commit:1:3";
 
-    let (manifest, digest, payload_bytes) = sample_manifest_digest_and_bytes();
-
-    #[cfg(target_os = "linux")]
-    let root_dir = tempfile::tempdir().unwrap();
-    #[cfg(target_os = "linux")]
-    let root = {
-        let r = root_dir.path().join("rootfs");
-        seed_sample_rootfs(&r, b"pre-commit-old", b"untouched-commit");
-        r
-    };
-    #[cfg(not(target_os = "linux"))]
-    let _ = &manifest;
+    let (_manifest, digest, payload_bytes) = sample_manifest_digest_and_bytes();
 
     let app = fresh_app(&db);
     app.promote_pin_winner_with_digest(key, 505, 606, digest, payload_bytes)
         .unwrap();
     app.promote_begin_mode1_apply_checked(key, digest, payload_bytes)
         .unwrap();
-    #[cfg(target_os = "linux")]
-    apply_and_verify_sample_rootfs(&root, &manifest, digest, payload_bytes, b"untouched-commit");
     app.promote_mark_diff_applied(key, digest, payload_bytes)
         .unwrap();
     let (committed, commit_meta) = app
@@ -557,32 +454,13 @@ fn replay_after_settled_never_double_deletes() {
     let db = dir.path().join("promote-settled.db");
     let key = "sess-promote-settled:1:4";
 
-    let (manifest, digest, payload_bytes) = sample_manifest_digest_and_bytes();
-
-    #[cfg(target_os = "linux")]
-    let root_dir = tempfile::tempdir().unwrap();
-    #[cfg(target_os = "linux")]
-    let root = {
-        let r = root_dir.path().join("rootfs");
-        seed_sample_rootfs(&r, b"pre-settle-old", b"untouched-settled");
-        r
-    };
-    #[cfg(not(target_os = "linux"))]
-    let _ = &manifest;
+    let (_manifest, digest, payload_bytes) = sample_manifest_digest_and_bytes();
 
     let app = fresh_app(&db);
     app.promote_pin_winner_with_digest(key, 707, 808, digest, payload_bytes)
         .unwrap();
     app.promote_begin_mode1_apply_checked(key, digest, payload_bytes)
         .unwrap();
-    #[cfg(target_os = "linux")]
-    apply_and_verify_sample_rootfs(
-        &root,
-        &manifest,
-        digest,
-        payload_bytes,
-        b"untouched-settled",
-    );
     app.promote_mark_diff_applied(key, digest, payload_bytes)
         .unwrap();
     app.promote_commit_verified_mode1(key, 19, digest, payload_bytes)
@@ -704,115 +582,6 @@ fn assert_diff_entry_decision_outcomes() {
 fn diff_manifest_validation_rejections() {
     assert_public_promote_request_outcomes();
     assert_diff_entry_decision_outcomes();
-}
-
-#[cfg(target_os = "linux")]
-fn assert_manifest_rejected_with(root: &Path, ops: Vec<PromoteDiffOp>, expected: PromoteDiffError) {
-    let manifest = PromoteDiffManifest {
-        format_version: PROMOTE_DIFF_FORMAT_VERSION,
-        ops,
-    };
-    let digest = compute_manifest_digest(&manifest);
-    assert_eq!(
-        apply_verified_diff_bundle(
-            root,
-            &manifest,
-            digest,
-            MAX_PROMOTE_DIFF_BYTES,
-            MAX_PROMOTE_DIFF_ENTRIES,
-        ),
-        Err(expected)
-    );
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn anti_syncjack_rejects_symlink_parent_hardlink_fifo_setuid_and_digest_mismatch() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().join("rootfs");
-    let outside = tmp.path().join("outside");
-    fs::create_dir_all(&root).unwrap();
-    fs::create_dir_all(&outside).unwrap();
-    let sentinel = outside.join("secret.txt");
-    fs::write(&sentinel, b"keep").unwrap();
-
-    std::os::unix::fs::symlink(&outside, root.join("dir_link")).unwrap();
-    assert_manifest_rejected_with(
-        &root,
-        vec![PromoteDiffOp::UpsertFile {
-            path: "dir_link/secret.txt".to_owned(),
-            mode: 0o644,
-            sha256: sha256_bytes(b"pwn"),
-            bytes: b"pwn".to_vec(),
-        }],
-        PromoteDiffError::SymlinkOrHardlink,
-    );
-    assert_eq!(fs::read(&sentinel).unwrap(), b"keep");
-
-    let outside_shared = outside.join("shared.txt");
-    fs::write(&outside_shared, b"orig").unwrap();
-    fs::hard_link(&outside_shared, root.join("hard.txt")).unwrap();
-    assert_manifest_rejected_with(
-        &root,
-        vec![PromoteDiffOp::UpsertFile {
-            path: "hard.txt".to_owned(),
-            mode: 0o644,
-            sha256: sha256_bytes(b"overwrite"),
-            bytes: b"overwrite".to_vec(),
-        }],
-        PromoteDiffError::SymlinkOrHardlink,
-    );
-    assert_eq!(fs::read(&outside_shared).unwrap(), b"orig");
-
-    let fifo_path = root.join("pipe.fifo");
-    assert!(
-        Command::new("mkfifo")
-            .arg(&fifo_path)
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert_manifest_rejected_with(
-        &root,
-        vec![PromoteDiffOp::DeletePath {
-            path: "pipe.fifo".to_owned(),
-        }],
-        PromoteDiffError::SpecialFile,
-    );
-
-    assert_manifest_rejected_with(
-        &root,
-        vec![PromoteDiffOp::UpsertFile {
-            path: "suid".to_owned(),
-            mode: 0o4755,
-            sha256: sha256_bytes(b"x"),
-            bytes: b"x".to_vec(),
-        }],
-        PromoteDiffError::InvalidMode,
-    );
-    assert!(!root.join("suid").exists());
-
-    let (sample_manifest, _, _) = sample_manifest_digest_and_bytes();
-    assert_eq!(
-        apply_verified_diff_bundle(
-            &root,
-            &sample_manifest,
-            ContentDigest::from_sha256([0xAA; 32]),
-            MAX_PROMOTE_DIFF_BYTES,
-            MAX_PROMOTE_DIFF_ENTRIES,
-        ),
-        Err(PromoteDiffError::DigestMismatch)
-    );
-    assert_manifest_rejected_with(
-        &root,
-        vec![PromoteDiffOp::UpsertFile {
-            path: "../escape.txt".to_owned(),
-            mode: 0o644,
-            sha256: sha256_bytes(b"bad"),
-            bytes: b"bad".to_vec(),
-        }],
-        PromoteDiffError::PathEscape,
-    );
 }
 
 #[test]

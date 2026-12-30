@@ -18,8 +18,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         node: &NodeIdentity,
     ) -> Result<Vec<AcceptedLifecycleIntent>, crate::JournalError> {
         let inner = self
-            .inner
-            .lock()
+            .lock_exclusive()
             .map_err(|_| crate::JournalError::ControllerBusy)?;
         let mut pending = inner.journal.lifecycle_pending_resumes(node)?;
         pending.retain(|intent| {
@@ -63,7 +62,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         permit: Option<&BranchResumePermit>,
     ) -> Result<bool, ApplicationError> {
         let context = {
-            let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+            let inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
             inner
                 .journal
                 .recorded_lifecycle_context(intent, node)
@@ -73,7 +72,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             return Ok(false);
         };
         let pending_reclaim_sandbox = {
-            let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+            let inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
             let state = inner
                 .journal
                 .lifecycle_work_state(intent, &context)
@@ -92,7 +91,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             }
         }
         let sandbox = {
-            let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+            let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
             let now_ms = self.clock.now_ms()?;
             let mut revoke = true;
             if let Some(permit) = permit {
@@ -148,8 +147,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             return Ok(None);
         };
         let mut inner = self
-            .inner
-            .lock()
+            .lock_exclusive()
             .map_err(|_| crate::JournalError::ControllerBusy)?;
         let Some((installed, observed_at_ms, revoked)) = inner
             .journal
@@ -228,7 +226,30 @@ impl<H: ControllerHost> ControllerApplication<H> {
         action: &WorkAction<core::EffectId>,
         world_override: Option<&core::World>,
     ) -> Result<Option<RestoreExecution>, ApplicationError> {
-        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        if !matches!(
+            action.command.command(),
+            core::Command::PrepareVm {
+                source: Some(_),
+                ..
+            } | core::Command::ConfigureNetwork { .. }
+                | core::Command::ApplyFilePolicy { .. }
+                | core::Command::ActivateVm { .. }
+        ) {
+            return Ok(None);
+        }
+        {
+            let proj = self.readers.projection().map_err(map_journal)?;
+            let world = world_override.unwrap_or(&proj.world);
+            let sandbox = action.command.command().sandbox();
+            if world.sandbox_record(sandbox).is_some_and(|r| {
+                r.phase == core::Phase::Starting
+                    && r.current_operation
+                        .is_some_and(|op| op.kind == core::OperationKind::Create)
+            }) {
+                return Ok(None);
+            }
+        }
+        let inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         let Some(work) = inner
             .journal
             .lifecycle_restore_action_work_in_world(action, world_override)
@@ -295,7 +316,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             return Ok(None);
         }
         {
-            let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+            let inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
             let world = inner.journal.world().map_err(map_journal)?;
             if world
                 .sandbox_record(action.command.command().sandbox())
@@ -346,7 +367,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             return Ok(None);
         };
         {
-            let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+            let inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
             let world = inner.journal.world().map_err(map_journal)?;
             if world.sandbox_record(sandbox).is_none_or(|row| {
                 row.terminal
@@ -412,7 +433,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             return Ok(None);
         };
         let (phase, terminal) = {
-            let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+            let inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
             let world = inner.journal.world().map_err(map_journal)?;
             let Some(row) = world.sandbox_record(sandbox) else {
                 return Ok(None);
