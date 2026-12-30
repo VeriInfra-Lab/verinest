@@ -434,6 +434,16 @@ impl SnapshotLayout {
             .read_completion(key)
     }
 
+    /// Hot post-publish variant for callers whose writer already completed
+    /// `publish_completion`'s directory `fsync`. Recovery/cold reads must use
+    /// [`Self::read_capture_completion`].
+    /// # Errors
+    /// Missing, altered, foreign or incomplete records remain unknown.
+    pub fn read_capture_completion_synced(&self, key: [u8; 32]) -> Result<Vec<u8>, RuntimeError> {
+        self.store_for_runtime(&self.runtime_root())?
+            .read_completion_synced(key)
+    }
+
     pub(crate) fn store_for_runtime(&self, path: &Path) -> Result<SnapshotStore, RuntimeError> {
         if path != self.runtime_root() {
             return Err(error("runtime root differs from original layout"));

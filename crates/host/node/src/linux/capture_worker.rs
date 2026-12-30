@@ -30,7 +30,7 @@ mod handshake;
 
 #[path = "capture_worker_completion.rs"]
 mod completion;
-pub(super) use completion::read_completion;
+pub(super) use completion::{read_completion, read_completion_synced};
 
 pub const CAPTURE_WORKER_INPUT_BYTES: usize = 1_048_576;
 pub const CAPTURE_WORKER_OUTPUT_BYTES: usize = 4096;

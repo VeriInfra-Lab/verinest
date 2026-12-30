@@ -62,7 +62,33 @@ pub(in crate::linux) fn read_completion(
     let bytes = layout.read_capture_completion(crate::full_snapshot::capture_directory_key(
         &full.pause.binding,
     )?)?;
-    let record: Completion = serde_json::from_slice(&bytes)?;
+    decode_and_verify_completion(&bytes, action, full, source, worker)
+}
+
+/// Hot post-publish variant called only after `capture-worker` returned
+/// `Captured` (proving `publish_completion` already synced the directory).
+/// Recovery paths must continue calling [`read_completion`].
+pub(in crate::linux) fn read_completion_synced(
+    layout: &SnapshotLayout,
+    action: &WorkAction<core::EffectId>,
+    full: &FullCaptureWorkRequest,
+    source: &SourceObservationRequirement,
+    worker: &CaptureWorkerBinding,
+) -> NodeResult<Completion> {
+    let bytes = layout.read_capture_completion_synced(
+        crate::full_snapshot::capture_directory_key(&full.pause.binding)?,
+    )?;
+    decode_and_verify_completion(&bytes, action, full, source, worker)
+}
+
+fn decode_and_verify_completion(
+    bytes: &[u8],
+    action: &WorkAction<core::EffectId>,
+    full: &FullCaptureWorkRequest,
+    source: &SourceObservationRequirement,
+    worker: &CaptureWorkerBinding,
+) -> NodeResult<Completion> {
+    let record: Completion = serde_json::from_slice(bytes)?;
     if record.version != 1
         || record.action != *action
         || record.full_work_binding != full.binding_digest()?

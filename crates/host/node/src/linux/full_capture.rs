@@ -511,7 +511,7 @@ impl LinuxWorker {
         require_expected_request(&prepared.job.full, &expected)?;
         let worker = prepared.worker_binding()?;
         prepared.release_and_read(permit, |job, reply| {
-            let completion = super::capture_worker::read_completion(
+            let completion = super::capture_worker::read_completion_synced(
                 &profile.layout,
                 &job.action,
                 &job.full,

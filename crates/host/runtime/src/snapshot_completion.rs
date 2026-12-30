@@ -164,12 +164,24 @@ impl SnapshotStore {
     }
 
     pub(crate) fn read_completion(&self, key: [u8; 32]) -> Result<Vec<u8>, RuntimeError> {
-        self.read_record("completed-", key)
+        self.read_record("completed-", key, true)
+    }
+    /// Read a completion record immediately after its writer already returned
+    /// success following `publish_record`'s directory `fsync`. Skips redundant
+    /// read-path `fsync` on the hot `Pause` path; recovery/cold reads must use
+    /// [`Self::read_completion`].
+    pub(crate) fn read_completion_synced(&self, key: [u8; 32]) -> Result<Vec<u8>, RuntimeError> {
+        self.read_record("completed-", key, false)
     }
     pub(crate) fn read_request_end(&self, key: [u8; 32]) -> Result<Vec<u8>, RuntimeError> {
-        self.read_record("api-returned-", key)
+        self.read_record("api-returned-", key, true)
     }
-    fn read_record(&self, prefix: &str, key: [u8; 32]) -> Result<Vec<u8>, RuntimeError> {
+    fn read_record(
+        &self,
+        prefix: &str,
+        key: [u8; 32],
+        sync_dir: bool,
+    ) -> Result<Vec<u8>, RuntimeError> {
         let name = key_name(prefix, &key);
         let mut file = File::from(
             openat(
@@ -200,6 +212,10 @@ impl SnapshotStore {
             return Err(invalid("capture completion changed while reading"));
         }
         matches_entry(&self.directory, OsStr::new(&name), &file)?;
+        if sync_dir {
+            // Resolve a previous uncertain publication sync on this same directory.
+            self.directory.sync_all()?;
+        }
         Ok(bytes)
     }
 }
@@ -316,8 +332,7 @@ mod tests {
             stage.symlink_metadata().unwrap_err().kind(),
             std::io::ErrorKind::NotFound
         );
-        // Read path intentionally avoids directory fsync; publish() still fails closed.
-        assert_eq!(read(&store, key).unwrap(), original);
+        assert_directory_sync_bad_fd(read(&store, key));
         assert_eq!(
             FileStamp::from_metadata(&canonical.symlink_metadata().unwrap()),
             stamp
