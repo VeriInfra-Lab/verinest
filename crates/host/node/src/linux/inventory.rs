@@ -3,8 +3,7 @@ use super::{
     BTreeMap, BTreeSet, CreateOptions, File, HostInventory, HostSlotContext, LinuxWorker,
     MetadataExt, NodeResult, ObservedSlot, OsStrExt, PREWARM_PREFIX, Path, PathBuf,
     PrewarmStartupAction, RuntimeError, RuntimePhysicalObserver, SlotBinding, VmState,
-    check_trusted_path, core, decide_prewarm_startup_action, fs, helper_observation_pending,
-    host_slots, prewarm_pool,
+    check_trusted_path, core, fs, helper_observation_pending, host_slots, prewarm_pool,
 };
 
 /// Exhaustive classification of a physical host-slot record during inventory.
@@ -376,16 +375,19 @@ impl LinuxWorker {
                     } else {
                         bound.contains(&name)
                     };
-                    match decide_prewarm_startup_action(
+                    let intent_trusted = is_prewarm_prefix
+                        && unlaunched_prewarm_ids.contains(&name)
+                        && self
+                            .prewarm_pool
+                            .is_unlaunched_intent_shell_trusted(&name, &prewarm_root.join(&name));
+                    match super::prewarm_pool::decide_prewarm_startup_action_with_intent(
                         is_prewarm_prefix,
                         has_active_binding,
                         ever_bound,
+                        intent_trusted,
                     ) {
                         PrewarmStartupAction::ReclaimUnboundPrewarmed => continue,
                         PrewarmStartupAction::RejectAmbiguousResource => {
-                            if !has_active_binding && unlaunched_prewarm_ids.contains(&name) {
-                                continue;
-                            }
                             return Err(
                                 format!("ambiguous prewarmed network namespace {name}").into()
                             );
@@ -434,11 +436,17 @@ impl LinuxWorker {
                         &bound,
                         &bound_netns_ids,
                     );
-                    match decide_prewarm_startup_action(true, has_active_binding, ever_bound) {
+                    let intent_trusted = unlaunched_prewarm_ids.contains(&name)
+                        && self
+                            .prewarm_pool
+                            .is_unlaunched_intent_shell_trusted(&name, &entry.path());
+                    match super::prewarm_pool::decide_prewarm_startup_action_with_intent(
+                        true,
+                        has_active_binding,
+                        ever_bound,
+                        intent_trusted,
+                    ) {
                         PrewarmStartupAction::RejectAmbiguousResource => {
-                            if !has_active_binding && unlaunched_prewarm_ids.contains(&name) {
-                                continue;
-                            }
                             return Err(
                                 format!("ambiguous prewarmed shell directory {name}").into()
                             );

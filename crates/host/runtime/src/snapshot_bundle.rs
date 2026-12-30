@@ -12,7 +12,10 @@ use std::{
     fs::File,
     io::Read,
     os::unix::fs::{MetadataExt, PermissionsExt},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 /// Measurements carried once by the exact live capture worker over its bound
@@ -53,6 +56,35 @@ pub(super) struct OriginalFile {
 
 pub(crate) const BUNDLE_CACHE_CAPACITY: usize = 64;
 
+static BUNDLE_CACHE_MAX_CAPACITY: AtomicUsize = AtomicUsize::new(BUNDLE_CACHE_CAPACITY);
+
+/// Derive bounded bundle measurement cache capacity from `retention_slots`:
+/// `(retention_slots * 2).max(64)`.
+#[must_use]
+pub const fn derive_bundle_cache_capacity(retention_slots: usize) -> usize {
+    let scaled = retention_slots.saturating_mul(2);
+    if scaled > BUNDLE_CACHE_CAPACITY {
+        scaled
+    } else {
+        BUNDLE_CACHE_CAPACITY
+    }
+}
+
+/// Monotonically raise the process-wide bundle measurement cache capacity for
+/// `retention_slots`. Never shrinks below `64`.
+pub fn configure_bundle_cache_capacity_for_retention(retention_slots: usize) -> usize {
+    let target = derive_bundle_cache_capacity(retention_slots);
+    BUNDLE_CACHE_MAX_CAPACITY
+        .fetch_max(target, Ordering::AcqRel)
+        .max(target)
+}
+
+fn current_bundle_cache_capacity() -> usize {
+    BUNDLE_CACHE_MAX_CAPACITY
+        .load(Ordering::Acquire)
+        .max(BUNDLE_CACHE_CAPACITY)
+}
+
 #[derive(Clone)]
 pub(super) struct CachedBundle {
     pub(super) directory_key: [u8; 32],
@@ -91,11 +123,12 @@ pub(crate) struct BundleMeasurements {
 
 impl BundleMeasurements {
     fn new() -> Self {
+        let cap = current_bundle_cache_capacity();
         Self {
             directory_key: [0_u8; 32],
-            entries: VecDeque::with_capacity(BUNDLE_CACHE_CAPACITY),
+            entries: VecDeque::with_capacity(cap),
             epoch: 0,
-            failed_epochs: VecDeque::with_capacity(BUNDLE_CACHE_CAPACITY),
+            failed_epochs: VecDeque::with_capacity(cap),
             min_evicted_failed_epoch: 0,
         }
     }
@@ -119,12 +152,13 @@ impl BundleMeasurements {
         digest_scheme: DigestScheme,
         files: Vec<(FileStamp, SnapshotFileMeasurement)>,
     ) {
+        let cap = current_bundle_cache_capacity();
         if let Some(pos) = self.entries.iter().position(|entry| {
             entry.directory_key == directory_key && entry.digest_scheme == digest_scheme
         }) {
             self.entries.remove(pos);
         }
-        if self.entries.len() >= BUNDLE_CACHE_CAPACITY {
+        while self.entries.len() >= cap {
             self.entries.pop_front();
         }
         self.entries.push_back(CachedBundle {
@@ -147,20 +181,30 @@ impl BundleMeasurements {
         let Some(cache) = guard.as_mut() else {
             return Ok((None, 0));
         };
-        let removed = cache
+        let usable = cache
             .entries
             .iter()
             .position(|entry| {
                 entry.directory_key == directory_key && entry.digest_scheme == digest_scheme
             })
-            .and_then(|pos| cache.entries.remove(pos));
+            .and_then(|pos| {
+                if matches!(source, Measurements::Cache) {
+                    // Non-destructive read so concurrent opens/forks of the same
+                    // parent snapshot all hit cache. Invalidation remains
+                    // strictly guarded by `record_failure` epoch bumping.
+                    let entry = cache.entries.get(pos)?.clone();
+                    if pos + 1 < cache.entries.len() {
+                        cache.entries.remove(pos);
+                        cache.entries.push_back(entry.clone());
+                    }
+                    Some(entry)
+                } else {
+                    cache.entries.remove(pos);
+                    None
+                }
+            });
         cache.sync_mru_key();
         let start_epoch = cache.epoch;
-        let usable = if matches!(source, Measurements::Cache) {
-            removed
-        } else {
-            None
-        };
         Ok((usable, start_epoch))
     }
 
@@ -168,6 +212,7 @@ impl BundleMeasurements {
         let Ok(mut guard) = slot.lock() else {
             return;
         };
+        let cap = current_bundle_cache_capacity();
         let cache = guard.get_or_insert_with(Self::new);
         cache
             .entries
@@ -181,7 +226,7 @@ impl BundleMeasurements {
         {
             cache.failed_epochs.remove(pos);
         }
-        if cache.failed_epochs.len() >= BUNDLE_CACHE_CAPACITY
+        while cache.failed_epochs.len() >= cap
             && let Some((_, evicted_epoch)) = cache.failed_epochs.pop_front()
         {
             cache.min_evicted_failed_epoch = cache.min_evicted_failed_epoch.max(evicted_epoch);

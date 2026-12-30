@@ -31,7 +31,7 @@ pub use cgroup::clear_in_process_drained_cgroups_for_test;
 mod cpu_domain;
 use crate::child_process;
 use crate::snapshot_store::{
-    FileStamp, clone_template_file, matches_entry, require_same_xfs_mount,
+    clone_template_file, matches_entry, require_same_xfs_mount,
 };
 #[path = "helper_gate.rs"]
 pub(crate) mod helper_gate;
@@ -54,13 +54,22 @@ mod snapshot;
 #[path = "snapshot_restore.rs"]
 mod snapshot_restore;
 pub use snapshot_restore::template_create::{
-    TEMPLATE_MANIFEST_FILE, TEMPLATE_SEAL_INSTANCE_ID, TEMPLATE_SEAL_ZERO_HASH,
-    TemplateBundleDigestCache, TemplateBundleInspection, TemplateSnapshotManifest,
-    VerifiedTemplateBundle, inspect_template_snapshot_bundle,
+    TEMPLATE_BUNDLE_CACHE_CAPACITY, TEMPLATE_MANIFEST_FILE, TEMPLATE_SEAL_INSTANCE_ID,
+    TEMPLATE_SEAL_ZERO_HASH, TemplateBundleDigestCache, TemplateBundleInspection,
+    TemplateSnapshotManifest, VerifiedTemplateBundle, inspect_template_snapshot_bundle,
     open_and_inspect_template_snapshot_bundle, open_and_inspect_template_snapshot_bundle_cached,
+    resolve_template_snapshot_dir, template_snapshot_cache_key,
 };
 pub use snapshot_restore::{
+    DEFAULT_RESTORE_PREFETCH_DISK_BYTES, DEFAULT_RESTORE_PREFETCH_MEMORY_BYTES,
     LoadedSnapshotObservation, LoadedSnapshotState, SnapshotRestoreOptions, UnloadedRestoreCleanup,
+    configure_restore_prefetch_bytes, restore_prefetch_bytes,
+};
+pub use crate::child_process::{
+    DEFAULT_MIN_HELPERS, configure_reaper_capacity_for_slots, derive_max_helpers,
+};
+pub use crate::snapshot_store::{
+    FileStamp, configure_bundle_cache_capacity_for_retention, derive_bundle_cache_capacity,
 };
 #[cfg(feature = "experimental-uffd-balloon")]
 pub use snapshot_restore::{balloon, uffd};
@@ -1358,11 +1367,12 @@ impl Runtime {
         Ok(network)
     }
 
-    pub(crate) fn prepare_network_with_lazy_handoff(
+    pub(crate) fn prepare_network_with_lazy_handoff_released(
         &self,
         id: &str,
         claim: &Path,
         claim_prewarm: impl FnOnce() -> Option<PrewarmedNetworkHandoff>,
+        release_prewarm: impl FnOnce(),
     ) -> Result<Option<NetworkRecord>, RuntimeError> {
         let Some(namespace) = self.config.private_netns.as_ref() else {
             return Ok(None);
@@ -1382,22 +1392,29 @@ impl Runtime {
             ));
         }
         if let Some(handoff) = claim_prewarm() {
-            handoff.validate()?;
-            check_trusted_path(Path::new("/run/netns"))?;
-            check_trusted_path(Path::new("/usr/bin/mount"))?;
-            check_trusted_path(Path::new("/usr/bin/umount"))?;
-            self.adopt_prewarmed_network_after_intent_with(
-                Path::new("/run/netns"),
-                namespace,
-                id,
-                &handoff,
-                0,
-                check_trusted_path,
-                run_mount_bind,
-                run_umount,
-            )
-            .map(Some)
+            let adopt_result = (|| -> Result<NetworkRecord, RuntimeError> {
+                handoff.validate()?;
+                check_trusted_path(Path::new("/run/netns"))?;
+                check_trusted_path(Path::new("/usr/bin/mount"))?;
+                check_trusted_path(Path::new("/usr/bin/umount"))?;
+                self.adopt_prewarmed_network_after_intent_with(
+                    Path::new("/run/netns"),
+                    namespace,
+                    id,
+                    &handoff,
+                    0,
+                    check_trusted_path,
+                    run_mount_bind,
+                    run_umount,
+                )
+            })();
+            // Drop ClaimedPrewarmShellGuard immediately after bind+umount+unlink
+            // and .prewarm/<shell_id> cleanup — NEVER hold it across spawn_jailer
+            // or /snapshot/load.
+            release_prewarm();
+            adopt_result.map(Some)
         } else {
+            release_prewarm();
             self.prepare_private_network_after_intent(id, namespace)
                 .map(Some)
         }
@@ -2536,6 +2553,48 @@ fn copy_private_kernel_with(
     let original = input.metadata()?;
     if !original.is_file() {
         return Err(RuntimeError::InvalidConfiguration("kernel is not a file"));
+    }
+    // Fast path: when source is already an immutable read-only kernel
+    // (`0:0 0o444` shared host image across ALL slots, or `0:vm_gid 0o440`)
+    // on the same filesystem for a non-root jail, hardlink it directly so all
+    // VMs share the identical inode content identity without copying/rehashing.
+    let source_mode = original.mode() & 0o7777;
+    let shareable_readonly = original.uid() == 0
+        && ((original.gid() == 0 && source_mode == 0o444)
+            || (original.gid() == group_id && source_mode == 0o440));
+    if rustix::process::geteuid().as_raw() == 0
+        && user_id != 0
+        && shareable_readonly
+        && fs::hard_link(source, destination).is_ok()
+    {
+        let linked = File::from(
+            rustix::fs::open(
+                destination,
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::CLOEXEC
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::NONBLOCK,
+                rustix::fs::Mode::empty(),
+            )
+            .map_err(errno_to_io)?,
+        );
+        let linked_meta = linked.metadata()?;
+        let current = fs::symlink_metadata(destination)?;
+        if !current.is_file()
+            || !linked_meta.is_file()
+            || current.dev() != original.dev()
+            || current.ino() != original.ino()
+            || linked_meta.dev() != original.dev()
+            || linked_meta.ino() != original.ino()
+            || current.len() != original.len()
+            || current.uid() != 0
+            || current.gid() != original.gid()
+            || current.mode() & 0o7777 != source_mode
+        {
+            return Err(RuntimeError::IdentityMismatch("hardlinked kernel replaced"));
+        }
+        File::open(destination.parent().ok_or(RuntimeError::InvalidId)?)?.sync_all()?;
+        return Ok(linked);
     }
     // The cached template remains untouched. A fresh inode avoids following or
     // overwriting a same-name file/link left by interrupted preparation.

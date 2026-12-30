@@ -239,3 +239,38 @@ fn protected_copy_settings_do_not_accept_unbounded_or_zero_values() {
     };
     assert!(bad.validate().is_err());
 }
+
+#[test]
+fn heterogeneous_capture_budget_and_timeout_scaling_use_template_spec() {
+    let mib = 1_048_576_u64;
+    let gib = 1024 * mib;
+    // Small template on a large host gets charged its OWN memory & disk, not host ceiling.
+    assert_eq!(
+        resolve_capture_budget(512, 2 * gib, 8 * gib, 64 * gib).unwrap(),
+        (512 * mib, 2 * gib)
+    );
+    // Larger template on the same host scales up to its own spec.
+    assert_eq!(
+        resolve_capture_budget(4096, 16 * gib, 8 * gib, 64 * gib).unwrap(),
+        (4096 * mib, 16 * gib)
+    );
+    // Exceeding either host safety ceiling fails closed.
+    assert!(resolve_capture_budget(16384, 16 * gib, 8 * gib, 64 * gib).is_err());
+    assert!(resolve_capture_budget(2048, 80 * gib, 8 * gib, 64 * gib).is_err());
+    assert!(resolve_capture_budget(0, 2 * gib, 8 * gib, 64 * gib).is_err());
+    assert!(resolve_capture_budget(512, 0, 8 * gib, 64 * gib).is_err());
+
+    // Capture timeouts scale proportionally with VM memory and retention slots,
+    // clamped by host ceilings and preserving worker_timeout >= api_timeout.
+    let (api_small, worker_small) = derive_capture_timeouts_ms(512, 8, 300_000, 300_000);
+    let (api_large, worker_large) = derive_capture_timeouts_ms(8192, 64, 300_000, 300_000);
+    assert!(api_large > api_small);
+    assert!(worker_large > worker_small);
+    assert!(worker_small >= api_small);
+    assert!(worker_large >= api_large);
+
+    let (api_capped, worker_capped) = derive_capture_timeouts_ms(8192, 64, 5_000, 10_000);
+    assert_eq!((api_capped, worker_capped), (5_000, 10_000));
+    let (api_floor, worker_floor) = derive_capture_timeouts_ms(128, 1, 1_000, 1_000);
+    assert_eq!((api_floor, worker_floor), (1_000, 1_000));
+}

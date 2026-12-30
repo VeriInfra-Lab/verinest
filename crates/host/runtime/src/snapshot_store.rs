@@ -51,7 +51,10 @@ pub use merkle::DigestScheme;
 #[path = "snapshot_retirement.rs"]
 mod retirement;
 pub(crate) use bundle::BundleMeasurements;
-pub use bundle::{BundleReadLimits, LiveCaptureHandoff, SnapshotBundle};
+pub use bundle::{
+    BundleReadLimits, LiveCaptureHandoff, SnapshotBundle,
+    configure_bundle_cache_capacity_for_retention, derive_bundle_cache_capacity,
+};
 pub use material_retirement::CaptureStoreRetirement;
 
 const MAX_MANIFEST_BYTES: usize = 1_048_576;
@@ -105,7 +108,7 @@ pub struct SnapshotFileMeasurement {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct FileStamp {
+pub struct FileStamp {
     device: u64,
     inode: u64,
     owner: u32,
@@ -116,6 +119,11 @@ pub(crate) struct FileStamp {
     modified: (i64, i64),
     changed: (i64, i64),
 }
+
+/// Immutable file identity/content key excluding `st_nlink` and `st_ctime`,
+/// which Linux `link(2)`/`unlink(2)` mutate on concurrent hardlink changes to
+/// a shared read-only kernel image.
+pub type ImmutableFileKey = (u64, u64, u32, u32, u32, u64, (i64, i64));
 
 impl FileStamp {
     pub(crate) fn from_metadata(metadata: &Metadata) -> Self {
@@ -130,6 +138,28 @@ impl FileStamp {
             modified: (metadata.mtime(), metadata.mtime_nsec()),
             changed: (metadata.ctime(), metadata.ctime_nsec()),
         }
+    }
+
+    /// Return the immutable content-identity tuple ignoring volatile
+    /// `st_nlink` and `st_ctime`.
+    #[must_use]
+    pub const fn immutable_key(&self) -> ImmutableFileKey {
+        (
+            self.device,
+            self.inode,
+            self.owner,
+            self.group,
+            self.mode,
+            self.length,
+            self.modified,
+        )
+    }
+
+    /// Compare immutable file identity/content fields while ignoring `st_nlink`
+    /// and `st_ctime`.
+    #[must_use]
+    pub fn matches_immutable_content(&self, other: &Self) -> bool {
+        self.immutable_key() == other.immutable_key()
     }
 }
 
@@ -1115,9 +1145,9 @@ impl SnapshotStage {
                 t0.elapsed().as_secs_f64() * 1_000.0
             );
         }
-        // Persist best-effort Merkle leaf sidecars after the atomic publish
-        // barrier so they stay off the Pause critical sync path.
-        self.persist_published_merkle_leaves();
+        // Enqueue best-effort Merkle leaf sidecar persistence on the bounded
+        // background writer so it stays genuinely OFF the Pause critical path.
+        self.enqueue_published_merkle_leaves();
         let files = self
             .copied
             .iter()
@@ -1143,30 +1173,191 @@ impl SnapshotStage {
         })
     }
 
-    fn persist_published_merkle_leaves(&self) {
-        if self.digest_scheme != DigestScheme::Merkle4M {
+    fn enqueue_published_merkle_leaves(&self) {
+        if self.digest_scheme != DigestScheme::Merkle4M || merkle_leaf_persist_deferred() {
             return;
         }
+        let mut items = Vec::new();
         for entry in &self.copied {
             if matches!(
                 entry.measurement.artifact,
                 SnapshotArtifact::Memory | SnapshotArtifact::Disk(0)
             ) && let Some(leaves) = &entry.leaves
-                && let Err(err) = save_merkle_leaves(
-                    &self.parent,
-                    self.owner,
-                    entry.measurement.sha256,
-                    entry.measurement.length,
-                    leaves,
-                )
             {
-                eprintln!(
-                    "[sandproof-warn] stage=save_merkle_leaves artifact={} key={} error={err}",
-                    entry.measurement.artifact.relative_path(),
-                    hex_32(&self.directory_key)
-                );
+                items.push(PendingMerkleLeafItem::Precomputed {
+                    sha256: entry.measurement.sha256,
+                    length: entry.measurement.length,
+                    leaves: leaves.clone(),
+                });
             }
         }
+        if items.is_empty() {
+            return;
+        }
+        let Ok(parent_dir) = self.parent.try_clone() else {
+            return;
+        };
+        let _ = merkle_leaf_writer_tx().try_send(PendingMerkleLeafJob::Write {
+            parent_dir,
+            owner: self.owner,
+            items,
+        });
+    }
+}
+
+static MERKLE_LEAF_PERSIST_DEFERRED: AtomicBool = AtomicBool::new(false);
+
+/// Defer `SnapshotStage::publish()` background Merkle leaf persistence inside
+/// short-lived worker processes (such as `capture-worker`) where a detached
+/// thread would be killed on exit or risk polluting strict stderr replies.
+/// The long-lived parent process calls [`enqueue_bundle_merkle_leaves`] after
+/// verifying completion.
+pub fn set_merkle_leaf_persist_deferred(deferred: bool) {
+    MERKLE_LEAF_PERSIST_DEFERRED.store(deferred, Ordering::Release);
+}
+
+#[must_use]
+fn merkle_leaf_persist_deferred() -> bool {
+    MERKLE_LEAF_PERSIST_DEFERRED.load(Ordering::Acquire)
+}
+
+/// Enqueue best-effort Merkle leaf sidecar generation & persistence for a
+/// published [`SnapshotBundle`] on the long-lived host process's bounded
+/// background worker thread (strictly off the `Pause` critical path).
+pub fn enqueue_bundle_merkle_leaves(bundle: &SnapshotBundle) {
+    let mut items = Vec::new();
+    for entry in &bundle.files {
+        if matches!(
+            entry.measurement.artifact,
+            SnapshotArtifact::Memory | SnapshotArtifact::Disk(0)
+        ) && let Ok(file) = entry.file.try_clone()
+        {
+            items.push(PendingMerkleLeafItem::FromBundleFile {
+                file,
+                stamp: entry.stamp.clone(),
+                expected_sha256: entry.measurement.sha256,
+            });
+        }
+    }
+    if items.is_empty() {
+        return;
+    }
+    let Ok(parent_dir) = bundle.parent.try_clone() else {
+        return;
+    };
+    let _ = merkle_leaf_writer_tx().try_send(PendingMerkleLeafJob::Write {
+        parent_dir,
+        owner: bundle.owner,
+        items,
+    });
+}
+
+enum PendingMerkleLeafItem {
+    Precomputed {
+        sha256: [u8; 32],
+        length: u64,
+        leaves: Vec<[u8; 32]>,
+    },
+    FromBundleFile {
+        file: File,
+        stamp: FileStamp,
+        expected_sha256: [u8; 32],
+    },
+}
+
+enum PendingMerkleLeafJob {
+    Write {
+        parent_dir: File,
+        owner: u32,
+        items: Vec<PendingMerkleLeafItem>,
+    },
+    #[cfg(test)]
+    Barrier(mpsc::SyncSender<()>),
+}
+
+const MERKLE_LEAF_QUEUE_CAPACITY: usize = 64;
+
+fn merkle_leaf_writer_tx() -> &'static mpsc::SyncSender<PendingMerkleLeafJob> {
+    static TX: std::sync::OnceLock<mpsc::SyncSender<PendingMerkleLeafJob>> =
+        std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<PendingMerkleLeafJob>(MERKLE_LEAF_QUEUE_CAPACITY);
+        let _ = std::thread::Builder::new()
+            .name("merkle-leaf-persist".to_owned())
+            .spawn(move || {
+                for job in rx {
+                    match job {
+                        PendingMerkleLeafJob::Write {
+                            parent_dir,
+                            owner,
+                            items,
+                        } => {
+                            for item in items {
+                                match item {
+                                    PendingMerkleLeafItem::Precomputed {
+                                        sha256,
+                                        length,
+                                        leaves,
+                                    } => {
+                                        let _ = save_merkle_leaves(
+                                            &parent_dir,
+                                            owner,
+                                            sha256,
+                                            length,
+                                            &leaves,
+                                        );
+                                    }
+                                    PendingMerkleLeafItem::FromBundleFile {
+                                        file,
+                                        stamp,
+                                        expected_sha256,
+                                    } => {
+                                        if let Ok((root, leaves)) =
+                                            merkle::hash_file_merkle_stamped_incremental(
+                                                &file,
+                                                &stamp,
+                                                None,
+                                                None,
+                                                "bundle changed before background leaf build",
+                                                "bundle changed during background leaf build",
+                                                None,
+                                                None,
+                                            )
+                                            && root == expected_sha256
+                                        {
+                                            let _ = save_merkle_leaves(
+                                                &parent_dir,
+                                                owner,
+                                                root,
+                                                stamp.length,
+                                                &leaves,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        #[cfg(test)]
+                        PendingMerkleLeafJob::Barrier(done) => {
+                            let _ = done.send(());
+                        }
+                    }
+                }
+            });
+        tx
+    })
+}
+
+/// Deterministically wait for all previously enqueued background Merkle leaf
+/// writes to complete (test synchronization hook preventing async races).
+#[cfg(test)]
+fn flush_pending_merkle_leaves() {
+    let (done_tx, done_rx) = mpsc::sync_channel(1);
+    if merkle_leaf_writer_tx()
+        .send(PendingMerkleLeafJob::Barrier(done_tx))
+        .is_ok()
+    {
+        let _ = done_rx.recv();
     }
 }
 
@@ -1984,6 +2175,7 @@ mod incremental_tests {
             .unwrap();
         let manifest_bytes = test_manifest(4096, measured[1].sha256, 8192, measured[2].sha256);
         stage.publish(&manifest_bytes, &measured).unwrap();
+        flush_pending_merkle_leaves();
 
         // Bundle directory still contains ONLY the 4 frozen bundle entries.
         let mut bundle_entries: Vec<_> =

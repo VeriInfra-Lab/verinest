@@ -44,7 +44,8 @@ pub use linux::{
     PrewarmClaimDecision, PrewarmPool, PrewarmPoolSnapshot, PrewarmReplenishDecision,
     PrewarmSlotState, PrewarmStartupAction, ProtectedCaptureSettings, RouteCapacityExceeded,
     TemplateCreateEligibility, decide_prewarm_claim, decide_prewarm_replenish,
-    decide_prewarm_startup_action, decide_template_fast_create_eligibility, run_capture_worker,
+    decide_prewarm_startup_action, decide_prewarm_startup_action_with_intent,
+    decide_template_fast_create_eligibility, run_capture_worker,
 };
 
 #[cfg(target_os = "linux")]

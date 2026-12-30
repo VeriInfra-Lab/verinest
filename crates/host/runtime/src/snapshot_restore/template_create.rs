@@ -25,6 +25,7 @@ use rustix::{
 };
 use sha2::{Digest, Sha256};
 use std::{
+    collections::VecDeque,
     ffi::OsStr,
     fs::File,
     io::{Read as _, Write as _},
@@ -142,36 +143,153 @@ struct CachedTemplateBundle {
     rootfs_sha256: String,
 }
 
-/// Process-local cache of verified Base Template Snapshot file digests keyed by
-/// exact directory, manifest, and artifact `FileStamp`s plus manifest digest.
+/// Default bounded LRU capacity of [`TemplateBundleDigestCache`].
+pub const TEMPLATE_BUNDLE_CACHE_CAPACITY: usize = 64;
+
+/// Process-local LRU cache (`>= 64` entries) of verified Base Template Snapshot
+/// file digests keyed by exact directory, manifest, and artifact `FileStamp`s
+/// plus manifest digest.
 ///
 /// Every open still re-walks the trusted path with `O_NOFOLLOW`, re-opens all
 /// FDs, verifies permissions/owner/`nlink == 1`/`matches_entry`, and validates
 /// manifest invariants; only redundant SHA-256 reads are skipped on exact match.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct TemplateBundleDigestCache {
-    entry: Mutex<Option<CachedTemplateBundle>>,
+    capacity: usize,
+    entries: Mutex<VecDeque<CachedTemplateBundle>>,
+}
+
+impl Default for TemplateBundleDigestCache {
+    fn default() -> Self {
+        Self::with_capacity(TEMPLATE_BUNDLE_CACHE_CAPACITY)
+    }
 }
 
 impl TemplateBundleDigestCache {
-    fn lookup(&self, expected: &CachedTemplateBundle) -> bool {
-        self.entry
-            .lock()
-            .ok()
-            .is_some_and(|guard| guard.as_ref() == Some(expected))
+    /// Construct an LRU cache holding at least `TEMPLATE_BUNDLE_CACHE_CAPACITY` (64) entries.
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        let cap = capacity.max(TEMPLATE_BUNDLE_CACHE_CAPACITY);
+        Self {
+            capacity: cap,
+            entries: Mutex::new(VecDeque::with_capacity(cap)),
+        }
     }
 
-    fn clear(&self) {
-        if let Ok(mut guard) = self.entry.lock() {
-            *guard = None;
+    /// Configured LRU capacity (always `>= 64`).
+    #[must_use]
+    pub const fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    fn lookup(&self, expected: &CachedTemplateBundle) -> bool {
+        let Ok(mut guard) = self.entries.lock() else {
+            return false;
+        };
+        if let Some(pos) = guard.iter().position(|entry| entry == expected) {
+            if pos + 1 < guard.len()
+                && let Some(hit) = guard.remove(pos)
+            {
+                guard.push_back(hit);
+            }
+            true
+        } else {
+            false
         }
+    }
+
+    fn clear_dir(&self, template_dir: &Path) {
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.retain(|entry| entry.template_dir != template_dir);
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.lock().ok().map_or(0, |guard| guard.len())
     }
 
     fn install(&self, verified: CachedTemplateBundle) {
-        if let Ok(mut guard) = self.entry.lock() {
-            *guard = Some(verified);
+        let Ok(mut guard) = self.entries.lock() else {
+            return;
+        };
+        if let Some(pos) = guard
+            .iter()
+            .position(|entry| entry.template_dir == verified.template_dir)
+        {
+            guard.remove(pos);
         }
+        while guard.len() >= self.capacity {
+            guard.pop_front();
+        }
+        guard.push_back(verified);
     }
+}
+
+/// Verify that all five template bundle inspection checks passed for the
+/// current request's `(vcpu_count, memory_mib, kernel_sha256, rootfs_sha256)`.
+#[must_use]
+pub(crate) const fn bundle_inspection_matches_request(
+    inspection: &TemplateBundleInspection,
+) -> bool {
+    inspection.vcpus_match
+        && inspection.memory_match
+        && inspection.kernel_digest_match
+        && inspection.rootfs_digest_match
+        && inspection.stamps_valid
+}
+
+/// Deterministic collision-free cache subdirectory key for a template geometry
+/// and image digest tuple `(vcpu_count, memory_mib, kernel_sha256, rootfs_sha256)`.
+#[must_use]
+pub fn template_snapshot_cache_key(
+    vcpu_count: u8,
+    memory_mib: u32,
+    kernel_sha256: &str,
+    rootfs_sha256: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"verinest-template-snap-v1\0");
+    hasher.update([vcpu_count]);
+    hasher.update(memory_mib.to_be_bytes());
+    hasher.update(b"\0");
+    hasher.update(kernel_sha256.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(rootfs_sha256.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(69);
+    out.push_str("tmpl-");
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Resolve the template snapshot bundle directory for a specific request's
+/// `(vcpu_count, memory_mib, kernel_sha256, rootfs_sha256)`.
+///
+/// Checks the per-template-digest subdirectory `<base_dir>/tmpl-<sha256>` first
+/// for multi-template hosts; falls back to `<base_dir>` itself when it holds a
+/// legacy single-template `template-manifest.json`. Returns `None` if neither
+/// exists.
+#[must_use]
+pub fn resolve_template_snapshot_dir(
+    base_dir: &Path,
+    vcpu_count: u8,
+    memory_mib: u32,
+    kernel_sha256: &str,
+    rootfs_sha256: &str,
+) -> Option<PathBuf> {
+    let key = template_snapshot_cache_key(vcpu_count, memory_mib, kernel_sha256, rootfs_sha256);
+    let sub = base_dir.join(key);
+    if sub.is_dir() && sub.join(TEMPLATE_MANIFEST_FILE).is_file() {
+        return Some(sub);
+    }
+    if base_dir.join(TEMPLATE_MANIFEST_FILE).is_file() {
+        return Some(base_dir.to_path_buf());
+    }
+    None
 }
 
 /// Open, verify, and inspect a sealed Base Template Snapshot bundle without
@@ -279,7 +397,7 @@ fn verify_or_lookup_template_bundle(
         return Ok(true);
     }
     if let Some(c) = cache {
-        c.clear();
+        c.clear_dir(&candidate.template_dir);
     }
     verify_artifact_digest(
         base_state,
@@ -1334,6 +1452,7 @@ impl Runtime {
             prewarm_net,
             None,
             || prewarm_net.cloned(),
+            || {},
             |_, _| Ok(()),
         )
     }
@@ -1409,6 +1528,48 @@ impl Runtime {
             None,
             prewarm_shell_id,
             claim_prewarm,
+            || {},
+            |_, _| Ok(()),
+        )
+    }
+
+    /// Fast-create a sandbox from a verified template bundle, persisting
+    /// `prewarm_shell_id` in `prepare-intent.json` before invoking `claim_prewarm`,
+    /// and invoking `release_prewarm` immediately after network adoption completes
+    /// (before `spawn_jailer` or `/snapshot/load`).
+    /// # Errors
+    /// Returns [`RuntimeError`] if validation, bundle inspection checks,
+    /// network adoption, cloning, jail launch, or `/snapshot/load` fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_from_verified_template_snapshot_with_prewarm_intent_released(
+        &self,
+        id: &str,
+        bundle: &VerifiedTemplateBundle,
+        layout: Option<&SnapshotLayout>,
+        track_dirty_pages: bool,
+        resume_vm: bool,
+        timeout: Duration,
+        prewarm_shell_id: Option<String>,
+        claim_prewarm: impl FnOnce() -> Option<PrewarmedNetworkHandoff>,
+        release_prewarm: impl FnOnce(),
+    ) -> Result<LoadedSnapshotObservation, RuntimeError> {
+        let mut spec = TemplateSnapshotSpec::for_fast_create(
+            &bundle.template_dir,
+            self.config.memory_mib,
+            timeout,
+        );
+        spec.track_dirty_pages = track_dirty_pages;
+        spec.resume_vm = resume_vm;
+        self.validate_template_launch_preconditions(id, &spec, layout, None)?;
+        self.create_from_template_snapshot_with_bundle_inner(
+            id,
+            &spec,
+            bundle,
+            layout,
+            None,
+            prewarm_shell_id,
+            claim_prewarm,
+            release_prewarm,
             |_, _| Ok(()),
         )
     }
@@ -1463,11 +1624,17 @@ impl Runtime {
         spec: &TemplateSnapshotSpec,
         start: Instant,
         claim_prewarm: impl FnOnce() -> Option<PrewarmedNetworkHandoff>,
+        release_prewarm: impl FnOnce(),
         prepare_uffd: impl FnOnce(&Path, &Path) -> Result<(), RuntimeError>,
     ) -> Result<(Option<crate::RuntimeHelperGuard>, StagedLaunchOutcome), RuntimeError> {
         let jail = self.reserve_jail(id, 0, &prepare_intent.jail)?;
         let cgroup = self.prepare_cgroup(id, prepare_intent.cgroup.as_ref())?;
-        let network = self.prepare_network_with_lazy_handoff(id, claim, claim_prewarm)?;
+        let network = self.prepare_network_with_lazy_handoff_released(
+            id,
+            claim,
+            claim_prewarm,
+            release_prewarm,
+        )?;
         let gate = self.acquire_helper_gate()?;
         let record = self.spawn_jailer(
             id,
@@ -1587,6 +1754,7 @@ impl Runtime {
             prewarm_net,
             None,
             || prewarm_net.cloned(),
+            || {},
             prepare_uffd,
         )
     }
@@ -1634,10 +1802,16 @@ impl Runtime {
         _prewarm_net: Option<&PrewarmedNetworkHandoff>,
         prewarm_shell_id: Option<String>,
         claim_prewarm: impl FnOnce() -> Option<PrewarmedNetworkHandoff>,
+        release_prewarm: impl FnOnce(),
         prepare_uffd: impl FnOnce(&Path, &Path) -> Result<(), RuntimeError>,
     ) -> Result<LoadedSnapshotObservation, RuntimeError> {
         let creator = TemplateSnapshotCreate::new(spec.clone())?;
         validate_verified_bundle_for_launch(bundle)?;
+        if !bundle_inspection_matches_request(&bundle.inspection) {
+            return Err(invalid(
+                "verified template bundle inspection does not match request template",
+            ));
+        }
         if bundle.manifest.vcpu_count != self.config.vcpu_count
             || bundle.manifest.memory_mib != self.config.memory_mib
             || (spec.expected_memory_bytes > 0
@@ -1680,6 +1854,7 @@ impl Runtime {
             self.build_prepare_intent(id, 0, prewarm_shell_id, Some(intent.clone()))?;
         let mut prepare_uffd = Some(prepare_uffd);
         let mut claim_prewarm = Some(claim_prewarm);
+        let mut release_prewarm = Some(release_prewarm);
 
         execute_template_restore_flow(
             &creator,
@@ -1700,6 +1875,9 @@ impl Runtime {
                     let claim_cb = claim_prewarm
                         .take()
                         .ok_or(invalid("duplicate prewarm claim setup"))?;
+                    let release_cb = release_prewarm
+                        .take()
+                        .ok_or(invalid("duplicate prewarm release setup"))?;
                     let (gate, outcome) = self.launch_and_stage_template_vm(
                         id,
                         &claim,
@@ -1709,6 +1887,7 @@ impl Runtime {
                         spec,
                         start,
                         claim_cb,
+                        release_cb,
                         cb,
                     )?;
                     _gate = gate;
@@ -3566,9 +3745,10 @@ mod tests {
             hash_calls.load(Ordering::Relaxed) >= 4,
             "mutated artifact must force re-hash"
         );
-        assert!(
-            cache.entry.lock().unwrap().is_none(),
-            "failed verification must leave cache empty"
+        assert_eq!(
+            cache.len(),
+            0,
+            "failed verification must remove the failed template entry"
         );
 
         // Restoring a fresh valid bundle repopulates cache cleanly.
@@ -3597,5 +3777,97 @@ mod tests {
             before_manifest_change + 3,
             "manifest stamp change must trigger fail-closed re-hash"
         );
+    }
+
+    #[test]
+    fn template_bundle_cache_is_lru_at_least_64_and_resolves_multi_template_subdirs() {
+        let cache = TemplateBundleDigestCache::default();
+        assert!(cache.capacity() >= 64);
+        assert_eq!(TemplateBundleDigestCache::with_capacity(4).capacity(), 64);
+        assert_eq!(TemplateBundleDigestCache::with_capacity(128).capacity(), 128);
+
+        let root_tmp = tempfile::tempdir().unwrap();
+        let make_key = |vcpus: u8, mem: u32, kernel: &str, rootfs: &str| {
+            template_snapshot_cache_key(vcpus, mem, kernel, rootfs)
+        };
+        let k_2c_2g = make_key(2, 2048, &"a".repeat(64), &"b".repeat(64));
+        let k_4c_2g = make_key(4, 2048, &"a".repeat(64), &"b".repeat(64));
+        let k_4c_8g = make_key(4, 8192, &"a".repeat(64), &"b".repeat(64));
+        let k_4c_8g_other_rootfs = make_key(4, 8192, &"a".repeat(64), &"c".repeat(64));
+        assert_ne!(k_2c_2g, k_4c_2g);
+        assert_ne!(k_4c_2g, k_4c_8g);
+        assert_ne!(k_4c_8g, k_4c_8g_other_rootfs);
+
+        // Multi-template subdirectory resolution prefers exact digest subdir.
+        let sub = root_tmp.path().join(&k_4c_2g);
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join(TEMPLATE_MANIFEST_FILE), b"{}").unwrap();
+        assert_eq!(
+            resolve_template_snapshot_dir(
+                root_tmp.path(),
+                4,
+                2048,
+                &"a".repeat(64),
+                &"b".repeat(64),
+            ),
+            Some(sub)
+        );
+        // Missing subdir with no legacy manifest returns None (FallbackColdBoot).
+        assert_eq!(
+            resolve_template_snapshot_dir(
+                root_tmp.path(),
+                4,
+                8192,
+                &"a".repeat(64),
+                &"c".repeat(64),
+            ),
+            None
+        );
+        // Legacy single-dir fallback works when template-manifest.json is at base_dir.
+        std::fs::write(root_tmp.path().join(TEMPLATE_MANIFEST_FILE), b"{}").unwrap();
+        assert_eq!(
+            resolve_template_snapshot_dir(
+                root_tmp.path(),
+                4,
+                8192,
+                &"a".repeat(64),
+                &"c".repeat(64),
+            ),
+            Some(root_tmp.path().to_path_buf())
+        );
+
+        // Same-spec different-rootfs & 4c/2048M vs 4c/8G mismatch MUST reject launch.
+        let matching = TemplateBundleInspection {
+            vcpus_match: true,
+            memory_match: true,
+            kernel_digest_match: true,
+            rootfs_digest_match: true,
+            stamps_valid: true,
+        };
+        assert!(bundle_inspection_matches_request(&matching));
+        for mismatch in [
+            TemplateBundleInspection {
+                rootfs_digest_match: false,
+                ..matching
+            },
+            TemplateBundleInspection {
+                kernel_digest_match: false,
+                ..matching
+            },
+            TemplateBundleInspection {
+                memory_match: false,
+                ..matching
+            },
+            TemplateBundleInspection {
+                vcpus_match: false,
+                ..matching
+            },
+            TemplateBundleInspection {
+                stamps_valid: false,
+                ..matching
+            },
+        ] {
+            assert!(!bundle_inspection_matches_request(&mismatch));
+        }
     }
 }
