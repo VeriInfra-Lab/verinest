@@ -44,7 +44,8 @@ DEFAULT_UID_BASE = 3200000
 DEFAULT_CENTER_UID = 64001
 DEFAULT_REDIS_UID = 64002
 DEFAULT_REDIS_OPERATION_TIMEOUT_MS = 5000
-MAX_PREWARM_POOL_SIZE = 64
+MAX_PREWARM_POOL_SIZE = 256
+DEFAULT_MAX_PREWARM_POOL_SIZE = 64
 DEFAULT_OPERATIONS_PER_SANDBOX = 32
 MIN_OPERATIONS_PER_SANDBOX = 8
 MAX_OPERATIONS_PER_SANDBOX = 128
@@ -103,6 +104,7 @@ CENTER_TOP_LEVEL_KEYS = frozenset(
 )
 CENTER_OPTIONAL_TOP_LEVEL_KEYS = frozenset(
     {
+        "allow_non_loopback_bind",
         "branching",
         "checkpoint_save",
         "whole_machine_branch_lifecycle",
@@ -1858,7 +1860,7 @@ def build_host_config(
         effective_enable_diff: bool | None = (
             True if enable_memory_diff is None else bool(enable_memory_diff)
         )
-        raw_prewarm = min(max_active, MAX_PREWARM_POOL_SIZE) if prewarm_pool_size is None else prewarm_pool_size
+        raw_prewarm = min(max_active, DEFAULT_MAX_PREWARM_POOL_SIZE) if prewarm_pool_size is None else prewarm_pool_size
     else:
         snapshot_dir_path = None
         effective_enable_diff = (
@@ -2364,8 +2366,15 @@ def build_center_config(
         },
         "public_ipv4_enabled": native["public_ipv4_enabled"],
         "request_admission": {
-            "max_pending_requests": max_transfers + 8,
-            "control_reserve": 4,
+            "max_pending_requests": min(
+                8192,
+                max(
+                    4 * retention_slots + max(retention_slots, 32),
+                    max_transfers + 8,
+                    256,
+                ),
+            ),
+            "control_reserve": max(retention_slots, 32),
         },
         "data_transfer": data_transfer,
         "redis": {
@@ -4195,14 +4204,42 @@ def import_template_tar(
     dest.mkdir(parents=True, exist_ok=True, mode=0o700)
     rootfs_dir = dest / "rootfs"
     rootfs_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
+    rootfs_root = rootfs_dir.resolve(strict=True)
 
-    def _safe_rel_parts(raw_name: str) -> tuple[str, ...] | None:
+    def _safe_rel_parts(raw_name: str) -> tuple[str, ...]:
         if not raw_name or "\x00" in raw_name or raw_name.startswith("/"):
             raise OpsError(f"unsafe archive path: {raw_name!r}")
         parts = tuple(p for p in raw_name.split("/") if p not in ("", "."))
         if any(p == ".." for p in parts):
             raise OpsError(f"archive path traversal rejected: {raw_name!r}")
         return parts
+
+    def _resolve_safe_parent(parts: tuple[str, ...], *, create: bool) -> Path:
+        current = rootfs_root
+        for segment in parts:
+            next_path = current / segment
+            if next_path.is_symlink():
+                raise OpsError(f"symlink traversal rejected inside template archive: {next_path}")
+            if not next_path.exists():
+                if create:
+                    next_path.mkdir(mode=0o755)
+                else:
+                    return next_path
+            elif not next_path.is_dir():
+                raise OpsError(f"non-directory path component in template archive: {next_path}")
+            resolved = next_path.resolve(strict=False)
+            if resolved != rootfs_root and not resolved.is_relative_to(rootfs_root):
+                raise OpsError(f"template archive path escapes rootfs: {next_path}")
+            current = resolved
+        return current
+
+    def _remove_entry_safely(victim: Path) -> None:
+        if victim.is_symlink():
+            victim.unlink(missing_ok=True)
+        elif victim.is_dir():
+            shutil.rmtree(victim)
+        else:
+            victim.unlink(missing_ok=True)
 
     def _apply_layer_tar(layer_bytes: bytes) -> int:
         extracted = 0
@@ -4213,40 +4250,59 @@ def import_template_tar(
                     continue
                 leaf = parts[-1]
                 if leaf.startswith(".wh."):
-                    # Handle OCI whiteout markers.
-                    parent = rootfs_dir.joinpath(*parts[:-1])
+                    # Handle OCI whiteout markers without traversing symlinks outside rootfs.
+                    parent = _resolve_safe_parent(parts[:-1], create=False)
+                    if not parent.exists() or parent.is_symlink() or not parent.is_dir():
+                        continue
                     if leaf == ".wh..wh..opq":
-                        if parent.is_dir():
-                            for child in list(parent.iterdir()):
-                                if child.is_dir() and not child.is_symlink():
-                                    shutil.rmtree(child)
-                                else:
-                                    child.unlink(missing_ok=True)
+                        for child in list(parent.iterdir()):
+                            _remove_entry_safely(child)
                     else:
                         target_name = leaf[len(".wh.") :]
                         if target_name and target_name not in (".", ".."):
-                            victim = parent / target_name
-                            if victim.is_dir() and not victim.is_symlink():
-                                shutil.rmtree(victim)
-                            else:
-                                victim.unlink(missing_ok=True)
+                            _remove_entry_safely(parent / target_name)
                     continue
-                target = rootfs_dir.joinpath(*parts)
-                target.parent.mkdir(parents=True, exist_ok=True)
+                parent = _resolve_safe_parent(parts[:-1], create=True)
+                target = parent / leaf
                 if member.isdir():
-                    target.mkdir(parents=True, exist_ok=True)
+                    if target.is_symlink():
+                        raise OpsError(f"cannot replace symlink with directory: {target}")
+                    target.mkdir(exist_ok=True)
                 elif member.isfile():
+                    if target.is_symlink():
+                        target.unlink(missing_ok=True)
+                    elif target.is_dir():
+                        shutil.rmtree(target)
                     fobj = layer_tf.extractfile(member)
                     if fobj is not None:
-                        target.unlink(missing_ok=True)
                         target.write_bytes(fobj.read())
                         target.chmod(member.mode & 0o777)
                         extracted += 1
                 elif member.issym():
                     if "\x00" in member.linkname:
                         raise OpsError(f"unsafe symlink target in layer: {member.linkname!r}")
-                    target.unlink(missing_ok=True)
+                    if target.is_dir() and not target.is_symlink():
+                        shutil.rmtree(target)
+                    else:
+                        target.unlink(missing_ok=True)
                     target.symlink_to(member.linkname)
+                    extracted += 1
+                elif member.islnk():
+                    link_parts = _safe_rel_parts(member.linkname)
+                    if not link_parts:
+                        raise OpsError(f"empty hardlink target in layer: {member.linkname!r}")
+                    link_parent = _resolve_safe_parent(link_parts[:-1], create=False)
+                    link_src = link_parent / link_parts[-1]
+                    if link_src.is_symlink() or not link_src.is_file():
+                        raise OpsError(f"unsafe or missing hardlink target: {member.linkname!r}")
+                    resolved_src = link_src.resolve(strict=True)
+                    if not resolved_src.is_relative_to(rootfs_root):
+                        raise OpsError(f"hardlink target escapes rootfs: {member.linkname!r}")
+                    if target.is_dir() and not target.is_symlink():
+                        shutil.rmtree(target)
+                    else:
+                        target.unlink(missing_ok=True)
+                    os.link(resolved_src, target)
                     extracted += 1
         return extracted
 

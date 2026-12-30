@@ -140,6 +140,13 @@ class S4OpsScalingTests(unittest.TestCase):
             self.assertEqual(center_cfg["bounds"]["result_retention_ms"], 15_000)
             self.assertEqual(center_cfg["bounds"]["max_sandboxes"], 64)
             self.assertEqual(center_cfg["bounds"]["max_templates_per_node"], 2)
+            self.assertEqual(center_cfg["request_admission"]["control_reserve"], 64)
+            self.assertEqual(center_cfg["request_admission"]["max_pending_requests"], 320)
+
+            # allow_non_loopback_bind accepted by validate_center_config (S3 alignment)
+            center_non_loop = json.loads(json.dumps(center_cfg))
+            center_non_loop["allow_non_loopback_bind"] = True
+            validate_center_config(center_non_loop)
 
             # When inbox_sessions > 64, default max_options_bytes adapts down to 1024
             host_large = build_host_config(
@@ -154,7 +161,7 @@ class S4OpsScalingTests(unittest.TestCase):
             self.assertEqual(host_large["inbox"]["max_options_bytes"], 1024)
             self.assertEqual(host_large["native"]["prewarm_pool_size"], 32)
 
-            # prewarm_pool_size capped at 64 even when max_active > 64
+            # prewarm_pool_size default capped at 64 even when max_active > 64, while explicit up to 256 allowed
             host_cap = build_host_config(
                 state_dir=root / "st-cap",
                 capture_layout_parent=root / "cap-cap",
@@ -166,6 +173,18 @@ class S4OpsScalingTests(unittest.TestCase):
                 template_snapshot_dir=snap,
             )
             self.assertEqual(host_cap["native"]["prewarm_pool_size"], 64)
+            host_explicit_256 = build_host_config(
+                state_dir=root / "st-256",
+                capture_layout_parent=root / "cap-256",
+                deployment_id="dep-s4",
+                center_id="ctr-s4",
+                max_active=100,
+                retention_slots=100,
+                operations_per_sandbox=16,
+                template_snapshot_dir=snap,
+                prewarm_pool_size=256,
+            )
+            self.assertEqual(host_explicit_256["native"]["prewarm_pool_size"], 256)
 
             # Relaxed default_timeout_secs validation (1..=max_lifetime_secs)
             relaxed = json.loads(json.dumps(host_cfg))
@@ -461,6 +480,44 @@ class S4SdkContractTests(unittest.TestCase):
         self.assertEqual(view.current_version, 6)
         self.assertEqual(pcalls["unload"], 2)
 
+    def test_altered_replay_409_never_retries_even_with_expected_version_none(self):
+        client = VeriNestClient("http://127.0.0.1:3000", "k" * 32)
+        status_v = SessionStatus.from_dict(
+            {
+                "session": "sb-99",
+                "operation": {"deployment": "d", "owner": "1", "window": 1, "sequence": 1},
+                "current_version": 2,
+                "phase": "running",
+            }
+        )
+        for op_name, call in (
+            ("create", lambda: client.create_lifecycle({"template_revision": "base-r1"}, wait_ready=False)),
+            ("pause", lambda: client.pause("sb-99", expected_version=None, wait=False)),
+            ("resume", lambda: client.resume("sb-99", expected_version=None, wait=False)),
+            ("fork", lambda: client.fork("sb-99", expected_parent_version=None, wait=False)),
+            ("destroy", lambda: client.destroy("sb-99", expected_version=None, wait=False)),
+        ):
+            with self.subTest(op=op_name):
+                attempts = {"n": 0}
+
+                def fail_altered(method, path, **kw):
+                    attempts["n"] += 1
+                    raise VeriNestConflictError(
+                        "HTTP 409",
+                        status_code=409,
+                        reason="altered_replay",
+                        body={"message": "altered window replay payload mismatch"},
+                    )
+
+                with (
+                    mock.patch.object(client, "request_window", return_value=1),
+                    mock.patch.object(client, "status", return_value=status_v),
+                    mock.patch.object(client.transport, "request_json", side_effect=fail_altered),
+                ):
+                    with self.assertRaises(VeriNestConflictError):
+                        call()
+                self.assertEqual(attempts["n"], 1)
+
     def test_public_session_view_auto_resume_preserved_on_connect(self):
         # Default False when omitted
         v_default = SessionStatus.from_dict(
@@ -581,7 +638,90 @@ class S4TemplateImportTests(unittest.TestCase):
             with self.assertRaises(OpsError):
                 import_template_tar(evil_tar, root / "out-evil")
 
-            # 5. CLI parser accepts `verinest template import --allow-remote-url`
+            # 5. Symlink ancestor escape (write & whiteout) MUST fail closed without touching outside dir
+            outside = root / "outside"
+            outside.mkdir()
+            victim = outside / "victim"
+            victim.write_bytes(b"precious")
+
+            def _make_docker_tar(tar_path: Path, layer_bytes: bytes) -> None:
+                with tarfile.open(tar_path, "w") as tf:
+                    for name, data in (
+                        ("manifest.json", json.dumps([{"Config": "cfg.json", "Layers": ["layer1/layer.tar"]}]).encode()),
+                        ("cfg.json", cfg),
+                        ("layer1/layer.tar", layer_bytes),
+                    ):
+                        info = tarfile.TarInfo(name)
+                        info.size = len(data)
+                        tf.addfile(info, io.BytesIO(data))
+
+            # 5a. Write via symlink ancestor
+            sym_write_buf = io.BytesIO()
+            with tarfile.open(fileobj=sym_write_buf, mode="w") as tf:
+                s = tarfile.TarInfo("escape")
+                s.type = tarfile.SYMTYPE
+                s.linkname = str(outside)
+                tf.addfile(s)
+                f = tarfile.TarInfo("escape/pwned")
+                payload = b"owned"
+                f.size = len(payload)
+                tf.addfile(f, io.BytesIO(payload))
+            sym_write_tar = root / "sym-write.tar"
+            _make_docker_tar(sym_write_tar, sym_write_buf.getvalue())
+            with self.assertRaises(OpsError):
+                import_template_tar(sym_write_tar, root / "out-sym-write")
+            self.assertFalse((outside / "pwned").exists())
+
+            # 5b. Whiteout via symlink ancestor
+            sym_wh_buf = io.BytesIO()
+            with tarfile.open(fileobj=sym_wh_buf, mode="w") as tf:
+                s = tarfile.TarInfo("escape")
+                s.type = tarfile.SYMTYPE
+                s.linkname = str(outside)
+                tf.addfile(s)
+                w = tarfile.TarInfo("escape/.wh.victim")
+                w.size = 0
+                tf.addfile(w, io.BytesIO(b""))
+            sym_wh_tar = root / "sym-wh.tar"
+            _make_docker_tar(sym_wh_tar, sym_wh_buf.getvalue())
+            with self.assertRaises(OpsError):
+                import_template_tar(sym_wh_tar, root / "out-sym-wh")
+            self.assertEqual(victim.read_bytes(), b"precious")
+
+            # 6. Hardlink inside rootfs succeeds; escaping hardlink fails closed
+            hl_buf = io.BytesIO()
+            with tarfile.open(fileobj=hl_buf, mode="w") as tf:
+                f = tarfile.TarInfo("bin/orig")
+                data = b"ELF"
+                f.size = len(data)
+                f.mode = 0o755
+                tf.addfile(f, io.BytesIO(data))
+                h = tarfile.TarInfo("bin/alias")
+                h.type = tarfile.LNKTYPE
+                h.linkname = "bin/orig"
+                tf.addfile(h)
+            hl_tar = root / "hardlink.tar"
+            _make_docker_tar(hl_tar, hl_buf.getvalue())
+            out_hl = root / "out-hl"
+            import_template_tar(hl_tar, out_hl)
+            self.assertEqual((out_hl / "rootfs/bin/alias").read_bytes(), b"ELF")
+            self.assertEqual(
+                (out_hl / "rootfs/bin/orig").stat().st_ino,
+                (out_hl / "rootfs/bin/alias").stat().st_ino,
+            )
+
+            hl_bad_buf = io.BytesIO()
+            with tarfile.open(fileobj=hl_bad_buf, mode="w") as tf:
+                h = tarfile.TarInfo("bin/evil")
+                h.type = tarfile.LNKTYPE
+                h.linkname = "../outside/victim"
+                tf.addfile(h)
+            hl_bad_tar = root / "hardlink-bad.tar"
+            _make_docker_tar(hl_bad_tar, hl_bad_buf.getvalue())
+            with self.assertRaises(OpsError):
+                import_template_tar(hl_bad_tar, root / "out-hl-bad")
+
+            # 7. CLI parser accepts `verinest template import --allow-remote-url`
             parser = build_parser()
             args = parser.parse_args(
                 ["template", "import", str(oci_tar), "--output", str(root / "cli-out"), "--allow-remote-url", "--json"]

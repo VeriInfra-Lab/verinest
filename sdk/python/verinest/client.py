@@ -798,17 +798,22 @@ class VeriNestClient:
         return " ".join(parts).lower()
 
     @classmethod
-    def _is_sequence_window_conflict(cls, exc: VeriNestConflictError) -> bool:
+    def _is_altered_replay_conflict(cls, exc: VeriNestConflictError) -> bool:
         text = cls._conflict_server_text(exc)
-        if any(tok in text for tok in ("altered", "mismatch", "payload")):
+        return any(tok in text for tok in ("altered", "mismatch", "payload"))
+
+    @classmethod
+    def _is_sequence_window_conflict(cls, exc: VeriNestConflictError) -> bool:
+        if cls._is_altered_replay_conflict(exc):
             return False
+        text = cls._conflict_server_text(exc)
         return any(tok in text for tok in ("window", "sequence", "stale_window", "out_of_order"))
 
     @classmethod
     def _is_auto_pause_or_version_conflict(cls, exc: VeriNestConflictError) -> bool:
-        text = cls._conflict_server_text(exc)
-        if any(tok in text for tok in ("altered", "mismatch", "payload")):
+        if cls._is_altered_replay_conflict(exc):
             return False
+        text = cls._conflict_server_text(exc)
         return any(tok in text for tok in ("auto_pause", "auto-pause", "unloaded", "paused"))
 
     def _mgmt_headers(self) -> dict[str, str]:
@@ -1092,6 +1097,8 @@ class VeriNestClient:
         try:
             accepted_raw = _submit_create()
         except VeriNestConflictError as exc:
+            if self._is_altered_replay_conflict(exc):
+                raise
             if not self._is_sequence_window_conflict(exc):
                 raise
             self.window_manager.refresh_window(self.request_window)
@@ -1358,6 +1365,8 @@ class VeriNestClient:
         try:
             accepted_raw = _submit_unload(version)
         except VeriNestConflictError as exc:
+            if self._is_altered_replay_conflict(exc):
+                raise
             if self._is_sequence_window_conflict(exc):
                 self.window_manager.refresh_window(self.request_window)
                 accepted_raw = _submit_unload(version)
@@ -1446,6 +1455,8 @@ class VeriNestClient:
         try:
             accepted_raw = _submit_resume(version)
         except VeriNestConflictError as exc:
+            if self._is_altered_replay_conflict(exc):
+                raise
             if self._is_sequence_window_conflict(exc):
                 self.window_manager.refresh_window(self.request_window)
                 accepted_raw = _submit_resume(version)
@@ -1585,6 +1596,8 @@ class VeriNestClient:
         try:
             accepted_raw = _submit_fork(expected_parent_version)
         except VeriNestConflictError as exc:
+            if self._is_altered_replay_conflict(exc):
+                raise
             if self._is_sequence_window_conflict(exc):
                 self.window_manager.refresh_window(self.request_window)
                 accepted_raw = _submit_fork(expected_parent_version)
@@ -1703,6 +1716,8 @@ class VeriNestClient:
         try:
             accepted_raw = _submit_destroy(version)
         except VeriNestConflictError as exc:
+            if self._is_altered_replay_conflict(exc):
+                raise
             if self._is_sequence_window_conflict(exc):
                 self.window_manager.refresh_window(self.request_window)
                 accepted_raw = _submit_destroy(version)
