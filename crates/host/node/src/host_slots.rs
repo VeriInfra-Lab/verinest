@@ -1005,13 +1005,13 @@ impl LinuxWorker {
     fn recover_record_stages(&self, maximum: u64) -> NodeResult<()> {
         node_staging::cleanup_staging_pool(&self.config)?;
         for position in 0..maximum {
-            self.sync_node_record(&self.host_position_path(HostSlotId(position)))?;
-            self.sync_node_record(&self.gate_path(HostSlotId(position)))?;
+            Self::sync_node_record(&self.host_position_path(HostSlotId(position)))?;
+            Self::sync_node_record(&self.gate_path(HostSlotId(position)))?;
         }
         let rows = self.read_host_positions()?;
         for row in rows {
             for path in self.retirement_paths(row.context.binding) {
-                self.sync_node_record(&path)?;
+                Self::sync_node_record(&path)?;
             }
         }
         Ok(())
@@ -1097,7 +1097,7 @@ impl LinuxWorker {
     pub fn bind_host_slot(&self, context: &HostSlotContext, allow_install: bool) -> NodeResult<()> {
         let config = &self.config.bounded_host;
         position_uid(config, context.position)?;
-        self.sync_node_record(&self.host_position_path(context.position))?;
+        Self::sync_node_record(&self.host_position_path(context.position))?;
         let rows = self.read_host_positions()?;
         for row in &rows {
             if row.context.position != context.position
@@ -1304,7 +1304,7 @@ impl LinuxWorker {
         let mut row = original_release_position(&self.read_host_positions()?, context)?.clone();
         // Before acting on a recovered manifest or acknowledging Free, make
         // a prior uncertain atomic publication durable on this exact parent.
-        self.sync_node_record(&self.host_position_path(context.position))?;
+        Self::sync_node_record(&self.host_position_path(context.position))?;
         if row.phase == HostSlotPhase::Free {
             return self.observe_position_release(&row);
         }
@@ -2152,7 +2152,7 @@ fn check_occupied_action(
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     #[test]
     fn restore_original_routes_ignore_only_classified_siblings() {
         use std::num::NonZeroU16;
@@ -2845,7 +2845,7 @@ pub(super) mod tests {
         }
     }
 
-    pub(super) fn test_node_config(root: &Path) -> crate::NodeConfig {
+    pub(crate) fn test_node_config(root: &Path) -> crate::NodeConfig {
         crate::NodeConfig {
             namespace: "0123456789abcdef".into(),
             state_dir: root.join("node"),
@@ -2930,7 +2930,7 @@ pub(super) mod tests {
             }
             for _ in 0..4_u64 {
                 let (lock, slots_dir, retire_dir) = (&lock, &slots_dir, &retire_dir);
-                let (node_config, hints) = (&node_config, &hints);
+                let (_node_config, hints) = (&node_config, &hints);
                 scope.spawn(move || {
                     for _ in 0..40 {
                         let _guard = lock.read().unwrap();

@@ -291,7 +291,7 @@ impl LinuxWorker {
                         return Err("stale or reopened host fence".into());
                     }
                     if prior == next {
-                        self.sync_node_record(&path)?;
+                        Self::sync_node_record(&path)?;
                     } else {
                         self.replace_node_json(&path, &next)?;
                     }
@@ -1193,7 +1193,7 @@ impl LinuxWorker {
         match fs::symlink_metadata(&path) {
             Ok(_) => {
                 check_trusted_path(&path)?;
-                self.sync_node_record(&path)?;
+                Self::sync_node_record(&path)?;
                 let stored: crate::startup::StartupRecord =
                     crate::json_file::from_reader(File::open(&path)?)?;
                 return stored.confirmed_for(&expected);

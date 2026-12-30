@@ -703,10 +703,11 @@ impl LinuxWorker {
         self.prewarm_pool.trim_excess_prewarm_shell()
     }
 
-    /// Reclaim all unbound `sp-prewarm-<ns>-*` network namespaces and directories.
+    /// Collect physical `(dev, ino)` identities for every active bound VM
+    /// network namespace, excluding half-handed-off prewarm slots.
     ///
     /// # Errors
-    /// Fails closed if any prewarm-prefixed resource is ambiguous or tenant-bound.
+    /// Fails closed if any active VM netns entry is untrusted or unreadable.
     pub fn collect_active_bound_netns_ids(
         &self,
         active_bound_names: &std::collections::BTreeSet<String>,
@@ -715,6 +716,10 @@ impl LinuxWorker {
             .collect_active_bound_netns_ids(active_bound_names)
     }
 
+    /// Reclaim all unbound `sp-prewarm-<ns>-*` network namespaces and directories.
+    ///
+    /// # Errors
+    /// Fails closed if any prewarm-prefixed resource is ambiguous or tenant-bound.
     pub fn reclaim_unbound_prewarm_shells(
         &self,
         active_bound_names: &BTreeSet<String>,
@@ -854,7 +859,7 @@ impl LinuxWorker {
         source.registration(node, self.host_bootstrap_inputs())
     }
 
-    fn sync_node_record(&self, path: &Path) -> NodeResult<()> {
+    fn sync_node_record(path: &Path) -> NodeResult<()> {
         File::open(path.parent().ok_or("node record parent")?)?.sync_all()?;
         Ok(())
     }
