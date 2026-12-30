@@ -672,6 +672,16 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         self.reconcile_lifecycle_intent_with_wait(intent, deadline, true)
     }
 
+    pub(crate) fn should_defer_projection_until_recorded(
+        &self,
+        phase: SessionPhase,
+        intent: &AcceptedLifecycleIntent,
+    ) -> bool {
+        self.observer_active()
+            && matches!(phase, SessionPhase::Creating | SessionPhase::Resuming)
+            && !self.is_lifecycle_intent_recorded(intent)
+    }
+
     fn ensure_lifecycle_intent_recorded(
         &self,
         intent: &AcceptedLifecycleIntent,
@@ -1761,5 +1771,35 @@ mod long_poll_tests {
         assert_eq!(app.reconcile_lifecycle_once().unwrap(), 0);
         assert_eq!(host.record_calls.load(Ordering::SeqCst), 1);
         assert_eq!(*host.create_waits.lock().unwrap(), vec![1000]);
+    }
+
+    #[test]
+    fn query_projection_defers_creating_and_resuming_until_intent_recorded_when_observer_active() {
+        let (app, _host, intent) = setup_app();
+        // Without an active background observer, query projection keeps direct
+        // observe behavior for tests and manual callers.
+        assert!(!app.should_defer_projection_until_recorded(SessionPhase::Creating, &intent));
+        assert!(!app.should_defer_projection_until_recorded(SessionPhase::Resuming, &intent));
+
+        // With an active observer, fresh unrecorded Creating/Resuming intents
+        // defer instead of firing doomed 409 JournalConflict probes at Host.
+        app.mark_observer_active();
+        assert!(app.should_defer_projection_until_recorded(SessionPhase::Creating, &intent));
+        assert!(app.should_defer_projection_until_recorded(SessionPhase::Resuming, &intent));
+        // Running / Renewing / Unloading are never deferred by this guard.
+        assert!(!app.should_defer_projection_until_recorded(SessionPhase::Running, &intent));
+        assert!(!app.should_defer_projection_until_recorded(SessionPhase::Renewing, &intent));
+        assert!(!app.should_defer_projection_until_recorded(SessionPhase::Unloading, &intent));
+
+        // Once record_lifecycle succeeds and marks the intent recorded, query
+        // projection proceeds immediately to observe Host.
+        assert_eq!(app.reconcile_lifecycle_once().unwrap(), 0);
+        assert!(app.is_lifecycle_intent_recorded(&intent));
+        assert!(!app.should_defer_projection_until_recorded(SessionPhase::Creating, &intent));
+        assert!(!app.should_defer_projection_until_recorded(SessionPhase::Resuming, &intent));
+
+        // Eviction restores deferral until re-recorded.
+        app.evict_recorded_lifecycle_intent(&intent);
+        assert!(app.should_defer_projection_until_recorded(SessionPhase::Creating, &intent));
     }
 }
