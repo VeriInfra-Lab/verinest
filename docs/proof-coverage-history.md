@@ -1939,7 +1939,7 @@ Aeneas已越过早退循环和原切片`find`的生命周期约束，进入192�
 本批实际组合和测试适配的结果见 #641 及对应 PR，不以来源 PR 各自通过代替组合验收。
 
 #651 修改了原[分配准入](../crates/host/controller/service/src/controller/admission.rs)、
-[内部收件准入](../crates/host/controller/service/src/controller/internal_inbox/admission.rs)、
+`内部收件准入`（`crates/host/controller/service/src/controller/internal_inbox/admission.rs`，已于 PR-16 清理）、
 [恢复打开](../crates/host/controller/service/src/journal.rs)及启动派发的 epoch 检查，
 并增加[原 SQLite 的 v3 收件](../crates/host/controller/service/src/controller/lifecycle_inbox.rs)。
 #650 的 [BootPlan](../crates/host/runtime/src/boot_plan.rs)实际用于

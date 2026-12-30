@@ -234,7 +234,7 @@ mod tests {
         }
         status.observed_at_ms = 1150;
         let accepted = super::super::accepted_observation(&node, &status, policy, 1100, 1200);
-        assert_eq!(accepted, Some((2100, Resources::ZERO, None)));
+        assert_eq!(accepted, Some((2100, Resources::ZERO, 0)));
         let recovered = Record::from_observation(
             0,
             &node,

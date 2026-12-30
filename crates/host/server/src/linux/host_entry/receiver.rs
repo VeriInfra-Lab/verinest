@@ -683,7 +683,7 @@ impl StatusReceiver for RegisteredHost {
             retention_slots: self.retention_slots,
             observed_at_ms,
             free,
-            free_execution_slots: Some(free_execution_slots),
+            free_execution_slots,
             idle_candidates,
         })
     }

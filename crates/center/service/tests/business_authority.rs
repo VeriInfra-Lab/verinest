@@ -449,7 +449,7 @@ fn local_certificate(activated: bool) -> (LocalValidationBinding, ValidationCert
         local::open_complete(root.path().join("native.db"), local::NAMESPACE).unwrap();
     local::apply(&mut journal, local::create());
     if activated {
-        sandproof_controller_service::finish_admitted_create(
+        local::finish_admitted_create(
             &mut journal,
             local::SANDBOX,
             local::CREATE_OP,
@@ -471,7 +471,7 @@ fn local_certificate(activated: bool) -> (LocalValidationBinding, ValidationCert
                 .unwrap(),
             1
         );
-        sandproof_controller_service::finish_compensating_create(
+        local::finish_compensating_create(
             &mut journal,
             local::SANDBOX,
             local::CREATE_OP,
