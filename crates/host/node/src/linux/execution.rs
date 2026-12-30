@@ -635,7 +635,7 @@ impl LinuxWorker {
         fork_target: &sandproof_controller_service::capture::ForkLaunchTarget,
         profile: &super::ProtectedCaptureProfile,
         provider: &crate::ProtectedHostEpochSource,
-    ) -> NodeResult<Runtime> {
+    ) -> NodeResult<sandbox_runtime::Runtime> {
         if secret.restore_target.is_some()
             || secret.hot_fanout.is_some()
             || self.require_hot_fanout_pin(secret)?.is_some()
