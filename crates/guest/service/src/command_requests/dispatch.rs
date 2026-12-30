@@ -88,14 +88,26 @@ impl Ready {
             let request = &self.decoded.request;
             if let Request::Connect(selector) = request {
                 let command = select(registry, selector.as_ref(), true, &mut observed)?;
+                let stream_deadline = crate::connect_timeout::stream_deadline(
+                    self.decoded.authenticated.headers(),
+                    Instant::now(),
+                    deadline,
+                    self.decoded.authenticated.admitted.limits.timeout,
+                )
+                .map_err(|_| Error::Command(CommandError::InvalidArgument))?;
                 let stream = command
                     .subscribe(command.identity())
                     .map_err(Error::Command)?;
                 let body = stream
-                    .into_body(owner.clone(), limits, deadline)
+                    .into_body(owner.clone(), limits, stream_deadline)
                     .map_err(Error::Response)?;
                 check_deadline(deadline)?;
-                return Ok(Reply::streaming(body, deadline, format, owner.clone()));
+                return Ok(Reply::streaming(
+                    body,
+                    stream_deadline,
+                    format,
+                    owner.clone(),
+                ));
             }
             let bytes = match request {
                 Request::List => registry

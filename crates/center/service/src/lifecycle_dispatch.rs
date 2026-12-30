@@ -1609,15 +1609,15 @@ mod long_poll_tests {
         let (app, host, intent) = setup_app();
 
         // 1) First background reconcile records intent once and observes with bounded wait_ms.
-        // With health_window_ms=2000, max_clock_skew_ms=100, reply_timeout=5s -> 500ms.
+        // With health_window_ms=2000, max_clock_skew_ms=100, reply_timeout=5s -> 1000ms.
         assert_eq!(app.reconcile_lifecycle_once().unwrap(), 0);
         assert_eq!(host.record_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(*host.create_waits.lock().unwrap(), vec![500]);
+        assert_eq!(*host.create_waits.lock().unwrap(), vec![1000]);
 
         // 2) Second background reconcile skips redundant record_lifecycle RPC and keeps bounded wait_ms.
         assert_eq!(app.reconcile_lifecycle_once().unwrap(), 0);
         assert_eq!(host.record_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(*host.create_waits.lock().unwrap(), vec![500, 500]);
+        assert_eq!(*host.create_waits.lock().unwrap(), vec![1000, 1000]);
 
         // 3) Host observation failure evicts the cached intent so the next attempt re-records.
         host.observe_fail.store(true, Ordering::SeqCst);
@@ -1760,6 +1760,6 @@ mod long_poll_tests {
         // Next background reconcile immediately reconciles the session.
         assert_eq!(app.reconcile_lifecycle_once().unwrap(), 0);
         assert_eq!(host.record_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(*host.create_waits.lock().unwrap(), vec![500]);
+        assert_eq!(*host.create_waits.lock().unwrap(), vec![1000]);
     }
 }

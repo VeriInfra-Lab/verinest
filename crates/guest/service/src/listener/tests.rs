@@ -378,6 +378,74 @@ async fn keep_alive_past_2x_timeout_gets_fresh_rejection_grace_and_idle_still_ex
     assert_eq!(idle_task.await.unwrap(), Outcome::Expired);
 }
 
+#[tokio::test(start_paused = true)]
+async fn silent_connect_stream_outlives_2_5x_idle_timeout_and_completes() {
+    let (mut client, socket) = tokio::io::duplex(4096);
+    let (_stop, stopped) = watch::channel(false);
+    let conn_timeout = limits().connection_timeout;
+    let first_sent = Arc::new(tokio::sync::Notify::new());
+    let release_final = Arc::new(tokio::sync::Notify::new());
+    let sent_notify = Arc::clone(&first_sent);
+    let final_wait = Arc::clone(&release_final);
+    let task = tokio::spawn(connection(
+        socket,
+        move |_| {
+            let sent_notify = Arc::clone(&sent_notify);
+            let final_wait = Arc::clone(&final_wait);
+            async move {
+                let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, io::Error>>(2);
+                tokio::spawn(async move {
+                    tx.send(Ok(Bytes::from_static(b"start-frame"))).await.unwrap();
+                    sent_notify.notify_one();
+                    final_wait.notified().await;
+                    tx.send(Ok(Bytes::from_static(b"-final-frame")))
+                        .await
+                        .unwrap();
+                });
+                let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async {
+                    rx.recv().await.map(|item| (item, rx))
+                }));
+                let mut response = Response::new(body);
+                response.headers_mut().insert(
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_static("application/connect+json"),
+                );
+                Ok::<_, Infallible>(response)
+            }
+        },
+        limits(),
+        Instant::now() + conn_timeout,
+        stopped,
+    ));
+    client
+        .write_all(b"POST /process.Process/Start HTTP/1.1\r\nHost: local\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}")
+        .await
+        .unwrap();
+    first_sent.notified().await;
+    let mut head = [0u8; 512];
+    let n = client.read(&mut head).await.unwrap();
+    assert!(
+        head[..n].windows(11).any(|w| w == b"start-frame")
+            || head[..n].windows(10).any(|w| w == b"HTTP/1.1 2")
+    );
+    // Silent command execution lasting 2.5x connection_timeout must stay alive.
+    tokio::time::advance(conn_timeout * 5 / 2).await;
+    tokio::task::yield_now().await;
+    assert!(
+        !task.is_finished(),
+        "quiet Connect stream must not expire at connection_timeout"
+    );
+    release_final.notify_one();
+    let mut rest = Vec::new();
+    client.read_to_end(&mut rest).await.unwrap();
+    let mut full = head[..n].to_vec();
+    full.extend_from_slice(&rest);
+    let full_text = String::from_utf8_lossy(&full);
+    assert!(full_text.contains("start-frame"), "{full_text}");
+    assert!(full_text.contains("-final-frame"), "{full_text}");
+    assert_eq!(task.await.unwrap(), Outcome::Completed);
+}
+
 struct Dropped(Arc<AtomicUsize>);
 impl Drop for Dropped {
     fn drop(&mut self) {

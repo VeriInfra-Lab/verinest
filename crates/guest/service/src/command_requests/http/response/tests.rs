@@ -387,3 +387,71 @@ async fn each_frame_has_its_own_limit_without_capping_total_stream_output() {
         assert_eq!(frames(&bytes, gzip).len(), 129);
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn start_and_connect_streams_survive_past_30s_ordinary_timeout_and_eof() {
+    let ordinary = Duration::from_secs(30);
+    for rpc in [Rpc::Start, Rpc::Connect] {
+        for timeout_header in [Some("60000"), None] {
+            let now = Instant::now();
+            let admitted_deadline = now + ordinary;
+            let mut headers = axum::http::HeaderMap::new();
+            if let Some(value) = timeout_header {
+                headers.insert("connect-timeout-ms", value.parse().unwrap());
+            }
+            let preflight =
+                crate::connect_timeout::deadline(&headers, now, admitted_deadline).unwrap();
+            assert_eq!(preflight, admitted_deadline);
+            let stream_deadline =
+                crate::connect_timeout::stream_deadline(&headers, now, preflight, ordinary)
+                    .unwrap();
+            assert!(stream_deadline >= now + Duration::from_mins(1));
+
+            let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, Error>>(2);
+            let start_frame = Bytes::from(protocol::encode_event(Event::Start(7), 128).unwrap());
+            let end_frame = Bytes::from(protocol::encode_stream_end(None, 2).unwrap());
+            let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async {
+                rx.recv().await.map(|item| (item, rx))
+            }));
+            let format = ResponseFormat::new(rpc, JsonContentType::Utf8, Encoding::Identity);
+            let response = send(
+                body,
+                true,
+                Some(format),
+                limits(),
+                stream_deadline,
+                Arc::new(()),
+            )
+            .await
+            .unwrap();
+            let mut resp_body = response.into_body();
+            tx.send(Ok(start_frame)).await.unwrap();
+            let first = resp_body
+                .frame()
+                .await
+                .unwrap()
+                .unwrap()
+                .into_data()
+                .unwrap();
+            assert_eq!(first[0], 0);
+
+            // Simulate `sleep 35` — silent past `commands.ordinary.timeout = 30s`.
+            let next_fut = std::pin::pin!(resp_body.frame());
+            tokio::select! {
+                _ = next_fut => panic!("unexpected frame or premature EOF before 35s"),
+                () = tokio::time::sleep(Duration::from_secs(35)) => {}
+            }
+            tx.send(Ok(end_frame)).await.unwrap();
+            drop(tx);
+            let end = resp_body
+                .frame()
+                .await
+                .unwrap()
+                .unwrap()
+                .into_data()
+                .unwrap();
+            assert_eq!(end[0], 2);
+            assert!(resp_body.frame().await.is_none());
+        }
+    }
+}

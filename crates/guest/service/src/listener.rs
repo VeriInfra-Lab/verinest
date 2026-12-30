@@ -234,21 +234,144 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for ActivityIo<I> {
     }
 }
 
-struct ActiveHandlerGuard {
-    active: Arc<std::sync::atomic::AtomicUsize>,
+#[derive(Clone)]
+struct ConnectionActivity {
+    active_handlers: Arc<std::sync::atomic::AtomicUsize>,
+    open_bodies: Arc<std::sync::atomic::AtomicUsize>,
+    waiting_for_stream: Arc<std::sync::atomic::AtomicUsize>,
     changed: Arc<tokio::sync::Notify>,
     idle_timeout: Duration,
     idle_tx: watch::Sender<Instant>,
 }
 
-impl Drop for ActiveHandlerGuard {
-    fn drop(&mut self) {
-        self.active
-            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+impl ConnectionActivity {
+    fn new(idle_timeout: Duration, idle_tx: watch::Sender<Instant>) -> Self {
+        Self {
+            active_handlers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            open_bodies: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            waiting_for_stream: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            changed: Arc::new(tokio::sync::Notify::new()),
+            idle_timeout,
+            idle_tx,
+        }
+    }
+
+    fn enter_handler(&self) -> ActiveHandlerGuard {
+        self.active_handlers
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        ActiveHandlerGuard {
+            activity: self.clone(),
+        }
+    }
+
+    fn refresh_idle(&self) {
         if let Some(next) = Instant::now().checked_add(self.idle_timeout) {
             self.idle_tx.send_replace(next);
         }
-        self.changed.notify_one();
+    }
+
+    fn should_pause_idle(&self, shutting_down: bool) -> bool {
+        let is_active = self
+            .active_handlers
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0;
+        let is_stream_waiting = self
+            .waiting_for_stream
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0;
+        let has_open_body = self.open_bodies.load(std::sync::atomic::Ordering::Acquire) > 0;
+        // Only exempt post-body handlers or quiet Connect streams during normal
+        // operation so stalled partial request bodies (Slowloris), stalled
+        // non-Connect responses, and shutdown drains always expire.
+        (is_active || is_stream_waiting) && !has_open_body && !shutting_down
+    }
+}
+
+struct ActiveHandlerGuard {
+    activity: ConnectionActivity,
+}
+
+impl Drop for ActiveHandlerGuard {
+    fn drop(&mut self) {
+        self.activity
+            .active_handlers
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        self.activity.refresh_idle();
+        self.activity.changed.notify_one();
+    }
+}
+
+fn is_connect_stream_response(response: &Response) -> bool {
+    !hyper::body::Body::is_end_stream(response.body())
+        && response
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|content_type| content_type.starts_with("application/connect+"))
+}
+
+struct ActiveResponseBody {
+    inner: Body,
+    activity: ConnectionActivity,
+    waiting: bool,
+}
+
+impl ActiveResponseBody {
+    fn new(inner: Body, activity: ConnectionActivity) -> Self {
+        Self {
+            inner,
+            activity,
+            waiting: false,
+        }
+    }
+
+    fn set_waiting(&mut self, next: bool) {
+        if self.waiting == next {
+            return;
+        }
+        self.waiting = next;
+        if next {
+            self.activity
+                .waiting_for_stream
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        } else {
+            self.activity
+                .waiting_for_stream
+                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            self.activity.refresh_idle();
+        }
+        self.activity.changed.notify_one();
+    }
+}
+
+impl hyper::body::Body for ActiveResponseBody {
+    type Data = axum::body::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        let poll = std::pin::Pin::new(&mut self.inner).poll_frame(cx);
+        match &poll {
+            std::task::Poll::Pending => self.set_waiting(true),
+            std::task::Poll::Ready(_) => self.set_waiting(false),
+        }
+        poll
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl Drop for ActiveResponseBody {
+    fn drop(&mut self) {
+        self.set_waiting(false);
     }
 }
 
@@ -268,13 +391,8 @@ where
     let abandoned = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let observed = Arc::clone(&abandoned);
     let (idle_tx, mut idle_rx) = watch::channel(deadline);
-    let idle_tx_for_io = idle_tx.clone();
-    let active_handlers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let open_bodies = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let active_changed = Arc::new(tokio::sync::Notify::new());
-    let active_handlers_svc = Arc::clone(&active_handlers);
-    let open_bodies_svc = Arc::clone(&open_bodies);
-    let active_changed_svc = Arc::clone(&active_changed);
+    let activity = ConnectionActivity::new(limits.connection_timeout, idle_tx.clone());
+    let activity_svc = activity.clone();
     let mut builder = http1::Builder::new();
     builder
         .timer(TokioTimer::new())
@@ -283,29 +401,22 @@ where
         .header_read_timeout(limits.header_timeout);
     let service = service_fn(move |request: Request<hyper::body::Incoming>| {
         let observed = Arc::clone(&observed);
-        let active = Arc::clone(&active_handlers_svc);
-        let bodies = Arc::clone(&open_bodies_svc);
-        let changed = Arc::clone(&active_changed_svc);
-        let changed_for_body = Arc::clone(&changed);
-        let idle_tx = idle_tx.clone();
-        active.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        let guard = ActiveHandlerGuard {
-            active,
-            changed,
-            idle_timeout: limits.connection_timeout,
-            idle_tx,
-        };
+        let req_activity = activity_svc.clone();
+        let guard = req_activity.enter_handler();
         let future = handler(request.map(|body| {
             Body::new(rejection::ObservedBody::new(
                 body,
                 Arc::clone(&observed),
-                bodies,
-                changed_for_body,
+                Arc::clone(&req_activity.open_bodies),
+                Arc::clone(&req_activity.changed),
             ))
         }));
         async move {
             let _active_guard = guard;
             let mut response = future.await.map_err(HandlerFailure)?;
+            if is_connect_stream_response(&response) {
+                response = response.map(|body| Body::new(ActiveResponseBody::new(body, req_activity)));
+            }
             if observed.load(std::sync::atomic::Ordering::Acquire) {
                 // Never let unread bytes become another application request.
                 response.headers_mut().insert(
@@ -323,7 +434,7 @@ where
     let socket = ActivityIo {
         inner: socket,
         idle_timeout: limits.connection_timeout,
-        idle_tx: idle_tx_for_io,
+        idle_tx,
     };
     let socket = read_cap::ReadCap::new(socket, limits.buffer_bytes);
     let socket = rejection::ClosingIo::new(socket, abandoned, limits, idle_rx.clone());
@@ -334,13 +445,13 @@ where
         connection.as_mut().graceful_shutdown();
     }
     loop {
-        let is_active = active_handlers.load(std::sync::atomic::Ordering::Acquire) > 0;
-        let has_open_body = open_bodies.load(std::sync::atomic::Ordering::Acquire) > 0;
+        let notified = activity.changed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let pause_idle = activity.should_pause_idle(shutting_down);
         let current_deadline = *idle_rx.borrow_and_update();
         let idle_sleep = async {
-            // Only exempt post-body handlers during normal operation so stalled
-            // partial request bodies (Slowloris) and shutdown drains always expire.
-            if is_active && !has_open_body && !shutting_down {
+            if pause_idle {
                 std::future::pending::<()>().await;
             } else {
                 tokio::time::sleep_until(current_deadline).await;
@@ -361,7 +472,7 @@ where
             }
             result = &mut connection => return outcome(&result),
             Ok(()) = idle_rx.changed() => {}
-            () = active_changed.notified() => {}
+            () = notified => {}
             () = idle_sleep => return Outcome::Expired,
         }
     }

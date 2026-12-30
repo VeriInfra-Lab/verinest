@@ -55,7 +55,7 @@ impl NodeObservationPolicy {
         }
         let policy_cap = (self.health_window_ms / 2)
             .min(self.health_window_ms.saturating_sub(500))
-            .min(500);
+            .min(2_000);
         let budget_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX);
         if budget_ms <= 250 {
             0
@@ -607,8 +607,8 @@ mod tests {
         assert_eq!(p(600).safe_long_poll_wait_ms(ten_secs), 0);
         assert_eq!(p(800).safe_long_poll_wait_ms(ten_secs), 0);
         assert_eq!(p(1_000).safe_long_poll_wait_ms(ten_secs), 500);
-        assert_eq!(p(1_500).safe_long_poll_wait_ms(ten_secs), 500);
-        assert_eq!(p(5_000).safe_long_poll_wait_ms(ten_secs), 500);
+        assert_eq!(p(1_500).safe_long_poll_wait_ms(ten_secs), 750);
+        assert_eq!(p(5_000).safe_long_poll_wait_ms(ten_secs), 2_000);
         assert_eq!(
             p(5_000).safe_long_poll_wait_ms(Duration::from_millis(250)),
             0

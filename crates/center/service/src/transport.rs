@@ -22,7 +22,7 @@ fn long_poll_wait_ms(deadline: Duration) -> u64 {
     if deadline_ms <= 250 {
         0
     } else {
-        deadline_ms.saturating_sub(250).min(500)
+        deadline_ms.saturating_sub(250).min(2_000)
     }
 }
 impl RegisteredHosts {
@@ -882,24 +882,24 @@ mod tests {
             CurrentResumeReadiness::Observed { .. }
         ));
 
-        // With 5000ms policy, transport clamps wait_ms to 500ms (and below budget)
-        // to avoid head-of-line blocking background reconcile rounds.
+        // With 5000ms policy, transport allows up to 2000ms (and below budget)
+        // to avoid 500ms observe poll quanta on Create/Resume.
         let five_sec_policy = NodeObservationPolicy {
             health_window_ms: 5_000,
             max_clock_skew_ms: 100,
         };
         let wait_ms = five_sec_policy.safe_long_poll_wait_ms(budget);
-        assert_eq!(wait_ms, 500);
+        assert_eq!(wait_ms, 2_000);
         hosts
             .observe_lifecycle_resume_with_wait(&resume, budget, wait_ms)
             .unwrap();
-        assert_eq!(receiver.last_resume_wait_ms.load(Ordering::SeqCst), 500);
+        assert_eq!(receiver.last_resume_wait_ms.load(Ordering::SeqCst), 2_000);
 
-        // Even if caller passes 9999ms directly, transport caps at long_poll_wait_ms(budget) <= 500ms.
+        // Even if caller passes 9999ms directly, transport caps at long_poll_wait_ms(budget) <= 2000ms.
         hosts
             .observe_lifecycle_create_with_wait(&create, budget, 9_999)
             .unwrap();
-        assert_eq!(receiver.last_create_wait_ms.load(Ordering::SeqCst), 500);
+        assert_eq!(receiver.last_create_wait_ms.load(Ordering::SeqCst), 2_000);
 
         let _ = stop.send(());
         let _ = rt.block_on(task);

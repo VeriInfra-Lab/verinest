@@ -4,7 +4,7 @@ use crate::{AuthorityPort, CenterApplication, HostPort, TemplateProvider};
 use sandproof_api::PortError;
 use sandproof_internal::frozen_lifecycle::{FrozenLifecycleCall, FrozenLifecycleReply};
 use sandproof_protocol::lifecycle::{
-    AcceptedLifecycleIntent, CurrentResumeReadiness, LifecycleOperation, SessionId,
+    AcceptedLifecycleIntent, CurrentResumeReadiness, LifecycleOperation,
 };
 use sandproof_protocol::{TenantId, checkpoint::host::IsolatedSaveValidation};
 use std::time::Instant;
@@ -21,30 +21,6 @@ pub(crate) fn matches_frozen_create(
 }
 
 impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H, T> {
-    pub(super) fn uses_frozen_branch_lifecycle(
-        &self,
-        owner: &TenantId,
-        session: &SessionId,
-    ) -> Result<bool, PortError> {
-        if !self
-            .whole_machine_branch_lifecycle
-            .iter()
-            .any(|scope| owner.as_str().parse::<u64>().ok() == Some(scope.tenant.get()))
-        {
-            return Ok(false);
-        }
-        let state = self.snapshot()?;
-        let original = state
-            .lifecycle_session(owner, session)
-            .and_then(|record| record.operations().first())
-            .ok_or(PortError::NotFound)?
-            .intent();
-        Ok(self
-            .whole_machine_branch_lifecycle
-            .iter()
-            .any(|scope| matches_frozen_create(scope, owner, original)))
-    }
-
     /// None selects ordinary work. A pending protected operation never falls back.
     pub(super) fn reconcile_frozen_lifecycle(
         &self,
