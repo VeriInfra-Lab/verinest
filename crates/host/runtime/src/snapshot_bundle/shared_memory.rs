@@ -19,7 +19,7 @@ use super::{
 use crate::RuntimeError;
 use rustix::fs::{self, AtFlags, Mode, OFlags, XattrFlags};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs::{File, Permissions},
     os::unix::fs::{MetadataExt, PermissionsExt},
@@ -46,8 +46,25 @@ const ACL_ENTRY_BYTES: usize = 8;
 const MAX_ACL_XATTR_BYTES: usize =
     ACL_HEADER_BYTES + (4 + MAX_SHARED_MEMORY_ACL_USERS) * ACL_ENTRY_BYTES;
 
+type SharedDirCacheKey = (u64, u64, u32);
+type DirIdentity = (u64, u64);
+
 static SHARED_MEMORY_LOCK: Mutex<()> = Mutex::new(());
+// Guarded by SHARED_MEMORY_LOCK: maps (store_dev, store_ino, project_id) ->
+// verified (fork_shared_dev, fork_shared_ino) so K=64 concurrent restores skip
+// 63/64 serialized `lsattr -pd` subprocess forks while keeping matches_entry()
+// unconditional and preventing cross-project/None poisoning.
+static VERIFIED_SHARED_DIRS: Mutex<BTreeMap<SharedDirCacheKey, DirIdentity>> =
+    Mutex::new(BTreeMap::new());
 static SHARED_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn shared_dir_cache_hit(
+    cache: &BTreeMap<SharedDirCacheKey, DirIdentity>,
+    key: SharedDirCacheKey,
+    dir_id: DirIdentity,
+) -> bool {
+    cache.get(&key).copied() == Some(dir_id)
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum AclMerge {
@@ -219,16 +236,52 @@ fn open_or_create_fork_shared_dir(
         return Err(invalid("fork-shared directory owner or mode invalid"));
     }
     matches_entry(store_dir, OsStr::new(FORK_SHARED_DIR), &dir)?;
+    let store_meta = store_dir.metadata()?;
+    let cache_key = layout
+        .capture_project_id()
+        .map(|project_id| (store_meta.dev(), store_meta.ino(), project_id));
+    let dir_id = (meta.dev(), meta.ino());
     if created {
         if layout.assign_new_capture_project(&dir).is_err() {
+            if let Some(key) = cache_key {
+                VERIFIED_SHARED_DIRS
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&key);
+            }
             // Avoid leaving an unlabelled directory that would cause EXDEV later.
             let _ = fs::unlinkat(store_dir, FORK_SHARED_DIR, AtFlags::REMOVEDIR);
             let _ = store_dir.sync_all();
             return Ok(None);
         }
         store_dir.sync_all()?;
-    } else if layout.require_capture_project(&dir).is_err() {
-        return Ok(None);
+        if let Some(key) = cache_key {
+            VERIFIED_SHARED_DIRS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(key, dir_id);
+        }
+    } else if let Some(key) = cache_key {
+        let already_verified = shared_dir_cache_hit(
+            &VERIFIED_SHARED_DIRS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            key,
+            dir_id,
+        );
+        if !already_verified {
+            if layout.require_capture_project(&dir).is_err() {
+                VERIFIED_SHARED_DIRS
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&key);
+                return Ok(None);
+            }
+            VERIFIED_SHARED_DIRS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(key, dir_id);
+        }
     }
     Ok(Some(dir))
 }
@@ -574,6 +627,22 @@ mod tests {
             merge_readonly_acl_bytes(Some(&full_acl), 10_000).unwrap(),
             AclMerge::Unchanged
         );
+    }
+
+    #[test]
+    fn shared_dir_cache_binds_project_id_and_invalidates_on_change() {
+        let mut cache = BTreeMap::new();
+        let key_p1 = (1, 100, 42);
+        let key_p2 = (1, 100, 99);
+        cache.insert(key_p1, (1, 200));
+        assert!(shared_dir_cache_hit(&cache, key_p1, (1, 200)));
+        // Replaced directory inode misses.
+        assert!(!shared_dir_cache_hit(&cache, key_p1, (1, 201)));
+        // Different project_id on same store inode misses.
+        assert!(!shared_dir_cache_hit(&cache, key_p2, (1, 200)));
+        // Failure eviction removes entry.
+        cache.remove(&key_p1);
+        assert!(!shared_dir_cache_hit(&cache, key_p1, (1, 200)));
     }
 
     #[test]

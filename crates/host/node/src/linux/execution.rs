@@ -624,24 +624,18 @@ impl LinuxWorker {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "fork prepare binds explicit action, slot, secret, and host capture profile"
+        reason = "checks full fork compatibility across identity, template, profile, and epoch source"
     )]
-    fn prepare_fork_vm(
+    fn check_fork_target_compatibility(
         &self,
-        action: &WorkAction<core::EffectId>,
         sandbox: core::SandboxId,
         epoch: core::Epoch,
-        generation: core::Generation,
         vm: core::VmId,
-        slot: core::NetSlotId,
         secret: &super::GuestSecret,
         fork_target: &sandproof_controller_service::capture::ForkLaunchTarget,
-        capture_profile: Option<&super::ProtectedCaptureProfile>,
-        host_epoch_source: Option<&crate::ProtectedHostEpochSource>,
-    ) -> NodeResult<ObservedResult> {
-        let profile = capture_profile.ok_or("fork prepare requires protected capture profile")?;
-        let provider =
-            host_epoch_source.ok_or("fork prepare requires protected host epoch source")?;
+        profile: &super::ProtectedCaptureProfile,
+        provider: &crate::ProtectedHostEpochSource,
+    ) -> NodeResult<sandbox_runtime::Runtime> {
         if secret.restore_target.is_some()
             || secret.hot_fanout.is_some()
             || self.require_hot_fanout_pin(secret)?.is_some()
@@ -688,8 +682,44 @@ impl LinuxWorker {
         if *fork_target.work.compatibility.devices.as_bytes() != expected_devices {
             return Err("fork source device boot plan differs from child runtime".into());
         }
+        Ok(runtime)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "fork prepare binds explicit action, slot, secret, and host capture profile"
+    )]
+    fn prepare_fork_vm(
+        &self,
+        action: &WorkAction<core::EffectId>,
+        sandbox: core::SandboxId,
+        epoch: core::Epoch,
+        generation: core::Generation,
+        vm: core::VmId,
+        slot: core::NetSlotId,
+        secret: &super::GuestSecret,
+        fork_target: &sandproof_controller_service::capture::ForkLaunchTarget,
+        capture_profile: Option<&super::ProtectedCaptureProfile>,
+        host_epoch_source: Option<&crate::ProtectedHostEpochSource>,
+    ) -> NodeResult<ObservedResult> {
+        let t_start = Instant::now();
+        let profile = capture_profile.ok_or("fork prepare requires protected capture profile")?;
+        let provider =
+            host_epoch_source.ok_or("fork prepare requires protected host epoch source")?;
+        let runtime = self.check_fork_target_compatibility(
+            sandbox,
+            epoch,
+            vm,
+            secret,
+            fork_target,
+            profile,
+            provider,
+        )?;
+        let validate_ms = t_start.elapsed().as_secs_f64() * 1_000.0;
+        let t_bundle = Instant::now();
         let stored =
             super::full_capture::observe_committed_capture(profile, &fork_target.committed())?;
+        let observe_bundle_ms = t_bundle.elapsed().as_secs_f64() * 1_000.0;
         let binding = SlotBinding {
             owner: action.identity.owner.clone(),
             sandbox,
@@ -697,7 +727,9 @@ impl LinuxWorker {
             vm,
             slot,
         };
+        let t_slot = Instant::now();
         self.write_node_json(&self.slot_path(slot), &binding)?;
+        let write_slot_ms = t_slot.elapsed().as_secs_f64() * 1_000.0;
         let name = self.vm_name(vm);
         let started = Instant::now();
         let (loaded, prewarmed) = super::restore::load_restore_with_prewarm(
@@ -724,10 +756,13 @@ impl LinuxWorker {
                 )
             },
         )?;
+        let fork_prepare_ms = started.elapsed().as_secs_f64() * 1_000.0;
         if sandbox_runtime::timing_log_enabled() {
             eprintln!(
-                "[sandproof-timing] stage=fork_prepare vm={name} prewarmed={prewarmed} elapsed_ms={:.3}",
-                started.elapsed().as_secs_f64() * 1_000.0
+                "[sandproof-timing] stage=fork_prepare vm={name} prewarmed={prewarmed} elapsed_ms={fork_prepare_ms:.3}"
+            );
+            eprintln!(
+                "[sandproof-timing] stage=prepare_fork_vm vm={name} prewarmed={prewarmed} validate_ms={validate_ms:.3} observe_bundle_ms={observe_bundle_ms:.3} write_slot_ms={write_slot_ms:.3} fork_prepare_ms={fork_prepare_ms:.3}"
             );
         }
         Ok(ObservedResult::Prepared {
@@ -759,45 +794,47 @@ impl LinuxWorker {
             .secret_for_vm(sandbox, vm)
             .during(ActivationCheck::GuestCredential)?;
         if let Some(fork_target) = secret.fork_target.as_ref() {
+            let t_pre = Instant::now();
             let name = self.vm_name(vm);
             let runtime = self
                 .runtime(sandbox, vm)
                 .during(ActivationCheck::SourceIdentity)?;
             let manifest = *fork_target.manifest_digest.as_bytes();
             let work_digest = *fork_target.work_binding.as_bytes();
-            let before = runtime
-                .observe_loaded_snapshot(&name, manifest, work_digest)
-                .during(ActivationCheck::RunningVm)?;
-            if before.state == sandbox_runtime::LoadedSnapshotState::Exited {
-                return Err(activation_error(
-                    ActivationCheck::RunningVm,
-                    "fork candidate exited before activation".into(),
-                ));
-            }
+            let pre_obs_ms = t_pre.elapsed().as_secs_f64() * 1_000.0;
+            let t_act_vm = Instant::now();
             let activated = runtime
-                .activate_loaded_snapshot(&name, manifest, work_digest, &before.process)
+                .activate_loaded_snapshot_verified(&name, manifest, work_digest)
                 .during(ActivationCheck::RunningVm)?;
-            if activated.process != before.process
-                || activated.state != sandbox_runtime::LoadedSnapshotState::Running
-            {
+            if activated.state != sandbox_runtime::LoadedSnapshotState::Running {
                 return Err(activation_error(
                     ActivationCheck::SourceIdentity,
                     "fork activation changed its original candidate".into(),
                 ));
             }
+            let activate_vm_ms = t_act_vm.elapsed().as_secs_f64() * 1_000.0;
             // RAM already holds parent state; rotate guest identity/token and
             // skip start_template_once.
+            let t_guest = Instant::now();
             self.initialize_guest_authorization(&name, &secret)?;
+            let activate_guest_ms = t_guest.elapsed().as_secs_f64() * 1_000.0;
+            let t_post = Instant::now();
             let after = runtime
                 .observe_loaded_snapshot(&name, manifest, work_digest)
                 .during(ActivationCheck::RunningVm)?;
-            if after.process != before.process
+            let post_obs_ms = t_post.elapsed().as_secs_f64() * 1_000.0;
+            if after.process != activated.process
                 || after.state != sandbox_runtime::LoadedSnapshotState::Running
             {
                 return Err(activation_error(
-                    ActivationCheck::SourceIdentity,
+                    ActivationCheck::RunningVm,
                     "VM changed while activating forked guest service".into(),
                 ));
+            }
+            if sandbox_runtime::timing_log_enabled() {
+                eprintln!(
+                    "[sandproof-timing] stage=complete_fork_activation vm={name} pre_obs_ms={pre_obs_ms:.3} activate_vm_ms={activate_vm_ms:.3} activate_guest_ms={activate_guest_ms:.3} post_obs_ms={post_obs_ms:.3}"
+                );
             }
             return Ok(Observation {
                 resource_id: name,

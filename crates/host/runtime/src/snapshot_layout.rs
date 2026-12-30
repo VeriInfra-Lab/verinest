@@ -359,6 +359,12 @@ impl SnapshotLayout {
         Ok(())
     }
 
+    pub(crate) fn capture_project_id(&self) -> Option<u32> {
+        self.material_project
+            .as_ref()
+            .map(crate::material_project::MaterialProject::project_id)
+    }
+
     pub(crate) fn require_capture_project(&self, directory: &File) -> Result<(), RuntimeError> {
         if let Some(project) = &self.material_project {
             project.require(directory)?;
