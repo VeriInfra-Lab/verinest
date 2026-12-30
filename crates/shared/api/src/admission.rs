@@ -1,6 +1,6 @@
 //! Bounded blocking-work admission, not lifecycle authority or a work queue.
 use std::cell::RefCell;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use serde::Deserialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -66,6 +66,7 @@ pub struct RequestAdmission {
     control: Arc<Semaphore>,
     background: Arc<Semaphore>,
     material: Arc<Semaphore>,
+    permit_released: Arc<(Mutex<u64>, Condvar)>,
 }
 
 /// Clone the Arc into blocking work before dispatch. Dropping an HTTP future
@@ -74,6 +75,39 @@ pub struct RequestLease {
     permit: Mutex<Option<OwnedSemaphorePermit>>,
     primary: Arc<Semaphore>,
     fallback: Option<Arc<Semaphore>>,
+    permit_released: Arc<(Mutex<u64>, Condvar)>,
+}
+
+impl RequestLease {
+    fn notify_released(&self) {
+        if let Ok(mut seq) = self.permit_released.0.lock() {
+            *seq = seq.wrapping_add(1);
+            self.permit_released.1.notify_all();
+        }
+    }
+
+    fn try_acquire_one(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.primary)
+            .try_acquire_owned()
+            .ok()
+            .or_else(|| {
+                self.fallback
+                    .as_ref()
+                    .and_then(|pool| Arc::clone(pool).try_acquire_owned().ok())
+            })
+    }
+}
+
+impl Drop for RequestLease {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.permit.lock() {
+            let released = guard.take().is_some();
+            drop(guard);
+            if released {
+                self.notify_released();
+            }
+        }
+    }
 }
 
 thread_local! {
@@ -103,28 +137,36 @@ pub fn enter_request_lease(lease: Arc<RequestLease>) -> CurrentLeaseGuard {
 
 /// Temporarily drop the current thread's `RequestAdmission` permit while
 /// executing a pure wait/sleep closure (no locks held, no Host I/O running),
-/// and attempt a non-blocking re-acquire upon wakeup.
+/// and strictly re-acquire a permit before returning so downstream blocking
+/// Authority/Host work never executes uncounted.
 pub fn without_current_request_permit<R>(work: impl FnOnce() -> R) -> R {
     struct ReacquireGuard {
         lease: Option<Arc<RequestLease>>,
     }
     impl Drop for ReacquireGuard {
         fn drop(&mut self) {
-            if let Some(lease) = self.lease.take() {
-                let reacquired = Arc::clone(&lease.primary)
-                    .try_acquire_owned()
-                    .ok()
-                    .or_else(|| {
-                        lease
-                            .fallback
-                            .as_ref()
-                            .and_then(|pool| Arc::clone(pool).try_acquire_owned().ok())
-                    });
-                if let Some(permit) = reacquired
-                    && let Ok(mut guard) = lease.permit.lock()
-                    && guard.is_none()
-                {
-                    *guard = Some(permit);
+            let Some(lease) = self.lease.take() else {
+                return;
+            };
+            loop {
+                let seq = lease.permit_released.0.lock().map_or(0, |s| *s);
+                if let Some(permit) = lease.try_acquire_one() {
+                    if let Ok(mut guard) = lease.permit.lock()
+                        && guard.is_none()
+                    {
+                        *guard = Some(permit);
+                    }
+                    return;
+                }
+                if let Ok(guard) = lease.permit_released.0.lock() {
+                    let _ = lease
+                        .permit_released
+                        .1
+                        .wait_timeout_while(guard, std::time::Duration::from_millis(25), |cur| {
+                            *cur == seq
+                        });
+                } else {
+                    std::thread::yield_now();
                 }
             }
         }
@@ -137,6 +179,7 @@ pub fn without_current_request_permit<R>(work: impl FnOnce() -> R) -> R {
             .ok()
             .and_then(|mut permit| permit.take())?;
         drop(dropped);
+        lease.notify_released();
         Some(ReacquireGuard { lease: Some(lease) })
     });
     let result = work();
@@ -166,6 +209,7 @@ impl RequestAdmission {
             control: Arc::new(Semaphore::new(limits.control_reserve)),
             background: Arc::new(Semaphore::new(1)),
             material: Arc::new(Semaphore::new(1)),
+            permit_released: Arc::new((Mutex::new(0), Condvar::new())),
         }
     }
 
@@ -194,6 +238,7 @@ impl RequestAdmission {
             permit: Mutex::new(Some(permit)),
             primary,
             fallback,
+            permit_released: Arc::clone(&self.permit_released),
         }))
     }
 }
@@ -278,6 +323,43 @@ mod tests {
         drop(_guard);
         drop(lease);
         // After both release, the single Ordinary permit is available again.
+        assert!(budget.try_acquire(RequestClass::Ordinary).is_some());
+    }
+
+    #[test]
+    fn without_current_request_permit_blocks_until_permit_is_reacquired() {
+        let budget = RequestAdmission::new(RequestAdmissionLimits {
+            max_pending_requests: 2,
+            control_reserve: 1,
+        })
+        .unwrap();
+        let lease = budget.try_acquire(RequestClass::Ordinary).unwrap();
+        let _guard = enter_request_lease(Arc::clone(&lease));
+        let budget_bg = Arc::clone(&budget);
+        let returned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let returned_bg = Arc::clone(&returned);
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let sibling = budget_bg.try_acquire(RequestClass::Ordinary).unwrap();
+            held_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            assert!(
+                !returned_bg.load(std::sync::atomic::Ordering::Acquire),
+                "waiter must not proceed uncounted while sibling holds the permit"
+            );
+            drop(sibling);
+        });
+        without_current_request_permit(|| {
+            held_rx.recv().unwrap();
+        });
+        returned.store(true, std::sync::atomic::Ordering::Release);
+        holder.join().unwrap();
+        assert!(
+            budget.try_acquire(RequestClass::Ordinary).is_none(),
+            "permit must be re-acquired before returning from without_current_request_permit"
+        );
+        drop(_guard);
+        drop(lease);
         assert!(budget.try_acquire(RequestClass::Ordinary).is_some());
     }
 }

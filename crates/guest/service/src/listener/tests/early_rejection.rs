@@ -161,11 +161,12 @@ impl AsyncWrite for EndlessInput {
 #[tokio::test]
 async fn cleanup_never_reads_beyond_transport_byte_budget() {
     let read = Arc::new(AtomicUsize::new(0));
+    let (_tx, rx) = watch::channel(Instant::now() + Duration::from_secs(10));
     let mut socket = rejection::ClosingIo::new(
         EndlessInput(Arc::clone(&read)),
         Arc::new(std::sync::atomic::AtomicBool::new(true)),
         limits(),
-        Instant::now() + Duration::from_secs(10),
+        rx,
     );
     let error = socket.shutdown().await.unwrap_err();
     assert_eq!(error.to_string(), "rejected request cleanup byte limit");
@@ -175,11 +176,12 @@ async fn cleanup_never_reads_beyond_transport_byte_budget() {
 #[tokio::test]
 async fn completed_request_does_not_enter_cleanup() {
     let read = Arc::new(AtomicUsize::new(0));
+    let (_tx, rx) = watch::channel(Instant::now() + Duration::from_secs(10));
     let mut socket = rejection::ClosingIo::new(
         EndlessInput(Arc::clone(&read)),
         Arc::new(std::sync::atomic::AtomicBool::new(false)),
         limits(),
-        Instant::now() + Duration::from_secs(10),
+        rx,
     );
     socket.shutdown().await.unwrap();
     assert_eq!(read.load(Ordering::SeqCst), 0);

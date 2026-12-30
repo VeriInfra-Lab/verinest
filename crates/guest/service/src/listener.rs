@@ -318,7 +318,7 @@ where
         idle_tx: idle_tx_for_io,
     };
     let socket = read_cap::ReadCap::new(socket, limits.buffer_bytes);
-    let socket = rejection::ClosingIo::new(socket, abandoned, limits, deadline);
+    let socket = rejection::ClosingIo::new(socket, abandoned, limits, idle_rx.clone());
     let connection = builder.serve_connection(TokioIo::new(socket), service);
     tokio::pin!(connection);
     let mut shutting_down = *stopped.borrow();

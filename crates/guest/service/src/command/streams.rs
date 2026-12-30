@@ -1,6 +1,12 @@
 use super::{Arc, Channel, CommandError, CommandExit, CommandIdentity, ManagedCommand, Shared};
+use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::task::JoinSet;
 use tokio::time::Instant;
+
+/// Finite backpressure wait ceiling when a command has no explicit execution
+/// deadline (`deadline: None`), preventing unbounded stalls on deadlocked readers.
+const DEFAULT_BACKPRESSURE_WAIT: Duration = Duration::from_secs(2);
 
 /// One held output chunk. Its byte, subscriber and command-record permits remain
 /// until dropped, including while a caller is writing it to an HTTP transport.
@@ -147,47 +153,79 @@ pub(super) async fn publish_with_backpressure(
     }
 }
 
+async fn publish_single_target(
+    target: PublishTarget,
+    shared: Option<Arc<Shared>>,
+    channel: Channel,
+    full: Arc<[u8]>,
+    deadline: Option<Instant>,
+) -> Option<(u64, Result<CommandExit, CommandError>)> {
+    if target.max_output_bytes == 0 {
+        return None;
+    }
+    let effective_deadline = deadline.or_else(|| Instant::now().checked_add(DEFAULT_BACKPRESSURE_WAIT));
+    let mut offset = 0;
+    while offset < full.len() || (full.is_empty() && offset == 0) {
+        let end = (offset + target.max_output_bytes).min(full.len());
+        let chunk: Arc<[u8]> = if offset == 0 && end == full.len() {
+            Arc::clone(&full)
+        } else {
+            full[offset..end].into()
+        };
+        let Ok(count) = u32::try_from(chunk.len()) else {
+            return Some((target.id, Err(CommandError::Lagged)));
+        };
+        match wait_and_send(
+            &target,
+            shared.as_ref(),
+            channel,
+            chunk,
+            count,
+            effective_deadline,
+        )
+        .await
+        {
+            Ok(()) => {}
+            Err(SendOutcome::Closed) => {
+                return Some((target.id, Err(CommandError::Unavailable)));
+            }
+            Err(SendOutcome::TimedOut) => {
+                return Some((target.id, Err(CommandError::Lagged)));
+            }
+        }
+        if full.is_empty() {
+            break;
+        }
+        offset = end;
+    }
+    None
+}
+
 async fn publish_to_targets(
-    targets: Vec<PublishTarget>,
+    mut targets: Vec<PublishTarget>,
     shared: Option<&Arc<Shared>>,
     channel: Channel,
     bytes: Vec<u8>,
     deadline: Option<Instant>,
 ) -> Vec<(u64, Result<CommandExit, CommandError>)> {
-    let mut failed = Vec::new();
     let full: Arc<[u8]> = bytes.into();
+    if targets.len() == 1 {
+        let target = targets.pop().expect("len == 1");
+        return publish_single_target(target, shared.map(Arc::clone), channel, full, deadline)
+            .await
+            .into_iter()
+            .collect();
+    }
+    let mut set = JoinSet::new();
     for target in targets {
-        if target.max_output_bytes == 0 {
-            continue;
-        }
-        let mut offset = 0;
-        while offset < full.len() || (full.is_empty() && offset == 0) {
-            let end = (offset + target.max_output_bytes).min(full.len());
-            let chunk: Arc<[u8]> = if offset == 0 && end == full.len() {
-                Arc::clone(&full)
-            } else {
-                full[offset..end].into()
-            };
-            let Ok(count) = u32::try_from(chunk.len()) else {
-                failed.push((target.id, Err(CommandError::Lagged)));
-                break;
-            };
-            let send_result = wait_and_send(&target, shared, channel, chunk, count, deadline).await;
-            match send_result {
-                Ok(()) => {}
-                Err(SendOutcome::Closed) => {
-                    failed.push((target.id, Err(CommandError::Unavailable)));
-                    break;
-                }
-                Err(SendOutcome::TimedOut) => {
-                    failed.push((target.id, Err(CommandError::Lagged)));
-                    break;
-                }
-            }
-            if full.is_empty() {
-                break;
-            }
-            offset = end;
+        let shared = shared.map(Arc::clone);
+        let full = Arc::clone(&full);
+        set.spawn(publish_single_target(target, shared, channel, full, deadline));
+    }
+    let mut failed = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        if let Ok(Some(err)) = joined {
+            failed.push(err);
         }
     }
     failed
@@ -352,5 +390,68 @@ mod tests {
         let exit = end_rx.await.unwrap().unwrap();
         assert_eq!(exit.code, 0);
         assert_eq!(received, TOTAL_BYTES);
+    }
+
+    #[tokio::test]
+    async fn slow_subscriber_with_no_deadline_times_out_without_starving_healthy() {
+        let slot_sem = Arc::new(Semaphore::new(2));
+        let slow_slot = Arc::new(Arc::clone(&slot_sem).acquire_owned().await.unwrap());
+        let fast_slot = Arc::new(Arc::clone(&slot_sem).acquire_owned().await.unwrap());
+        let (slow_tx, mut slow_rx) = mpsc::channel(1);
+        let (fast_tx, mut fast_rx) = mpsc::channel(4);
+        let slow_bytes = Arc::new(Semaphore::new(64));
+        let fast_bytes = Arc::new(Semaphore::new(1024));
+
+        // Fill slow subscriber's single chunk slot.
+        let slow_first = PublishTarget {
+            id: 1,
+            data: slow_tx.clone(),
+            bytes: Arc::clone(&slow_bytes),
+            slot: Arc::clone(&slow_slot),
+            max_output_bytes: 64,
+        };
+        assert!(
+            publish_to_targets(vec![slow_first], None, Channel::Stdout, b"one".to_vec(), None)
+                .await
+                .is_empty()
+        );
+
+        // Concurrent publish with deadline=None must deliver to fast immediately
+        // and fail slow with Lagged within DEFAULT_BACKPRESSURE_WAIT + slack.
+        let slow_t = PublishTarget {
+            id: 1,
+            data: slow_tx,
+            bytes: slow_bytes,
+            slot: slow_slot,
+            max_output_bytes: 64,
+        };
+        let fast_t = PublishTarget {
+            id: 2,
+            data: fast_tx,
+            bytes: fast_bytes,
+            slot: fast_slot,
+            max_output_bytes: 1024,
+        };
+        let pub_task = tokio::spawn(publish_to_targets(
+            vec![slow_t, fast_t],
+            None,
+            Channel::Stdout,
+            b"two".to_vec(),
+            None,
+        ));
+        let fast_chunk = tokio::time::timeout(Duration::from_millis(200), fast_rx.recv())
+            .await
+            .expect("healthy subscriber must not wait for stalled sibling")
+            .unwrap();
+        assert_eq!(fast_chunk.bytes(), b"two");
+        let failed = tokio::time::timeout(
+            DEFAULT_BACKPRESSURE_WAIT + Duration::from_secs(2),
+            pub_task,
+        )
+        .await
+        .expect("deadline=None must never deadlock forever")
+        .unwrap();
+        assert_eq!(failed, vec![(1, Err(CommandError::Lagged))]);
+        assert_eq!(slow_rx.recv().await.unwrap().bytes(), b"one");
     }
 }

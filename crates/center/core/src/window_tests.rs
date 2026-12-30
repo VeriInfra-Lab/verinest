@@ -582,3 +582,135 @@ fn recent_stamp_global_ids_are_unique_across_retired_and_live_lanes() {
         .key = current.request.binding.key;
     assert!(!bad.is_valid());
 }
+
+#[test]
+fn populated_worst_case_state_fits_required_authority_bytes() {
+    let base = state();
+    let max_opts = 1024_u32;
+    let max_ops = 8_u16;
+    let limit_4 = Resources {
+        instances: 4,
+        cpu: 16,
+        memory_bytes: 16 * 1024 * 1024 * 1024,
+        disk_bytes: 256 * 1024 * 1024 * 1024,
+    };
+    let bounds = Bounds {
+        max_nodes: 1,
+        max_templates_per_node: 4,
+        max_sandboxes: 4,
+        operations_per_sandbox: max_ops,
+        max_options_bytes: max_opts,
+        platform: limit_4,
+        ..base.bounds.clone()
+    };
+    let mut node = base.nodes[0].clone();
+    node.retention_slots = 4;
+    node.limit = limit_4;
+    let mut tenants = base.tenants.clone();
+    for t in &mut tenants {
+        t.limit = limit_4;
+    }
+    let mut cur = CenterState::new(
+        base.deployment.clone(),
+        bounds,
+        vec![node],
+        tenants,
+        center(),
+        request_windows(),
+    )
+    .unwrap();
+    let owner: TenantId = "1".try_into().unwrap();
+    for sb_idx in 0..4_u64 {
+        let key = cur.next_sdk_operation_key(&owner).unwrap();
+        let mut b = binding();
+        let t0 = 10 + sb_idx;
+        // Worst-case JSON array encoding: every byte is `255,` (4 bytes/byte).
+        b.options = vec![0xFF_u8; max_opts as usize];
+        b.startup_deadline_ms = t0 + 1_000;
+        b.timeout_ms = 1_000_000;
+        b.max_lifetime_ms = 2_000_000;
+        let (next, intent) = cur
+            .accept_lifecycle(&owner, &create_submission(key, b), t0)
+            .unwrap();
+        let obs = CreateObservation {
+            request: intent.clone(),
+            current_request: intent.clone(),
+            historical_create_succeeded: true,
+            readiness: CurrentCreateReadiness::Observed {
+                facts: CurrentReadyFacts {
+                    started_at_ms: t0,
+                    observed_at_ms: t0 + 5,
+                    end_at_ms: t0 + 1_000_000,
+                    max_end_at_ms: t0 + 2_000_000,
+                    startup_deadline_ms: t0 + 1_000,
+                },
+            },
+        };
+        cur = next.accept_lifecycle_create_observation(&obs).unwrap();
+        // Fill remaining non-destroy operation slots with public Renew records.
+        let mut ver = intent.accepted_version;
+        for step in 1..(max_ops - 1) {
+            let pub_win = cur.public_request_window(&owner).unwrap().unwrap();
+            let pub_seq = cur.public_next_sequence(&owner, pub_win).unwrap();
+            let renew_key = OperationKey {
+                deployment: cur.deployment.clone(),
+                owner: owner.clone(),
+                window: pub_win,
+                sequence: pub_seq.try_into().unwrap(),
+            };
+            let t_renew = 20 + sb_idx + u64::from(step);
+            let dur_secs = 1_000 + u64::from(step);
+            let end = t_renew + dur_secs * 1000;
+            let (next, r_intent) = cur
+                .accept_lifecycle(
+                    &owner,
+                    &LifecycleSubmission::Renew {
+                        key: renew_key,
+                        session: intent.request.binding.session.clone(),
+                        expected_version: ver,
+                        timeout_secs: dur_secs,
+                        extend_only: true,
+                    },
+                    t_renew,
+                )
+                .unwrap();
+            let r_obs = CreateObservation {
+                request: intent.clone(),
+                current_request: r_intent.clone(),
+                historical_create_succeeded: true,
+                readiness: CurrentCreateReadiness::Observed {
+                    facts: CurrentReadyFacts {
+                        started_at_ms: t0,
+                        observed_at_ms: t_renew + 5,
+                        end_at_ms: end,
+                        max_end_at_ms: t0 + 2_000_000,
+                        startup_deadline_ms: t0 + 1_000,
+                    },
+                },
+            };
+            cur = next.accept_lifecycle_create_observation(&r_obs).unwrap();
+            ver = r_intent.accepted_version;
+        }
+        let d_key = cur.next_sdk_operation_key(&owner).unwrap();
+        let (next, _) = cur
+            .accept_lifecycle(
+                &owner,
+                &LifecycleSubmission::Destroy {
+                    key: d_key,
+                    session: intent.request.binding.session.clone(),
+                    expected_version: ver,
+                },
+                500,
+            )
+            .unwrap();
+        cur = next;
+    }
+    assert!(cur.is_valid());
+    let encoded = serde_json::to_vec(&cur).unwrap();
+    let limit = cur.required_authority_bytes();
+    assert!(
+        encoded.len() <= limit,
+        "worst-case populated CenterState ({} bytes) exceeded required_authority_bytes ({limit} bytes)",
+        encoded.len()
+    );
+}

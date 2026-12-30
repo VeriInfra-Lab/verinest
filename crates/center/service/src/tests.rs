@@ -2440,3 +2440,107 @@ fn resume_lifecycle_fails_fast_when_another_session_occupies_slot() {
     );
     assert!(started.elapsed() < Duration::from_millis(200));
 }
+
+#[test]
+fn fork_lifecycle_with_retry_recovers_after_unload_and_releases_admission_permit() {
+    let f = fixture();
+    let created = f.app.create("1", command()).unwrap();
+    let owner: sandproof_protocol::TenantId = "1".try_into().unwrap();
+    let sid = sandproof_protocol::lifecycle::SessionId::try_from(created.sandbox_id.as_str())
+        .unwrap();
+    let identity = f.app.snapshot().unwrap().nodes()[0].identity.clone();
+    let prior_intent = f
+        .app
+        .snapshot()
+        .unwrap()
+        .lifecycle_session(&owner, &sid)
+        .unwrap()
+        .operations()[0]
+        .intent()
+        .clone();
+    let prior_running = f
+        .app
+        .snapshot()
+        .unwrap()
+        .lifecycle_session(&owner, &sid)
+        .unwrap()
+        .last_running()
+        .unwrap()
+        .clone();
+    {
+        let mut guard = f.app.authority.lock().unwrap();
+        let (unloaded, _) = apply_unload_observation_to_state(
+            &guard.state,
+            &owner,
+            &sid,
+            1,
+            &prior_running,
+            1_000,
+            5,
+        );
+        guard.state = unloaded;
+        let mut zero_free = resources(1);
+        zero_free.instances = 0;
+        zero_free.cpu = 0;
+        zero_free.memory_bytes = 0;
+        guard.state = guard
+            .state
+            .refresh_node_capacity(&identity, 61_000, zero_free, Some(0))
+            .unwrap();
+    }
+    f.app.mark_observer_active();
+    f.clock.0.store(1_500, Ordering::SeqCst);
+
+    let admission = sandproof_api::admission::RequestAdmission::new(
+        sandproof_api::admission::RequestAdmissionLimits {
+            max_pending_requests: 2,
+            control_reserve: 1,
+        },
+    )
+    .unwrap();
+    let lease = admission
+        .try_acquire(sandproof_api::admission::RequestClass::Ordinary)
+        .unwrap();
+    let _guard = sandproof_api::admission::enter_request_lease(Arc::clone(&lease));
+
+    let attempts = std::sync::atomic::AtomicUsize::new(0);
+    let permit_observed_free = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let app = &f.app;
+    let state_for_snap = f.app.snapshot().unwrap();
+    let result = app.fork_lifecycle_with_retry(
+        &owner,
+        &sid,
+        || {
+            let n = attempts.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                let adm = Arc::clone(&admission);
+                let app_ref = Arc::clone(&f.app);
+                let flag = Arc::clone(&permit_observed_free);
+                std::thread::spawn(move || {
+                    for _ in 0..20 {
+                        if let Some(sibling) =
+                            adm.try_acquire(sandproof_api::admission::RequestClass::Ordinary)
+                        {
+                            flag.store(true, Ordering::SeqCst);
+                            drop(sibling);
+                            app_ref.notify_lifecycle_state_changed();
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                });
+                Err(PortError::QuotaExceeded)
+            } else {
+                Ok(prior_intent.clone())
+            }
+        },
+        || Some(resources(1)),
+        || Ok(state_for_snap.clone()),
+    );
+    assert!(result.is_ok());
+    assert!(
+        permit_observed_free.load(Ordering::SeqCst),
+        "fork_lifecycle_with_retry must release RequestAdmission permit while waiting"
+    );
+    assert!(attempts.load(Ordering::SeqCst) >= 2);
+}

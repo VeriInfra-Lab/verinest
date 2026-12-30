@@ -101,6 +101,7 @@ pub struct CenterApplication<A: AuthorityPort, H: HostPort, T: TemplateProvider>
     pub(crate) lifecycle_dispatch_slots: Arc<tokio::sync::Semaphore>,
     pub(crate) lifecycle_dispatch_limit: usize,
     lifecycle_wakeup: Arc<tokio::sync::Notify>,
+    observer_wakeup: Arc<tokio::sync::Notify>,
     lifecycle_state_changed: Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
     lifecycle_state_notify: Arc<tokio::sync::Notify>,
     lifecycle_session_notifiers: Arc<Mutex<HashMap<String, Weak<tokio::sync::Notify>>>>,
@@ -112,6 +113,10 @@ pub struct CenterApplication<A: AuthorityPort, H: HostPort, T: TemplateProvider>
     checkpoint_wakeup: Arc<tokio::sync::Notify>,
     material_wakeup: Arc<tokio::sync::Notify>,
 }
+pub(crate) fn derive_lifecycle_dispatch_limit(max_sandboxes: u16) -> usize {
+    usize::from(max_sandboxes).clamp(8, 64)
+}
+
 impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H, T> {
     /// Protected assembly supplies one authority, immutable token key, and the
     /// registered endpoint/template ports. No implicit storage initialization.
@@ -126,7 +131,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
     ) -> Result<Self, PortError> {
         config.validate()?;
         let initial_state = authority.snapshot().map_err(authority_error)?;
-        let lifecycle_dispatch_limit = usize::from(initial_state.bounds().max_sandboxes).clamp(8, 64);
+        let lifecycle_dispatch_limit = derive_lifecycle_dispatch_limit(initial_state.bounds().max_sandboxes);
         Ok(Self {
             authority: Mutex::new(authority),
             hosts,
@@ -141,6 +146,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             )),
             lifecycle_dispatch_limit,
             lifecycle_wakeup: Arc::new(tokio::sync::Notify::new()),
+            observer_wakeup: Arc::new(tokio::sync::Notify::new()),
             lifecycle_state_changed: Arc::new((Mutex::new(0), std::sync::Condvar::new())),
             lifecycle_state_notify: Arc::new(tokio::sync::Notify::new()),
             lifecycle_session_notifiers: Arc::new(Mutex::new(HashMap::new())),
@@ -157,6 +163,11 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
     #[must_use]
     pub const fn lifecycle_wakeup(&self) -> &Arc<tokio::sync::Notify> {
         &self.lifecycle_wakeup
+    }
+
+    #[must_use]
+    pub const fn observer_wakeup(&self) -> &Arc<tokio::sync::Notify> {
+        &self.observer_wakeup
     }
 
     #[must_use]
@@ -311,10 +322,10 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         self.lifecycle_wakeup.notify_one();
     }
 
-    /// Wake only the background observer/reconcile loop without broadcasting
-    /// a state-change wakeup to long-polling client sessions.
+    /// Wake only the background observer loop without broadcasting a
+    /// state-change wakeup to long-polling client sessions.
     pub fn wake_observer(&self) {
-        self.lifecycle_wakeup.notify_one();
+        self.observer_wakeup.notify_one();
     }
 
     #[must_use]
@@ -841,5 +852,20 @@ pub(crate) fn authority_error(error: AuthorityError) -> PortError {
             PortError::OutcomeUnknown
         }
         AuthorityError::RecoveryRequired => PortError::OutcomeUnknown,
+    }
+}
+
+#[cfg(test)]
+mod scaling_tests {
+    use super::*;
+
+    #[test]
+    fn lifecycle_dispatch_limit_scales_from_max_sandboxes() {
+        assert_eq!(derive_lifecycle_dispatch_limit(1), 8);
+        assert_eq!(derive_lifecycle_dispatch_limit(4), 8);
+        assert_eq!(derive_lifecycle_dispatch_limit(8), 8);
+        assert_eq!(derive_lifecycle_dispatch_limit(32), 32);
+        assert_eq!(derive_lifecycle_dispatch_limit(64), 64);
+        assert_eq!(derive_lifecycle_dispatch_limit(128), 64);
     }
 }

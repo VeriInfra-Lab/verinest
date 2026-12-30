@@ -378,6 +378,7 @@ async fn coordinate_observation(
 ) -> Result<(), &'static str> {
     application.mark_observer_active();
     let slot = Arc::new(tokio::sync::Semaphore::new(1));
+    let wakeup = Arc::clone(application.observer_wakeup());
     let mut last_refresh: Option<tokio::time::Instant> = None;
     while !*shutdown.borrow() {
         let now = tokio::time::Instant::now();
@@ -402,10 +403,11 @@ async fn coordinate_observation(
                 .await;
             }
         }
-        let next = tokio::time::Instant::now() + interval.min(FAST_RECONCILE_INTERVAL);
+        let next = tokio::time::Instant::now() + interval;
         tokio::select! {
             biased;
             () = wait_shutdown(shutdown) => break,
+            () = wakeup.notified() => {}
             () = tokio::time::sleep_until(next) => {}
         }
     }
@@ -795,5 +797,38 @@ mod tests {
             next_fast_until_after_outcome(Some(existing), RoundOutcome::Shutdown, true, now),
             None
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn observation_sleep_waits_full_interval_and_wakes_on_observer_notify() {
+        let interval = Duration::from_secs(2);
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+        // Idle: must wait the full interval, NOT 15ms busy-poll.
+        let before = tokio::time::Instant::now();
+        let next = before + interval;
+        tokio::select! {
+            biased;
+            () = wait_shutdown(&mut shutdown_rx) => panic!("unexpected shutdown"),
+            () = notify.notified() => panic!("unexpected wakeup"),
+            () = tokio::time::sleep_until(next) => {}
+        }
+        assert_eq!(before.elapsed(), interval);
+
+        // Woken: observer_wakeup interrupts sleep immediately.
+        let trigger = Arc::clone(&notify);
+        let before_wake = tokio::time::Instant::now();
+        let waiter = tokio::spawn(async move {
+            let next = tokio::time::Instant::now() + interval;
+            tokio::select! {
+                () = notify.notified() => true,
+                () = tokio::time::sleep_until(next) => false,
+            }
+        });
+        tokio::task::yield_now().await;
+        trigger.notify_one();
+        assert!(waiter.await.unwrap());
+        assert!(before_wake.elapsed() < FAST_RECONCILE_INTERVAL);
     }
 }

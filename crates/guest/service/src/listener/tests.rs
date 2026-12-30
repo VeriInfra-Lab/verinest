@@ -317,6 +317,65 @@ async fn long_running_handler_outlives_idle_connection_timeout() {
     assert_eq!(task.await.unwrap(), Outcome::Completed);
 }
 
+#[tokio::test(start_paused = true)]
+async fn keep_alive_past_2x_timeout_gets_fresh_rejection_grace_and_idle_still_expires() {
+    let (mut client, socket) = tokio::io::duplex(4096);
+    let (_stop, stopped) = watch::channel(false);
+    let conn_timeout = limits().connection_timeout;
+    let task = tokio::spawn(connection(
+        socket,
+        |req| async move {
+            if req.uri().path() == "/reject-unread" {
+                // Intentionally drop unread body so ClosingIo enters cleanup.
+                return Ok::<_, Infallible>(Response::new(Body::from("rejected")));
+            }
+            Ok::<_, Infallible>(Response::new(Body::from("ok")))
+        },
+        limits(),
+        Instant::now() + conn_timeout,
+        stopped,
+    ));
+    // Stay active across 3 requests spanning > 2.4x connection_timeout.
+    for _ in 0..3 {
+        client
+            .write_all(b"GET /ping HTTP/1.1\r\nHost: local\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::advance(conn_timeout * 4 / 5).await;
+        let mut buf = [0u8; 256];
+        let n = client.read(&mut buf).await.unwrap();
+        assert!(buf[..n].ends_with(b"ok"));
+    }
+    // Send a POST with an unread body; ClosingIo must get a fresh grace window
+    // and complete cleanly rather than failing with stale accept-time TimedOut.
+    client
+        .write_all(
+            b"POST /reject-unread HTTP/1.1\r\nHost: local\r\nContent-Length: 4\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    tokio::time::advance(Duration::from_millis(500)).await;
+    let mut buf = [0u8; 256];
+    let n = client.read(&mut buf).await.unwrap();
+    assert!(buf[..n].ends_with(b"rejected"));
+    // Finish sending the unread body within header_timeout; must not time out.
+    client.write_all(b"body").await.unwrap();
+    assert_eq!(task.await.unwrap(), Outcome::Completed);
+
+    // Silent idle connection must still expire after connection_timeout.
+    let (_idle_client, idle_socket) = tokio::io::duplex(4096);
+    let (_stop2, stopped2) = watch::channel(false);
+    let idle_task = tokio::spawn(connection(
+        idle_socket,
+        |_| async { Ok::<_, Infallible>(Response::new(Body::from("never"))) },
+        limits(),
+        Instant::now() + conn_timeout,
+        stopped2,
+    ));
+    tokio::time::advance(conn_timeout).await;
+    assert_eq!(idle_task.await.unwrap(), Outcome::Expired);
+}
+
 struct Dropped(Arc<AtomicUsize>);
 impl Drop for Dropped {
     fn drop(&mut self) {
