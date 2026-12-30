@@ -518,6 +518,7 @@ mod long_poll_tests {
                 phase,
                 unload_outcome: None,
                 create_refusal: None,
+                auto_resume: false,
             })
         }
         fn lifecycle_state_notify(&self) -> Option<Arc<Notify>> {

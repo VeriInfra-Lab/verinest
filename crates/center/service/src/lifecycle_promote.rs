@@ -850,6 +850,7 @@ mod tests {
                     },
                     unload_outcome: last.unloaded().map(|u| u.outcome.clone()),
                     create_refusal: None,
+                    auto_resume: false,
                 })
             },
         )
@@ -1150,6 +1151,7 @@ mod tests {
                 phase,
                 unload_outcome,
                 create_refusal: None,
+                auto_resume: false,
             };
 
         // OriginalContinued -> Conflict

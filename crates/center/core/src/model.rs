@@ -35,20 +35,19 @@ pub struct Bounds {
     pub platform: Resources,
 }
 impl Bounds {
-    /// Conservative JSON envelope: options encode as at most four bytes per
-    /// byte, plus fixed bounded IDs/results/config. Reserved at construction,
-    /// including EVERY future operation and receipt, not after admission.
+    /// Conservative JSON envelope: Create options appear in both `submission`
+    /// and `intent` (at most four bytes per byte each, so `8 * max_options_bytes`
+    /// once per sandbox). Reserved at construction, including EVERY future
+    /// operation and receipt, not after admission.
     #[must_use]
     pub fn required_block_bytes(&self) -> usize {
         usize::from(self.max_sandboxes)
             .saturating_mul(
-                usize::from(self.operations_per_sandbox)
-                    .saturating_mul(
-                        (self.max_options_bytes as usize)
-                            .saturating_mul(4)
-                            .saturating_add(8192)
-                            // Original predecessor deadline and its presence tag.
-                            .saturating_add(128),
+                (self.max_options_bytes as usize)
+                    .saturating_mul(8)
+                    .saturating_add(
+                        usize::from(self.operations_per_sandbox)
+                            .saturating_mul(8192_usize.saturating_add(128)),
                     )
                     .saturating_add(8192)
                     // Reserve the ENTIRE future exact terminal acknowledgement.

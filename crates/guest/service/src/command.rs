@@ -195,6 +195,9 @@ impl ExecutionDeadline {
     }
 }
 
+/// Default per-subscriber output buffer (`>= 16 MiB`) for async backpressure.
+pub const DEFAULT_OUTPUT_BUFFER_BYTES: usize = 16 * 1024 * 1024;
+
 /// Explicit component limits, not production defaults or total RAM bounds.
 /// A record slot covers its owner and every retained handle/subscription.
 #[derive(Clone, Copy, Debug, serde::Deserialize)]

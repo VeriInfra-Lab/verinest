@@ -290,6 +290,7 @@ impl<H: HostPort, T: TemplateProvider>
         {
             return Err(PortError::Busy);
         }
+        let auto_resume = authority.public_lifecycle_auto_resume(owner, session);
         time_left(deadline)?;
         Ok(PublicSessionView {
             session: session.clone(),
@@ -298,6 +299,7 @@ impl<H: HostPort, T: TemplateProvider>
             phase: PublicSessionPhase::Running,
             unload_outcome: Some(saved.outcome),
             create_refusal: None,
+            auto_resume,
         })
     }
 }

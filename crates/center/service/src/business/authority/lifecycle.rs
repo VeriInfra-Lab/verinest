@@ -893,6 +893,27 @@ impl SharedBusinessAuthority {
         let record = self.public_lifecycle_record(owner, session)?;
         public_view(&record)
     }
+
+    pub(crate) fn public_lifecycle_auto_resume(
+        &self,
+        owner: &TenantId,
+        session: &SessionId,
+    ) -> bool {
+        self.public_lifecycle_record(owner, session)
+            .is_ok_and(|record| sandbox_auto_resume(&record))
+    }
+
+    pub(crate) fn parent_fork_resources(
+        &self,
+        owner: &TenantId,
+        parent_session: &SessionId,
+    ) -> Option<sandproof_protocol::internal::lifecycle::Resources> {
+        let state = self.snapshot().ok()?;
+        let parent = state.center.lifecycle_session(owner, parent_session)?;
+        parent_create_parameters(parent)
+            .ok()
+            .map(|params| params.resources)
+    }
 }
 
 fn observe_idle_unload_state(
@@ -983,6 +1004,19 @@ fn public_record<'a>(
         .ok_or(PortError::NotFound)
 }
 
+pub(crate) fn sandbox_auto_resume(record: &sandproof_center_core::Sandbox) -> bool {
+    let Some(first) = record.operations().first() else {
+        return false;
+    };
+    let LifecycleOperation::Create { create, .. } = &first.intent().request.operation else {
+        return false;
+    };
+    serde_json::from_slice::<CreateOptions>(&create.options)
+        .ok()
+        .and_then(|options| options.idle_policy)
+        .is_some_and(|policy| policy.auto_resume)
+}
+
 /// Pure projection; callers must supply their same-operation confirmed state.
 fn public_view(record: &sandproof_center_core::Sandbox) -> Result<PublicSessionView, PortError> {
     let current = record
@@ -1022,6 +1056,7 @@ fn public_view(record: &sandproof_center_core::Sandbox) -> Result<PublicSessionV
             .operations()
             .first()
             .and_then(sandproof_center_core::LifecycleOperationRecord::create_refusal),
+        auto_resume: sandbox_auto_resume(record),
     })
 }
 

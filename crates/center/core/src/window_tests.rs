@@ -36,23 +36,55 @@ fn retire(
 fn future_envelope_explicitly_reserves_confirmations_and_every_retention_lane() {
     let image = state();
     let b = &image.bounds;
-    let prior = usize::from(b.max_sandboxes)
-        * (usize::from(b.operations_per_sandbox) * (b.max_options_bytes as usize * 4 + 8192)
-            + 8192)
-        + usize::from(b.max_nodes) * (4096 + usize::from(b.max_templates_per_node) * 512)
+    let expected = usize::from(b.max_sandboxes)
+        * (b.max_options_bytes as usize * 8
+            + usize::from(b.operations_per_sandbox) * (8192 + 128)
+            + 8192
+            + RESULT_CONFIRMATION_BODY_BYTES
+            + RENEWAL_CONFIRMATION_BODY_BYTES
+            + TERMINAL_RESULT_BODY_BYTES
+            + 256)
+        + usize::from(b.max_nodes)
+            * (4096
+                + usize::from(b.max_templates_per_node) * 512
+                + usize::from(b.max_sandboxes) * RETENTION_LANE_BYTES)
+        + usize::from(b.max_sandboxes) * 256
         + 8192;
+    assert_eq!(b.required_block_bytes(), expected);
     assert_eq!(
-        b.required_block_bytes(),
-        prior
-            + usize::from(b.max_sandboxes) * usize::from(b.operations_per_sandbox) * 128
-            + usize::from(b.max_sandboxes)
-                * (RESULT_CONFIRMATION_BODY_BYTES
-                    + RENEWAL_CONFIRMATION_BODY_BYTES
-                    + TERMINAL_RESULT_BODY_BYTES
-                    + 256)
-            + usize::from(b.max_nodes) * usize::from(b.max_sandboxes) * RETENTION_LANE_BYTES
-            + usize::from(b.max_sandboxes) * 256
+        image.required_authority_bytes(),
+        expected + image.tenants.len() * (2 * 512) + 8192
     );
+
+    // Verify 64 sandboxes × 32 ops fits comfortably inside 64 MiB.
+    let scale_bounds = Bounds {
+        max_nodes: 1,
+        max_templates_per_node: 16,
+        max_sandboxes: 64,
+        operations_per_sandbox: 32,
+        max_options_bytes: 1024,
+        ..b.clone()
+    };
+    let mut scale_node = image.nodes[0].clone();
+    scale_node.retention_slots = 64;
+    scale_node.limit = Resources {
+        instances: 64,
+        cpu: 128,
+        memory_bytes: 128 * 1024 * 1024 * 1024,
+        disk_bytes: 1024 * 1024 * 1024 * 1024,
+    };
+    let scale_state = CenterState::new(
+        image.deployment.clone(),
+        scale_bounds,
+        vec![scale_node],
+        image.tenants.clone(),
+        center(),
+        request_windows(),
+    )
+    .unwrap();
+    assert_eq!(scale_state.required_authority_bytes(), 20_313_088);
+    assert!(scale_state.required_authority_bytes() < 64 * 1024 * 1024);
+    assert!(serde_json::to_vec(&scale_state).unwrap().len() < scale_state.required_authority_bytes());
     for slots in [0, b.max_sandboxes + 1] {
         let mut nodes = image.nodes.clone();
         nodes[0].retention_slots = slots;

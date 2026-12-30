@@ -30,6 +30,8 @@ pub struct ProtectedServer<H> {
     tls: ServerTls,
     limits: Limits,
     connections: Arc<Semaphore>,
+    stream_connections: Arc<Semaphore>,
+    total_connections: usize,
     handler: Arc<H>,
 }
 impl<H> Clone for ProtectedServer<H> {
@@ -38,6 +40,8 @@ impl<H> Clone for ProtectedServer<H> {
             tls: self.tls.clone(),
             limits: self.limits,
             connections: Arc::clone(&self.connections),
+            stream_connections: Arc::clone(&self.stream_connections),
+            total_connections: self.total_connections,
             handler: Arc::clone(&self.handler),
         }
     }
@@ -45,10 +49,19 @@ impl<H> Clone for ProtectedServer<H> {
 impl<H: ProtectedHttp> ProtectedServer<H> {
     #[must_use]
     pub fn new(tls: ServerTls, limits: Limits, handler: H) -> Self {
+        let total_connections = if limits.shared_single_slot() {
+            1
+        } else {
+            limits
+                .max_connections
+                .saturating_add(limits.control_connections())
+        };
         Self {
             tls,
             limits,
-            connections: Arc::new(Semaphore::new(limits.max_connections)),
+            connections: Arc::new(Semaphore::new(total_connections)),
+            stream_connections: Arc::new(Semaphore::new(limits.max_connections)),
+            total_connections,
             handler: Arc::new(handler),
         }
     }
@@ -58,16 +71,20 @@ impl<H: ProtectedHttp> ProtectedServer<H> {
         connections: Arc<Semaphore>,
         handler: H,
     ) -> Self {
+        let total_connections = connections.available_permits();
         Self {
             tls,
             limits,
             connections,
+            stream_connections: Arc::new(Semaphore::new(limits.max_connections)),
+            total_connections,
             handler: Arc::new(handler),
         }
     }
     #[must_use]
     pub fn active_connections(&self) -> usize {
-        self.limits.max_connections - self.connections.available_permits()
+        self.total_connections
+            .saturating_sub(self.connections.available_permits())
     }
     /// No waiting semaphore queue, including before TLS/header parsing. A
     /// qualified streaming handler must install its own total/idle deadline
@@ -92,9 +109,11 @@ impl<H: ProtectedHttp> ProtectedServer<H> {
                     let _ = socket.set_nodelay(true);
                     let tls = self.tls.clone();
                     let limits = self.limits;
+                    let stream_connections = Arc::clone(&self.stream_connections);
                     let handler = Arc::clone(&self.handler);
                     tasks.spawn(async move {
                         let _permit = permit;
+                        let mut stream_permit = None;
                         let (streaming, mut stream_status) = watch::channel(false);
                         let (req_deadline_tx, mut req_deadline_rx) =
                             watch::channel(Some(tokio::time::Instant::now() + limits.request_timeout));
@@ -149,6 +168,15 @@ impl<H: ProtectedHttp> ProtectedServer<H> {
                         tokio::pin!(work);
                         loop {
                             let is_streaming = *stream_status.borrow_and_update();
+                            if is_streaming && stream_permit.is_none() {
+                                let Ok(permit) = Arc::clone(&stream_connections).try_acquire_owned()
+                                else {
+                                    break Err(TransportError::Overloaded);
+                                };
+                                stream_permit = Some(permit);
+                            } else if !is_streaming {
+                                stream_permit = None;
+                            }
                             let current_deadline = if is_streaming {
                                 None
                             } else {

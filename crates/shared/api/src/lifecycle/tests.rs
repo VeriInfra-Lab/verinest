@@ -794,6 +794,7 @@ async fn long_poll_transitional_phase_has_bounded_queries_without_self_wakeup() 
                 phase: PublicSessionPhase::Creating,
                 unload_outcome: None,
                 create_refusal: None,
+                auto_resume: false,
             })
         }
         fn lifecycle_session_notify(

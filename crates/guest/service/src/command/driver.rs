@@ -196,7 +196,7 @@ async fn drive(
         retry = None;
         match observation {
             Ok(Some(CommandEvent::Output { channel, bytes })) => {
-                if !publish_output(&mut process, &shared, channel, bytes) {
+                if !publish_output(&mut process, &shared, channel, bytes, deadline.0).await {
                     failure = Some(CommandError::Unavailable);
                 }
             }
@@ -230,18 +230,15 @@ async fn drive(
     }
 }
 
-fn publish_output(
+async fn publish_output(
     process: &mut CommandProcess,
     shared: &Arc<Shared>,
     channel: super::Channel,
     bytes: Vec<u8>,
+    deadline: Option<Instant>,
 ) -> bool {
     let count = bytes.len();
-    shared
-        .streams
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .publish(shared, channel, bytes);
+    super::streams::publish_with_backpressure(shared, channel, bytes, deadline).await;
     process
         .consume_output(shared.identity, channel, count)
         .is_ok()

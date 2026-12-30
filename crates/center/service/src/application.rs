@@ -99,6 +99,7 @@ pub struct CenterApplication<A: AuthorityPort, H: HostPort, T: TemplateProvider>
     pub(crate) lifecycle_observation_policy: Option<crate::NodeObservationPolicy>,
     /// Execution-only budget, never an authoritative pending-work queue.
     pub(crate) lifecycle_dispatch_slots: Arc<tokio::sync::Semaphore>,
+    pub(crate) lifecycle_dispatch_limit: usize,
     lifecycle_wakeup: Arc<tokio::sync::Notify>,
     lifecycle_state_changed: Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
     lifecycle_state_notify: Arc<tokio::sync::Notify>,
@@ -124,7 +125,8 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         token_key: &[u8],
     ) -> Result<Self, PortError> {
         config.validate()?;
-        authority.snapshot().map_err(authority_error)?;
+        let initial_state = authority.snapshot().map_err(authority_error)?;
+        let lifecycle_dispatch_limit = usize::from(initial_state.bounds().max_sandboxes).clamp(8, 64);
         Ok(Self {
             authority: Mutex::new(authority),
             hosts,
@@ -134,7 +136,10 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             clock: Arc::new(SystemClock),
             whole_machine_branch_lifecycle: Vec::new(),
             lifecycle_observation_policy: None,
-            lifecycle_dispatch_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            lifecycle_dispatch_slots: Arc::new(tokio::sync::Semaphore::new(
+                lifecycle_dispatch_limit,
+            )),
+            lifecycle_dispatch_limit,
             lifecycle_wakeup: Arc::new(tokio::sync::Notify::new()),
             lifecycle_state_changed: Arc::new((Mutex::new(0), std::sync::Condvar::new())),
             lifecycle_state_notify: Arc::new(tokio::sync::Notify::new()),
@@ -325,13 +330,15 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         if timeout.is_zero() {
             return;
         }
-        let Ok(guard) = self.lifecycle_state_changed.0.lock() else {
-            return;
-        };
-        if *guard != seen_seq {
-            return;
-        }
-        let _ = self.lifecycle_state_changed.1.wait_timeout(guard, timeout);
+        sandproof_api::admission::without_current_request_permit(|| {
+            let Ok(guard) = self.lifecycle_state_changed.0.lock() else {
+                return;
+            };
+            if *guard != seen_seq {
+                return;
+            }
+            let _ = self.lifecycle_state_changed.1.wait_timeout(guard, timeout);
+        });
     }
 
     pub fn mark_observer_active(&self) {
@@ -641,13 +648,15 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             return;
         }
         let wait_for = self.config.poll_interval.min(remaining);
-        let (lock, condvar) = &*self.lifecycle_state_changed;
-        if let Ok(guard) = lock.lock() {
-            let seq = *guard;
-            let _ = condvar.wait_timeout_while(guard, wait_for, |current| *current == seq);
-        } else {
-            std::thread::sleep(wait_for);
-        }
+        sandproof_api::admission::without_current_request_permit(|| {
+            let (lock, condvar) = &*self.lifecycle_state_changed;
+            if let Ok(guard) = lock.lock() {
+                let seq = *guard;
+                let _ = condvar.wait_timeout_while(guard, wait_for, |current| *current == seq);
+            } else {
+                std::thread::sleep(wait_for);
+            }
+        });
     }
     /// Trusted assembly explicitly stops new creates; public callers never
     /// choose a host or issue a retention lane.
@@ -743,11 +752,30 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
     /// Shared authority faults stop the scan. Unknown host work stays pending.
     pub fn reconcile_once(&self) -> Result<usize, PortError> {
         let now = self.now()?;
-        self.authority
-            .lock()
-            .map_err(|_| PortError::OutcomeUnknown)?
-            .expire_current(now)
-            .map_err(authority_error)?;
+        let expired_sessions: Vec<sandproof_protocol::lifecycle::SessionId> = {
+            let mut authority = self
+                .authority
+                .lock()
+                .map_err(|_| PortError::OutcomeUnknown)?;
+            let due = authority
+                .snapshot()
+                .map_err(authority_error)?
+                .sandboxes()
+                .iter()
+                .filter(|record| record.termination_due(now))
+                .filter_map(|record| {
+                    record
+                        .operations()
+                        .first()
+                        .map(|op| op.intent().request.binding.session.clone())
+                })
+                .collect::<Vec<_>>();
+            authority.expire_current(now).map_err(authority_error)?;
+            due
+        };
+        for session in &expired_sessions {
+            self.notify_session_state_changed(session);
+        }
         let completed = self.reconcile_lifecycle_once()?;
         // Only already-committed close work is sent here. New close admission
         // remains after publication reconciliation and its original pin veto.

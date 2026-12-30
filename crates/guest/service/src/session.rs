@@ -301,7 +301,7 @@ impl<M: MetadataSource> Session<M> {
         &self,
         identity: Option<(String, String)>,
         digest: [u8; 64],
-    ) -> Result<(String, String), ServiceError> {
+    ) -> Result<(String, String, GuestActivationIdentityDecision), ServiceError> {
         let metadata = self.metadata.fetch().await?;
         let metadata_instance_valid = !metadata.instance_id.is_empty()
             && !metadata.instance_id.contains('\0')
@@ -321,7 +321,7 @@ impl<M: MetadataSource> Session<M> {
             ),
             None => (false, false, false),
         };
-        match decide_guest_activation_identity(
+        let decision = decide_guest_activation_identity(
             metadata_instance_valid,
             metadata_template_valid,
             metadata_is_template_seal,
@@ -330,11 +330,12 @@ impl<M: MetadataSource> Session<M> {
             has_existing_identity,
             same_instance,
             same_template,
-        ) {
+        );
+        match decision {
             GuestActivationIdentityDecision::AcceptInitial
             | GuestActivationIdentityDecision::AcceptSameInstance
             | GuestActivationIdentityDecision::AcceptAuthorizedForkRotation => {
-                Ok((metadata.instance_id, metadata.template_id))
+                Ok((metadata.instance_id, metadata.template_id, decision))
             }
             GuestActivationIdentityDecision::RejectUnauthenticated => {
                 Err(ServiceError::Unauthenticated)
@@ -375,7 +376,8 @@ impl<M: MetadataSource> Session<M> {
                 Err(ServiceError::Unauthenticated)
             };
         }
-        let (instance, template) = self.verify_live_mmds_identity(identity, digest).await?;
+        let (instance, template, decision) =
+            self.verify_live_mmds_identity(identity, digest).await?;
         let timestamp_unix_ms = request.timestamp_unix_ms.take();
         let entropy_seed_hex = request.entropy_seed_hex.take();
         if timestamp_unix_ms == Some(0) {
@@ -389,7 +391,14 @@ impl<M: MetadataSource> Session<M> {
         let mut defaults = current
             .as_ref()
             .map_or_else(Defaults::default, |state| state.defaults.clone());
-        apply_defaults(&mut defaults, request, &instance, &template, self.limits)?;
+        apply_defaults(
+            &mut defaults,
+            request,
+            &instance,
+            &template,
+            decision,
+            self.limits,
+        )?;
         if let Some(seed) = entropy_seed.as_ref() {
             reseed_urandom(seed)?;
         }
@@ -595,6 +604,7 @@ fn apply_defaults(
     request: InitRequest,
     instance: &str,
     template: &str,
+    decision: GuestActivationIdentityDecision,
     limits: InitLimits,
 ) -> Result<(), ServiceError> {
     if let Some(user) = request.default_user.filter(|value| !value.is_empty()) {
@@ -604,7 +614,20 @@ fn apply_defaults(
         defaults.workdir = Some(workdir);
     }
     if let Some(env) = request.env_vars {
-        defaults.env = env;
+        match decision {
+            // Contract C1: on authorized fork rotation, preserve the parent
+            // VM's runtime environment and merge only caller-supplied overrides.
+            GuestActivationIdentityDecision::AcceptAuthorizedForkRotation => {
+                defaults.env.extend(env);
+            }
+            GuestActivationIdentityDecision::AcceptInitial
+            | GuestActivationIdentityDecision::AcceptSameInstance => {
+                defaults.env = env;
+            }
+            GuestActivationIdentityDecision::RejectUnauthenticated => {
+                return Err(ServiceError::Unauthenticated);
+            }
+        }
     }
     defaults
         .env
@@ -978,5 +1001,53 @@ mod tests {
                 .map(String::as_str),
             Some("child-2")
         );
+    }
+
+    #[tokio::test]
+    async fn fork_rotation_merges_env_vars_and_preserves_replace_on_same_instance() {
+        let parent_token = "parent-token-0123456789abcdef";
+        let child_token = "child-token-fedcba9876543210";
+        let meta = MockMetadata::new("parent-1", "tpl-1", parent_token);
+        let session = Session::new(meta, test_limits()).unwrap();
+
+        let parent_body = format!(
+            r#"{{"activationNonce":"n-parent","accessToken":"{parent_token}","envVars":{{"PARENT_ONLY":"keep","SHARED":"from-parent"}}}}"#
+        );
+        session.activate(parent_body.as_bytes()).await.unwrap();
+
+        // Same-instance reactivation replaces env_vars (non-fork contract).
+        let same_body = format!(
+            r#"{{"activationNonce":"n-same","accessToken":"{parent_token}","envVars":{{"PARENT_ONLY":"keep","SHARED":"from-same","EXTRA":"yes"}}}}"#
+        );
+        session.activate(same_body.as_bytes()).await.unwrap();
+        let replace_body = format!(
+            r#"{{"activationNonce":"n-replace","accessToken":"{parent_token}","envVars":{{"PARENT_ONLY":"keep","SHARED":"replaced"}}}}"#
+        );
+        session.activate(replace_body.as_bytes()).await.unwrap();
+        let permit = session.authorize(Some(parent_token)).await.unwrap();
+        assert!(!permit.defaults().env.contains_key("EXTRA"));
+        assert_eq!(
+            permit.defaults().env.get("SHARED").map(String::as_str),
+            Some("replaced")
+        );
+        drop(permit);
+
+        // Authorized fork rotation merges env_vars on top of parent's runtime env.
+        session.metadata.set(
+            "child-9",
+            "tpl-1",
+            Sha512::digest(child_token.as_bytes()).into(),
+        );
+        let child_body = format!(
+            r#"{{"activationNonce":"n-child-merge","accessToken":"{child_token}","envVars":{{"SHARED":"from-child","CHILD_ONLY":"added"}}}}"#
+        );
+        session.activate(child_body.as_bytes()).await.unwrap();
+        let permit = session.authorize(Some(child_token)).await.unwrap();
+        let env = &permit.defaults().env;
+        assert_eq!(env.get("PARENT_ONLY").map(String::as_str), Some("keep"));
+        assert_eq!(env.get("SHARED").map(String::as_str), Some("from-child"));
+        assert_eq!(env.get("CHILD_ONLY").map(String::as_str), Some("added"));
+        assert_eq!(env.get("E2B_SANDBOX_ID").map(String::as_str), Some("child-9"));
+        assert_eq!(env.get("E2B_TEMPLATE_ID").map(String::as_str), Some("tpl-1"));
     }
 }

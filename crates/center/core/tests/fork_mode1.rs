@@ -491,19 +491,16 @@ fn fork_pin_blocks_parent_cleaned_orders_pending_and_releases_on_refusal_or_chil
         SessionPhase::Terminating
     );
 
-    // pending_lifecycle() must order forked Create ahead of Destroy(parent).
+    // pending_lifecycle() must defer Destroy(parent) while the fork pin is active,
+    // emitting only the forked Create until the child releases the pin.
     let pending = s6.pending_lifecycle();
-    assert_eq!(pending.len(), 2);
+    assert_eq!(pending.len(), 1);
     assert!(matches!(
         pending[0].request.operation,
         LifecycleOperation::Create {
             fork_source: Some(_),
             ..
         }
-    ));
-    assert!(matches!(
-        pending[1].request.operation,
-        LifecycleOperation::Destroy {}
     ));
 
     // Parent cannot finalize Cleaned while pinned by child.
@@ -515,8 +512,15 @@ fn fork_pin_blocks_parent_cleaned_orders_pending_and_releases_on_refusal_or_chil
         s6.accept_lifecycle_terminal_observation(&parent_cleaned, 60),
         Err(DecisionError::Conflict)
     );
+    // Destroy(parent) MUST be deferred in pending_lifecycle() while the fork pin is active.
+    assert!(
+        !s6.pending_lifecycle()
+            .iter()
+            .any(|intent| intent == &destroy_parent_intent),
+        "Destroy(parent) must not be dispatched while an active fork pin references parent"
+    );
 
-    // Path A: Child records CreateRefusal -> pin releases -> parent can finalize Cleaned.
+    // Path A: Child records CreateRefusal -> pin releases -> parent Destroy emits and finalizes Cleaned.
     let refusal = CreateObservation {
         request: child_intent.clone(),
         current_request: child_intent.clone(),
@@ -528,6 +532,13 @@ fn fork_pin_blocks_parent_cleaned_orders_pending_and_releases_on_refusal_or_chil
     let (s7_refused, _) = s6.accept_lifecycle_create_refusal(&refusal).unwrap();
     assert!(s7_refused.is_valid());
     assert!(s7_refused.fork_snapshot_pins().is_empty());
+    assert!(
+        s7_refused
+            .pending_lifecycle()
+            .iter()
+            .any(|intent| intent == &destroy_parent_intent),
+        "Destroy(parent) must be emitted once fork pins are released"
+    );
     let s8_parent_done = s7_refused
         .accept_lifecycle_terminal_observation(&parent_cleaned, 70)
         .unwrap();

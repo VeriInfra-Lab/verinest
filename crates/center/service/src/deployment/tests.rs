@@ -1928,3 +1928,27 @@ fn whole_root_ledger_scenario(scenario: WholeRootLedgerScenario) {
         old_b
     );
 }
+
+#[test]
+fn deployment_supports_16mib_config_allow_non_loopback_and_scaled_admission() {
+    assert_eq!(CONFIG_BYTES, 16 * 1024 * 1024);
+
+    let fixture = Fixture::new();
+    let mut cfg = fixture.config.clone();
+    // Default rejects non-loopback bind.
+    cfg["bind"] = json!("0.0.0.0:18080");
+    assert!(matches!(
+        fixture.load(&cfg),
+        Err(AssemblyError::InvalidConfiguration)
+    ));
+    // Explicit allow_non_loopback_bind enables it.
+    cfg["allow_non_loopback_bind"] = json!(true);
+    // Omitting request_admission derives scaled defaults from max_sandboxes.
+    cfg.as_object_mut().unwrap().remove("request_admission");
+    let loaded = fixture.load(&cfg).unwrap();
+    let max_s = loaded.provisioning.center.bounds().max_sandboxes;
+    let expected = RequestAdmissionLimits::for_max_sandboxes(max_s);
+    assert!(expected.control_reserve >= usize::from(max_s).max(32));
+    assert!(expected.max_pending_requests >= (4 * usize::from(max_s) + expected.control_reserve).max(256));
+    assert_eq!(loaded.bind.to_string(), "0.0.0.0:18080");
+}

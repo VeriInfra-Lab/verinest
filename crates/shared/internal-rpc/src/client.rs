@@ -75,7 +75,6 @@ impl RegisteredEndpoint {
     }
 }
 
-const DEFAULT_MAX_POOL_SIZE: usize = 64;
 const DEFAULT_CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
 type ClientTlsStream = tokio_rustls::client::TlsStream<TcpStream>;
@@ -111,7 +110,7 @@ struct StreamConnectionPool {
 
 impl StreamConnectionPool {
     fn new(limits: Limits) -> Self {
-        let max_size = limits.max_connections.min(DEFAULT_MAX_POOL_SIZE);
+        let max_size = limits.max_connections;
         let idle_timeout = limits
             .request_timeout
             .saturating_sub(Duration::from_millis(250))
@@ -120,7 +119,7 @@ impl StreamConnectionPool {
         Self {
             max_size,
             idle_timeout,
-            idle: Mutex::new(VecDeque::with_capacity(max_size)),
+            idle: Mutex::new(VecDeque::with_capacity(max_size.min(256))),
         }
     }
 
@@ -143,7 +142,7 @@ struct ConnectionPool {
 
 impl ConnectionPool {
     fn new(limits: Limits) -> Self {
-        let max_size = limits.max_connections.min(DEFAULT_MAX_POOL_SIZE);
+        let max_size = limits.control_connections();
         // Evict slightly ahead of the server's keep-alive header timeout to avoid
         // picking a connection that the peer is simultaneously closing.
         let idle_timeout = limits
@@ -154,7 +153,7 @@ impl ConnectionPool {
         Self {
             max_size,
             idle_timeout,
-            idle: Mutex::new(VecDeque::with_capacity(max_size)),
+            idle: Mutex::new(VecDeque::with_capacity(max_size.min(256))),
         }
     }
 
@@ -178,6 +177,7 @@ pub struct InternalClient {
     endpoint: RegisteredEndpoint,
     limits: Limits,
     calls: Arc<Semaphore>,
+    stream_calls: Arc<Semaphore>,
     pool: Arc<ConnectionPool>,
     stream_pool: Arc<StreamConnectionPool>,
 }
@@ -185,11 +185,21 @@ pub struct InternalClient {
 impl InternalClient {
     #[must_use]
     pub fn new(tls: ClientTls, endpoint: RegisteredEndpoint, limits: Limits) -> Self {
+        let (calls, stream_calls) = if limits.shared_single_slot() {
+            let shared = Arc::new(Semaphore::new(1));
+            (Arc::clone(&shared), shared)
+        } else {
+            (
+                Arc::new(Semaphore::new(limits.control_connections())),
+                Arc::new(Semaphore::new(limits.max_connections)),
+            )
+        };
         Self {
             tls,
             endpoint,
             limits,
-            calls: Arc::new(Semaphore::new(limits.max_connections)),
+            calls,
+            stream_calls,
             pool: Arc::new(ConnectionPool::new(limits)),
             stream_pool: Arc::new(StreamConnectionPool::new(limits)),
         }
@@ -197,7 +207,26 @@ impl InternalClient {
 
     #[must_use]
     pub fn active_calls(&self) -> usize {
-        self.limits.max_connections - self.calls.available_permits()
+        if Arc::ptr_eq(&self.calls, &self.stream_calls) {
+            1usize.saturating_sub(self.calls.available_permits())
+        } else {
+            self.active_control_calls()
+                .saturating_add(self.active_stream_calls())
+        }
+    }
+
+    #[must_use]
+    pub fn active_control_calls(&self) -> usize {
+        self.limits
+            .control_connections()
+            .saturating_sub(self.calls.available_permits())
+    }
+
+    #[must_use]
+    pub fn active_stream_calls(&self) -> usize {
+        self.limits
+            .max_connections
+            .saturating_sub(self.stream_calls.available_permits())
     }
 
     #[must_use]
@@ -372,29 +401,29 @@ impl InternalClient {
     pub(crate) async fn trim_pool_for_new_connection(&self) {
         let max_idle = self
             .limits
-            .max_connections
-            .saturating_sub(self.active_calls());
+            .control_connections()
+            .saturating_sub(self.active_control_calls());
         let mut dropped = false;
-        let mut total = 0usize;
-        if let Ok(guard) = self.pool.idle.lock() {
-            total += guard.len();
-        }
-        if let Ok(guard) = self.stream_pool.idle.lock() {
-            total += guard.len();
-        }
-        if total > max_idle {
-            let mut to_drop = total - max_idle;
-            if let Ok(mut guard) = self.pool.idle.lock() {
-                while to_drop > 0 && guard.pop_front().is_some() {
-                    to_drop -= 1;
-                    dropped = true;
-                }
+        if let Ok(mut guard) = self.pool.idle.lock() {
+            while guard.len() > max_idle && guard.pop_front().is_some() {
+                dropped = true;
             }
-            if let Ok(mut guard) = self.stream_pool.idle.lock() {
-                while to_drop > 0 && guard.pop_front().is_some() {
-                    to_drop -= 1;
-                    dropped = true;
-                }
+        }
+        if dropped {
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+        }
+    }
+
+    pub(crate) async fn trim_stream_pool_for_new_connection(&self) {
+        let max_idle = self
+            .limits
+            .max_connections
+            .saturating_sub(self.active_stream_calls());
+        let mut dropped = false;
+        if let Ok(mut guard) = self.stream_pool.idle.lock() {
+            while guard.len() > max_idle && guard.pop_front().is_some() {
+                dropped = true;
             }
         }
         if dropped {
@@ -601,4 +630,21 @@ fn response_requests_close(version: hyper::Version, headers: &hyper::HeaderMap) 
         return true;
     }
     version == hyper::Version::HTTP_10 && !has_keep_alive
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pools_scale_above_legacy_64_cap() {
+        let limits = Limits::new(128, Duration::from_secs(1), Duration::from_secs(5))
+            .unwrap()
+            .with_control_connections(80)
+            .unwrap();
+        let control_pool = ConnectionPool::new(limits);
+        let stream_pool = StreamConnectionPool::new(limits);
+        assert_eq!(control_pool.max_size, 80);
+        assert_eq!(stream_pool.max_size, 128);
+    }
 }

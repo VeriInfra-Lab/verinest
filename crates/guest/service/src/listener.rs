@@ -165,6 +165,93 @@ enum Outcome {
     Expired,
 }
 
+struct ActivityIo<I> {
+    inner: I,
+    idle_timeout: Duration,
+    idle_tx: watch::Sender<Instant>,
+}
+
+impl<I> ActivityIo<I> {
+    fn touch(&self) {
+        if let Some(next) = Instant::now().checked_add(self.idle_timeout) {
+            self.idle_tx.send_replace(next);
+        }
+    }
+}
+
+impl<I: AsyncRead + Unpin> AsyncRead for ActivityIo<I> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let poll = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(&poll, std::task::Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.touch();
+        }
+        poll
+    }
+}
+
+impl<I: AsyncWrite + Unpin> AsyncWrite for ActivityIo<I> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        let poll = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+        if matches!(&poll, std::task::Poll::Ready(Ok(n)) if *n > 0) {
+            self.touch();
+        }
+        poll
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> std::task::Poll<io::Result<usize>> {
+        let poll = std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        if matches!(&poll, std::task::Poll::Ready(Ok(n)) if *n > 0) {
+            self.touch();
+        }
+        poll
+    }
+}
+
+struct ActiveHandlerGuard {
+    active: Arc<std::sync::atomic::AtomicUsize>,
+    changed: Arc<tokio::sync::Notify>,
+    idle_timeout: Duration,
+    idle_tx: watch::Sender<Instant>,
+}
+
+impl Drop for ActiveHandlerGuard {
+    fn drop(&mut self) {
+        self.active
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        if let Some(next) = Instant::now().checked_add(self.idle_timeout) {
+            self.idle_tx.send_replace(next);
+        }
+        self.changed.notify_one();
+    }
+}
+
 async fn connection<I, H, F, E>(
     socket: I,
     handler: H,
@@ -180,6 +267,12 @@ where
 {
     let abandoned = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let observed = Arc::clone(&abandoned);
+    let (idle_tx, mut idle_rx) = watch::channel(deadline);
+    let idle_tx_for_io = idle_tx.clone();
+    let active_handlers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let active_changed = Arc::new(tokio::sync::Notify::new());
+    let active_handlers_svc = Arc::clone(&active_handlers);
+    let active_changed_svc = Arc::clone(&active_changed);
     let mut builder = http1::Builder::new();
     builder
         .timer(TokioTimer::new())
@@ -188,11 +281,22 @@ where
         .header_read_timeout(limits.header_timeout);
     let service = service_fn(move |request: Request<hyper::body::Incoming>| {
         let observed = Arc::clone(&observed);
+        let active = Arc::clone(&active_handlers_svc);
+        let changed = Arc::clone(&active_changed_svc);
+        let idle_tx = idle_tx.clone();
+        active.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let guard = ActiveHandlerGuard {
+            active,
+            changed,
+            idle_timeout: limits.connection_timeout,
+            idle_tx,
+        };
         let future = handler(
             request
                 .map(|body| Body::new(rejection::ObservedBody::new(body, Arc::clone(&observed)))),
         );
         async move {
+            let _active_guard = guard;
             let mut response = future.await.map_err(HandlerFailure)?;
             if observed.load(std::sync::atomic::Ordering::Acquire) {
                 // Never let unread bytes become another application request.
@@ -208,24 +312,47 @@ where
     // BytesMut capacity subsequently offered to poll_read. Buffer reclaim can
     // expose 24 KiB with a 16 KiB budget and make valid uploads fail their frame
     // guard. Cap the original socket read, without enlarging any body budget.
+    let socket = ActivityIo {
+        inner: socket,
+        idle_timeout: limits.connection_timeout,
+        idle_tx: idle_tx_for_io,
+    };
     let socket = read_cap::ReadCap::new(socket, limits.buffer_bytes);
     let socket = rejection::ClosingIo::new(socket, abandoned, limits, deadline);
     let connection = builder.serve_connection(TokioIo::new(socket), service);
     tokio::pin!(connection);
-    if *stopped.borrow() {
+    let mut shutting_down = *stopped.borrow();
+    if shutting_down {
         connection.as_mut().graceful_shutdown();
-    } else {
+    }
+    loop {
+        let is_active = active_handlers.load(std::sync::atomic::Ordering::Acquire) > 0;
+        let current_deadline = *idle_rx.borrow_and_update();
+        let idle_sleep = async {
+            if is_active {
+                std::future::pending::<()>().await;
+            } else {
+                tokio::time::sleep_until(current_deadline).await;
+            }
+        };
+        let wait_stop = async {
+            if shutting_down {
+                std::future::pending::<()>().await;
+            } else {
+                let _ = stopped.changed().await;
+            }
+        };
         tokio::select! {
             biased;
-            () = tokio::time::sleep_until(deadline) => return Outcome::Expired,
-            _ = stopped.changed() => connection.as_mut().graceful_shutdown(),
             result = &mut connection => return outcome(&result),
+            () = wait_stop => {
+                shutting_down = true;
+                connection.as_mut().graceful_shutdown();
+            }
+            Ok(()) = idle_rx.changed() => {}
+            () = active_changed.notified() => {}
+            () = idle_sleep => return Outcome::Expired,
         }
-    }
-    tokio::select! {
-        biased;
-        () = tokio::time::sleep_until(deadline) => Outcome::Expired,
-        result = connection => outcome(&result),
     }
 }
 

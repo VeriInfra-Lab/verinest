@@ -277,6 +277,46 @@ async fn slow_response_consumer_cannot_retain_connection_or_payload_past_deadlin
     assert!(response.len() <= 128);
 }
 
+#[tokio::test(start_paused = true)]
+async fn long_running_handler_outlives_idle_connection_timeout() {
+    let (mut client, socket) = tokio::io::duplex(4096);
+    let (_stop, stopped) = watch::channel(false);
+    let entered = Arc::new(Semaphore::new(0));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let noticed = entered.clone();
+    let wait_release = release.clone();
+    let conn_timeout = limits().connection_timeout;
+    let task = tokio::spawn(connection(
+        socket,
+        move |_| {
+            let noticed = noticed.clone();
+            let wait_release = wait_release.clone();
+            async move {
+                noticed.add_permits(1);
+                wait_release.notified().await;
+                Ok::<_, Infallible>(Response::new(Body::from("long-ok")))
+            }
+        },
+        limits(),
+        Instant::now() + conn_timeout,
+        stopped,
+    ));
+    client
+        .write_all(b"GET /long HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    entered.acquire().await.unwrap().forget();
+    // Advance well past multiple connection_timeout windows (e.g. 10x = 100s).
+    tokio::time::advance(conn_timeout * 10).await;
+    tokio::task::yield_now().await;
+    assert!(!task.is_finished(), "active handler must not be cut by idle timeout");
+    release.notify_one();
+    let mut response = Vec::new();
+    client.read_to_end(&mut response).await.unwrap();
+    assert!(response.ends_with(b"\r\n\r\nlong-ok"));
+    assert_eq!(task.await.unwrap(), Outcome::Completed);
+}
+
 struct Dropped(Arc<AtomicUsize>);
 impl Drop for Dropped {
     fn drop(&mut self) {

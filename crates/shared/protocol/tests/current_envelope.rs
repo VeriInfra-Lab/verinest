@@ -266,15 +266,29 @@ fn unload_outcomes_are_exclusive_and_old_optional_shape_is_rejected() {
             phase,
             unload_outcome: Some(observation.outcome.clone()),
             create_refusal: None,
+            auto_resume: true,
         };
         let public = serde_json::to_value(&view).unwrap();
         assert!(public.get("unloaded").is_none());
+        assert_eq!(public["auto_resume"], serde_json::Value::Bool(true));
         assert_eq!(
             serde_json::from_value::<sandproof_protocol::lifecycle::PublicSessionView>(
                 public.clone()
             )
             .unwrap(),
             view
+        );
+        let mut legacy_no_auto_resume = public.clone();
+        legacy_no_auto_resume
+            .as_object_mut()
+            .unwrap()
+            .remove("auto_resume");
+        assert!(
+            !serde_json::from_value::<sandproof_protocol::lifecycle::PublicSessionView>(
+                legacy_no_auto_resume
+            )
+            .unwrap()
+            .auto_resume
         );
         let mut old_public = public;
         old_public.as_object_mut().unwrap().remove("unload_outcome");

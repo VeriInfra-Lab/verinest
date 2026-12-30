@@ -139,20 +139,29 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
         let started = timing_log_enabled().then(Instant::now);
         let result = (|| {
             let owner = tenant_id(owner)?;
-            let intent = self
-                .authority
-                .lock()
-                .map_err(|_| PortError::OutcomeUnknown)?
-                .accept_public_fork(
-                    &owner,
-                    parent_session,
-                    request,
-                    (&self.config).into(),
-                    || self.now(),
-                )?;
-            self.notify_session_state_changed(&intent.request.binding.session);
-            self.wake_lifecycle();
-            Ok(acceptance(intent))
+            self.fork_lifecycle_with_retry(
+                &owner,
+                &parent_session,
+                || {
+                    self.authority
+                        .lock()
+                        .map_err(|_| PortError::OutcomeUnknown)?
+                        .accept_public_fork(
+                            &owner,
+                            parent_session.clone(),
+                            request,
+                            (&self.config).into(),
+                            || self.now(),
+                        )
+                },
+                || {
+                    self.authority
+                        .lock()
+                        .ok()?
+                        .parent_fork_resources(&owner, &parent_session)
+                },
+                || self.snapshot(),
+            )
         })();
         log_timing("fork_lifecycle", started, result.is_ok());
         result
@@ -580,6 +589,7 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
         ) {
             return Err(PortError::Busy);
         }
+        let auto_resume = authority.public_lifecycle_auto_resume(owner, session);
         Ok(Some(PublicSessionView {
             session: session.clone(),
             operation: current.request.binding.key.clone(),
@@ -587,6 +597,7 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
             phase: PublicSessionPhase::Running,
             unload_outcome: None,
             create_refusal: None,
+            auto_resume,
         }))
     }
 
@@ -893,6 +904,66 @@ impl<H: HostPort, T: TemplateProvider> LifecyclePort for CenterPort<SharedBusine
 }
 
 impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H, T> {
+    pub(crate) fn fork_lifecycle_with_retry<F, R, S>(
+        &self,
+        _owner: &sandproof_protocol::TenantId,
+        _parent_session: &SessionId,
+        mut attempt_accept: F,
+        parent_resources: R,
+        snapshot_state: S,
+    ) -> Result<PublicAcceptance, PortError>
+    where
+        F: FnMut() -> Result<AcceptedLifecycleIntent, PortError>,
+        R: Fn() -> Option<sandproof_protocol::internal::lifecycle::Resources>,
+        S: Fn() -> Result<sandproof_center_core::CenterState, PortError>,
+    {
+        const RECENT_UNLOAD_GRACE_MS: u64 = 60_000;
+        const CAPACITY_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(8);
+        const INITIAL_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
+        const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_millis(200);
+
+        let mut deadline: Option<Instant> = None;
+        let mut backoff = INITIAL_BACKOFF;
+        loop {
+            let seen_seq = self.lifecycle_state_seq();
+            match attempt_accept() {
+                Ok(intent) => {
+                    self.notify_session_state_changed(&intent.request.binding.session);
+                    self.wake_lifecycle();
+                    return Ok(acceptance(intent));
+                }
+                Err(PortError::QuotaExceeded) if self.observer_active() => {
+                    let now_ms = self.now()?;
+                    let Some(resources) = parent_resources() else {
+                        return Err(PortError::QuotaExceeded);
+                    };
+                    let should_retry = snapshot_state().is_ok_and(|state| {
+                        should_retry_create_after_quota_exceeded(
+                            &state,
+                            resources,
+                            now_ms,
+                            RECENT_UNLOAD_GRACE_MS,
+                        )
+                    });
+                    if !should_retry {
+                        return Err(PortError::QuotaExceeded);
+                    }
+                    let dl =
+                        *deadline.get_or_insert_with(|| Instant::now() + CAPACITY_RETRY_WINDOW);
+                    let now = Instant::now();
+                    if now >= dl {
+                        return Err(PortError::QuotaExceeded);
+                    }
+                    self.request_observation_refresh();
+                    self.wake_observer();
+                    self.wait_for_lifecycle_state_change(seen_seq, (dl - now).min(backoff));
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     pub(crate) fn create_lifecycle_with_retry<F, S>(
         &self,
         parameters: &sandproof_protocol::lifecycle::CreateParameters,

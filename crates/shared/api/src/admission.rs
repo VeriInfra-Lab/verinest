@@ -1,5 +1,6 @@
 //! Bounded blocking-work admission, not lifecycle authority or a work queue.
-use std::sync::Arc;
+use std::cell::RefCell;
+use std::sync::{Arc, Mutex};
 
 use serde::Deserialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -23,6 +24,18 @@ impl Default for RequestAdmissionLimits {
 }
 
 impl RequestAdmissionLimits {
+    /// Derive scaled admission limits from the deployment's `max_sandboxes`.
+    #[must_use]
+    pub fn for_max_sandboxes(max_sandboxes: u16) -> Self {
+        let max_s = usize::from(max_sandboxes);
+        let control_reserve = max_s.max(32);
+        let max_pending_requests = (4 * max_s + control_reserve).max(256).min(8192);
+        Self {
+            max_pending_requests,
+            control_reserve: control_reserve.min(max_pending_requests.saturating_sub(1)),
+        }
+    }
+
     /// # Errors
     /// Rejects zero/absent reserve and an excessive blocking-task envelope.
     pub fn validate(self) -> Result<(), &'static str> {
@@ -38,7 +51,7 @@ impl RequestAdmissionLimits {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RequestClass {
     Ordinary,
     Control,
@@ -58,7 +71,77 @@ pub struct RequestAdmission {
 /// Clone the Arc into blocking work before dispatch. Dropping an HTTP future
 /// then cannot release the permit while physical work still runs/waits.
 pub struct RequestLease {
-    _permit: OwnedSemaphorePermit,
+    permit: Mutex<Option<OwnedSemaphorePermit>>,
+    primary: Arc<Semaphore>,
+    fallback: Option<Arc<Semaphore>>,
+}
+
+thread_local! {
+    static CURRENT_LEASE: RefCell<Option<Arc<RequestLease>>> = const { RefCell::new(None) };
+}
+
+pub struct CurrentLeaseGuard {
+    previous: Option<Arc<RequestLease>>,
+}
+
+impl Drop for CurrentLeaseGuard {
+    fn drop(&mut self) {
+        let prev = self.previous.take();
+        CURRENT_LEASE.with(|slot| {
+            *slot.borrow_mut() = prev;
+        });
+    }
+}
+
+/// Bind `lease` as the current blocking thread's active admission lease so
+/// pure sleep/wait loops may temporarily release its semaphore permit.
+#[must_use]
+pub fn enter_request_lease(lease: Arc<RequestLease>) -> CurrentLeaseGuard {
+    let previous = CURRENT_LEASE.with(|slot| slot.borrow_mut().replace(lease));
+    CurrentLeaseGuard { previous }
+}
+
+/// Temporarily drop the current thread's `RequestAdmission` permit while
+/// executing a pure wait/sleep closure (no locks held, no Host I/O running),
+/// and attempt a non-blocking re-acquire upon wakeup.
+pub fn without_current_request_permit<R>(work: impl FnOnce() -> R) -> R {
+    struct ReacquireGuard {
+        lease: Option<Arc<RequestLease>>,
+    }
+    impl Drop for ReacquireGuard {
+        fn drop(&mut self) {
+            if let Some(lease) = self.lease.take() {
+                let reacquired = Arc::clone(&lease.primary)
+                    .try_acquire_owned()
+                    .ok()
+                    .or_else(|| {
+                        lease
+                            .fallback
+                            .as_ref()
+                            .and_then(|pool| Arc::clone(pool).try_acquire_owned().ok())
+                    });
+                if let Some(permit) = reacquired
+                    && let Ok(mut guard) = lease.permit.lock()
+                    && guard.is_none()
+                {
+                    *guard = Some(permit);
+                }
+            }
+        }
+    }
+    let lease = CURRENT_LEASE.with(|slot| slot.borrow().clone());
+    let guard = lease.and_then(|lease| {
+        let dropped = lease
+            .permit
+            .lock()
+            .ok()
+            .and_then(|mut permit| permit.take())?;
+        drop(dropped);
+        Some(ReacquireGuard { lease: Some(lease) })
+    });
+    let result = work();
+    drop(guard);
+    result
 }
 
 impl Default for RequestAdmission {
@@ -86,18 +169,32 @@ impl RequestAdmission {
         }
     }
 
-    /// No task or waiter is created on rejection. Ordinary requests cannot
-    /// consume control slots; no public request can consume the background slot.
-    #[must_use]
-    pub fn try_acquire(&self, class: RequestClass) -> Option<Arc<RequestLease>> {
+    fn try_acquire_permit(&self, class: RequestClass) -> Option<OwnedSemaphorePermit> {
         let acquire = |pool: &Arc<Semaphore>| Arc::clone(pool).try_acquire_owned().ok();
-        let permit = match class {
+        match class {
             RequestClass::Ordinary => acquire(&self.ordinary),
             RequestClass::Control => acquire(&self.ordinary).or_else(|| acquire(&self.control)),
             RequestClass::Background => acquire(&self.background),
             RequestClass::Material => acquire(&self.material),
-        }?;
-        Some(Arc::new(RequestLease { _permit: permit }))
+        }
+    }
+
+    /// No task or waiter is created on rejection. Ordinary requests cannot
+    /// consume control slots; no public request can consume the background slot.
+    #[must_use]
+    pub fn try_acquire(&self, class: RequestClass) -> Option<Arc<RequestLease>> {
+        let permit = self.try_acquire_permit(class)?;
+        let (primary, fallback) = match class {
+            RequestClass::Ordinary => (Arc::clone(&self.ordinary), None),
+            RequestClass::Control => (Arc::clone(&self.ordinary), Some(Arc::clone(&self.control))),
+            RequestClass::Background => (Arc::clone(&self.background), None),
+            RequestClass::Material => (Arc::clone(&self.material), None),
+        };
+        Some(Arc::new(RequestLease {
+            permit: Mutex::new(Some(permit)),
+            primary,
+            fallback,
+        }))
     }
 }
 
@@ -142,5 +239,45 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn for_max_sandboxes_scales_control_and_pending_budgets() {
+        let small = RequestAdmissionLimits::for_max_sandboxes(8);
+        assert!(small.validate().is_ok());
+        assert!(small.control_reserve >= 32);
+        assert!(small.max_pending_requests >= 256);
+
+        let large = RequestAdmissionLimits::for_max_sandboxes(64);
+        assert!(large.validate().is_ok());
+        assert!(large.control_reserve >= 64);
+        assert!(large.max_pending_requests >= 4 * 64 + large.control_reserve);
+
+        let xlarge = RequestAdmissionLimits::for_max_sandboxes(256);
+        assert!(xlarge.validate().is_ok());
+        assert!(xlarge.control_reserve >= 256);
+        assert!(xlarge.max_pending_requests >= 4 * 256 + xlarge.control_reserve);
+    }
+
+    #[test]
+    fn without_current_request_permit_releases_slot_during_wait() {
+        let budget = RequestAdmission::new(RequestAdmissionLimits {
+            max_pending_requests: 2,
+            control_reserve: 1,
+        })
+        .unwrap();
+        let lease = budget.try_acquire(RequestClass::Ordinary).unwrap();
+        assert!(budget.try_acquire(RequestClass::Ordinary).is_none());
+        let _guard = enter_request_lease(Arc::clone(&lease));
+        let acquired_during_wait = without_current_request_permit(|| {
+            let sibling = budget.try_acquire(RequestClass::Ordinary);
+            assert!(sibling.is_some(), "permit must be free while waiting");
+            sibling.is_some()
+        });
+        assert!(acquired_during_wait);
+        drop(_guard);
+        drop(lease);
+        // After both release, the single Ordinary permit is available again.
+        assert!(budget.try_acquire(RequestClass::Ordinary).is_some());
     }
 }
