@@ -389,13 +389,20 @@ async fn silent_connect_stream_outlives_2_5x_idle_timeout_and_completes() {
     let final_wait = Arc::clone(&release_final);
     let task = tokio::spawn(connection(
         socket,
-        move |_| {
+        move |req| {
             let sent_notify = Arc::clone(&sent_notify);
             let final_wait = Arc::clone(&final_wait);
             async move {
+                // Drain request body like real POST /process.Process/Start so
+                // ObservedBody completes cleanly rather than triggering ClosingIo.
+                let _ = http_body_util::BodyExt::collect(req.into_body())
+                    .await
+                    .unwrap();
                 let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, io::Error>>(2);
                 tokio::spawn(async move {
-                    tx.send(Ok(Bytes::from_static(b"start-frame"))).await.unwrap();
+                    tx.send(Ok(Bytes::from_static(b"start-frame")))
+                        .await
+                        .unwrap();
                     sent_notify.notify_one();
                     final_wait.notified().await;
                     tx.send(Ok(Bytes::from_static(b"-final-frame")))
