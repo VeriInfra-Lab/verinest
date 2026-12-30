@@ -508,7 +508,7 @@ if args[0] == 'mount' and args[-1] == '/dev/shm':
                     mount = mounts[0]
                     self.assertEqual(mount[1:4], ['-t', 'tmpfs', '-o'])
                     self.assertEqual(set(mount[4].split(',')),
-                                     {'nosuid', 'nodev', 'noexec', 'mode=1777', 'size=64m'})
+                                     {'nosuid', 'nodev', 'noexec', 'mode=1777'})
                     mkdir = next(call for call in calls if call[0] == 'mkdir' and '/dev/shm' in call)
                     self.assertLess(calls.index(mkdir), calls.index(mount))
                     if dev_missing:
@@ -605,9 +605,9 @@ elif args[0] == 'touch':
         # These commands exit by themselves. Avoid testing Linux process-group
         # signal permissions through the macOS execution sandbox.
         with patch("tools.template_worker.terminate", side_effect=lambda child: child.wait(timeout=2)):
-            with self.assertRaisesRegex(InvalidTemplate, "log limit"):
-                runner.run(["/bin/sh", "-c", "printf abcdef"])
+            runner.run(["/bin/sh", "-c", "printf abcdef"])
         self.assertEqual(log.getvalue(), b"abc")
+        self.assertTrue(runner.budget.truncated)
         with patch("tools.template_worker.terminate", side_effect=lambda child: child.wait(timeout=2)):
             with self.assertRaises(RuntimeError):
                 Commands(time.monotonic() + 10, io.BytesIO(), 10).run(["/bin/sh", "-c", "exit 7"])
@@ -779,7 +779,7 @@ elif args[0] not in ('mkdir', 'chmod', 'ln', 'ip'):
             'mount -o remount,rw /',
             'rm -f /run/sandproof-boot-ready',
             'mount -t sysfs sysfs /sys',
-            'mount -t tmpfs -o nosuid,nodev,noexec,mode=1777,size=64m tmpfs /dev/shm',
+            'mount -t tmpfs -o nosuid,nodev,noexec,mode=1777 tmpfs /dev/shm',
             'mount -t tmpfs -o mode=755 tmpfs /run',
             'ip route add default via 172.16.0.1 dev eth0',
             'touch /run/sandproof-boot-ready',

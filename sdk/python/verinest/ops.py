@@ -44,12 +44,18 @@ DEFAULT_UID_BASE = 3200000
 DEFAULT_CENTER_UID = 64001
 DEFAULT_REDIS_UID = 64002
 DEFAULT_REDIS_OPERATION_TIMEOUT_MS = 5000
-MAX_PREWARM_POOL_SIZE = 64
-DEFAULT_OPERATIONS_PER_SANDBOX = 8
+MAX_PREWARM_POOL_SIZE = 256
+DEFAULT_MAX_PREWARM_POOL_SIZE = 64
+DEFAULT_OPERATIONS_PER_SANDBOX = 32
 MIN_OPERATIONS_PER_SANDBOX = 8
 MAX_OPERATIONS_PER_SANDBOX = 128
 DEFAULT_MAX_TRANSFERS_PER_VM = 16
 MIN_MAX_TRANSFERS_PER_VM = 2
+DEFAULT_RESULT_RETENTION_MS = 15_000
+DEFAULT_MAX_TIMEOUT_SECS = 3600
+DEFAULT_MAX_TEMPLATE_SIZE_GIB = 12
+MIN_MAX_TEMPLATES = 2
+MAX_MAX_TEMPLATES = 256
 DEFAULT_RETRY_LIMIT = 3
 SCALAR_BYTES = 4096
 OPTIONS_BYTES = 65536
@@ -98,6 +104,7 @@ CENTER_TOP_LEVEL_KEYS = frozenset(
 )
 CENTER_OPTIONAL_TOP_LEVEL_KEYS = frozenset(
     {
+        "allow_non_loopback_bind",
         "branching",
         "checkpoint_save",
         "whole_machine_branch_lifecycle",
@@ -1508,6 +1515,7 @@ def compute_host_capacity_budget(
         211 + 256 * 1024 + max_active * SCALAR_BYTES + inbox_sql_bytes + source_work_sql_bytes
     )
     max_sql_bytes = max(256 * MIB, _ceil_mib(fixed_sql_upper + live_budget * lease))
+    max_sql_value_bytes = min(MAX_BLOCK_BYTES, max(16 * MIB, _ceil_mib(inbox_sql_bytes)))
 
     page = 4096
     logical_db = max_sql_bytes + 2 * max_checkpoint_bytes + 2 * max_tail_bytes
@@ -1533,6 +1541,7 @@ def compute_host_capacity_budget(
         "checkpoint_scratch_bytes": checkpoint_scratch_bytes,
         "max_sql_rows": max_sql_rows,
         "max_sql_bytes": max_sql_bytes,
+        "max_sql_value_bytes": max_sql_value_bytes,
         "inbox_sql_bytes": inbox_sql_bytes,
         "source_work_sql_bytes": source_work_sql_bytes,
         "max_database_bytes": max_database_bytes,
@@ -1545,6 +1554,28 @@ def compute_host_capacity_budget(
     }
 
 
+def center_bounds_required_bytes(
+    *,
+    max_nodes: int = 1,
+    max_templates_per_node: int = 2,
+    max_sandboxes: int,
+    operations_per_sandbox: int,
+    max_options_bytes: int = 4096,
+) -> int:
+    """Mirror ``Bounds::required_block_bytes`` in ``crates/center/core/src/model.rs``."""
+    per_sandbox = (
+        max_options_bytes * 8
+        + operations_per_sandbox * (8192 + 128)
+        + 8192
+        + RESULT_CONFIRMATION_BODY_BYTES
+        + RENEWAL_CONFIRMATION_BODY_BYTES
+        + TERMINAL_RESULT_BODY_BYTES
+        + 256
+    )
+    per_node = 4096 + max_templates_per_node * 512 + max_sandboxes * RETENTION_LANE_BYTES
+    return max_sandboxes * per_sandbox + max_nodes * per_node + max_sandboxes * 256 + 8192
+
+
 def center_required_bytes(
     *,
     max_sandboxes: int,
@@ -1554,26 +1585,52 @@ def center_required_bytes(
     max_templates_per_node: int = 2,
     tenants_count: int = 1,
 ) -> int:
-    """Mirror ``Bounds::required_block_bytes + CenterState::lifecycle_required_bytes``."""
-    per_op_block = max_options_bytes * 4 + 8192 + 128
-    per_sandbox_block = (
-        operations_per_sandbox * per_op_block
-        + 8192
-        + RESULT_CONFIRMATION_BODY_BYTES
-        + RENEWAL_CONFIRMATION_BODY_BYTES
-        + TERMINAL_RESULT_BODY_BYTES
-        + 256
+    """Mirror ``CenterState::required_authority_bytes`` in ``crates/center/core/src/{model,lifecycle}.rs``."""
+    bounds_bytes = center_bounds_required_bytes(
+        max_nodes=max_nodes,
+        max_templates_per_node=max_templates_per_node,
+        max_sandboxes=max_sandboxes,
+        operations_per_sandbox=operations_per_sandbox,
+        max_options_bytes=max_options_bytes,
     )
-    per_node_block = 4096 + max_templates_per_node * 512 + max_sandboxes * RETENTION_LANE_BYTES
-    required_block_bytes = max_sandboxes * per_sandbox_block + max_nodes * per_node_block + 8192
+    lifecycle_bytes = tenants_count * (2 * 512) + 8192
+    return bounds_bytes + lifecycle_bytes
 
-    per_op_lifecycle = max_options_bytes * 8 + 32768
-    lifecycle_required_bytes = (
-        max_sandboxes * (operations_per_sandbox * per_op_lifecycle + 8192)
-        + tenants_count * (2 * 512)
-        + 8192
-    )
-    return required_block_bytes + lifecycle_required_bytes
+
+def _default_max_options_bytes(inbox_sessions: int) -> int:
+    """Adaptively shrink default max_options_bytes when inbox_sessions > 64."""
+    return 1024 if inbox_sessions > 64 else 4096
+
+
+def _default_retention_slots(
+    max_active: int,
+    *,
+    operations_per_sandbox: int,
+    max_options_bytes: int | None = None,
+    max_templates_per_node: int = 2,
+) -> int:
+    """Default retention_slots = max(max_active * 4, 64), clamped to the 64 MiB byte budget."""
+    target = max(max_active * 4, 64)
+    for candidate in range(target, max_active - 1, -1):
+        eff_opts = (
+            _default_max_options_bytes(candidate)
+            if max_options_bytes is None
+            else int(max_options_bytes)
+        )
+        c_bytes = center_required_bytes(
+            max_sandboxes=candidate,
+            operations_per_sandbox=operations_per_sandbox,
+            max_options_bytes=eff_opts,
+            max_templates_per_node=max_templates_per_node,
+        )
+        h_bytes = host_inbox_required_bytes(
+            max_sessions=candidate,
+            max_operations_per_session=operations_per_sandbox,
+            max_options_bytes=eff_opts,
+        )
+        if c_bytes <= MAX_BLOCK_BYTES and h_bytes <= MAX_BLOCK_BYTES:
+            return candidate
+    return max_active
 
 
 def host_inbox_required_bytes(
@@ -1707,36 +1764,88 @@ def build_host_config(
     template_user: str = "root",
     template_workdir: str = "/root",
     template_snapshot_dir: Path | None = None,
+    template_cache_dir: Path | None = None,
     prewarm_pool_size: int | None = None,
     enable_memory_diff: bool | None = None,
     operations_per_sandbox: int = DEFAULT_OPERATIONS_PER_SANDBOX,
     max_transfers_per_vm: int = DEFAULT_MAX_TRANSFERS_PER_VM,
-    max_options_bytes: int = 4096,
+    max_options_bytes: int | None = None,
     max_templates: int | None = None,
-    max_timeout_secs: int = 300,
+    max_template_size_gib: int = DEFAULT_MAX_TEMPLATE_SIZE_GIB,
+    max_vm_memory_mib: int | None = None,
+    max_vm_disk_gib: int | None = None,
+    rootfs_budget_gib: int | None = None,
+    material_quota_gib: int | None = None,
+    max_timeout_secs: int = DEFAULT_MAX_TIMEOUT_SECS,
 ) -> dict[str, Any]:
     """Generate a complete ``host.json`` matching ``crates/host/server/src/linux/host_entry/configuration.rs``."""
     effective_ops_per_sandbox = _validate_operations_per_sandbox(operations_per_sandbox)
     effective_max_transfers_per_vm = _validate_max_transfers_per_vm(max_transfers_per_vm)
-    effective_max_options_bytes = int(max_options_bytes)
-    if effective_max_options_bytes < 1 or effective_max_options_bytes > OPTIONS_BYTES:
-        raise ValueError(
-            f"max_options_bytes must be in 1..={OPTIONS_BYTES}, got {effective_max_options_bytes}"
-        )
     effective_max_timeout_secs = int(max_timeout_secs)
     if effective_max_timeout_secs < 300:
         raise ValueError(f"max_timeout_secs must be >= 300, got {effective_max_timeout_secs}")
     effective_max_templates = 2 if max_templates is None else int(max_templates)
-    if effective_max_templates < 1 or effective_max_templates > 1024:
+    if isinstance(max_templates, bool) or not (MIN_MAX_TEMPLATES <= effective_max_templates <= MAX_MAX_TEMPLATES):
         raise ValueError(
-            f"max_templates must be in 1..=1024, got {effective_max_templates}"
+            f"max_templates must be in {MIN_MAX_TEMPLATES}..={MAX_MAX_TEMPLATES}, got {max_templates!r}"
         )
+    if isinstance(max_template_size_gib, bool) or int(max_template_size_gib) < 1:
+        raise ValueError(f"max_template_size_gib must be >= 1, got {max_template_size_gib!r}")
+    effective_max_template_size_gib = int(max_template_size_gib)
+    if vcpu_count <= 0:
+        raise ValueError(f"vcpu_count must be positive, got {vcpu_count}")
+    if memory_mib < 128:
+        raise ValueError(f"memory_mib must be >= 128, got {memory_mib}")
+    if max_vm_memory_mib is not None:
+        if isinstance(max_vm_memory_mib, bool) or int(max_vm_memory_mib) < max(128, memory_mib):
+            raise ValueError(
+                f"max_vm_memory_mib must be >= max(128, memory_mib={memory_mib}), got {max_vm_memory_mib!r}"
+            )
+        effective_max_vm_memory_mib = int(max_vm_memory_mib)
+    else:
+        effective_max_vm_memory_mib = memory_mib
+    if max_vm_disk_gib is not None:
+        if isinstance(max_vm_disk_gib, bool) or int(max_vm_disk_gib) < 1:
+            raise ValueError(f"max_vm_disk_gib must be >= 1, got {max_vm_disk_gib!r}")
+        effective_max_vm_disk_gib: int | None = int(max_vm_disk_gib)
+    else:
+        effective_max_vm_disk_gib = None
+    if rootfs_budget_gib is not None:
+        if isinstance(rootfs_budget_gib, bool) or int(rootfs_budget_gib) < 1:
+            raise ValueError(f"rootfs_budget_gib must be >= 1, got {rootfs_budget_gib!r}")
+        effective_rootfs_budget_gib: int | None = int(rootfs_budget_gib)
+    else:
+        effective_rootfs_budget_gib = None
+    if material_quota_gib is not None:
+        if isinstance(material_quota_gib, bool) or int(material_quota_gib) < 1:
+            raise ValueError(f"material_quota_gib must be >= 1, got {material_quota_gib!r}")
+        effective_material_quota_gib: int | None = int(material_quota_gib)
+    else:
+        effective_material_quota_gib = None
     if max_active <= 0:
         raise ValueError(f"max_active (--slots) must be positive, got {max_active}")
-    effective_retention = max(max_active, 4) if retention_slots is None else int(retention_slots)
+    effective_retention = (
+        _default_retention_slots(
+            max_active,
+            operations_per_sandbox=effective_ops_per_sandbox,
+            max_options_bytes=max_options_bytes,
+            max_templates_per_node=effective_max_templates,
+        )
+        if retention_slots is None
+        else int(retention_slots)
+    )
     if effective_retention < max_active:
         raise ValueError(
             f"retention_slots ({effective_retention}) must be >= max_active ({max_active})"
+        )
+    effective_max_options_bytes = (
+        _default_max_options_bytes(effective_retention)
+        if max_options_bytes is None
+        else int(max_options_bytes)
+    )
+    if effective_max_options_bytes < 1 or effective_max_options_bytes > OPTIONS_BYTES:
+        raise ValueError(
+            f"max_options_bytes must be in 1..={OPTIONS_BYTES}, got {effective_max_options_bytes}"
         )
     _enforce_lifecycle_16mib_budget(
         inbox_sessions=effective_retention,
@@ -1744,10 +1853,6 @@ def build_host_config(
         max_options_bytes=effective_max_options_bytes,
         max_templates_per_node=effective_max_templates,
     )
-    if vcpu_count <= 0:
-        raise ValueError(f"vcpu_count must be positive, got {vcpu_count}")
-    if memory_mib < 128:
-        raise ValueError(f"memory_mib must be >= 128, got {memory_mib}")
     if template_snapshot_dir is not None:
         snapshot_dir_path = Path(template_snapshot_dir)
         if not snapshot_dir_path.is_absolute():
@@ -1755,7 +1860,7 @@ def build_host_config(
         effective_enable_diff: bool | None = (
             True if enable_memory_diff is None else bool(enable_memory_diff)
         )
-        raw_prewarm = 2 if prewarm_pool_size is None else prewarm_pool_size
+        raw_prewarm = min(max_active, DEFAULT_MAX_PREWARM_POOL_SIZE) if prewarm_pool_size is None else prewarm_pool_size
     else:
         snapshot_dir_path = None
         effective_enable_diff = (
@@ -1813,29 +1918,48 @@ def build_host_config(
         effective_ops_per_sandbox,
         max_active,
         effective_retention,
+        max_options_bytes=effective_max_options_bytes,
         host_metadata_bytes=host_metadata_bytes,
     )
-    rootfs_budget_bytes = max(rootfs_bytes * max_active, 2 * GIB)
+    rootfs_budget_bytes = (
+        effective_rootfs_budget_gib * GIB
+        if effective_rootfs_budget_gib is not None
+        else max(rootfs_bytes * max_active, 2 * GIB)
+    )
     host_mem_per_vm = memory_mib * MIB + 256 * MIB
-    max_memory_total = host_mem_per_vm * max_active
+    max_host_mem_per_vm = effective_max_vm_memory_mib * MIB + 256 * MIB
+    max_memory_total = max_host_mem_per_vm * max_active
     cleanup_reserve = cap_budget["cleanup_reserve_bytes"]
     max_disk_global = rootfs_budget_bytes + cleanup_reserve
-    memory_copy_bytes = max(4 * GIB, (memory_mib + 512) * MIB)
-    disk_copy_bytes = max(rootfs_bytes, 1 * GIB)
+    memory_copy_bytes = max(4 * GIB, (effective_max_vm_memory_mib + 512) * MIB)
+    disk_copy_bytes = max(
+        rootfs_bytes,
+        1 * GIB,
+        (effective_max_vm_disk_gib * GIB) if effective_max_vm_disk_gib is not None else 0,
+    )
     state_copy_bytes = 10_000_000
     # Matches Rust full_capture_reservation() in controller/lifecycle_inbox/source_work/full.rs:
     #   (state_bytes + memory_bytes + disk_bytes) * 2 + (2 * 262_144 + 65_536) per retained session.
     per_session_capture_reserve = (
-        2 * (state_copy_bytes + memory_mib * MIB + disk_copy_bytes) + 2 * 262_144 + 65_536
+        2 * (state_copy_bytes + effective_max_vm_memory_mib * MIB + disk_copy_bytes)
+        + 2 * 262_144
+        + 65_536
     )
-    material_hard_bytes = max(
-        16 * GIB,
-        per_session_capture_reserve * effective_retention + 2 * GIB,
+    material_hard_bytes = (
+        effective_material_quota_gib * GIB
+        if effective_material_quota_gib is not None
+        else max(
+            16 * GIB,
+            per_session_capture_reserve * effective_retention + 2 * GIB,
+        )
     )
-    material_hard_inodes = 4096
+    material_hard_inodes = max(4096, effective_retention * 64 + max_active * 32)
     max_transfers = max(32, max_active * effective_max_transfers_per_vm)
 
-    max_entry_bytes = max(rootfs_bytes + kernel_bytes, 2 * GIB)
+    max_entry_bytes = max(rootfs_bytes + kernel_bytes, effective_max_template_size_gib * GIB)
+    max_cache_downloads = min(effective_max_templates, 4)
+    cache_metadata_bytes = 4096 + effective_max_templates * 2 * (64 * 1024 + 4096)
+    cache_inode_budget = 4 + 5 * effective_max_templates + 5 * max_cache_downloads
     center_peak_bytes = max(12 * GIB, (rootfs_bytes + kernel_bytes) * 3 + 4 * GIB)
     host_control_peak_bytes = max(2 * GIB, (rootfs_bytes + kernel_bytes) + 1 * GIB)
 
@@ -1849,7 +1973,7 @@ def build_host_config(
     required_inodes = (
         1
         + (host_metadata_inodes + 12 * max_active + 7)
-        + 19
+        + cache_inode_budget
         + (4096 + 4096 + 1024 + material_hard_inodes)
     )
     filesystem_overhead_inodes = max(required_inodes + 2048, 20480)
@@ -1863,16 +1987,21 @@ def build_host_config(
     effective_center_uid = ids["center"][0]
     effective_redis_uid = ids["redis"][0]
 
+    resolved_template_cache_dir = (
+        Path(template_cache_dir)
+        if template_cache_dir is not None
+        else (host_root / "template-cache")
+    )
     template_cache = {
         "namespace": namespace,
-        "root": str(host_root / "template-cache"),
-        "max_entries": 2,
-        "max_downloads": 1,
+        "root": str(resolved_template_cache_dir),
+        "max_entries": effective_max_templates,
+        "max_downloads": max_cache_downloads,
         "max_entry_bytes": max_entry_bytes,
-        "artifact_bytes": max_entry_bytes * 2,
-        "temporary_bytes": max_entry_bytes,
-        "metadata_bytes": 282624,
-        "inode_budget": 19,
+        "artifact_bytes": max_entry_bytes * effective_max_templates,
+        "temporary_bytes": max_entry_bytes * max_cache_downloads,
+        "metadata_bytes": cache_metadata_bytes,
+        "inode_budget": cache_inode_budget,
     }
 
     data_transfer = {
@@ -1999,7 +2128,7 @@ def build_host_config(
                     "max_live_sandboxes": max_live_sandboxes,
                     "max_sql_rows": cap_budget["max_sql_rows"],
                     "max_sql_bytes": cap_budget["max_sql_bytes"],
-                    "max_sql_value_bytes": 16 * MIB,
+                    "max_sql_value_bytes": cap_budget["max_sql_value_bytes"],
                     "max_receipt_bytes": 16384,
                     "max_transaction_inputs": 16,
                     "max_transaction_bytes": 131072,
@@ -2147,7 +2276,7 @@ def build_center_config(
     redis_username: str = "default",
     redis_operation_timeout_ms: int = DEFAULT_REDIS_OPERATION_TIMEOUT_MS,
     domain: str = "verinest.local",
-    result_retention_ms: int = 300000,
+    result_retention_ms: int = DEFAULT_RESULT_RETENTION_MS,
     max_templates: int | None = None,
 ) -> dict[str, Any]:
     """Generate a complete ``center.json`` matching ``crates/center/service/src/deployment.rs``."""
@@ -2237,8 +2366,15 @@ def build_center_config(
         },
         "public_ipv4_enabled": native["public_ipv4_enabled"],
         "request_admission": {
-            "max_pending_requests": max_transfers + 8,
-            "control_reserve": 4,
+            "max_pending_requests": min(
+                8192,
+                max(
+                    4 * retention_slots + max(retention_slots, 32),
+                    max_transfers + 8,
+                    256,
+                ),
+            ),
+            "control_reserve": max(retention_slots, 32),
         },
         "data_transfer": data_transfer,
         "redis": {
@@ -2292,10 +2428,14 @@ def build_center_config(
         "template_registry": {
             "root": str(center_root / "registry"),
             "max_templates_global": (
-                2 if max_templates is None else max(2, int(max_templates))
+                int(host_config["template_cache"]["max_entries"])
+                if max_templates is None
+                else int(max_templates)
             ),
             "max_templates_per_tenant": (
-                2 if max_templates is None else max(2, int(max_templates))
+                int(host_config["template_cache"]["max_entries"])
+                if max_templates is None
+                else int(max_templates)
             ),
             "max_artifact_bytes_global": max_artifact_global,
             "max_artifact_bytes_per_tenant": max_artifact_per_tenant,
@@ -2357,6 +2497,16 @@ def validate_center_config(config: dict[str, Any]) -> None:
         raise OpsError("center.json tls.max_connections must exceed data_transfer.max_transfers")
     if config["max_timeout_secs"] < 300:
         raise OpsError("center.json max_timeout_secs must be >= 300")
+    max_tpl_node = config["bounds"]["max_templates_per_node"]
+    if (
+        isinstance(max_tpl_node, bool)
+        or not isinstance(max_tpl_node, int)
+        or not (MIN_MAX_TEMPLATES <= max_tpl_node <= MAX_MAX_TEMPLATES)
+    ):
+        raise OpsError(
+            f"center.json bounds.max_templates_per_node must be an integer in "
+            f"{MIN_MAX_TEMPLATES}..={MAX_MAX_TEMPLATES}"
+        )
     ops_per_sandbox = config["bounds"]["operations_per_sandbox"]
     if (
         isinstance(ops_per_sandbox, bool)
@@ -2411,8 +2561,21 @@ def validate_host_config(config: dict[str, Any]) -> None:
     if unknown_native:
         raise OpsError(f"host.json native has unknown fields: {sorted(unknown_native)}")
 
-    if native["default_timeout_secs"] != 300:
-        raise OpsError("host.json native.default_timeout_secs must be 300")
+    if not (1 <= native["default_timeout_secs"] <= native["max_lifetime_secs"]):
+        raise OpsError(
+            f"host.json native.default_timeout_secs ({native['default_timeout_secs']}) "
+            f"must be in 1..={native['max_lifetime_secs']}"
+        )
+    tc_entries = config["template_cache"]["max_entries"]
+    if (
+        isinstance(tc_entries, bool)
+        or not isinstance(tc_entries, int)
+        or not (MIN_MAX_TEMPLATES <= tc_entries <= MAX_MAX_TEMPLATES)
+    ):
+        raise OpsError(
+            f"host.json template_cache.max_entries must be an integer in "
+            f"{MIN_MAX_TEMPLATES}..={MAX_MAX_TEMPLATES}"
+        )
     max_ops_sandbox = native["maintenance"]["max_operations_per_sandbox"]
     if (
         isinstance(max_ops_sandbox, bool)
@@ -2509,6 +2672,19 @@ def validate_host_config(config: dict[str, Any]) -> None:
     if int(cap["max_sql_rows"]) < min_sql_rows:
         raise OpsError(
             f"host.json max_sql_rows ({cap['max_sql_rows']}) must be >= {min_sql_rows}"
+        )
+    sql_value_cap = int(cap["max_sql_value_bytes"])
+    min_sql_value_cap = host_inbox_required_bytes(
+        max_sessions=int(inbox["max_sessions"]),
+        max_operations_per_session=max_ops_session,
+        max_options_bytes=int(inbox["max_options_bytes"]),
+        max_profile_bytes=int(inbox["max_profile_bytes"]),
+        max_manifest_bytes=int(inbox["max_manifest_bytes"]),
+    )
+    if sql_value_cap < min_sql_value_cap or sql_value_cap > MAX_BLOCK_BYTES:
+        raise OpsError(
+            f"host.json max_sql_value_bytes ({sql_value_cap}) must be in "
+            f"{min_sql_value_cap}..={MAX_BLOCK_BYTES}"
         )
     min_online = (
         int(cap["max_database_bytes"])
@@ -2969,26 +3145,50 @@ def init_deployment(
     prewarm_template: bool | None = None,
     operations_per_sandbox: int = DEFAULT_OPERATIONS_PER_SANDBOX,
     max_transfers_per_vm: int = DEFAULT_MAX_TRANSFERS_PER_VM,
-    result_retention_ms: int = 300000,
-    max_options_bytes: int = 4096,
+    result_retention_ms: int = DEFAULT_RESULT_RETENTION_MS,
+    max_options_bytes: int | None = None,
     max_templates: int | None = None,
-    max_timeout_secs: int = 300,
+    max_template_size_gib: int = DEFAULT_MAX_TEMPLATE_SIZE_GIB,
+    max_vm_memory_mib: int | None = None,
+    max_vm_disk_gib: int | None = None,
+    rootfs_budget_gib: int | None = None,
+    material_quota_gib: int | None = None,
+    max_timeout_secs: int = DEFAULT_MAX_TIMEOUT_SECS,
 ) -> dict[str, Any]:
     """Initialize a private VeriNest local deployment directory, mTLS certs, staged assets, and configs."""
     effective_ops = _validate_operations_per_sandbox(operations_per_sandbox)
     _validate_max_transfers_per_vm(max_transfers_per_vm)
+    effective_max_templates = 2 if max_templates is None else int(max_templates)
+    if isinstance(max_templates, bool) or not (MIN_MAX_TEMPLATES <= effective_max_templates <= MAX_MAX_TEMPLATES):
+        raise ValueError(
+            f"max_templates must be in {MIN_MAX_TEMPLATES}..={MAX_MAX_TEMPLATES}, got {max_templates!r}"
+        )
     if max_active <= 0:
         raise ValueError(f"max_active (--slots) must be positive, got {max_active}")
-    effective_retention = max(max_active, 4) if retention_slots is None else int(retention_slots)
+    effective_retention = (
+        _default_retention_slots(
+            max_active,
+            operations_per_sandbox=effective_ops,
+            max_options_bytes=max_options_bytes,
+            max_templates_per_node=effective_max_templates,
+        )
+        if retention_slots is None
+        else int(retention_slots)
+    )
     if effective_retention < max_active:
         raise ValueError(
             f"retention_slots ({effective_retention}) must be >= max_active ({max_active})"
         )
+    effective_max_options_bytes = (
+        _default_max_options_bytes(effective_retention)
+        if max_options_bytes is None
+        else int(max_options_bytes)
+    )
     _enforce_lifecycle_16mib_budget(
         inbox_sessions=effective_retention,
         operations_per_sandbox=effective_ops,
-        max_options_bytes=int(max_options_bytes),
-        max_templates_per_node=2 if max_templates is None else int(max_templates),
+        max_options_bytes=effective_max_options_bytes,
+        max_templates_per_node=effective_max_templates,
     )
     root = Path(state_dir).resolve(strict=False)
     is_root = os.geteuid() == 0
@@ -3097,8 +3297,8 @@ def init_deployment(
             materialize=True,
         )
         # Keep capture_layout_parent (`c`) empty before SnapshotLayout::initialize,
-        # while placing sibling `t` (template-snapshot) and `b` (bootstrap rootfs)
-        # under the exact same bind-mount stx_mnt_id.
+        # while placing sibling `t` (template-snapshot), `k` (template-cache),
+        # and `b` (bootstrap/{kernel,rootfs.ext4}) under the exact same bind-mount stx_mnt_id.
         capture_layout_parent = alias.alias_path / "c"
         capture_layout_parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(capture_layout_parent, 0o700)
@@ -3114,7 +3314,25 @@ def init_deployment(
                 f"({alias_budget.encoded_bytes} >= {UNIX_SUN_PATH_MAX} bytes)"
             )
 
+    resolved_template_cache_dir: Path | None = None
+    if alias.mode == "bind_mount":
+        resolved_template_cache_dir = alias.alias_path / "k"
+        for sub_dir in (
+            resolved_template_cache_dir,
+            resolved_template_cache_dir / "inbox",
+            resolved_template_cache_dir / "artifacts",
+        ):
+            sub_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.chmod(sub_dir, 0o700)
+            _maybe_chown(sub_dir, 0, 0)
+        cache_lock = resolved_template_cache_dir / ".cache.lock"
+        if not cache_lock.exists():
+            _write_private_bytes(cache_lock, b"", mode=0o600, uid=0, gid=0)
+
     # Stage immutable 0o400 (st_nlink == 1) copies into center/assets (and host/control/bootstrap or alias/b when needed).
+    same_mount_bootstrap = alias.mode != "direct" and (
+        effective_prewarm_template or alias.mode == "bind_mount"
+    )
     host_kernel = raw_kernel
     host_rootfs = raw_rootfs
     if raw_kernel.is_file():
@@ -3125,12 +3343,16 @@ def init_deployment(
             gid=c_gid,
             mode=0o400,
         )
-        bootstrap_kernel = root / "host" / "control" / "bootstrap" / "kernel"
+        bootstrap_kernel = (
+            (alias.alias_path / "b" / "kernel")
+            if same_mount_bootstrap
+            else (root / "host" / "control" / "bootstrap" / "kernel")
+        )
         if raw_kernel.resolve(strict=False) == bootstrap_kernel.resolve(strict=False):
             _maybe_chown(bootstrap_kernel, 0, 0)
             os.chmod(bootstrap_kernel, 0o400)
             host_kernel = bootstrap_kernel
-        elif not _is_trusted_root_file(raw_kernel):
+        elif not _is_trusted_root_file(raw_kernel) or same_mount_bootstrap:
             host_kernel = bootstrap_kernel
             _stage_immutable_file(raw_kernel, host_kernel, uid=0, gid=0, mode=0o400)
     if raw_rootfs.is_file():
@@ -3143,17 +3365,14 @@ def init_deployment(
         )
         bootstrap_rootfs = (
             (alias.alias_path / "b" / "rootfs.ext4")
-            if (alias.mode != "direct" and (effective_prewarm_template or alias.mode == "bind_mount"))
+            if same_mount_bootstrap
             else (root / "host" / "control" / "bootstrap" / "rootfs.ext4")
         )
         if raw_rootfs.resolve(strict=False) == bootstrap_rootfs.resolve(strict=False):
             _maybe_chown(bootstrap_rootfs, 0, 0)
             os.chmod(bootstrap_rootfs, 0o400)
             host_rootfs = bootstrap_rootfs
-        elif (
-            not _is_trusted_root_file(raw_rootfs)
-            or (alias.mode != "direct" and (effective_prewarm_template or alias.mode == "bind_mount"))
-        ):
+        elif not _is_trusted_root_file(raw_rootfs) or same_mount_bootstrap:
             host_rootfs = bootstrap_rootfs
             _stage_immutable_file(raw_rootfs, host_rootfs, uid=0, gid=0, mode=0o400)
 
@@ -3216,12 +3435,18 @@ def init_deployment(
         template_user=template_user,
         template_workdir=template_workdir,
         template_snapshot_dir=resolved_snapshot_dir,
+        template_cache_dir=resolved_template_cache_dir,
         prewarm_pool_size=prewarm_pool_size,
         enable_memory_diff=enable_memory_diff,
         operations_per_sandbox=operations_per_sandbox,
         max_transfers_per_vm=max_transfers_per_vm,
-        max_options_bytes=max_options_bytes,
-        max_templates=max_templates,
+        max_options_bytes=effective_max_options_bytes,
+        max_templates=effective_max_templates,
+        max_template_size_gib=max_template_size_gib,
+        max_vm_memory_mib=max_vm_memory_mib,
+        max_vm_disk_gib=max_vm_disk_gib,
+        rootfs_budget_gib=rootfs_budget_gib,
+        material_quota_gib=material_quota_gib,
         max_timeout_secs=max_timeout_secs,
     )
     center_cfg = build_center_config(
@@ -3930,3 +4155,264 @@ def read_logs(
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
         output[name] = lines[-tail:] if tail > 0 else lines
     return output
+
+
+def _is_remote_url(source: str) -> bool:
+    lower = source.strip().lower()
+    return lower.startswith(("http://", "https://", "ftp://", "s3://", "gs://", "oci://"))
+
+
+def import_template_tar(
+    source: str | Path,
+    output_dir: str | Path,
+    *,
+    name: str | None = None,
+    kernel: Path | None = None,
+    allow_remote_url: bool = False,
+) -> dict[str, Any]:
+    """Import an offline Docker save tar or OCI image layout tar into a template directory.
+
+    Rejects remote URLs unless ``allow_remote_url=True``. Validates all archive
+    member paths against traversal/escapes before extracting layers, and emits
+    a ``template.json`` manifest recording image digest, layers, and startup defaults.
+    """
+    import io
+    import tarfile
+    import urllib.request
+
+    source_str = str(source)
+    if _is_remote_url(source_str):
+        if not allow_remote_url:
+            raise OpsError(
+                f"remote URL {source_str!r} rejected; pass --allow-remote-url to permit downloading"
+            )
+        if not source_str.lower().startswith(("http://", "https://")):
+            raise OpsError(f"unsupported remote URL scheme for template import: {source_str!r}")
+        raw_tar_bytes = urllib.request.urlopen(source_str, timeout=120).read()
+        tar_ctx: Any = tarfile.open(fileobj=io.BytesIO(raw_tar_bytes), mode="r:*")
+        source_sha256 = hashlib.sha256(raw_tar_bytes).hexdigest()
+    else:
+        src_path = Path(source_str).resolve(strict=True)
+        if not src_path.is_file():
+            raise OpsError(f"template archive not found: {src_path}")
+        tar_ctx = tarfile.open(src_path, mode="r:*")
+        source_sha256, _ = _sha256_and_size(src_path)
+
+    dest = Path(output_dir).resolve(strict=False)
+    if dest.exists() and any(dest.iterdir()):
+        raise OpsError(f"template import output directory must be empty: {dest}")
+    dest.mkdir(parents=True, exist_ok=True, mode=0o700)
+    rootfs_dir = dest / "rootfs"
+    rootfs_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
+    rootfs_root = rootfs_dir.resolve(strict=True)
+
+    def _safe_rel_parts(raw_name: str) -> tuple[str, ...]:
+        if not raw_name or "\x00" in raw_name or raw_name.startswith("/"):
+            raise OpsError(f"unsafe archive path: {raw_name!r}")
+        parts = tuple(p for p in raw_name.split("/") if p not in ("", "."))
+        if any(p == ".." for p in parts):
+            raise OpsError(f"archive path traversal rejected: {raw_name!r}")
+        return parts
+
+    def _resolve_safe_parent(parts: tuple[str, ...], *, create: bool) -> Path:
+        current = rootfs_root
+        for segment in parts:
+            next_path = current / segment
+            if next_path.is_symlink():
+                raise OpsError(f"symlink traversal rejected inside template archive: {next_path}")
+            if not next_path.exists():
+                if create:
+                    next_path.mkdir(mode=0o755)
+                else:
+                    return next_path
+            elif not next_path.is_dir():
+                raise OpsError(f"non-directory path component in template archive: {next_path}")
+            resolved = next_path.resolve(strict=False)
+            if resolved != rootfs_root and not resolved.is_relative_to(rootfs_root):
+                raise OpsError(f"template archive path escapes rootfs: {next_path}")
+            current = resolved
+        return current
+
+    def _remove_entry_safely(victim: Path) -> None:
+        if victim.is_symlink():
+            victim.unlink(missing_ok=True)
+        elif victim.is_dir():
+            shutil.rmtree(victim)
+        else:
+            victim.unlink(missing_ok=True)
+
+    def _apply_layer_tar(layer_bytes: bytes) -> int:
+        extracted = 0
+        with tarfile.open(fileobj=io.BytesIO(layer_bytes), mode="r:*") as layer_tf:
+            for member in layer_tf.getmembers():
+                parts = _safe_rel_parts(member.name)
+                if not parts:
+                    continue
+                leaf = parts[-1]
+                if leaf.startswith(".wh."):
+                    # Handle OCI whiteout markers without traversing symlinks outside rootfs.
+                    parent = _resolve_safe_parent(parts[:-1], create=False)
+                    if not parent.exists() or parent.is_symlink() or not parent.is_dir():
+                        continue
+                    if leaf == ".wh..wh..opq":
+                        for child in list(parent.iterdir()):
+                            _remove_entry_safely(child)
+                    else:
+                        target_name = leaf[len(".wh.") :]
+                        if target_name and target_name not in (".", ".."):
+                            _remove_entry_safely(parent / target_name)
+                    continue
+                parent = _resolve_safe_parent(parts[:-1], create=True)
+                target = parent / leaf
+                if member.isdir():
+                    if target.is_symlink():
+                        raise OpsError(f"cannot replace symlink with directory: {target}")
+                    target.mkdir(exist_ok=True)
+                elif member.isfile():
+                    if target.is_symlink():
+                        target.unlink(missing_ok=True)
+                    elif target.is_dir():
+                        shutil.rmtree(target)
+                    fobj = layer_tf.extractfile(member)
+                    if fobj is not None:
+                        target.write_bytes(fobj.read())
+                        target.chmod(member.mode & 0o777)
+                        extracted += 1
+                elif member.issym():
+                    if "\x00" in member.linkname:
+                        raise OpsError(f"unsafe symlink target in layer: {member.linkname!r}")
+                    if target.is_dir() and not target.is_symlink():
+                        shutil.rmtree(target)
+                    else:
+                        target.unlink(missing_ok=True)
+                    target.symlink_to(member.linkname)
+                    extracted += 1
+                elif member.islnk():
+                    link_parts = _safe_rel_parts(member.linkname)
+                    if not link_parts:
+                        raise OpsError(f"empty hardlink target in layer: {member.linkname!r}")
+                    link_parent = _resolve_safe_parent(link_parts[:-1], create=False)
+                    link_src = link_parent / link_parts[-1]
+                    if link_src.is_symlink() or not link_src.is_file():
+                        raise OpsError(f"unsafe or missing hardlink target: {member.linkname!r}")
+                    resolved_src = link_src.resolve(strict=True)
+                    if not resolved_src.is_relative_to(rootfs_root):
+                        raise OpsError(f"hardlink target escapes rootfs: {member.linkname!r}")
+                    if target.is_dir() and not target.is_symlink():
+                        shutil.rmtree(target)
+                    else:
+                        target.unlink(missing_ok=True)
+                    os.link(resolved_src, target)
+                    extracted += 1
+        return extracted
+
+    with tar_ctx as tf:
+        members: dict[str, tarfile.TarInfo] = {}
+        for m in tf.getmembers():
+            parts = _safe_rel_parts(m.name)
+            if parts:
+                members["/".join(parts)] = m
+
+        def _read_member(key: str) -> bytes:
+            info = members.get(key)
+            if info is None or not info.isfile():
+                raise OpsError(f"missing expected archive entry {key!r}")
+            fobj = tf.extractfile(info)
+            if fobj is None:
+                raise OpsError(f"unreadable archive entry {key!r}")
+            return fobj.read()
+
+        if "oci-layout" in members and "index.json" in members:
+            archive_format = "oci"
+            index = json.loads(_read_member("index.json").decode("utf-8"))
+            manifests = index.get("manifests") or []
+            if not manifests:
+                raise OpsError("OCI archive index.json contains no manifests")
+            desc = manifests[0]
+            digest = str(desc.get("digest", ""))
+            if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+                raise OpsError(f"invalid OCI manifest digest: {digest!r}")
+            image_digest = digest
+            manifest_obj = json.loads(_read_member(f"blobs/sha256/{digest[7:]}").decode("utf-8"))
+            cfg_digest = str(manifest_obj["config"]["digest"])
+            if not re.fullmatch(r"sha256:[0-9a-f]{64}", cfg_digest):
+                raise OpsError(f"invalid OCI config digest: {cfg_digest!r}")
+            config_obj = json.loads(_read_member(f"blobs/sha256/{cfg_digest[7:]}").decode("utf-8"))
+            container_cfg = config_obj.get("config") or {}
+            layer_ids: list[str] = []
+            files_extracted = 0
+            for layer_desc in manifest_obj.get("layers") or []:
+                ldigest = str(layer_desc.get("digest", ""))
+                if not re.fullmatch(r"sha256:[0-9a-f]{64}", ldigest):
+                    raise OpsError(f"invalid OCI layer digest: {ldigest!r}")
+                layer_bytes = _read_member(f"blobs/sha256/{ldigest[7:]}")
+                if hashlib.sha256(layer_bytes).hexdigest() != ldigest[7:]:
+                    raise OpsError(f"OCI layer digest mismatch for {ldigest}")
+                files_extracted += _apply_layer_tar(layer_bytes)
+                layer_ids.append(ldigest)
+        elif "manifest.json" in members:
+            archive_format = "docker"
+            manifest_list = json.loads(_read_member("manifest.json").decode("utf-8"))
+            if not isinstance(manifest_list, list) or not manifest_list:
+                raise OpsError("Docker manifest.json must be a non-empty list")
+            entry = manifest_list[0]
+            cfg_name = entry.get("Config", "")
+            cfg_parts = _safe_rel_parts(cfg_name)
+            if not cfg_parts:
+                raise OpsError("Docker manifest.json missing Config path")
+            cfg_bytes = _read_member("/".join(cfg_parts))
+            config_obj = json.loads(cfg_bytes.decode("utf-8"))
+            container_cfg = config_obj.get("config") or {}
+            image_digest = "sha256:" + hashlib.sha256(cfg_bytes).hexdigest()
+            layer_ids = []
+            files_extracted = 0
+            for layer_name in entry.get("Layers") or []:
+                l_parts = _safe_rel_parts(layer_name)
+                if not l_parts:
+                    raise OpsError(f"invalid Docker layer path: {layer_name!r}")
+                l_key = "/".join(l_parts)
+                layer_bytes = _read_member(l_key)
+                files_extracted += _apply_layer_tar(layer_bytes)
+                layer_ids.append(l_key)
+        else:
+            raise OpsError(
+                "unsupported template tar format: expected OCI (oci-layout + index.json) "
+                "or Docker save (manifest.json)"
+            )
+
+    raw_env = container_cfg.get("Env") or []
+    env_vars: dict[str, str] = {}
+    for item in raw_env:
+        if isinstance(item, str) and "=" in item:
+            k, v = item.split("=", 1)
+            env_vars[k] = v
+    argv = list(container_cfg.get("Entrypoint") or []) + list(container_cfg.get("Cmd") or [])
+    result: dict[str, Any] = {
+        "schema_version": 1,
+        "name": name or (Path(source_str).stem if not _is_remote_url(source_str) else "imported"),
+        "format": archive_format,
+        "source_sha256": source_sha256,
+        "image_digest": image_digest,
+        "layers": layer_ids,
+        "files_extracted": files_extracted,
+        "rootfs_dir": str(rootfs_dir),
+        "startup": {
+            "user": str(container_cfg.get("User") or "root"),
+            "workdir": str(container_cfg.get("WorkingDir") or "/"),
+            "env_vars": env_vars,
+            "argv": argv,
+        },
+    }
+    if kernel is not None:
+        k_path = Path(kernel).resolve(strict=True)
+        k_sha, k_size = _sha256_and_size(k_path)
+        shutil.copyfile(k_path, dest / "kernel")
+        (dest / "kernel").chmod(0o444)
+        result["kernel"] = {"path": str(dest / "kernel"), "sha256": k_sha, "size_bytes": k_size}
+
+    _write_private_bytes(
+        dest / "template.json",
+        json.dumps(result, indent=2).encode("utf-8"),
+        mode=0o600,
+    )
+    return result

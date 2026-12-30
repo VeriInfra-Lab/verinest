@@ -627,14 +627,22 @@ class IdleClientAndRetryTests(unittest.TestCase):
             sb.write_file("/tmp/f.txt", "nope")
         self.assertEqual(self.sleeps, [])
 
-        # 6. health() does NOT pass retry_on_retry_after_503=True (uses standard idempotent backoff, not Retry-After sleep)
+        # 6. idempotent health() also honors server Retry-After on 503
         self.sleeps.clear()
         self.extra_responses[("GET", "/health")] = [
             (503, {"Retry-After": "0.2"}, b'{"code":503,"message":"unloaded"}'),
             (204, {}, b""),
         ]
         self.assertTrue(sb.health())
-        # Standard delay_for_attempt(0) == 0.01, NOT 0.2 from Retry-After
+        self.assertEqual(self.sleeps, [0.2])
+
+        # Plain idempotent 503 without Retry-After uses standard RetryConfig backoff
+        self.sleeps.clear()
+        self.extra_responses[("GET", "/health")] = [
+            (503, {}, b'{"code":503,"message":"unloaded"}'),
+            (204, {}, b""),
+        ]
+        self.assertTrue(sb.health())
         self.assertEqual(self.sleeps, [0.01])
 
     def test_data_plane_retries_429_request_admission_limit_transparently(self):
@@ -819,7 +827,7 @@ class CliMcpOpsIdleTests(unittest.TestCase):
             mcp._call_tool("sandbox_create", {"auto_resume": False})
 
     def test_ops_operations_per_sandbox_bounds_and_validation(self):
-        self.assertEqual(DEFAULT_OPERATIONS_PER_SANDBOX, 8)
+        self.assertEqual(DEFAULT_OPERATIONS_PER_SANDBOX, 32)
         self.assertEqual(MIN_OPERATIONS_PER_SANDBOX, 8)
         self.assertEqual(MAX_OPERATIONS_PER_SANDBOX, 128)
 
@@ -847,29 +855,29 @@ class CliMcpOpsIdleTests(unittest.TestCase):
                 validate_host_config(host_cfg)
                 validate_center_config(center_cfg)
 
-            # Oversized ops at inbox_sessions=16 fail fast with clear OpsError naming 64 MiB limit and max ops
-            for oversized_ops in (64, 128):
+            # Oversized ops at inbox_sessions=64 (max supported = 113) fail fast with clear OpsError naming 64 MiB limit
+            for oversized_ops in (114, 128):
                 with self.assertRaises(OpsError) as ctx:
                     build_host_config(
-                        state_dir=root / f"over-{oversized_ops}",
-                        capture_layout_parent=root / f"cap-over-{oversized_ops}",
+                        state_dir=root / f"o{oversized_ops}",
+                        capture_layout_parent=root / f"c{oversized_ops}",
                         deployment_id="dep-1",
                         center_id="ctr-1",
-                        retention_slots=16,
+                        retention_slots=64,
                         operations_per_sandbox=oversized_ops,
                     )
                 msg = str(ctx.exception)
                 self.assertIn("64 MiB", msg)
                 self.assertIn("67108864", msg)
-                self.assertIn("maximum supported operations_per_sandbox for inbox_sessions=16 is", msg)
+                self.assertIn("maximum supported operations_per_sandbox for inbox_sessions=64 is", msg)
 
                 with self.assertRaises(OpsError) as init_ctx:
                     with mock.patch.dict(os.environ, {"VERINEST_ALIAS_ROOT": str(root / "a")}):
                         init_deployment(
-                            root / f"init-over-{oversized_ops}",
+                            root / f"i{oversized_ops}",
                             firecracker=Path("/usr/bin/firecracker"),
                             prefer_bind_mount=False,
-                            retention_slots=16,
+                            retention_slots=64,
                             operations_per_sandbox=oversized_ops,
                         )
                 self.assertIn("64 MiB", str(init_ctx.exception))
@@ -914,15 +922,15 @@ class CliMcpOpsIdleTests(unittest.TestCase):
                     validate_center_config(bad_c)
 
             over_h = json.loads(json.dumps(base_host))
-            over_h["inbox"]["max_sessions"] = 16
-            over_h["native"]["maintenance"]["max_operations_per_sandbox"] = 64
-            over_h["inbox"]["max_operations_per_session"] = 64
+            over_h["inbox"]["max_sessions"] = 64
+            over_h["native"]["maintenance"]["max_operations_per_sandbox"] = 128
+            over_h["inbox"]["max_operations_per_session"] = 128
             with self.assertRaises(OpsError):
                 validate_host_config(over_h)
 
             over_c = json.loads(json.dumps(base_center))
-            over_c["bounds"]["max_sandboxes"] = 16
-            over_c["bounds"]["operations_per_sandbox"] = 64
+            over_c["bounds"]["max_sandboxes"] = 64
+            over_c["bounds"]["operations_per_sandbox"] = 128
             with self.assertRaises(OpsError):
                 validate_center_config(over_c)
 

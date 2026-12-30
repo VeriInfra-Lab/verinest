@@ -643,7 +643,8 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
                 self.assertEqual(host_cfg1["native"]["host_resources"]["memory_max_bytes"], (1024 + 256) * MIB)
                 self.assertEqual(host_cfg1["native"]["data_transfer"]["max_transfers_per_vm"], 20)
                 self.assertEqual(host_cfg1["native"]["data_transfer"]["max_transfers"], 60)
-                self.assertEqual(center_cfg1["request_admission"]["max_pending_requests"], 68)
+                self.assertEqual(center_cfg1["request_admission"]["control_reserve"], 32)
+                self.assertEqual(center_cfg1["request_admission"]["max_pending_requests"], 256)
                 self.assertEqual(center_cfg1["tls"]["max_connections"], 68)
                 self.assertEqual(host_cfg1["internal"]["max_connections"], 68)
                 self.assertEqual(host_cfg1["capture"]["material_project"]["project_id"], 63809)
@@ -892,7 +893,8 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
                 self.assertEqual(dt["max_transfers_per_vm"], 16)
                 self.assertEqual(dt["max_transfers"], 32)
                 self.assertEqual(host_cfg["internal"]["max_connections"], 40)
-                self.assertEqual(center_cfg["request_admission"]["max_pending_requests"], 40)
+                self.assertEqual(center_cfg["request_admission"]["control_reserve"], 64)
+                self.assertEqual(center_cfg["request_admission"]["max_pending_requests"], 320)
                 self.assertEqual(center_cfg["tls"]["max_connections"], 40)
 
                 maint = host_cfg["native"]["maintenance"]
@@ -1033,6 +1035,18 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
                 max_active=32,
             )
             self.assertEqual(cfg32["native"]["max_active_global"], 32)
+            # With Contract C3 deduplicated center_required_bytes, 64 x 32 fits inside 64 MiB;
+            # 64 x 128 exceeds the 64 MiB authority/inbox budget and fails closed.
+            cfg64 = build_host_config(
+                state_dir=root / "st-64-fit",
+                capture_layout_parent=root / "cap-64-fit",
+                deployment_id="dep-env",
+                center_id="ctr-env",
+                max_active=64,
+                retention_slots=64,
+                operations_per_sandbox=32,
+            )
+            self.assertEqual(cfg64["native"]["max_active_global"], 64)
             with self.assertRaises(OpsError):
                 build_host_config(
                     state_dir=root / "st-64-over",
@@ -1040,7 +1054,8 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
                     deployment_id="dep-env",
                     center_id="ctr-env",
                     max_active=64,
-                    operations_per_sandbox=32,
+                    retention_slots=64,
+                    operations_per_sandbox=128,
                 )
 
             # Artificially lowering host_metadata_inodes or host_metadata_bytes must fail closed.

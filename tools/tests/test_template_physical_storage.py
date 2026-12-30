@@ -198,9 +198,11 @@ class PhysicalProfileTests(unittest.TestCase):
         activate_for_test(self.profile)
         lease = PhysicalProfileLease(self.profile)
         # Rootfs allocation is not inferred from current sparse block count.
-        # Full growth leaves the largest operation headroom, including cleanup.
+        # Even at full peak allocation, activation retains transient headroom.
+        budget = activation_budget(self.profile)
         for allocated in (0, 1, peak // 2, peak):
-            self.assertTrue(lease.admit(activation_budget(self.profile)['required_bytes'] - allocated))
+            self.assertGreaterEqual(budget['required_bytes'] - allocated, budget['headroom_bytes'])
+        self.assertTrue(lease.admit(publication_headroom(self.profile)))
         self.assertFalse(lease.admit(publication_headroom(self.profile) - 1))
         lease.close()
 

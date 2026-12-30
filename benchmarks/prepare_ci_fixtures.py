@@ -199,8 +199,10 @@ def make_prepared_manifest(items, lock, *, source_kind):
             or pin.version != ('2.1' if original else '2.0')
             or lock.get('source') != dict(repository=pin.repository, commit=pin.commit)):
         raise InvalidInput('prepared fixture envelope requires the fixed source identity')
-    if not isinstance(items, list) or len(items) != (1 if original else 2):
-        raise InvalidInput('prepared fixture envelope requires one original or two CI ready fixtures')
+    if not isinstance(items, list) or not items or (not original and len(items) != 2):
+        raise InvalidInput('prepared fixture envelope requires at least one original or two CI ready fixtures')
+    if original and len(items) > len(lock['tasks']):
+        raise InvalidInput('prepared original fixture count exceeds locked tasks')
     entries = {entry['name']: entry for entry in lock['tasks']}
     seen = set()
     for item in items:

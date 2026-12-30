@@ -13,15 +13,22 @@ from typing import Any
 from .client import VeriNestClient
 from .mcp_server import VeriNestMcpServer
 from .ops import (
+    DEFAULT_MAX_TEMPLATE_SIZE_GIB,
+    DEFAULT_MAX_TIMEOUT_SECS,
     DEFAULT_MAX_TRANSFERS_PER_VM,
     DEFAULT_NAMESPACE,
+    DEFAULT_OPERATIONS_PER_SANDBOX,
     DEFAULT_PROJECT_ID,
+    DEFAULT_RESULT_RETENTION_MS,
     DEFAULT_TLS_DAYS,
+    MAX_MAX_TEMPLATES,
+    MIN_MAX_TEMPLATES,
     OpsError,
     default_state_dir,
     deployment_status,
     down_deployment,
     format_doctor_report,
+    import_template_tar,
     init_deployment,
     read_logs,
     renew_tls_material,
@@ -117,13 +124,13 @@ def _add_deployment_init_args(subparser: argparse.ArgumentParser) -> None:
         "--inbox-sessions",
         type=int,
         default=None,
-        help="Retained session inbox capacity (default: max(slots, 4))",
+        help="Retained session inbox capacity (default: max(slots*4, 64), clamped to 64 MiB budget)",
     )
     subparser.add_argument(
         "--operations-per-sandbox",
         type=int,
         default=None,
-        help="Maximum retained lifecycle operations per sandbox (8..=128, default: 8)",
+        help=f"Maximum retained lifecycle operations per sandbox (8..=128, default: {DEFAULT_OPERATIONS_PER_SANDBOX})",
     )
     subparser.add_argument(
         "--max-transfers-per-vm",
@@ -135,25 +142,55 @@ def _add_deployment_init_args(subparser: argparse.ArgumentParser) -> None:
         "--result-retention-ms",
         type=int,
         default=None,
-        help="Terminal result retention duration in milliseconds (default: 300000)",
+        help=f"Terminal result retention duration in milliseconds (default: {DEFAULT_RESULT_RETENTION_MS})",
     )
     subparser.add_argument(
         "--max-options-bytes",
         type=int,
         default=None,
-        help="Maximum create options payload bytes (1..=65536, default: 4096)",
+        help="Maximum create options payload bytes (1..=65536, default: 4096 or 1024 when inbox_sessions > 64)",
     )
     subparser.add_argument(
         "--max-templates",
         type=int,
         default=None,
-        help="Maximum template registry capacity (1..=1024, default: 2)",
+        help=f"Maximum template cache & registry capacity ({MIN_MAX_TEMPLATES}..={MAX_MAX_TEMPLATES}, default: 2)",
+    )
+    subparser.add_argument(
+        "--max-template-size-gib",
+        type=int,
+        default=None,
+        help=f"Maximum single template artifact size in GiB (default: {DEFAULT_MAX_TEMPLATE_SIZE_GIB})",
+    )
+    subparser.add_argument(
+        "--max-vm-memory-mib",
+        type=int,
+        default=None,
+        help="Maximum VM memory ceiling in MiB for heterogeneous templates (default: --memory-mib)",
+    )
+    subparser.add_argument(
+        "--max-vm-disk-gib",
+        type=int,
+        default=None,
+        help="Maximum VM disk ceiling in GiB for heterogeneous templates",
+    )
+    subparser.add_argument(
+        "--rootfs-budget-gib",
+        type=int,
+        default=None,
+        help="Explicit host rootfs budget in GiB",
+    )
+    subparser.add_argument(
+        "--material-quota-gib",
+        type=int,
+        default=None,
+        help="Explicit snapshot material XFS project quota in GiB",
     )
     subparser.add_argument(
         "--max-timeout-secs",
         type=int,
         default=None,
-        help="Maximum sandbox timeout in seconds (>= 300, default: 300)",
+        help=f"Maximum sandbox timeout in seconds (>= 300, default: {DEFAULT_MAX_TIMEOUT_SECS})",
     )
     subparser.add_argument("--vcpu", type=int, default=None, help="vCPU count per VM (default: 1)")
     subparser.add_argument("--memory-mib", type=int, default=None, help="Guest RAM in MiB (default: 512)")
@@ -220,6 +257,16 @@ def _collect_init_kwargs(args: argparse.Namespace) -> dict[str, Any]:
         kwargs["max_options_bytes"] = args.max_options_bytes
     if args.max_templates is not None:
         kwargs["max_templates"] = args.max_templates
+    if args.max_template_size_gib is not None:
+        kwargs["max_template_size_gib"] = args.max_template_size_gib
+    if args.max_vm_memory_mib is not None:
+        kwargs["max_vm_memory_mib"] = args.max_vm_memory_mib
+    if args.max_vm_disk_gib is not None:
+        kwargs["max_vm_disk_gib"] = args.max_vm_disk_gib
+    if args.rootfs_budget_gib is not None:
+        kwargs["rootfs_budget_gib"] = args.rootfs_budget_gib
+    if args.material_quota_gib is not None:
+        kwargs["material_quota_gib"] = args.material_quota_gib
     if args.max_timeout_secs is not None:
         kwargs["max_timeout_secs"] = args.max_timeout_secs
     if args.vcpu is not None:
@@ -322,6 +369,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_tls_renew.add_argument("--rotate-ca", action="store_true", help="Also regenerate local CA")
     p_tls_renew.add_argument("--json", action="store_true", dest="cmd_json")
+
+    p_tpl = sub.add_parser("template", help="Manage local template archives and imports")
+    tpl_sub = p_tpl.add_subparsers(dest="template_command", required=True)
+    p_tpl_import = tpl_sub.add_parser(
+        "import",
+        help="Import an offline Docker save tar or OCI image layout tar",
+    )
+    p_tpl_import.add_argument("source", help="Path to Docker/OCI tar archive (or URL with --allow-remote-url)")
+    p_tpl_import.add_argument("--output", "-o", type=Path, required=True, help="Output template directory")
+    p_tpl_import.add_argument("--name", default=None, help="Logical template name")
+    p_tpl_import.add_argument("--kernel", type=Path, default=None, help="Optional Linux kernel image to bundle")
+    p_tpl_import.add_argument(
+        "--allow-remote-url",
+        action="store_true",
+        default=False,
+        help="Allow importing from HTTP/HTTPS URL instead of a local archive file",
+    )
+    p_tpl_import.add_argument("--json", action="store_true", dest="cmd_json")
 
     # --- Sandbox Mode 1 subcommands ---
     p_create = sub.add_parser("create", help="Create a new sandbox")
@@ -517,6 +582,18 @@ def main(argv: list[str] | None = None) -> int:
                     rotate_ca=args.rotate_ca,
                 )
                 _emit(bundle.to_dict(), as_json=as_json)
+                return 0
+
+        if cmd == "template":
+            if args.template_command == "import":
+                imported = import_template_tar(
+                    args.source,
+                    args.output,
+                    name=args.name,
+                    kernel=args.kernel,
+                    allow_remote_url=bool(args.allow_remote_url),
+                )
+                _emit(imported, as_json=as_json)
                 return 0
 
         if cmd == "mcp":

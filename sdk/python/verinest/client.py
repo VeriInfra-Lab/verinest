@@ -17,6 +17,7 @@ from .protocol import (
     READYZ_PATH,
     VeriNestAuthError,
     VeriNestCapacityError,
+    VeriNestConflictError,
     VeriNestError,
     VeriNestExecError,
     VeriNestNotFoundError,
@@ -201,8 +202,12 @@ class Sandbox:
                 "Connect-Accept-Encoding": "identity",
             },
         )
-        if timeout is not None and timeout > 0:
-            headers["Connect-Timeout-Ms"] = str(int(timeout * 1000))
+        effective_timeout = self.client.exec_timeout if timeout is None else timeout
+        if effective_timeout is not None and effective_timeout > 0:
+            headers["Connect-Timeout-Ms"] = str(int(effective_timeout * 1000))
+            socket_timeout: float | None = float(effective_timeout) + 10.0
+        else:
+            socket_timeout = effective_timeout
 
         status, resp_headers, raw = self.client.transport.request_raw(
             "POST",
@@ -210,7 +215,7 @@ class Sandbox:
             headers=headers,
             body=body,
             idempotent=False,
-            timeout=timeout,
+            timeout=socket_timeout,
             retry_on_retry_after_503=True,
         )
         if status != 200:
@@ -330,7 +335,7 @@ class Sandbox:
         self.phase = view.phase
         return view
 
-    def pause(self, *, wait: bool = True, poll_timeout: float = 120.0) -> SessionStatus:
+    def pause(self, *, wait: bool = True, poll_timeout: float | None = None) -> SessionStatus:
         """Persistently unload/pause this sandbox (snapshot RAM + disk)."""
         view = self.client.pause(
             self.sandbox_id,
@@ -345,7 +350,7 @@ class Sandbox:
             self.envd_access_token = None
         return view
 
-    def resume(self, *, wait: bool = True, poll_timeout: float = 120.0) -> Sandbox:
+    def resume(self, *, wait: bool = True, poll_timeout: float | None = None) -> Sandbox:
         """Resume an unloaded sandbox and refresh its envd access token."""
         resumed = self.client.resume(
             self.sandbox_id,
@@ -371,7 +376,7 @@ class Sandbox:
         metadata: dict[str, str] | None = None,
         idle_policy: IdlePolicy | dict[str, Any] | None = None,
         wait: bool = True,
-        poll_timeout: float = 120.0,
+        poll_timeout: float | None = None,
     ) -> Sandbox:
         """Mode 1: fork this committed, unloaded sandbox into a fresh sandbox."""
         return self.client.fork(
@@ -395,7 +400,7 @@ class Sandbox:
         self,
         *,
         wait: bool = True,
-        poll_timeout: float = 120.0,
+        poll_timeout: float | None = None,
         force_e2b_delete: bool = False,
     ) -> SessionStatus | None:
         """Terminate and clean up this sandbox."""
@@ -424,7 +429,7 @@ class Sandbox:
         *,
         checkpoint: str = "default",
         wait: bool = True,
-        poll_timeout: float = 120.0,
+        poll_timeout: float | None = None,
         connect_branches: bool = True,
     ) -> SpeculativeBatch:
         """Mode 2: spawn ``count`` speculative branches from this sandbox."""
@@ -443,7 +448,7 @@ class Sandbox:
         *,
         checkpoint: str = "default",
         wait: bool = True,
-        poll_timeout: float = 120.0,
+        poll_timeout: float | None = None,
         connect: bool = True,
     ) -> BranchHandle:
         """Mode 2 convenience wrapper: spawn a single branch."""
@@ -548,7 +553,7 @@ class BranchHandle(Sandbox):
             f"parent_id={self.parent_id!r}, closed={self.closed!r})"
         )
 
-    def close(self, *, wait: bool = True, poll_timeout: float = 60.0) -> None:
+    def close(self, *, wait: bool = True, poll_timeout: float | None = None) -> None:
         """Revoke and release this branch."""
         if self.closed:
             return
@@ -566,7 +571,7 @@ class BranchHandle(Sandbox):
         self,
         *,
         wait: bool = True,
-        poll_timeout: float = 120.0,
+        poll_timeout: float | None = None,
         force_e2b_delete: bool = True,
     ) -> SessionStatus | None:
         self.close(wait=wait, poll_timeout=poll_timeout)
@@ -630,7 +635,7 @@ class SpeculativeBatch:
         restore_parent: bool = False,
         parent_target: dict[str, Any] | None = None,
         retention_ms: int | None = None,
-        poll_timeout: float = 120.0,
+        poll_timeout: float | None = None,
     ) -> PromoteResult:
         """Promote a winning branch and clean up losing branches.
 
@@ -726,6 +731,8 @@ class VeriNestClient:
         api_key: str | None = None,
         *,
         timeout: float = 30.0,
+        exec_timeout: float = 300.0,
+        default_poll_timeout: float = 300.0,
         retry_config: RetryConfig | None = None,
         transport: HttpTransport | None = None,
         poll_interval: float = 0.02,
@@ -751,16 +758,63 @@ class VeriNestClient:
         )
         self.base_url = resolved_url.rstrip("/")
         self.api_key = resolved_key
+        self.timeout = float(timeout)
+        self.exec_timeout = float(exec_timeout)
+        self.default_poll_timeout = float(default_poll_timeout)
         self.poll_interval = poll_interval
         self._clock = clock
         self._sleep = sleep
         self.transport = transport or HttpTransport(
             self.base_url,
-            timeout=timeout,
+            timeout=self.timeout,
             retry_config=retry_config,
             sleep=sleep,
         )
         self.window_manager = WindowSequenceManager()
+
+    def close(self) -> None:
+        """Close idle keep-alive connections held by the underlying transport."""
+        self.transport.close()
+
+    def __enter__(self) -> VeriNestClient:
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.close()
+
+    def _effective_poll_timeout(self, poll_timeout: float | None) -> float:
+        return self.default_poll_timeout if poll_timeout is None else float(poll_timeout)
+
+    @staticmethod
+    def _conflict_server_text(exc: VeriNestConflictError) -> str:
+        parts = [exc.reason or ""]
+        if isinstance(exc.body, dict):
+            if exc.body.get("message") is not None:
+                parts.append(str(exc.body.get("message")))
+            if exc.body.get("error") is not None:
+                parts.append(str(exc.body.get("error")))
+        elif isinstance(exc.body, str):
+            parts.append(exc.body)
+        return " ".join(parts).lower()
+
+    @classmethod
+    def _is_altered_replay_conflict(cls, exc: VeriNestConflictError) -> bool:
+        text = cls._conflict_server_text(exc)
+        return any(tok in text for tok in ("altered", "mismatch", "payload"))
+
+    @classmethod
+    def _is_sequence_window_conflict(cls, exc: VeriNestConflictError) -> bool:
+        if cls._is_altered_replay_conflict(exc):
+            return False
+        text = cls._conflict_server_text(exc)
+        return any(tok in text for tok in ("window", "sequence", "stale_window", "out_of_order"))
+
+    @classmethod
+    def _is_auto_pause_or_version_conflict(cls, exc: VeriNestConflictError) -> bool:
+        if cls._is_altered_replay_conflict(exc):
+            return False
+        text = cls._conflict_server_text(exc)
+        return any(tok in text for tok in ("auto_pause", "auto-pause", "unloaded", "paused"))
 
     def _mgmt_headers(self) -> dict[str, str]:
         if not self.api_key:
@@ -876,10 +930,14 @@ class VeriNestClient:
         auto_resume: bool | None = None,
         idle_policy: IdlePolicy | dict[str, Any] | None = None,
         lifecycle_parameters: dict[str, Any] | None = None,
+        template_digest: list[int] | None = None,
+        resources: dict[str, Any] | None = None,
+        prefer_lifecycle: bool = True,
         wait_ready: bool = True,
-        poll_timeout: float = 120.0,
+        poll_timeout: float | None = None,
     ) -> Sandbox:
-        """Create a sandbox via ``POST /v2/sandboxes`` (or explicit lifecycle create)."""
+        """Create a sandbox, preferring idempotent ``create_lifecycle()`` when parameters are available."""
+        effective_poll_timeout = self._effective_poll_timeout(poll_timeout)
         resolved_idle_policy: IdlePolicy | None = None
         if idle_policy is not None and idle_timeout_s is not None:
             raise ValueError("cannot specify both idle_policy and idle_timeout_s")
@@ -919,7 +977,37 @@ class VeriNestClient:
                 lifecycle_parameters,
                 idle_policy=resolved_idle_policy,
                 wait_ready=wait_ready,
-                poll_timeout=poll_timeout,
+                poll_timeout=effective_poll_timeout,
+            )
+
+        if prefer_lifecycle and template_digest is not None and resources is not None:
+            # Build exact CreateParameters required by POST /sandproof/lifecycle/create.
+            import json as _json
+
+            opts_obj: dict[str, Any] = {}
+            if allow_internet_access is not None:
+                opts_obj["allow_internet_access"] = bool(allow_internet_access)
+            if network is not None:
+                opts_obj["network"] = network
+            if metadata is not None:
+                opts_obj["metadata"] = dict(metadata)
+            if env_vars is not None:
+                opts_obj["envVars"] = dict(env_vars)
+            timeout_ms = int(timeout if timeout is not None else 300) * 1000
+            lc_params: dict[str, Any] = {
+                "template_revision": template,
+                "template_digest": list(template_digest),
+                "resources": dict(resources),
+                "options": list(_json.dumps(opts_obj, separators=(",", ":")).encode("utf-8")),
+                "startup_timeout_ms": min(timeout_ms, 300_000),
+                "timeout_ms": timeout_ms,
+                "max_lifetime_ms": max(timeout_ms, 3_600_000),
+            }
+            return self.create_lifecycle(
+                lc_params,
+                idle_policy=resolved_idle_policy,
+                wait_ready=wait_ready,
+                poll_timeout=effective_poll_timeout,
             )
 
         body: dict[str, Any] = {"templateID": template}
@@ -965,9 +1053,10 @@ class VeriNestClient:
         *,
         idle_policy: IdlePolicy | dict[str, Any] | None = None,
         wait_ready: bool = True,
-        poll_timeout: float = 120.0,
+        poll_timeout: float | None = None,
     ) -> Sandbox:
         """Idempotent lifecycle create via ``POST /sandproof/lifecycle/create``."""
+        effective_poll_timeout = self._effective_poll_timeout(poll_timeout)
         if not isinstance(parameters, dict):
             raise ValueError(f"parameters must be a dict, got {type(parameters).__name__}")
         if "idle_policy" in parameters:
@@ -986,22 +1075,34 @@ class VeriNestClient:
                     f"idle_policy must be IdlePolicy or dict, got {type(idle_policy).__name__}"
                 )
 
-        window, sequence = self._allocate_key()
-        payload: dict[str, Any] = {
-            "window": window,
-            "sequence": sequence,
-            "parameters": parameters,
-        }
-        if resolved_idle_policy is not None:
-            payload["idle_policy"] = resolved_idle_policy.to_dict()
-        _, _, accepted_raw = self.transport.request_json(
-            "POST",
-            f"{LIFECYCLE_PREFIX}/create",
-            headers=self._mgmt_headers(),
-            json_body=payload,
-            idempotent=True,
-            expected_statuses=(202,),
-        )
+        def _submit_create() -> Any:
+            window, sequence = self._allocate_key()
+            payload: dict[str, Any] = {
+                "window": window,
+                "sequence": sequence,
+                "parameters": parameters,
+            }
+            if resolved_idle_policy is not None:
+                payload["idle_policy"] = resolved_idle_policy.to_dict()
+            _, _, accepted_raw = self.transport.request_json(
+                "POST",
+                f"{LIFECYCLE_PREFIX}/create",
+                headers=self._mgmt_headers(),
+                json_body=payload,
+                idempotent=True,
+                expected_statuses=(202,),
+            )
+            return accepted_raw
+
+        try:
+            accepted_raw = _submit_create()
+        except VeriNestConflictError as exc:
+            if self._is_altered_replay_conflict(exc):
+                raise
+            if not self._is_sequence_window_conflict(exc):
+                raise
+            self.window_manager.refresh_window(self.request_window)
+            accepted_raw = _submit_create()
         accepted = PublicAcceptance.from_dict(accepted_raw)
         sb = Sandbox(
             self,
@@ -1014,7 +1115,7 @@ class VeriNestClient:
         if not wait_ready:
             return sb
 
-        deadline = self._clock() + poll_timeout
+        deadline = self._clock() + effective_poll_timeout
         expected_phase = ["creating"]
 
         def _poll_create() -> tuple[bool, SessionStatus | None]:
@@ -1042,7 +1143,7 @@ class VeriNestClient:
 
         view = poll_until(
             _poll_create,
-            timeout_s=poll_timeout,
+            timeout_s=effective_poll_timeout,
             interval_s=self.poll_interval,
             long_poll=True,
             description=f"sandbox {accepted.session} creation",
@@ -1103,6 +1204,7 @@ class VeriNestClient:
                     sandbox_id=sandbox_id,
                     current_version=view.current_version,
                     phase=view.phase,
+                    auto_resume=view.auto_resume,
                 )
 
         lifecycle = detail.get("lifecycle") if isinstance(detail, dict) else None
@@ -1123,6 +1225,8 @@ class VeriNestClient:
                 view = self.status(sandbox_id)
                 sb.current_version = view.current_version
                 sb.phase = view.phase
+                if view.auto_resume:
+                    sb.auto_resume = True
             except (VeriNestNotFoundError, VeriNestUnsupportedError):
                 pass
         return sb
@@ -1234,25 +1338,44 @@ class VeriNestClient:
         *,
         expected_version: int | None = None,
         wait: bool = True,
-        poll_timeout: float = 120.0,
+        poll_timeout: float | None = None,
     ) -> SessionStatus:
         """Persistently pause/unload a sandbox via ``POST /sandproof/lifecycle/sessions/{id}/unload``."""
+        effective_poll_timeout = self._effective_poll_timeout(poll_timeout)
         seg = _path_segment(sandbox_id, "sandbox_id")
         version = self._resolve_expected_version(sandbox_id, expected_version)
-        window, sequence = self._allocate_key()
-        body = {
-            "window": window,
-            "sequence": sequence,
-            "expected_version": version,
-        }
-        _, _, accepted_raw = self.transport.request_json(
-            "POST",
-            f"{LIFECYCLE_PREFIX}/sessions/{seg}/unload",
-            headers=self._mgmt_headers(),
-            json_body=body,
-            idempotent=True,
-            expected_statuses=(202,),
-        )
+
+        def _submit_unload(target_version: int) -> Any:
+            window, sequence = self._allocate_key()
+            body = {
+                "window": window,
+                "sequence": sequence,
+                "expected_version": target_version,
+            }
+            _, _, raw = self.transport.request_json(
+                "POST",
+                f"{LIFECYCLE_PREFIX}/sessions/{seg}/unload",
+                headers=self._mgmt_headers(),
+                json_body=body,
+                idempotent=True,
+                expected_statuses=(202,),
+            )
+            return raw
+
+        try:
+            accepted_raw = _submit_unload(version)
+        except VeriNestConflictError as exc:
+            if self._is_altered_replay_conflict(exc):
+                raise
+            if self._is_sequence_window_conflict(exc):
+                self.window_manager.refresh_window(self.request_window)
+                accepted_raw = _submit_unload(version)
+            elif expected_version is None or self._is_auto_pause_or_version_conflict(exc):
+                self.window_manager.refresh_window(self.request_window)
+                synced_version = self.status(sandbox_id).current_version
+                accepted_raw = _submit_unload(synced_version)
+            else:
+                raise
         accepted = PublicAcceptance.from_dict(accepted_raw)
         if not wait:
             return SessionStatus(
@@ -1263,7 +1386,7 @@ class VeriNestClient:
                 unload_outcome={"state": "pending"},
             )
 
-        deadline = self._clock() + poll_timeout
+        deadline = self._clock() + effective_poll_timeout
 
         def _poll_unload() -> tuple[bool, SessionStatus | None]:
             view = self.status(
@@ -1291,7 +1414,7 @@ class VeriNestClient:
 
         return poll_until(
             _poll_unload,
-            timeout_s=poll_timeout,
+            timeout_s=effective_poll_timeout,
             interval_s=self.poll_interval,
             long_poll=True,
             description=f"sandbox {sandbox_id} pause/unload",
@@ -1305,25 +1428,44 @@ class VeriNestClient:
         *,
         expected_version: int | None = None,
         wait: bool = True,
-        poll_timeout: float = 120.0,
+        poll_timeout: float | None = None,
     ) -> Sandbox:
         """Resume an unloaded sandbox via ``POST /sandproof/lifecycle/sessions/{id}/resume``."""
+        effective_poll_timeout = self._effective_poll_timeout(poll_timeout)
         seg = _path_segment(sandbox_id, "sandbox_id")
         version = self._resolve_expected_version(sandbox_id, expected_version)
-        window, sequence = self._allocate_key()
-        body = {
-            "window": window,
-            "sequence": sequence,
-            "expected_version": version,
-        }
-        _, _, accepted_raw = self.transport.request_json(
-            "POST",
-            f"{LIFECYCLE_PREFIX}/sessions/{seg}/resume",
-            headers=self._mgmt_headers(),
-            json_body=body,
-            idempotent=True,
-            expected_statuses=(202,),
-        )
+
+        def _submit_resume(target_version: int) -> Any:
+            window, sequence = self._allocate_key()
+            body = {
+                "window": window,
+                "sequence": sequence,
+                "expected_version": target_version,
+            }
+            _, _, raw = self.transport.request_json(
+                "POST",
+                f"{LIFECYCLE_PREFIX}/sessions/{seg}/resume",
+                headers=self._mgmt_headers(),
+                json_body=body,
+                idempotent=True,
+                expected_statuses=(202,),
+            )
+            return raw
+
+        try:
+            accepted_raw = _submit_resume(version)
+        except VeriNestConflictError as exc:
+            if self._is_altered_replay_conflict(exc):
+                raise
+            if self._is_sequence_window_conflict(exc):
+                self.window_manager.refresh_window(self.request_window)
+                accepted_raw = _submit_resume(version)
+            elif expected_version is None or self._is_auto_pause_or_version_conflict(exc):
+                self.window_manager.refresh_window(self.request_window)
+                synced_version = self.status(sandbox_id).current_version
+                accepted_raw = _submit_resume(synced_version)
+            else:
+                raise
         accepted = PublicAcceptance.from_dict(accepted_raw)
         if not wait:
             return Sandbox(
@@ -1333,7 +1475,7 @@ class VeriNestClient:
                 phase="resuming",
             )
 
-        deadline = self._clock() + poll_timeout
+        deadline = self._clock() + effective_poll_timeout
 
         def _poll_resume() -> tuple[bool, SessionStatus | None]:
             view = self.status(
@@ -1352,7 +1494,7 @@ class VeriNestClient:
 
         view = poll_until(
             _poll_resume,
-            timeout_s=poll_timeout,
+            timeout_s=effective_poll_timeout,
             interval_s=self.poll_interval,
             long_poll=True,
             description=f"sandbox {sandbox_id} resume",
@@ -1364,6 +1506,7 @@ class VeriNestClient:
             sandbox_id=sandbox_id,
             current_version=view.current_version,
             phase=view.phase,
+            auto_resume=view.auto_resume,
         )
         try:
             detail = self.get_detail(sandbox_id)
@@ -1391,9 +1534,10 @@ class VeriNestClient:
         metadata: dict[str, str] | None = None,
         idle_policy: IdlePolicy | dict[str, Any] | None = None,
         wait: bool = True,
-        poll_timeout: float = 120.0,
+        poll_timeout: float | None = None,
     ) -> Sandbox:
         """Fork a committed, unloaded Mode 1 sandbox via ``POST /sandproof/lifecycle/sessions/{id}/fork``."""
+        effective_poll_timeout = self._effective_poll_timeout(poll_timeout)
         seg = _path_segment(parent_sandbox_id, "parent_sandbox_id")
         resolved_idle_policy: IdlePolicy | None = None
         if idle_policy is not None:
@@ -1406,46 +1550,63 @@ class VeriNestClient:
                     f"idle_policy must be IdlePolicy or dict, got {type(idle_policy).__name__}"
                 )
 
-        window, sequence = self._allocate_key()
-        payload: dict[str, Any] = {
-            "window": window,
-            "sequence": sequence,
-        }
-        if expected_parent_version is not None:
-            ver = int(expected_parent_version)
-            if ver <= 0:
-                raise ValueError(f"expected_parent_version must be positive, got {ver!r}")
-            payload["expected_parent_version"] = ver
-        if timeout is not None:
-            secs = int(timeout)
-            if secs <= 0:
-                raise ValueError(f"timeout must be positive seconds, got {secs!r}")
-            payload["timeout_ms"] = secs * 1000
-        if max_lifetime is not None:
-            secs = int(max_lifetime)
-            if secs <= 0:
-                raise ValueError(f"max_lifetime must be positive seconds, got {secs!r}")
-            payload["max_lifetime_ms"] = secs * 1000
-        if startup_timeout is not None:
-            secs = int(startup_timeout)
-            if secs <= 0:
-                raise ValueError(f"startup_timeout must be positive seconds, got {secs!r}")
-            payload["startup_timeout_ms"] = secs * 1000
-        if env_vars is not None:
-            payload["env_vars"] = dict(env_vars)
-        if metadata is not None:
-            payload["metadata"] = dict(metadata)
-        if resolved_idle_policy is not None:
-            payload["idle_policy"] = resolved_idle_policy.to_dict()
+        def _submit_fork(parent_ver: int | None) -> Any:
+            window, sequence = self._allocate_key()
+            payload: dict[str, Any] = {
+                "window": window,
+                "sequence": sequence,
+            }
+            if parent_ver is not None:
+                ver = int(parent_ver)
+                if ver <= 0:
+                    raise ValueError(f"expected_parent_version must be positive, got {ver!r}")
+                payload["expected_parent_version"] = ver
+            if timeout is not None:
+                secs = int(timeout)
+                if secs <= 0:
+                    raise ValueError(f"timeout must be positive seconds, got {secs!r}")
+                payload["timeout_ms"] = secs * 1000
+            if max_lifetime is not None:
+                secs = int(max_lifetime)
+                if secs <= 0:
+                    raise ValueError(f"max_lifetime must be positive seconds, got {secs!r}")
+                payload["max_lifetime_ms"] = secs * 1000
+            if startup_timeout is not None:
+                secs = int(startup_timeout)
+                if secs <= 0:
+                    raise ValueError(f"startup_timeout must be positive seconds, got {secs!r}")
+                payload["startup_timeout_ms"] = secs * 1000
+            if env_vars is not None:
+                payload["env_vars"] = dict(env_vars)
+            if metadata is not None:
+                payload["metadata"] = dict(metadata)
+            if resolved_idle_policy is not None:
+                payload["idle_policy"] = resolved_idle_policy.to_dict()
 
-        _, _, accepted_raw = self.transport.request_json(
-            "POST",
-            f"{LIFECYCLE_PREFIX}/sessions/{seg}/fork",
-            headers=self._mgmt_headers(),
-            json_body=payload,
-            idempotent=True,
-            expected_statuses=(202,),
-        )
+            _, _, raw = self.transport.request_json(
+                "POST",
+                f"{LIFECYCLE_PREFIX}/sessions/{seg}/fork",
+                headers=self._mgmt_headers(),
+                json_body=payload,
+                idempotent=True,
+                expected_statuses=(202,),
+            )
+            return raw
+
+        try:
+            accepted_raw = _submit_fork(expected_parent_version)
+        except VeriNestConflictError as exc:
+            if self._is_altered_replay_conflict(exc):
+                raise
+            if self._is_sequence_window_conflict(exc):
+                self.window_manager.refresh_window(self.request_window)
+                accepted_raw = _submit_fork(expected_parent_version)
+            elif expected_parent_version is None or self._is_auto_pause_or_version_conflict(exc):
+                self.window_manager.refresh_window(self.request_window)
+                synced_parent_ver = self.status(parent_sandbox_id).current_version
+                accepted_raw = _submit_fork(synced_parent_ver)
+            else:
+                raise
         accepted = PublicAcceptance.from_dict(accepted_raw)
         sb = Sandbox(
             self,
@@ -1458,7 +1619,7 @@ class VeriNestClient:
         if not wait:
             return sb
 
-        deadline = self._clock() + poll_timeout
+        deadline = self._clock() + effective_poll_timeout
         expected_phase = ["creating"]
 
         def _poll_fork() -> tuple[bool, SessionStatus | None]:
@@ -1486,7 +1647,7 @@ class VeriNestClient:
 
         view = poll_until(
             _poll_fork,
-            timeout_s=poll_timeout,
+            timeout_s=effective_poll_timeout,
             interval_s=self.poll_interval,
             long_poll=True,
             description=f"sandbox {accepted.session} fork from {parent_sandbox_id}",
@@ -1495,6 +1656,8 @@ class VeriNestClient:
         )
         sb.current_version = view.current_version
         sb.phase = view.phase
+        if view.auto_resume:
+            sb.auto_resume = True
         try:
             detail = self.get_detail(accepted.session)
             sb.envd_access_token = detail.get("envdAccessToken")
@@ -1515,10 +1678,11 @@ class VeriNestClient:
         *,
         expected_version: int | None = None,
         wait: bool = True,
-        poll_timeout: float = 120.0,
+        poll_timeout: float | None = None,
         force_e2b_delete: bool = False,
     ) -> SessionStatus | None:
         """Destroy a sandbox via lifecycle ``/destroy`` or ``DELETE /sandboxes/{id}``."""
+        effective_poll_timeout = self._effective_poll_timeout(poll_timeout)
         seg = _path_segment(sandbox_id, "sandbox_id")
         if force_e2b_delete or sandbox_id.startswith("branch-"):
             self.transport.request_json(
@@ -1531,20 +1695,38 @@ class VeriNestClient:
             return None
 
         version = self._resolve_expected_version(sandbox_id, expected_version)
-        window, sequence = self._allocate_key()
-        body = {
-            "window": window,
-            "sequence": sequence,
-            "expected_version": version,
-        }
-        _, _, accepted_raw = self.transport.request_json(
-            "POST",
-            f"{LIFECYCLE_PREFIX}/sessions/{seg}/destroy",
-            headers=self._mgmt_headers(),
-            json_body=body,
-            idempotent=True,
-            expected_statuses=(202,),
-        )
+
+        def _submit_destroy(target_version: int) -> Any:
+            window, sequence = self._allocate_key()
+            body = {
+                "window": window,
+                "sequence": sequence,
+                "expected_version": target_version,
+            }
+            _, _, raw = self.transport.request_json(
+                "POST",
+                f"{LIFECYCLE_PREFIX}/sessions/{seg}/destroy",
+                headers=self._mgmt_headers(),
+                json_body=body,
+                idempotent=True,
+                expected_statuses=(202,),
+            )
+            return raw
+
+        try:
+            accepted_raw = _submit_destroy(version)
+        except VeriNestConflictError as exc:
+            if self._is_altered_replay_conflict(exc):
+                raise
+            if self._is_sequence_window_conflict(exc):
+                self.window_manager.refresh_window(self.request_window)
+                accepted_raw = _submit_destroy(version)
+            elif expected_version is None or self._is_auto_pause_or_version_conflict(exc):
+                self.window_manager.refresh_window(self.request_window)
+                synced_version = self.status(sandbox_id).current_version
+                accepted_raw = _submit_destroy(synced_version)
+            else:
+                raise
         accepted = PublicAcceptance.from_dict(accepted_raw)
         if not wait:
             return SessionStatus(
@@ -1554,7 +1736,7 @@ class VeriNestClient:
                 phase="terminating",
             )
 
-        deadline = self._clock() + poll_timeout
+        deadline = self._clock() + effective_poll_timeout
 
         def _poll_destroy() -> tuple[bool, SessionStatus | None]:
             view = self.status(
@@ -1573,7 +1755,7 @@ class VeriNestClient:
 
         return poll_until(
             _poll_destroy,
-            timeout_s=poll_timeout,
+            timeout_s=effective_poll_timeout,
             interval_s=self.poll_interval,
             long_poll=True,
             description=f"sandbox {sandbox_id} destroy",
@@ -1605,10 +1787,11 @@ class VeriNestClient:
         checkpoint: str = "default",
         expected_version: int | None = None,
         wait: bool = True,
-        poll_timeout: float = 120.0,
+        poll_timeout: float | None = None,
         connect_branches: bool = True,
     ) -> SpeculativeBatch:
         """Spawn ``count`` speculative branches via ``POST /sandproof/lifecycle/sessions/{parent}/branch-batches``."""
+        effective_poll_timeout = self._effective_poll_timeout(poll_timeout)
         if not isinstance(count, int) or count <= 0:
             raise ValueError(f"branch count must be a positive integer, got {count!r}")
         seg = _path_segment(parent_id, "parent_id")
@@ -1666,7 +1849,7 @@ class VeriNestClient:
 
             batch_raw = poll_until(
                 _poll_batch,
-                timeout_s=poll_timeout,
+                timeout_s=effective_poll_timeout,
                 interval_s=self.poll_interval,
                 description=f"branch batch {parent_id}:{op.window}:{op.sequence}",
                 clock=self._clock,
@@ -1757,8 +1940,9 @@ class VeriNestClient:
         *,
         wait: bool = True,
         expected_completion: str | None = None,
-        poll_timeout: float = 120.0,
+        poll_timeout: float | None = None,
     ) -> tuple[OperationKey, dict[str, Any] | None]:
+        effective_poll_timeout = self._effective_poll_timeout(poll_timeout)
         window, sequence = self._allocate_key()
         payload = {
             "protocol_version": CHECKPOINT_PROTOCOL_VERSION,
@@ -1814,7 +1998,7 @@ class VeriNestClient:
 
         completion = poll_until(
             _poll_op,
-            timeout_s=poll_timeout,
+            timeout_s=effective_poll_timeout,
             interval_s=self.poll_interval,
             description=f"checkpoint operation {op.window}/{op.sequence}",
             clock=self._clock,
@@ -1852,7 +2036,7 @@ class VeriNestClient:
         version: int,
         retention_ms: int | None = None,
         wait: bool = True,
-        poll_timeout: float = 120.0,
+        poll_timeout: float | None = None,
     ) -> dict[str, Any]:
         """Save a persistent checkpoint via ``POST /sandproof/lifecycle/checkpoint-operations``."""
         action = {
@@ -1878,7 +2062,7 @@ class VeriNestClient:
         version: int,
         checkpoint_id: str,
         wait: bool = True,
-        poll_timeout: float = 120.0,
+        poll_timeout: float | None = None,
     ) -> dict[str, Any]:
         """Restore a target from a checkpoint via ``POST /sandproof/lifecycle/checkpoint-operations``."""
         action = {
@@ -1903,7 +2087,7 @@ class VeriNestClient:
         *,
         count: int,
         wait: bool = True,
-        poll_timeout: float = 120.0,
+        poll_timeout: float | None = None,
         connect_branches: bool = True,
     ) -> SpeculativeBatch:
         """Fork ``count`` branches from a saved checkpoint via ``POST /sandproof/lifecycle/checkpoints/{id}/branch-batches``."""
@@ -1962,7 +2146,7 @@ class VeriNestClient:
         *,
         expected_target: dict[str, Any] | None = None,
         wait: bool = True,
-        poll_timeout: float = 60.0,
+        poll_timeout: float | None = None,
     ) -> None:
         """Close a branch unconditionally via ``DELETE /sandboxes/{id}`` or conditionally via checkpoint-operations."""
         if expected_target is not None:
@@ -1991,7 +2175,7 @@ class VeriNestClient:
         checkpoint_id: str,
         *,
         wait: bool = True,
-        poll_timeout: float = 60.0,
+        poll_timeout: float | None = None,
     ) -> None:
         """Delete a published checkpoint via ``POST /sandproof/lifecycle/checkpoint-operations``."""
         self._submit_checkpoint_op(
