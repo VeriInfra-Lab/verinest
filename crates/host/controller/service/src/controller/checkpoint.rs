@@ -257,11 +257,22 @@ fn envelope(
     config: &MaintenanceConfig,
 ) -> Result<Envelope, JournalError> {
     let host = bounded::config(connection)?.ok_or(JournalError::CorruptStore)?;
+    let ns = namespace(connection)?;
+    envelope_with_host_ns(connection, world, config, host, ns)
+}
+
+fn envelope_with_host_ns(
+    connection: &Connection,
+    world: &core::World,
+    config: &MaintenanceConfig,
+    host: super::BoundedHostConfig,
+    namespace: String,
+) -> Result<Envelope, JournalError> {
     let contexts = bounded::validate_contexts(connection, world, &host)?;
     let released = retirement::witnesses(connection, world)?;
     let envelope = Envelope {
         version: core::checkpoint::CHECKPOINT_VERSION,
-        namespace: namespace(connection)?,
+        namespace,
         host,
         maintenance: config.clone(),
         input_cut: allocators::input_high_water(connection)?,
@@ -319,11 +330,15 @@ pub(super) fn validate_candidate(
     check_encoded_size(&value, config.max_checkpoint_bytes)
 }
 
-/// Commit-time candidate validation with conservative memoized checkpoint size
-/// tracking. Always validates structural invariants (`released_execution`), and
-/// runs the full `core::checkpoint::capture` + `CountingWriter` JSON sizing
-/// whenever no memo exists, `sandbox_count`/`retained_count` changed, or the
-/// conservative upper bound exceeds 75% of `max_checkpoint_bytes`.
+/// Commit-time candidate validation with conservative memoized JSON byte-size
+/// tracking. Always runs `released_execution::validate_saved`,
+/// `bounded::validate_contexts`, `retirement::witnesses`,
+/// `core::checkpoint::capture` (enforcing `max_records`, `max_references`, and
+/// world validity), `recovery::validate_bindings`, and
+/// `recovery::validate_saved_cursors` (never skipping any check when
+/// `cached_policy` is `None`). Memoizes ONLY `serde_json`
+/// `encoded_size_checked` when counts match and the conservative upper bound
+/// stays within 75% of `max_checkpoint_bytes`.
 pub(super) fn validate_candidate_commit(
     connection: &Connection,
     world: &core::World,
@@ -332,13 +347,15 @@ pub(super) fn validate_candidate_commit(
     cached_policy: Option<(&MaintenanceConfig, &super::BoundedHostConfig, &str)>,
 ) -> Result<CandidateSizeMemo, JournalError> {
     super::lifecycle_inbox::released_execution::validate_saved(connection, world)?;
-    let owned_policy;
-    let config = if let Some((p, _, _)) = cached_policy {
-        p
-    } else {
-        owned_policy = config(connection)?.ok_or(JournalError::UnsupportedStore)?;
-        &owned_policy
+    let (config, host, namespace) = match cached_policy {
+        Some((p, h, ns)) => (p.clone(), h.clone(), ns.to_owned()),
+        None => (
+            config(connection)?.ok_or(JournalError::UnsupportedStore)?,
+            bounded::config(connection)?.ok_or(JournalError::CorruptStore)?,
+            namespace(connection)?,
+        ),
     };
+    let value = envelope_with_host_ns(connection, world, &config, host, namespace)?;
     let sandbox_count = world.sandbox_records().len();
     let retained_count = world
         .maintenance_state()
@@ -355,10 +372,6 @@ pub(super) fn validate_candidate_commit(
             && memo.retained_count == retained_count
             && upper <= threshold
         {
-            if let Some((_, host, _)) = cached_policy {
-                let _ = bounded::validate_contexts(connection, world, host)?;
-                let _ = retirement::witnesses(connection, world)?;
-            }
             return Ok(CandidateSizeMemo {
                 total_changes: current_changes,
                 exact_bytes: memo.exact_bytes,
@@ -369,7 +382,6 @@ pub(super) fn validate_candidate_commit(
             });
         }
     }
-    let value = envelope(connection, world, config)?;
     let exact_bytes = encoded_size_checked(&value, config.max_checkpoint_bytes)?;
     Ok(CandidateSizeMemo {
         total_changes: current_changes,

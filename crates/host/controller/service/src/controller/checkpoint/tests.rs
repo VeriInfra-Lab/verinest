@@ -605,6 +605,83 @@ fn retirement_fault_after_sql_deletion_rolls_back_but_post_commit_fault_preserve
     }
 }
 
+#[test]
+fn validate_candidate_commit_fails_closed_on_warm_memo_for_limits_bindings_and_cursors() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("db");
+    let mut journal = open(&path);
+    let mut req = request(1);
+    req.policy = core::NetworkPolicy::StaticAllowlist(vec![core::Endpoint {
+        address: "10.0.0.1".into(),
+        prefix_length: 32,
+        protocol: core::Protocol::Tcp,
+        port: 443,
+    }]);
+    journal
+        .admit_create(req, 1000, 60, 1000, limits(), &mut NeverCrash)
+        .unwrap();
+    let world = journal.world().unwrap();
+    let conn = &journal.journal.connection;
+    let policy = config(conn).unwrap().unwrap();
+    let host = bounded::config(conn).unwrap().unwrap();
+
+    // Seed a warm memo whose byte size is well below max_checkpoint_bytes.
+    let memo = validate_candidate_commit(conn, &world, None, 0, Some((&policy, &host, NS))).unwrap();
+    assert!(memo.exact_bytes > 0);
+    // Warm fast path still succeeds when valid (both with and without cached_policy).
+    let warm = validate_candidate_commit(conn, &world, Some(memo), 1, None).unwrap();
+    assert_eq!(warm.exact_bytes, memo.exact_bytes);
+    assert!(warm.accumulated_delta_bytes > 0);
+
+    // 1. RecordLimit, 2. ReferenceLimit, 3. max_checkpoint_bytes must fail closed on warm memo.
+    let mut tight_records = policy.clone();
+    tight_records.max_records = 1;
+    assert!(matches!(
+        validate_candidate_commit(conn, &world, Some(memo), 0, Some((&tight_records, &host, NS))),
+        Err(JournalError::MaintenanceCapacity)
+    ));
+    let mut tight_refs = policy.clone();
+    tight_refs.max_references = 1;
+    assert!(matches!(
+        validate_candidate_commit(conn, &world, Some(memo), 0, Some((&tight_refs, &host, NS))),
+        Err(JournalError::MaintenanceCapacity)
+    ));
+    let mut tight_bytes = policy.clone();
+    tight_bytes.max_checkpoint_bytes = memo.exact_bytes / 2;
+    assert!(matches!(
+        validate_candidate_commit(conn, &world, Some(memo), 0, Some((&tight_bytes, &host, NS))),
+        Err(JournalError::MaintenanceCapacity)
+    ));
+
+    // 4. Invalid binding in controller_host_slots must fail closed even when cached_policy=None.
+    let (slot_pos, saved_slot): (i64, Vec<u8>) = conn
+        .query_row("SELECT position,context_json FROM controller_host_slots LIMIT 1", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    conn.execute("DELETE FROM controller_host_slots", []).unwrap();
+    assert!(matches!(
+        validate_candidate_commit(conn, &world, Some(memo), 0, None),
+        Err(JournalError::CorruptStore)
+    ));
+    conn.execute(
+        "INSERT INTO controller_host_slots VALUES(?1,?2)",
+        params![slot_pos, &saved_slot],
+    )
+    .unwrap();
+
+    // 5. Invalid cursor in controller_id_highwaters must fail closed even with warm memo.
+    conn.execute(
+        "UPDATE controller_id_highwaters SET high_water='0' WHERE kind='sandbox'",
+        [],
+    )
+    .unwrap();
+    assert!(matches!(
+        validate_candidate_commit(conn, &world, Some(memo), 0, None),
+        Err(JournalError::CorruptStore)
+    ));
+}
+
 mod capacity;
 
 mod capacity_protocol;
