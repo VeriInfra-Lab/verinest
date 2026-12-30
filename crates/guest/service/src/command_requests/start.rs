@@ -43,6 +43,7 @@ struct Resolved {
     request: StartRequest,
     launch: LaunchSpec,
     execution: ExecutionDeadline,
+    stream_deadline: Instant,
 }
 
 fn reserve_start(
@@ -160,22 +161,17 @@ impl Ready {
             check_deadline(deadline)?;
             let start = reservation.publish(ticket).map_err(Error::Registry)?;
             let (_command, subscription) = start.started().await.map_err(|error| {
-                if let crate::command::CommandError::ExecFailed(errno) = error
-                    && errno > 0
-                    && let Some(cwd) = cwd.take()
-                    && let Some(request) = request.take()
-                {
-                    start_rejection = Some(Rejection::Launch(LaunchFailure::native(
-                        request, cwd, errno,
-                    )));
-                }
+                start_rejection = exec_rejection(error, &mut request, &mut cwd);
                 Error::Command(error)
             })?;
             check_deadline(deadline)?;
-            let body = subscription
-                .into_body(owner.clone(), response, deadline)
-                .map_err(Error::Response)?;
-            Ok(Reply::streaming(body, deadline, format, owner.clone()))
+            streaming_start_reply(
+                subscription,
+                owner.clone(),
+                response,
+                format,
+                resolved.stream_deadline,
+            )
         };
         timeout_at(deadline, result)
             .await
@@ -257,8 +253,8 @@ impl Ready {
         let authenticated = Arc::try_unwrap(authenticated).map_err(|_| Error::Unavailable)?;
         // The fixed Start execution clock begins after account resolution;
         // HTTP/response expiry was captured earlier and remains independent.
-        let execution = ExecutionDeadline::from_headers(authenticated.headers(), Instant::now())
-            .map_err(Error::Command)?;
+        let exec_now = Instant::now();
+        let (execution, stream_deadline) = resolve_deadlines(&authenticated, exec_now, deadline)?;
         // The original schema was fully checked before any deferred refusal.
         // Account and clock remain first; environment overflow additionally
         // retains cwd/invalid-name precedence and never supplies a partial Start.
@@ -291,8 +287,57 @@ impl Ready {
             request,
             launch,
             execution,
+            stream_deadline,
         })
     }
+}
+
+fn exec_rejection(
+    error: crate::command::CommandError,
+    request: &mut Option<StartRequest>,
+    cwd: &mut Option<String>,
+) -> Option<Rejection> {
+    if let crate::command::CommandError::ExecFailed(errno) = error
+        && errno > 0
+        && let Some(cwd) = cwd.take()
+        && let Some(request) = request.take()
+    {
+        Some(Rejection::Launch(LaunchFailure::native(
+            request, cwd, errno,
+        )))
+    } else {
+        None
+    }
+}
+
+fn streaming_start_reply(
+    subscription: crate::command::CommandSubscription,
+    owner: super::Owner,
+    response: CommandBodyLimits,
+    format: Option<super::http::ResponseFormat>,
+    stream_deadline: Instant,
+) -> Result<Reply, Error> {
+    let body = subscription
+        .into_body(owner.clone(), response, stream_deadline)
+        .map_err(Error::Response)?;
+    Ok(Reply::streaming(body, stream_deadline, format, owner))
+}
+
+fn resolve_deadlines(
+    authenticated: &Authenticated,
+    exec_now: Instant,
+    deadline: Instant,
+) -> Result<(ExecutionDeadline, Instant), Error> {
+    let execution = ExecutionDeadline::from_headers(authenticated.headers(), exec_now)
+        .map_err(Error::Command)?;
+    let stream_deadline = crate::connect_timeout::stream_deadline(
+        authenticated.headers(),
+        exec_now,
+        deadline,
+        authenticated.admitted.limits.timeout,
+    )
+    .map_err(|_| Error::Command(crate::command::CommandError::InvalidArgument))?;
+    Ok((execution, stream_deadline))
 }
 
 fn preparation_rejection(

@@ -66,3 +66,56 @@ fn both_contexts_reject_malformed_or_oversized_first_values() {
         assert_eq!(error.value(), value);
     }
 }
+
+#[test]
+fn stream_deadline_unclamps_long_and_absent_timeouts_while_preserving_short_and_expired() {
+    let now = Instant::now();
+    let ordinary = Duration::from_secs(30);
+    let preflight_clamped = now + ordinary;
+
+    // Absent header -> MAX_STREAM_TIMEOUT (e.g. SDK timeout=0).
+    assert_eq!(
+        stream_deadline(&HeaderMap::new(), now, preflight_clamped, ordinary),
+        Ok(now + MAX_STREAM_TIMEOUT)
+    );
+
+    // Positive header longer than ordinary.timeout -> unclamped (bounded by MAX_STREAM_TIMEOUT).
+    let mut long_headers = HeaderMap::new();
+    long_headers.insert("connect-timeout-ms", "60000".parse().unwrap());
+    assert_eq!(
+        stream_deadline(&long_headers, now, preflight_clamped, ordinary),
+        Ok(now + Duration::from_mins(1))
+    );
+
+    // Huge header -> capped at MAX_STREAM_TIMEOUT.
+    let mut huge_headers = HeaderMap::new();
+    huge_headers.insert("connect-timeout-ms", "9999999999".parse().unwrap());
+    assert_eq!(
+        stream_deadline(&huge_headers, now, preflight_clamped, ordinary),
+        Ok(now + MAX_STREAM_TIMEOUT)
+    );
+
+    // Positive header shorter than ordinary.timeout -> preserves exact preflight deadline.
+    let short_preflight = now + Duration::from_secs(5);
+    let mut short_headers = HeaderMap::new();
+    short_headers.insert("connect-timeout-ms", "5000".parse().unwrap());
+    assert_eq!(
+        stream_deadline(
+            &short_headers,
+            now + Duration::from_millis(200),
+            short_preflight,
+            ordinary
+        ),
+        Ok(short_preflight)
+    );
+
+    // Zero/negative headers remain expired and never extend.
+    for value in ["0", "-1"] {
+        let mut headers = HeaderMap::new();
+        headers.insert("connect-timeout-ms", value.parse().unwrap());
+        assert_eq!(
+            stream_deadline(&headers, now, preflight_clamped, ordinary),
+            Ok(now)
+        );
+    }
+}

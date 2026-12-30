@@ -73,6 +73,59 @@ pub(super) fn execution_duration(headers: &HeaderMap) -> Result<Option<Duration>
         .map(|millis| Duration::from_millis(millis.unsigned_abs())))
 }
 
+/// Upper bound for a streaming `Start`/`Connect` response when the caller omits
+/// `Connect-Timeout-Ms` (or specifies a very large duration). Admission,
+/// preflight, decode, launch, and unary RPCs remain strictly bounded by
+/// `commands.ordinary.timeout`.
+#[cfg(any(target_os = "linux", test))]
+pub(super) const MAX_STREAM_TIMEOUT: Duration = Duration::from_hours(24);
+
+/// Compute the response-stream deadline for `Start`/`Connect` once preflight
+/// has succeeded under `preflight_deadline` (derived from `admission_timeout`
+/// and `deadline()`).
+///
+/// - Absent header: bounded by `MAX_STREAM_TIMEOUT` rather than clamping long
+///   commands (e.g. `timeout=0` / `sleep 35`) to `commands.ordinary.timeout`.
+/// - Zero/negative header: remains expired at `now.min(preflight_deadline)`.
+/// - Positive header `< admission_timeout`: preserves `preflight_deadline`
+///   exactly (never extends a shorter caller-requested Connect deadline).
+/// - Positive header `>= admission_timeout`: unclamps to
+///   `now + duration.min(MAX_STREAM_TIMEOUT)` so the stream matches the child's
+///   `ExecutionDeadline` instead of terminating mid-stream at `ordinary.timeout`.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn stream_deadline(
+    headers: &HeaderMap,
+    now: Instant,
+    preflight_deadline: Instant,
+    admission_timeout: Duration,
+) -> Result<Instant, InvalidTimeout> {
+    let value = headers
+        .get("connect-timeout-ms")
+        .map_or(b"".as_slice(), |value| value.as_bytes());
+    let millis = parse(value).map_err(|reason| InvalidTimeout {
+        reason,
+        value: value.to_vec(),
+    })?;
+    Ok(match millis {
+        None => now
+            .checked_add(MAX_STREAM_TIMEOUT)
+            .unwrap_or(preflight_deadline)
+            .max(preflight_deadline),
+        Some(millis) if millis <= 0 => now.min(preflight_deadline),
+        Some(millis) => {
+            let duration = Duration::from_millis(millis.unsigned_abs());
+            if duration < admission_timeout {
+                preflight_deadline
+            } else {
+                let bounded = duration.min(MAX_STREAM_TIMEOUT);
+                now.checked_add(bounded)
+                    .unwrap_or(preflight_deadline)
+                    .max(preflight_deadline)
+            }
+        }
+    })
+}
+
 pub(super) fn deadline(
     headers: &HeaderMap,
     now: Instant,
