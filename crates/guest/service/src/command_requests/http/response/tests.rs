@@ -458,6 +458,9 @@ async fn start_and_connect_streams_survive_past_30s_ordinary_timeout_and_eof() {
             let (end_frame_res, mut resp_body) = pending_end.await.unwrap();
             let end = end_frame_res.unwrap().unwrap().into_data().unwrap();
             assert_eq!(end[0], 2);
+            // Release the final frame's Bytes so finite_body's consumed signal
+            // resolves immediately instead of waiting until stream_deadline.
+            drop(end);
             assert!(resp_body.frame().await.is_none());
         }
     }
