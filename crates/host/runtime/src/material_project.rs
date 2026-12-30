@@ -255,9 +255,6 @@ impl MaterialProject {
             directory.as_raw_fd()
         ))
     }
-    pub(crate) fn project_id(&self) -> u32 {
-        self.settings.project_id
-    }
     pub(crate) fn require(&self, directory: &File) -> Result<(), RuntimeError> {
         let target = self.target(directory)?;
         let bytes = self.lsattr.run(&["-pd", &target])?;

@@ -642,17 +642,13 @@ impl LinuxWorker {
         {
             return Err("fork launch target forbids restore and hot fan-out pins".into());
         }
-        if let Some(template) = secret.template.as_ref() {
-            self.validate_template(template)?;
-        }
+        let template = secret
+            .boot_template()?
+            .ok_or("fork launch target requires sealed template binding")?;
+        self.validate_template(&template)?;
         self.vm_uid(vm)?;
         self.require_fence(sandbox, epoch, false)?;
-        let request_memory_mib = secret
-            .template
-            .as_ref()
-            .map_or(self.config.memory_mib, |template| {
-                template.resources.memory_mib
-            });
+        let request_memory_mib = template.resources.memory_mib;
         if !fork_memory_compatible(
             request_memory_mib,
             fork_target.work.memory_bytes,
@@ -660,7 +656,6 @@ impl LinuxWorker {
         ) || fork_target.work.pause.node != *profile.epoch.node()
             || !fork_target.work.valid()
             || fork_target.committed().branch_freeze().is_some()
-            || fork_target.work.compatibility.cpu != profile.epoch.registration().policy
         {
             return Err("fork target violates protected Mode 1 capture compatibility".into());
         }
@@ -674,13 +669,19 @@ impl LinuxWorker {
             profile.epoch.registration(),
             self.host_bootstrap_inputs(),
         )?;
-        if *fork_target.work.compatibility.tool.as_bytes() != expected_tool {
-            return Err("fork source tool digest differs from protected host registration".into());
-        }
         let runtime = self.runtime(sandbox, vm)?;
         let expected_devices = runtime.boot_plan_digest()?;
-        if *fork_target.work.compatibility.devices.as_bytes() != expected_devices {
-            return Err("fork source device boot plan differs from child runtime".into());
+        let expected_compatibility = super::full_capture::expected_compatibility(
+            &template,
+            expected_devices,
+            expected_tool,
+            profile.epoch.registration().policy,
+        )?;
+        if fork_target.work.compatibility != expected_compatibility {
+            return Err(
+                "fork target compatibility differs from sealed template and protected host registration"
+                    .into(),
+            );
         }
         Ok(runtime)
     }

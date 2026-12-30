@@ -198,9 +198,10 @@ mod tests {
     fn readonly_initializing_mapping_and_known_stage_never_trigger_recovery() {
         let (dir, config) = fixture();
         drop(LinuxWorker::new(config.clone()).unwrap());
-        let target = config.state_dir.join("host-slots/0.json");
-        let stage = super::super::node_staging::path(&target).unwrap();
-        // A legitimately interrupted empty deterministic stage is observable
+        let pool = config.state_dir.join(".staging");
+        DirBuilder::new().mode(0o700).create(&pool).unwrap();
+        let stage = pool.join("1234-0");
+        // A legitimately interrupted empty pooled stage is observable
         // but must not be cleaned by inspect_existing, unlike activating new.
         DirBuilder::new().mode(0o700).create(&stage).unwrap();
         let before = files(dir.path());

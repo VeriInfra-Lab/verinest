@@ -7,7 +7,6 @@ rust-version.workspace = true
 
 [features]
 default = []
-experimental-uffd-balloon = []
 
 [dependencies]
 sandbox-controller-core = { path = "../controller/core", features = ["serde"] }
@@ -18,12 +17,8 @@ serde_json = "1"
 [target.'cfg(target_os = "linux")'.dependencies]
 fiemap = "0.2.1"
 sha2 = "=0.10.9"
-rustix = { version = "1.1.5", features = ["event", "fs", "net", "process"] }
+rustix = { version = "1.1.5", features = ["event", "fs", "net", "process", "thread"] }
 tempfile = "3.23.0"
-
-[[bin]]
-name = "sandproof-vm"
-path = "src/main.rs"
 
 [lints]
 workspace = true

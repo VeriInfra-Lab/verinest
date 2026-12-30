@@ -8,7 +8,7 @@ use std::{
 };
 
 const MAX_CPU_ID: u32 = 8191;
-const MAX_ALLOWED: usize = 256;
+const MAX_ALLOWED: usize = 2048;
 const HOMOGENEOUS: [&str; 6] = [
     "vendor_id",
     "cpu family",

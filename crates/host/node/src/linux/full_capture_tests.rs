@@ -104,7 +104,10 @@ fn independent_profile_binds_exact_template_device_tool_cpu_and_fixed_format() {
     }
     changed = template.clone();
     changed.resources.cpu_count = 33;
+    assert!(expected_compatibility(&changed, [4; 32], [1; 32], expected.cpu).is_ok());
+    changed.resources.cpu_count = 0;
     assert!(expected_compatibility(&changed, [4; 32], [1; 32], expected.cpu).is_err());
+    changed.resources.cpu_count = template.resources.cpu_count;
     changed.kernel.sha256 = "bad".into();
     assert!(expected_compatibility(&changed, [4; 32], [1; 32], expected.cpu).is_err());
 }

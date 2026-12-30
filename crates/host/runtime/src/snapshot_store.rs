@@ -27,7 +27,7 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
 };
@@ -560,9 +560,11 @@ impl SnapshotStore {
     }
 
     fn open_for_owner(path: &Path, owner: u32) -> Result<Self, RuntimeError> {
+        let directory = open_store(path, owner)?;
+        material_retirement::gc_merkle_leaves_best_effort(&directory, owner);
         Ok(Self {
             path: path.to_owned(),
-            directory: open_store(path, owner)?,
+            directory,
             owner,
             digest_scheme: DigestScheme::LinearSha256,
             verified_bundle: Arc::default(),
@@ -1197,11 +1199,14 @@ impl SnapshotStage {
         let Ok(parent_dir) = self.parent.try_clone() else {
             return;
         };
-        let _ = merkle_leaf_writer_tx().try_send(PendingMerkleLeafJob::Write {
-            parent_dir,
-            owner: self.owner,
-            items,
-        });
+        if let Some(tx) = merkle_leaf_writer_tx() {
+            let _ = tx.try_send(PendingMerkleLeafJob::Write {
+                parent_dir,
+                snapshot_dir_name: Some(key_name("capture-", &self.directory_key)),
+                owner: self.owner,
+                items,
+            });
+        }
     }
 }
 
@@ -1245,11 +1250,14 @@ pub fn enqueue_bundle_merkle_leaves(bundle: &SnapshotBundle) {
     let Ok(parent_dir) = bundle.parent.try_clone() else {
         return;
     };
-    let _ = merkle_leaf_writer_tx().try_send(PendingMerkleLeafJob::Write {
-        parent_dir,
-        owner: bundle.owner,
-        items,
-    });
+    if let Some(tx) = merkle_leaf_writer_tx() {
+        let _ = tx.try_send(PendingMerkleLeafJob::Write {
+            parent_dir,
+            snapshot_dir_name: Some(key_name("capture-", &bundle.directory_key)),
+            owner: bundle.owner,
+            items,
+        });
+    }
 }
 
 enum PendingMerkleLeafItem {
@@ -1268,6 +1276,7 @@ enum PendingMerkleLeafItem {
 enum PendingMerkleLeafJob {
     Write {
         parent_dir: File,
+        snapshot_dir_name: Option<String>,
         owner: u32,
         items: Vec<PendingMerkleLeafItem>,
     },
@@ -1275,77 +1284,127 @@ enum PendingMerkleLeafJob {
     Barrier(mpsc::SyncSender<()>),
 }
 
-const MERKLE_LEAF_QUEUE_CAPACITY: usize = 64;
+const DEFAULT_MERKLE_LEAF_QUEUE_CAPACITY: usize = 64;
+static MERKLE_LEAF_QUEUE_MAX_CAPACITY: AtomicUsize =
+    AtomicUsize::new(DEFAULT_MERKLE_LEAF_QUEUE_CAPACITY);
 
-fn merkle_leaf_writer_tx() -> &'static mpsc::SyncSender<PendingMerkleLeafJob> {
-    static TX: std::sync::OnceLock<mpsc::SyncSender<PendingMerkleLeafJob>> =
-        std::sync::OnceLock::new();
-    TX.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel::<PendingMerkleLeafJob>(MERKLE_LEAF_QUEUE_CAPACITY);
-        let _ = std::thread::Builder::new()
-            .name("merkle-leaf-persist".to_owned())
-            .spawn(move || {
-                for job in rx {
-                    match job {
-                        PendingMerkleLeafJob::Write {
-                            parent_dir,
-                            owner,
-                            items,
-                        } => {
-                            for item in items {
-                                match item {
-                                    PendingMerkleLeafItem::Precomputed {
+/// Derive bounded Merkle leaf background queue capacity from host slot count:
+/// `(slots * 2).max(64)`.
+#[must_use]
+pub const fn derive_merkle_leaf_queue_capacity(slots: usize) -> usize {
+    let scaled = slots.saturating_mul(2);
+    if scaled > DEFAULT_MERKLE_LEAF_QUEUE_CAPACITY {
+        scaled
+    } else {
+        DEFAULT_MERKLE_LEAF_QUEUE_CAPACITY
+    }
+}
+
+/// Monotonically raise the Merkle leaf writer queue capacity for `slots`.
+/// Never shrinks below `64`.
+pub fn configure_merkle_leaf_queue_capacity_for_slots(slots: usize) -> usize {
+    let target = derive_merkle_leaf_queue_capacity(slots);
+    MERKLE_LEAF_QUEUE_MAX_CAPACITY
+        .fetch_max(target, Ordering::AcqRel)
+        .max(target)
+}
+
+fn current_merkle_leaf_queue_capacity() -> usize {
+    MERKLE_LEAF_QUEUE_MAX_CAPACITY
+        .load(Ordering::Acquire)
+        .max(DEFAULT_MERKLE_LEAF_QUEUE_CAPACITY)
+}
+
+fn merkle_leaf_writer_tx() -> Option<mpsc::SyncSender<PendingMerkleLeafJob>> {
+    static TX: std::sync::Mutex<Option<mpsc::SyncSender<PendingMerkleLeafJob>>> =
+        std::sync::Mutex::new(None);
+    let mut guard = TX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(tx) = guard.as_ref() {
+        return Some(tx.clone());
+    }
+    let capacity = current_merkle_leaf_queue_capacity();
+    let (tx, rx) = mpsc::sync_channel::<PendingMerkleLeafJob>(capacity);
+    let spawn_result = std::thread::Builder::new()
+        .name("merkle-leaf-persist".to_owned())
+        .spawn(move || {
+            for job in rx {
+                match job {
+                    PendingMerkleLeafJob::Write {
+                        parent_dir,
+                        snapshot_dir_name,
+                        owner,
+                        items,
+                    } => {
+                        for item in items {
+                            let still_present = snapshot_dir_name.as_deref().is_none_or(|name| {
+                                statat(&parent_dir, name, AtFlags::SYMLINK_NOFOLLOW).is_ok()
+                            });
+                            if !still_present {
+                                continue;
+                            }
+                            match item {
+                                PendingMerkleLeafItem::Precomputed {
+                                    sha256,
+                                    length,
+                                    leaves,
+                                } => {
+                                    let _ = save_merkle_leaves_for_snapshot(
+                                        &parent_dir,
+                                        snapshot_dir_name.as_deref(),
+                                        owner,
                                         sha256,
                                         length,
-                                        leaves,
-                                    } => {
-                                        let _ = save_merkle_leaves(
+                                        &leaves,
+                                    );
+                                }
+                                PendingMerkleLeafItem::FromBundleFile {
+                                    file,
+                                    stamp,
+                                    expected_sha256,
+                                } => {
+                                    if let Ok((root, leaves)) =
+                                        merkle::hash_file_merkle_stamped_incremental(
+                                            &file,
+                                            &stamp,
+                                            None,
+                                            None,
+                                            "bundle changed before background leaf build",
+                                            "bundle changed during background leaf build",
+                                            None,
+                                            None,
+                                        )
+                                        && root == expected_sha256
+                                    {
+                                        let _ = save_merkle_leaves_for_snapshot(
                                             &parent_dir,
+                                            snapshot_dir_name.as_deref(),
                                             owner,
-                                            sha256,
-                                            length,
+                                            root,
+                                            stamp.length,
                                             &leaves,
                                         );
-                                    }
-                                    PendingMerkleLeafItem::FromBundleFile {
-                                        file,
-                                        stamp,
-                                        expected_sha256,
-                                    } => {
-                                        if let Ok((root, leaves)) =
-                                            merkle::hash_file_merkle_stamped_incremental(
-                                                &file,
-                                                &stamp,
-                                                None,
-                                                None,
-                                                "bundle changed before background leaf build",
-                                                "bundle changed during background leaf build",
-                                                None,
-                                                None,
-                                            )
-                                            && root == expected_sha256
-                                        {
-                                            let _ = save_merkle_leaves(
-                                                &parent_dir,
-                                                owner,
-                                                root,
-                                                stamp.length,
-                                                &leaves,
-                                            );
-                                        }
                                     }
                                 }
                             }
                         }
-                        #[cfg(test)]
-                        PendingMerkleLeafJob::Barrier(done) => {
-                            let _ = done.send(());
-                        }
+                    }
+                    #[cfg(test)]
+                    PendingMerkleLeafJob::Barrier(done) => {
+                        let _ = done.send(());
                     }
                 }
-            });
-        tx
-    })
+            }
+        });
+    match spawn_result {
+        Ok(_) => {
+            *guard = Some(tx.clone());
+            Some(tx)
+        }
+        Err(err) => {
+            eprintln!("failed to spawn merkle-leaf-persist worker thread: {err}");
+            None
+        }
+    }
 }
 
 /// Deterministically wait for all previously enqueued background Merkle leaf
@@ -1353,9 +1412,8 @@ fn merkle_leaf_writer_tx() -> &'static mpsc::SyncSender<PendingMerkleLeafJob> {
 #[cfg(test)]
 fn flush_pending_merkle_leaves() {
     let (done_tx, done_rx) = mpsc::sync_channel(1);
-    if merkle_leaf_writer_tx()
-        .send(PendingMerkleLeafJob::Barrier(done_tx))
-        .is_ok()
+    if let Some(tx) = merkle_leaf_writer_tx()
+        && tx.send(PendingMerkleLeafJob::Barrier(done_tx)).is_ok()
     {
         let _ = done_rx.recv();
     }
@@ -1544,6 +1602,53 @@ fn save_merkle_leaves_in_dir(
     write_atomic_sealed_file(leaves_dir, owner, &final_name, &payload)
 }
 
+fn save_merkle_leaves_for_snapshot(
+    store_dir: &File,
+    snapshot_dir_name: Option<&str>,
+    owner: u32,
+    root_digest: [u8; 32],
+    file_len: u64,
+    leaves: &[[u8; 32]],
+) -> Result<(), RuntimeError> {
+    if merkle::merkle_root_from_leaves(file_len, leaves)? != root_digest {
+        return Err(invalid("merkle leaves do not match root digest"));
+    }
+    let payload_len = 16usize
+        .checked_add(
+            leaves
+                .len()
+                .checked_mul(32)
+                .ok_or_else(|| invalid("merkle leaves byte count overflow"))?,
+        )
+        .ok_or_else(|| invalid("merkle leaves payload overflow"))?;
+    let mut payload = Vec::new();
+    payload
+        .try_reserve_exact(payload_len)
+        .map_err(|_| RuntimeError::Io(io::Error::other("merkle leaf sidecar allocation failed")))?;
+    payload.extend_from_slice(MERKLE_LEAF_MAGIC);
+    payload.extend_from_slice(&file_len.to_le_bytes());
+    for leaf in leaves {
+        payload.extend_from_slice(leaf);
+    }
+    // Re-check that the parent snapshot directory still exists before creating
+    // or atomically renaming the `.leaves` sidecar (closes orphan race with
+    // concurrent retirement).
+    if let Some(name) = snapshot_dir_name
+        && statat(store_dir, name, AtFlags::SYMLINK_NOFOLLOW).is_err()
+    {
+        return Ok(());
+    }
+    let leaves_dir = open_or_create_merkle_leaves_dir(store_dir, owner)?;
+    let final_name = format!("{}.leaves", hex_32(&root_digest));
+    if let Some(name) = snapshot_dir_name
+        && statat(store_dir, name, AtFlags::SYMLINK_NOFOLLOW).is_err()
+    {
+        return Ok(());
+    }
+    write_atomic_sealed_file(&leaves_dir, owner, &final_name, &payload)
+}
+
+#[cfg(test)]
 fn save_merkle_leaves(
     store_dir: &File,
     owner: u32,
@@ -1551,8 +1656,7 @@ fn save_merkle_leaves(
     file_len: u64,
     leaves: &[[u8; 32]],
 ) -> Result<(), RuntimeError> {
-    let leaves_dir = open_or_create_merkle_leaves_dir(store_dir, owner)?;
-    save_merkle_leaves_in_dir(&leaves_dir, owner, root_digest, file_len, leaves)
+    save_merkle_leaves_for_snapshot(store_dir, None, owner, root_digest, file_len, leaves)
 }
 
 fn load_merkle_leaves_from_dir(

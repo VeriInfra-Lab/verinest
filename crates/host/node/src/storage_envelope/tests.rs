@@ -67,12 +67,12 @@ fn exact_closed_layout_caps_include_free_cells_stages_and_idle_routes() {
             + 20 * MAX_HELPER_MARKER_BYTES
     );
     assert_eq!(bounds.file_count, 73);
-    assert_eq!(bounds.directory_count, 19);
-    assert_eq!(bounds.inode_count, 92);
+    assert_eq!(bounds.directory_count, 20);
+    assert_eq!(bounds.inode_count, 93);
     let all_live = HostMetadataEnvelope::derive(&config, u64::MAX).unwrap();
     assert_eq!(all_live.file_count, 110);
-    assert_eq!(all_live.directory_count, 25);
-    assert_eq!(all_live.inode_count, 135);
+    assert_eq!(all_live.directory_count, 26);
+    assert_eq!(all_live.inode_count, 136);
 }
 
 #[test]
@@ -294,7 +294,7 @@ fn envelope_scales_cleanly_for_slots_1_4_8_16_32_with_16_routes() {
         let targets = 1 + 2 * slots + 5 * live;
         let claim_files = 22 * live;
         let helper_files = 2 * slots * 17;
-        let expected_inodes = (targets * 3 + 1 + claim_files + helper_files) + (8 + live + targets);
+        let expected_inodes = (targets * 3 + 1 + claim_files + helper_files) + (9 + live + targets);
         let expected_payload = targets * (2 * node_staging::MAX_PAYLOAD as u64 + identity)
             + lease
             + claim_files * MAX_CLAIM_RECORD_BYTES

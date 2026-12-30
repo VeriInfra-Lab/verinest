@@ -235,7 +235,7 @@ fn executable_cache_hits_only_when_allowed_and_invalidates_on_change() {
     }
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     let owner = path.metadata().unwrap().uid();
-    let cache = Mutex::new(HashMap::new());
+    let cache = Mutex::new(BoundedDigestCache::new(SOURCE_DIGEST_CACHE_CAPACITY));
 
     // Disallowing owner-write skips caching on 0o755.
     let (digest, _) =
@@ -261,7 +261,7 @@ fn executable_cache_hits_only_when_allowed_and_invalidates_on_change() {
     assert_eq!(digest, expected);
     assert_eq!(
         cache.lock().unwrap().get(&stamp1.immutable_key()),
-        Some(&expected)
+        Some(expected)
     );
 
     let sentinel = [0xAA_u8; 32];
@@ -297,7 +297,7 @@ fn executable_cache_hits_only_when_allowed_and_invalidates_on_change() {
     assert_eq!(after, expected_updated);
     assert_eq!(
         cache.lock().unwrap().get(&stamp2.immutable_key()),
-        Some(&expected_updated)
+        Some(expected_updated)
     );
 }
 
@@ -318,7 +318,7 @@ fn readonly_0440_caches_while_owner_writable_0644_does_not_when_strict() {
     }
     fs::set_permissions(&ro_path, fs::Permissions::from_mode(0o440)).unwrap();
     let owner = ro_path.metadata().unwrap().uid();
-    let cache = Mutex::new(HashMap::new());
+    let cache = Mutex::new(BoundedDigestCache::new(SOURCE_DIGEST_CACHE_CAPACITY));
 
     let (digest, stamp) = measure_cached_in(
         &mut File::open(&ro_path).unwrap(),
@@ -331,7 +331,7 @@ fn readonly_0440_caches_while_owner_writable_0644_does_not_when_strict() {
     assert_eq!(digest, ro_expected);
     assert_eq!(
         cache.lock().unwrap().get(&stamp.immutable_key()),
-        Some(&ro_expected)
+        Some(ro_expected)
     );
 
     let sentinel = [0x55_u8; 32];
@@ -362,7 +362,7 @@ fn readonly_0440_caches_while_owner_writable_0644_does_not_when_strict() {
         file.write_all(writable_bytes).unwrap();
     }
     fs::set_permissions(&rw_path, fs::Permissions::from_mode(0o644)).unwrap();
-    let rw_cache = Mutex::new(HashMap::new());
+    let rw_cache = Mutex::new(BoundedDigestCache::new(SOURCE_DIGEST_CACHE_CAPACITY));
     let (rw_digest, _) = measure_cached_in(
         &mut File::open(&rw_path).unwrap(),
         1024,
@@ -413,13 +413,13 @@ fn hardlinked_readonly_kernel_allows_0440_and_0444_ignores_nlink_ctime_and_fails
         assert!(kernel_nlink_allowed(&meta, owner));
 
         // Cache accepts hardlinked 0o440 / 0o444 read-only files.
-        let cache = Mutex::new(HashMap::new());
+        let cache = Mutex::new(BoundedDigestCache::new(SOURCE_DIGEST_CACHE_CAPACITY));
         let (digest, stamp_before) =
             measure_cached_in(&mut File::open(&link).unwrap(), 1024, false, owner, &cache).unwrap();
         assert_eq!(digest, expected);
         assert_eq!(
             cache.lock().unwrap().get(&stamp_before.immutable_key()),
-            Some(&expected)
+            Some(expected)
         );
 
         // Concurrent link(2) changes st_nlink (2 -> 3) and st_ctime, but
@@ -437,7 +437,7 @@ fn hardlinked_readonly_kernel_allows_0440_and_0444_ignores_nlink_ctime_and_fails
             1024,
             owner,
             Some((&stamp_before, &sentinel)),
-            &Mutex::new(HashMap::new()),
+            &Mutex::new(BoundedDigestCache::new(SOURCE_DIGEST_CACHE_CAPACITY)),
         )
         .unwrap();
         assert_eq!(reused, sentinel);
@@ -454,7 +454,7 @@ fn hardlinked_readonly_kernel_allows_0440_and_0444_ignores_nlink_ctime_and_fails
             1024,
             owner,
             Some((&other_stamp, &[0x99; 32])),
-            &Mutex::new(HashMap::new()),
+            &Mutex::new(BoundedDigestCache::new(SOURCE_DIGEST_CACHE_CAPACITY)),
         )
         .unwrap();
         assert_eq!(recomputed, expected);
@@ -472,4 +472,19 @@ fn hardlinked_readonly_kernel_allows_0440_and_0444_ignores_nlink_ctime_and_fails
     fs::hard_link(&rw_src, &rw_link).unwrap();
     let rw_meta = rw_link.metadata().unwrap();
     assert!(!kernel_nlink_allowed(&rw_meta, rw_meta.uid()));
+}
+
+#[test]
+fn bounded_digest_cache_evicts_lru_instead_of_clearing_all() {
+    let mut cache = BoundedDigestCache::new(2);
+    let key = |ino: u64| -> ImmutableFileKey { (1, ino, 0, 0, 0o400, 100, (1, 0)) };
+    cache.insert(key(1), [1; 32]);
+    cache.insert(key(2), [2; 32]);
+    // Touch key(1) so key(2) becomes the least-recently-used entry.
+    assert_eq!(cache.get(&key(1)), Some([1; 32]));
+    cache.insert(key(3), [3; 32]);
+    assert_eq!(cache.len(), 2);
+    assert_eq!(cache.get(&key(1)), Some([1; 32]));
+    assert_eq!(cache.get(&key(2)), None);
+    assert_eq!(cache.get(&key(3)), Some([3; 32]));
 }

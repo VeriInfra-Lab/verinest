@@ -37,7 +37,7 @@ pub(super) fn expected_compatibility(
     tool: [u8; 32],
     cpu: ContentDigest,
 ) -> NodeResult<VmCompatibility> {
-    if !template.is_valid() || template.resources.cpu_count > 32 {
+    if !template.is_valid() {
         return Err("Full requires the original supported sealed template".into());
     }
     let image = Sha256::digest(serde_json::to_vec(&(
