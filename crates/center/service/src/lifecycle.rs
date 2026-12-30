@@ -492,6 +492,22 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
         {
             return self.query_continued(owner, session, intent);
         }
+        // Avoid premature 409 JournalConflict probes against Host before the
+        // background reconciler has recorded this fresh Creating/Resuming intent.
+        if self.should_defer_projection_until_recorded(phase, intent) {
+            self.wake_lifecycle();
+            return self
+                .authority
+                .lock()
+                .map_err(|_| query_lock_error(DiagnosticStage::LifecycleQueryResult))?
+                .query_public_lifecycle(owner, session)
+                .inspect_err(|error| {
+                    diagnostics::emit(
+                        DiagnosticStage::LifecycleQueryResult,
+                        DiagnosticFailure::Port(*error),
+                    );
+                });
+        }
         if matches!(
             phase,
             SessionPhase::Resuming | SessionPhase::Running | SessionPhase::Renewing
