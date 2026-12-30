@@ -278,6 +278,29 @@ impl ControllerJournal {
         tx.commit()?;
         Ok(pending)
     }
+
+    /// Resolve the recorded lifecycle session ID mapped to `sandbox`, if any.
+    /// Uses the cached validated inbox inside `CommittedWorld` so steady-state
+    /// scheduler notifications avoid redundant SQL reads/JSON parses.
+    /// # Errors
+    /// External writer drift or corrupt inbox storage fails closed.
+    pub fn lifecycle_session_for_sandbox(
+        &self,
+        sandbox: core::SandboxId,
+    ) -> Result<Option<String>, JournalError> {
+        let world = self.world()?;
+        let Some(inbox) = self
+            .committed_world
+            .verified_inbox(&self.journal.connection, &world)?
+        else {
+            return Ok(None);
+        };
+        Ok(inbox
+            .sessions
+            .iter()
+            .find(|session| session.local.is_some_and(|local| local.sandbox == sandbox))
+            .map(|session| session.id.as_protocol_id().as_str().to_owned()))
+    }
 }
 
 #[cfg(test)]

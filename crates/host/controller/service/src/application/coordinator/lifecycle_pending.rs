@@ -106,4 +106,20 @@ impl<H: ControllerHost> ControllerApplication<H> {
         });
         Ok(pending)
     }
+
+    /// Read-only lookup of the lifecycle session ID mapped to `sandbox`, if any,
+    /// used to wake targeted long-poll observers immediately when a native
+    /// workflow advances (`PublishRunning`, `PublishPaused`, `PublishDestroyed`).
+    /// # Errors
+    /// Poisoned lock or corrupt inbox authority fails closed.
+    pub fn lifecycle_session_for_sandbox(
+        &self,
+        sandbox: sandbox_controller_core::SandboxId,
+    ) -> Result<Option<String>, JournalError> {
+        self.inner
+            .lock()
+            .map_err(|_| JournalError::ControllerBusy)?
+            .journal
+            .lifecycle_session_for_sandbox(sandbox)
+    }
 }
