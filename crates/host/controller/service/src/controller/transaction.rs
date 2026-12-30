@@ -124,6 +124,17 @@ impl CommittedWorld {
             .ok_or(JournalError::CorruptStore)
     }
 
+    pub(super) fn with_world<R>(
+        &self,
+        connection: &Connection,
+        f: impl FnOnce(&World) -> R,
+    ) -> Result<R, JournalError> {
+        self.ensure_ready(connection)?;
+        let guard = self.value.borrow();
+        let world = guard.as_ref().ok_or(JournalError::CorruptStore)?;
+        Ok(f(world))
+    }
+
     pub(super) fn invalidate_inbox(&self) {
         *self.verified_inbox.borrow_mut() = None;
         *self.verified_options.borrow_mut() = None;
