@@ -1,7 +1,7 @@
 //! Observe original worker/terminal ends outside the manager lock. These
 //! calls only save exact provider facts in the original source transaction.
 use super::{
-    ApplicationError, ControllerApplication, ControllerHost, NeverCrash, core, map_journal,
+    ApplicationError, ControllerApplication, ControllerHost, core, map_journal,
 };
 use crate::{JournalError, SourceWorkRecord};
 use sandproof_protocol::lifecycle::AuthenticatedCenterContext;
@@ -113,7 +113,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                     .record_lifecycle_capture_never_released(
                         &record.work,
                         &context,
-                        &mut NeverCrash,
+                        &mut self.crash_injector(),
                     );
                 match result {
                     Ok(_) | Err(JournalError::Conflict | JournalError::UnresolvedAction) => {}
@@ -141,7 +141,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                         &record.work,
                         &context,
                         observation,
-                        &mut NeverCrash,
+                        &mut self.crash_injector(),
                     )
                     .map_err(map_journal)?;
                 continue;
@@ -169,7 +169,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 .lock()
                 .map_err(|_| ApplicationError::Busy)?
                 .journal
-                .retire_lifecycle_terminated_capture(&record.work, observation, &mut NeverCrash)
+                .retire_lifecycle_terminated_capture(&record.work, observation, &mut self.crash_injector())
                 .map_err(map_journal)?;
         }
         Ok(())

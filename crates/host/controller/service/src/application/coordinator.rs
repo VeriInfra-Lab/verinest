@@ -31,7 +31,7 @@ use crate::template_registry::{
 use crate::templates::{TemplateBinding, TemplateCatalog, TemplateError};
 use crate::{
     AdmissionError, AdmissionLimits, ControllerJournal, CreateAdmission, CreateOptions,
-    JournalError, NeverCrash, WorkerTransportError, finish_accepted_kill,
+    JournalError, WorkerTransportError, finish_accepted_kill,
     finish_admitted_create_timed,
 };
 use sandbox_controller_core as core;
@@ -162,9 +162,14 @@ struct Inner<H: ControllerHost> {
     /// `observe_resume_wait` skips the redundant `setns` second Guest `/files`
     /// probe while still probing `ActivateVm` live. Never persisted.
     fresh_file_policy_activations: BTreeMap<u64, (core::Generation, core::Epoch)>,
+    crash_hook: Option<Arc<dyn Fn(crate::CrashPoint) -> Result<(), JournalError> + Send + Sync>>,
 }
 
 impl<H: ControllerHost> Inner<H> {
+    pub(super) fn crash_injector(&self) -> SharedCrashInjector {
+        SharedCrashInjector(self.crash_hook.clone())
+    }
+
     fn revoke_branch_data(&self, sandbox: core::SandboxId) {
         if let Some(handles) = self.branch_data_pins.get(&sandbox.0) {
             for branch in handles.values() {
@@ -394,6 +399,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 original_data_drains: BTreeMap::new(),
                 branch_data_pins: BTreeMap::new(),
                 fresh_file_policy_activations: BTreeMap::new(),
+                crash_hook: None,
             }),
             config,
             templates: None,
@@ -425,6 +431,9 @@ impl<H: ControllerHost> ControllerApplication<H> {
         mut self,
         hook: Arc<dyn Fn(crate::CrashPoint) -> Result<(), JournalError> + Send + Sync>,
     ) -> Self {
+        if let Ok(inner) = self.inner.get_mut() {
+            inner.crash_hook = Some(Arc::clone(&hook));
+        }
         self.crash_hook = Some(hook);
         self
     }

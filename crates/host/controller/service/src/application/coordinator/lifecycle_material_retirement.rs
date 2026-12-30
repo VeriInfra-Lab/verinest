@@ -2,7 +2,7 @@
 //! The original saved plan is committed before any physical delete; unknown
 //! effects keep its full charge and are retried with those same bytes.
 use super::{
-    ApplicationError, ControllerApplication, ControllerHost, NeverCrash, core, map_journal,
+    ApplicationError, ControllerApplication, ControllerHost, core, map_journal,
 };
 use crate::MaterialRetirementQuestion;
 use std::sync::Arc;
@@ -96,7 +96,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
             inner
                 .journal
-                .prepare_lifecycle_material_retirement(question, &bytes, &mut NeverCrash)
+                .prepare_lifecycle_material_retirement(question, &bytes, &mut self.crash_injector())
                 .map_err(map_journal)?
         };
         // Outside SQL and Inner: errors return without changing Retiring or its
@@ -107,7 +107,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
         inner
             .journal
-            .settle_lifecycle_material_retirement(question, &observation, &mut NeverCrash)
+            .settle_lifecycle_material_retirement(question, &observation, &mut self.crash_injector())
             .map_err(map_journal)
     }
 }

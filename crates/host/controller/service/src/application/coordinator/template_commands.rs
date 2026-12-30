@@ -1,7 +1,7 @@
 //! Template/build orchestration remains outside the proof scope.
 use super::{
     ApplicationError, BTreeMap, BuildCommand, BuildSettlement, BuildSettlementCommand, BuildStatus,
-    BuildWindowClosed, ControllerApplication, ControllerHost, CreateOptions, Inner, NeverCrash,
+    BuildWindowClosed, ControllerApplication, ControllerHost, CreateOptions, Inner,
     PublicationFailure, PublicationView, TemplateBinding, TemplateError, TemplatePage,
     TemplateView, core, map_admission, map_journal, release_reclaimed_slots, tenant_id,
     valid_alias, valid_candidate_id,
@@ -142,7 +142,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .issue_build_window(
                 tenant_id(tenant)?,
                 u64::try_from(self.clock.now_ms()?).map_err(|_| ApplicationError::Invalid)?,
-                &mut NeverCrash,
+                &mut self.crash_injector(),
             )
             .map_err(map_journal)
     }
@@ -164,7 +164,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 tenant_id(tenant)?,
                 window,
                 u64::try_from(self.clock.now_ms()?).map_err(|_| ApplicationError::Invalid)?,
-                &mut NeverCrash,
+                &mut self.crash_injector(),
             )
             .map_err(map_journal)?;
         Ok(BuildWindowClosed {
@@ -213,7 +213,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .transpose()?;
         inner
             .journal
-            .settle_build_anchor(owner, &request.request_window, id, sandbox, &mut NeverCrash)
+            .settle_build_anchor(owner, &request.request_window, id, sandbox, &mut self.crash_injector())
             .map_err(map_journal)?;
         // Pin deletion is durable before trying physical release. A lost release
         // acknowledgement keeps its own Releasing state and is retried normally.
@@ -262,7 +262,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .journal
             .advance_build_windows(
                 u64::try_from(self.clock.now_ms()?).map_err(|_| ApplicationError::Invalid)?,
-                &mut NeverCrash,
+                &mut self.crash_injector(),
             )
             .map_err(map_journal)?;
         if request.allow_internet_access && !self.config.public_ipv4_enabled {

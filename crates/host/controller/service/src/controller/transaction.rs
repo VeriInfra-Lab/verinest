@@ -130,6 +130,7 @@ pub(super) struct WorldTransaction<'a> {
     commit_timing: Option<CommitTiming>,
     pub(super) input_start: u64,
     start_changes: u64,
+    non_inbox_changes: std::cell::Cell<u64>,
     pending_sql_usage: Option<super::capacity::SqlUsageSnapshot>,
     pending_verified_inbox: Option<Option<super::lifecycle_inbox::Inbox>>,
 }
@@ -280,6 +281,7 @@ impl<'a> WorldTransaction<'a> {
         let guard = Self {
             input_start,
             start_changes,
+            non_inbox_changes: std::cell::Cell::new(0),
             transaction: Some(transaction),
             committed,
             candidate: RefCell::new(Some(world)),
@@ -298,6 +300,14 @@ impl<'a> WorldTransaction<'a> {
             .as_ref()
             .expect("live candidate")
             .clone()
+    }
+
+    /// Record SQL row changes known to touch only non-inbox/non-source-work
+    /// tables so `validate_inbox()` can skip re-reading and re-SHA256ing
+    /// unchanged `controller_lifecycle_inbox` and `controller_source_work*` rows.
+    pub(super) fn note_non_inbox_changes(&self, delta: u64) {
+        self.non_inbox_changes
+            .set(self.non_inbox_changes.get().saturating_add(delta));
     }
 
     // Called only after storage::apply appended the accepted input and all
@@ -403,10 +413,17 @@ impl<'a> CommitEffects for WorldTransaction<'a> {
             .as_ref()
             .expect("live transaction")
             .total_changes();
-        let result = if current_changes == self.start_changes
-            && self.pending_verified_inbox.is_some()
+        let delta = current_changes.saturating_sub(self.start_changes);
+        let untracked = delta.saturating_sub(self.non_inbox_changes.get());
+        let result = if untracked == 0
+            && let Some(cached) = self.pending_verified_inbox.clone()
         {
-            Ok(())
+            match cached {
+                Some(ref inbox) => self.with_candidate_world(|tx, world| {
+                    super::lifecycle_inbox::validate_cached(tx, world, inbox)
+                }),
+                None => Ok(()),
+            }
         } else {
             let loaded = self.with_candidate_world(super::lifecycle_inbox::validate_and_load);
             match loaded {

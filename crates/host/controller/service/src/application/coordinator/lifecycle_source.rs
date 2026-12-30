@@ -1,5 +1,5 @@
 //! Existing application owner; provider I/O is outside SQL and the application lock.
-use super::{ControllerApplication, ControllerHost, JournalError, NeverCrash};
+use super::{ControllerApplication, ControllerHost, JournalError};
 use crate::{SourceWork, SourceWorkRecord};
 use sandproof_protocol::lifecycle::{AcceptedLifecycleIntent, AuthenticatedCenterContext};
 
@@ -24,7 +24,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             intent,
             context,
             now,
-            &mut NeverCrash,
+            &mut self.crash_injector(),
         )
     }
 
@@ -71,7 +71,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             context,
             observation,
             now,
-            &mut NeverCrash,
+            &mut self.crash_injector(),
         )
     }
 }

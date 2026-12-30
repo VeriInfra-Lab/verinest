@@ -1023,24 +1023,27 @@ pub(super) fn validate_commit(
     let mut sql_base = base.total;
     if delta_changes > 0 {
         sql_base.rows = add(sql_base.rows, delta_changes)?;
+        // When SQLite reuses freelist/existing pages (`page_count <= base.page_count`),
+        // charge a conservative per-mutation floor so incremental tracking never
+        // drifts silently to zero; fall back to an exact full-table scan before
+        // refusing a valid transaction.
         let byte_delta = if page_count > base.page_count {
             mul(page_count - base.page_count, page_size)?
         } else {
-            0
+            mul(delta_changes, 64)?
         };
-        // Bound against over-counting when SQL rows are updated in place or deleted:
-        // if incremental row/byte count would exceed caps, fall back to a single
-        // exact full-table scan before falsely refusing a valid transaction.
         let estimated_bytes = add(sql_base.bytes, byte_delta)?;
         if sql_base.rows > cap.max_sql_rows || estimated_bytes > cap.max_sql_bytes {
             return validate_and_snapshot(connection, world);
         }
         sql_base.bytes = estimated_bytes;
     }
-    if let Err(JournalError::MaintenanceCapacity) =
-        validate_with_usage(connection, world, &policy, cap, &host, sql_base, &base.owned)
-    {
-        return validate_and_snapshot(connection, world);
+    match validate_with_usage(connection, world, &policy, cap, &host, sql_base, &base.owned) {
+        Ok(()) => {}
+        Err(JournalError::MaintenanceCapacity) => {
+            return validate_and_snapshot(connection, world);
+        }
+        Err(error) => return Err(error),
     }
     Ok(SqlUsageSnapshot::new(
         connection.total_changes(),
@@ -1582,5 +1585,29 @@ mod tests {
             validate_sql_values(&tx),
             Err(JournalError::MaintenanceCapacity)
         ));
+    }
+
+    #[test]
+    fn validate_commit_propagates_corrupt_store_instead_of_swallowing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let journal = populated_store(&path);
+        let conn = &journal.journal.connection;
+        let world = journal.world().unwrap();
+        let baseline = validate_and_snapshot(conn, &world).unwrap();
+
+        // Corrupt a reservation row so its sandbox_id does not exist in `world`.
+        // `validate_commit` MUST return Err(CorruptStore) and never swallow it.
+        let tx = conn.unchecked_transaction().unwrap();
+        tx.execute(
+            "INSERT INTO controller_capacity_reservations VALUES('missing-sandbox',0,0,0,0,0,0)",
+            [],
+        )
+        .unwrap();
+        let err = validate_commit(&tx, &world, Some(&baseline), 1);
+        assert!(
+            matches!(err, Err(JournalError::CorruptStore)),
+            "expected CorruptStore, got {err:?}"
+        );
     }
 }

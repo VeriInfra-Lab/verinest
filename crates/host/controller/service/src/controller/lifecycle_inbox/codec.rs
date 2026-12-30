@@ -271,21 +271,42 @@ pub(in crate::controller) fn validate(
     validate_and_load(connection, world).map(|_| ())
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "keeps single-pass inbox validation and namespace caching localized"
-)]
+#[cfg(test)]
+thread_local! {
+    pub(in crate::controller) static INBOX_FULL_LOADS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
 pub(in crate::controller) fn validate_and_load(
     connection: &Connection,
     world: &sandbox_controller_core::World,
 ) -> Result<Option<Inbox>, JournalError> {
+    #[cfg(test)]
+    INBOX_FULL_LOADS.with(|c| c.set(c.get() + 1));
     let Some(inbox) = load(connection)? else {
         super::source_work::validate(connection, world)?;
         return Ok(None);
     };
     super::source_work::validate_with_inbox(connection, world, &inbox)?;
-    validate_confirmed(connection, world, &inbox)?;
-    super::refusal::validate(connection, &inbox)?;
+    validate_cached(connection, world, &inbox)?;
+    Ok(Some(inbox))
+}
+
+/// Fast in-memory world-consistency check for a cached, previously verified
+/// `Inbox` when no `controller_lifecycle_inbox` or `controller_source_work*`
+/// SQL rows were mutated in this transaction. Skips re-reading, JSON-parsing,
+/// and SHA-256ing unchanged inbox/source_work blobs.
+#[expect(
+    clippy::too_many_lines,
+    reason = "keeps single-pass inbox validation and namespace caching localized"
+)]
+pub(in crate::controller) fn validate_cached(
+    connection: &Connection,
+    world: &sandbox_controller_core::World,
+    inbox: &Inbox,
+) -> Result<(), JournalError> {
+    validate_confirmed(connection, world, inbox)?;
+    super::refusal::validate(connection, inbox)?;
     let mut cached_namespace: Option<String> = None;
     for session in &inbox.sessions {
         let Some(local) = session.local else {
@@ -386,7 +407,7 @@ pub(in crate::controller) fn validate_and_load(
             super::renewal_confirmation::validate_lifetimes(session, lifetime)?;
         }
     }
-    Ok(Some(inbox))
+    Ok(())
 }
 
 fn validate_confirmed(

@@ -1,6 +1,6 @@
 //! Same original application owner; short decisions and lock-free physical calls.
 use super::{
-    ApplicationError, ControllerApplication, ControllerHost, NeverCrash, core, map_journal,
+    ApplicationError, ControllerApplication, ControllerHost, core, map_journal,
 };
 use crate::capture::{OriginalContinuePermit, OriginalContinueWorkRequest};
 use sandproof_protocol::lifecycle::{AcceptedLifecycleIntent, AuthenticatedCenterContext};
@@ -34,7 +34,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                     &ready,
                     context,
                     self.clock.now_ms()?,
-                    &mut NeverCrash,
+                    &mut self.crash_injector(),
                 )
                 .map_err(map_journal)?
                 .is_some(),
@@ -61,7 +61,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                     intent,
                     context,
                     self.clock.now_ms()?,
-                    &mut NeverCrash,
+                    &mut self.crash_injector(),
                 )
                 .map_err(map_journal)?;
         }
@@ -207,7 +207,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             &context,
             end,
             self.clock.now_ms()?,
-            &mut NeverCrash,
+            &mut self.crash_injector(),
         ) {
             Ok(_) => Ok(true),
             Err(
@@ -258,7 +258,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 &receipt,
                 &context,
                 self.clock.now_ms()?,
-                &mut NeverCrash,
+                &mut self.crash_injector(),
             )
             .map_err(map_journal)?;
         Ok(Some(true))

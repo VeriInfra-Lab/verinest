@@ -5,7 +5,7 @@ use super::{
     ControllerApplication, ControllerHost, DataLease, Inner, map_journal, release_reclaimed_slots,
 };
 use super::{FaultContext, FaultRecord, FaultStage};
-use crate::{NeverCrash, RetirementCandidate, WorkerTransportError};
+use crate::{RetirementCandidate, WorkerTransportError};
 use sandbox_controller_core as core;
 use std::collections::BTreeSet;
 
@@ -74,9 +74,10 @@ pub(super) fn maintain_locked<H: ControllerHost>(
         .deleted_through;
     // Full capacity mode rotates before a write would consume accepted-work
     // headroom. Do not burn checkpoint generations on every idle poll.
+    let mut crashes = inner.crash_injector();
     let expired_results = inner
         .journal
-        .expire_retained(now, &mut NeverCrash)
+        .expire_retained(now, &mut crashes)
         .map_err(map_journal)?;
     release_reclaimed_slots(inner)?;
     let world = inner.journal.world().map_err(map_journal)?;
@@ -117,7 +118,7 @@ pub(super) fn maintain_locked<H: ControllerHost>(
                     Err(WorkerTransportError::ReplyLost)
                 }
             },
-            &mut NeverCrash,
+            &mut crashes,
         ) {
             Ok(()) => {
                 inner.data_revocations.remove(&sandbox.0);

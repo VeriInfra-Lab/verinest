@@ -29,7 +29,7 @@ use crate::{
 };
 #[cfg(test)]
 pub(super) use codec::charged_bytes;
-pub(super) use codec::{charged_bytes_from_sizes, validate, validate_and_load};
+pub(super) use codec::{charged_bytes_from_sizes, validate, validate_and_load, validate_cached};
 pub(super) use model::Inbox;
 use model::Owner;
 pub use model::{LifecycleInboxConfig, LifecycleRetentionLane, LifecycleWorkState};

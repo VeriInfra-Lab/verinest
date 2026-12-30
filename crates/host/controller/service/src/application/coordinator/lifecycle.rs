@@ -3,7 +3,7 @@ use super::{
     AdmissionError, ApplicationError, BTreeSet, ConnectCommand, ControllerApplication,
     ControllerHost, CreateAdmission, CreateCommand, CreateOptions, ExpiryReport, FaultContext,
     FaultRecord, FaultStage, Inner, InstanceDetail, InstanceInfo, InstancePage, JournalError,
-    ListSelection, NeverCrash, Session, core, data_credentials, finish_accepted_kill,
+    ListSelection, Session, core, data_credentials, finish_accepted_kill,
     finish_admitted_create_timed, map_admission, map_journal, map_unknown_application,
     map_unknown_journal, next_operation, next_sandbox, recover_locked, release_reclaimed_slots,
     sandbox_id, tenant_id, token,
@@ -36,7 +36,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             };
             let accepted = inner
                 .journal
-                .accept_expiry(sandbox, operation, now, &mut NeverCrash);
+                .accept_expiry(sandbox, operation, now, &mut self.crash_injector());
             if accepted.is_ok()
                 || matches!(
                     accepted,
@@ -255,7 +255,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 sandbox,
                 operation,
             })),
-            &mut NeverCrash,
+            &mut self.crash_injector(),
         );
         // Close only this sandbox's existing routes after durable acceptance.
         // A commit-uncertain result also closes them conservatively, without
@@ -351,19 +351,19 @@ impl<H: ControllerHost> ControllerApplication<H> {
                     .ok_or(ApplicationError::Invalid)?
                     .compute_limits,
                 id,
-                &mut NeverCrash,
+                &mut self.crash_injector(),
             )
         } else if let Some(catalog) = &self.templates {
             inner.journal.admit_template_create(
                 create_request,
                 admission,
                 catalog.compute_limits,
-                &mut NeverCrash,
+                &mut self.crash_injector(),
             )
         } else {
             inner
                 .journal
-                .admit_create_with_options(create_request, admission, &mut NeverCrash)
+                .admit_create_with_options(create_request, admission, &mut self.crash_injector())
         }
         .map_err(map_admission)?;
         let context = FaultContext::instance(sandbox, Some(core::OperationId(1)));
@@ -384,7 +384,12 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .host
             .put_bound_launch_config(sandbox, 1, &secret, options)
             .map_err(|error| map_unknown_application(error, FaultStage::PutCredential, context))?;
-        data_credentials::register_original(&mut inner.journal, sandbox, &secret)?;
+        data_credentials::register_original(
+            &mut inner.journal,
+            sandbox,
+            &secret,
+            &mut self.crash_injector(),
+        )?;
         let Inner { journal, host, .. } = &mut *inner;
         finish_admitted_create_timed(
             journal,

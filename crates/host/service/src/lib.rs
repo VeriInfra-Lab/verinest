@@ -36,7 +36,9 @@ mod promote;
 mod status_admission;
 pub use driver::{DriveReport, DriverConfig, TemplateSource};
 #[cfg(target_os = "linux")]
-pub use driver::{PrewarmDriverConfig, PrewarmPoolPort, run_prewarm_driver};
+pub use driver::{
+    PrewarmDriverConfig, PrewarmPoolPort, run_prewarm_driver, run_prewarm_driver_with_scaling,
+};
 pub use facade::HostFacade;
 pub use promote::{
     BranchdControlWinnerCleaner, Mode2WinnerCleaner, Mode2WinnerCleanupError, Mode2WinnerTarget,
@@ -604,7 +606,6 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
             match result.map_err(|_| ApplicationError::OutcomeUnknown)? {
                 Ok(true) => {
                     report.workflows_completed += 1;
-                    self.notify_state_changed();
                 }
                 Ok(false) | Err(ApplicationError::Busy) => report.unresolved_sandboxes += 1,
                 Err(error) => return Err(error),

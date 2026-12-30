@@ -1058,3 +1058,38 @@ fn verified_inbox_memo_reflects_renew_unload_and_destroy_transitions_immediately
     ));
     assert!(j2.lifecycle_blocks_data_access(local2.sandbox).unwrap());
 }
+
+#[test]
+fn pure_workflow_step_commit_skips_full_inbox_reload_and_sha256() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("controller.db");
+    let mut j = initialize(&path);
+    let (_create_intent, local) = running_session(&mut j);
+    // Warm the verified_inbox + sql_usage memos via a read-only access check.
+    let _ = j.lifecycle_blocks_data_access(local.sandbox).unwrap();
+    // Run a pure non-inbox workflow step commit via `WorldTransaction` using
+    // `note_non_inbox_changes` (identical to `flush_stutter_batch_and_advance`).
+    let before = super::codec::INBOX_FULL_LOADS.with(std::cell::Cell::get);
+    let tx = WorldTransaction::begin(&mut j.journal.connection, &j.committed_world).unwrap();
+    let start = tx.total_changes();
+    tx.execute("UPDATE controller_meta SET namespace=namespace", [])
+        .unwrap();
+    tx.note_non_inbox_changes(tx.total_changes().saturating_sub(start));
+    tx.commit().unwrap();
+    let after = super::codec::INBOX_FULL_LOADS.with(std::cell::Cell::get);
+    assert_eq!(
+        after, before,
+        "pure non-inbox workflow step commit must skip full inbox reload & SHA-256"
+    );
+    // Untracked DML MUST still trigger full `validate_and_load`!
+    let tx = WorldTransaction::begin(&mut j.journal.connection, &j.committed_world).unwrap();
+    tx.execute("UPDATE controller_meta SET namespace=namespace", [])
+        .unwrap();
+    tx.commit().unwrap();
+    let after_untracked = super::codec::INBOX_FULL_LOADS.with(std::cell::Cell::get);
+    assert_eq!(
+        after_untracked,
+        before + 1,
+        "untracked DML must still trigger full inbox validation"
+    );
+}

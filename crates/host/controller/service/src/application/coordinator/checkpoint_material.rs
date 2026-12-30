@@ -966,7 +966,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                     terminal,
                     context,
                     project,
-                    &mut crate::NeverCrash,
+                    &mut self.crash_injector(),
                 )
                 .map_err(map_journal)
         })
@@ -996,7 +996,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                     observation,
                     context,
                     project,
-                    &mut crate::NeverCrash,
+                    &mut self.crash_injector(),
                 )
                 .map_err(map_journal)
         })

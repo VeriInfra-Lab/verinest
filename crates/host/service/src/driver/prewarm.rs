@@ -132,12 +132,44 @@ async fn handle_prewarm_failure(
     wait_cooldown(shutdown, delay).await
 }
 
-/// Drive prewarmed shell replenishment/trimming until `shutdown` becomes `true`.
-/// On clean exit, reclaims all unbound/idle `sp-prewarm-*` shells once.
-#[allow(clippy::too_many_lines)]
+/// Drive prewarmed shell replenishment/trimming until `shutdown` becomes `true`,
+/// deriving parallelism from `target_pool_size` via
+/// [`crate::HostScalingProfile::from_slots_and_cpus`] (never the constant
+/// `MAX_PREWARM_POOL_SIZE`). On clean exit, reclaims all unbound/idle
+/// `sp-prewarm-*` shells once.
 pub async fn run_prewarm_driver<P: PrewarmPoolPort>(
     port: Arc<P>,
     config: PrewarmDriverConfig,
+    wakeup: Arc<tokio::sync::Notify>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    run_prewarm_driver_inner(port, config, None, wakeup, shutdown).await;
+}
+
+/// Drive prewarmed shell replenishment/trimming with an explicit derived
+/// `prewarm_parallel` budget from [`crate::HostScalingProfile`].
+pub async fn run_prewarm_driver_with_scaling<P: PrewarmPoolPort>(
+    port: Arc<P>,
+    config: PrewarmDriverConfig,
+    prewarm_parallel: usize,
+    wakeup: Arc<tokio::sync::Notify>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    run_prewarm_driver_inner(
+        port,
+        config,
+        Some(prewarm_parallel.clamp(2, 8)),
+        wakeup,
+        shutdown,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_lines)]
+async fn run_prewarm_driver_inner<P: PrewarmPoolPort>(
+    port: Arc<P>,
+    config: PrewarmDriverConfig,
+    explicit_parallel: Option<usize>,
     wakeup: Arc<tokio::sync::Notify>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
@@ -161,8 +193,15 @@ pub async fn run_prewarm_driver<P: PrewarmPoolPort>(
             shutdown_requested,
         ) {
             PrewarmReplenishDecision::SpawnOneFresh => {
-                // Bounded parallel refill derived from pool capacity: (slots / 8).clamp(2, 8).
-                let max_parallel = (snap.max_pool_size as usize / 8).clamp(2, 8);
+                // Use explicit `HostScalingProfile::prewarm_parallel` when provided;
+                // otherwise derive from `target_pool_size` (NOT constant `max_pool_size=256`).
+                let max_parallel = explicit_parallel.unwrap_or_else(|| {
+                    crate::HostScalingProfile::from_slots_and_cpus(
+                        snap.target_pool_size as usize,
+                        1,
+                    )
+                    .prewarm_parallel
+                });
                 let deficit = snap
                     .target_pool_size
                     .saturating_sub(snap.ready_count.saturating_add(snap.preparing_count))
