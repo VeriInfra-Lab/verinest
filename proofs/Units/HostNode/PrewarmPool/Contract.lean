@@ -86,39 +86,68 @@ def PrewarmReplenishBoundedAndQuiescent : Prop :=
         ready_count.val = effective ∨
         effective - ready_count.val ≤ preparing_count.val)))
 
-/-- Exact exhaustive 3-way classification of `decide_prewarm_startup_action`. -/
-@[qedup.spec id := "prewarm_startup_reclaim_safety", root := "sandproof_node::linux::prewarm_pool::decide_prewarm_startup_action"]
+/-- Exact exhaustive 3-way classification of `decide_prewarm_startup_action_with_intent`
+covering both normal cold-start reclamation and the H-2 unlaunched prepare-intent handoff window. -/
+@[qedup.spec id := "prewarm_startup_reclaim_safety", root := "sandproof_node::linux::prewarm_pool::decide_prewarm_startup_action_with_intent"]
 def PrewarmStartupReclaimSafety : Prop :=
-  ∀ (is_prewarm_prefix has_active_sandbox_binding ever_bound_to_tenant : Bool),
-    (decide_prewarm_startup_action is_prewarm_prefix has_active_sandbox_binding ever_bound_to_tenant =
+  ∀ (is_prewarm_prefix has_active_sandbox_binding ever_bound_to_tenant
+      referenced_by_unlaunched_intent : Bool),
+    (decide_prewarm_startup_action_with_intent is_prewarm_prefix has_active_sandbox_binding
+        ever_bound_to_tenant referenced_by_unlaunched_intent =
         ok PrewarmStartupAction.HandOffToDurableAudit ↔
       is_prewarm_prefix = false) ∧
-    (decide_prewarm_startup_action is_prewarm_prefix has_active_sandbox_binding ever_bound_to_tenant =
+    (decide_prewarm_startup_action_with_intent is_prewarm_prefix has_active_sandbox_binding
+        ever_bound_to_tenant referenced_by_unlaunched_intent =
         ok PrewarmStartupAction.RejectAmbiguousResource ↔
       (is_prewarm_prefix = true ∧
-       (has_active_sandbox_binding = true ∨ ever_bound_to_tenant = true))) ∧
-    (decide_prewarm_startup_action is_prewarm_prefix has_active_sandbox_binding ever_bound_to_tenant =
+       (has_active_sandbox_binding = true ∨
+        (referenced_by_unlaunched_intent = false ∧ ever_bound_to_tenant = true)))) ∧
+    (decide_prewarm_startup_action_with_intent is_prewarm_prefix has_active_sandbox_binding
+        ever_bound_to_tenant referenced_by_unlaunched_intent =
         ok PrewarmStartupAction.ReclaimUnboundPrewarmed ↔
       (is_prewarm_prefix = true ∧
        has_active_sandbox_binding = false ∧
-       ever_bound_to_tenant = false))
+       (referenced_by_unlaunched_intent = true ∨ ever_bound_to_tenant = false)))
+
+/-- H-2 handoff-window safety: an active sandbox binding ALWAYS fails closed
+(`RejectAmbiguousResource`, never reclaimed or handed off) even when
+`referenced_by_unlaunched_intent = true`; conversely, an unlaunched `prepare-intent.json`
+reference with NO active sandbox binding cleanly reclaims the shell regardless of
+`ever_bound_to_tenant`. -/
+@[qedup.spec id := "prewarm_startup_active_binding_overrides_intent", root := "sandproof_node::linux::prewarm_pool::decide_prewarm_startup_action_with_intent"]
+def PrewarmStartupActiveBindingOverridesIntent : Prop :=
+  (∀ (ever_bound_to_tenant referenced_by_unlaunched_intent : Bool),
+    decide_prewarm_startup_action_with_intent true true ever_bound_to_tenant
+        referenced_by_unlaunched_intent =
+      ok PrewarmStartupAction.RejectAmbiguousResource ∧
+    decide_prewarm_startup_action_with_intent true true ever_bound_to_tenant
+        referenced_by_unlaunched_intent ≠
+      ok PrewarmStartupAction.ReclaimUnboundPrewarmed ∧
+    decide_prewarm_startup_action_with_intent true true ever_bound_to_tenant
+        referenced_by_unlaunched_intent ≠
+      ok PrewarmStartupAction.HandOffToDurableAudit) ∧
+  (∀ (ever_bound_to_tenant : Bool),
+    decide_prewarm_startup_action_with_intent true false ever_bound_to_tenant true =
+      ok PrewarmStartupAction.ReclaimUnboundPrewarmed)
 
 /-- Prewarm-prefixed resources and durable host-slot inventory are strictly disjoint:
 prewarm-prefixed resources never hand off to durable audit; whenever a prewarm-prefixed
-resource has `has_active_sandbox_binding = true`, `ever_bound_to_tenant = true`, or
-`PrewarmSlotState.Claimed`, `decide_prewarm_startup_action` strictly returns
-`RejectAmbiguousResource` and never `ReclaimUnboundPrewarmed` or `HandOffToDurableAudit`;
-non-prewarm resources always hand off to durable audit (never reclaimed or rejected as prewarm);
-and every admitted durable host slot agrees between `startup_slot_launch_action` and
-`classify_physical_slot_record`.
-Note: `has_active_sandbox_binding : Bool` is an abstract boolean input to the pure decision
-function; physical `(dev, ino)` aliasing inspection and fail-closed metadata checks are
-enforced in Rust (`PrewarmPool::has_active_sandbox_binding` / `inspect_startup_meta_bound`),
-not by Lean-extracted IO. -/
-@[qedup.spec id := "prewarm_and_durable_inventory_disjoint", root := "sandproof_node::linux::prewarm_pool::decide_prewarm_startup_action"]
+resource has `has_active_sandbox_binding = true` (regardless of intent), OR without an
+unlaunched prepare-intent has `ever_bound_to_tenant = true` or `PrewarmSlotState.Claimed`,
+`decide_prewarm_startup_action_with_intent` strictly returns `RejectAmbiguousResource` and
+never `ReclaimUnboundPrewarmed` or `HandOffToDurableAudit`; non-prewarm resources always
+hand off to durable audit (never reclaimed or rejected as prewarm); and every admitted durable
+host slot agrees between `startup_slot_launch_action` and `classify_physical_slot_record`.
+Note: `has_active_sandbox_binding : Bool` and `referenced_by_unlaunched_intent : Bool` are
+abstract boolean inputs to the pure decision function; physical `(dev, ino)` aliasing
+inspection and fail-closed `0o600` metadata/intent checks are enforced in Rust
+(`PrewarmPool::has_active_sandbox_binding` / `inspect_startup_meta_bound` /
+`collect_unlaunched_prepare_intent_shell_ids`), not by Lean-extracted IO. -/
+@[qedup.spec id := "prewarm_and_durable_inventory_disjoint", root := "sandproof_node::linux::prewarm_pool::decide_prewarm_startup_action_with_intent"]
 def PrewarmAndDurableInventoryDisjoint : Prop :=
-  (∀ (has_active_sandbox_binding ever_bound_to_tenant : Bool),
-    decide_prewarm_startup_action true has_active_sandbox_binding ever_bound_to_tenant ≠
+  (∀ (has_active_sandbox_binding ever_bound_to_tenant referenced_by_unlaunched_intent : Bool),
+    decide_prewarm_startup_action_with_intent true has_active_sandbox_binding
+        ever_bound_to_tenant referenced_by_unlaunched_intent ≠
       ok PrewarmStartupAction.HandOffToDurableAudit) ∧
   (∀ (has_active_sandbox_binding ever_bound_to_tenant : Bool) (state : PrewarmSlotState),
     let meta_bound : Bool :=
@@ -132,22 +161,26 @@ def PrewarmAndDurableInventoryDisjoint : Prop :=
     (has_active_sandbox_binding = true ∨
       ever_bound_to_tenant = true ∨
       state = PrewarmSlotState.Claimed) →
-      decide_prewarm_startup_action true has_active_sandbox_binding meta_bound =
+      decide_prewarm_startup_action_with_intent true has_active_sandbox_binding meta_bound false =
         ok PrewarmStartupAction.RejectAmbiguousResource ∧
-      decide_prewarm_startup_action true has_active_sandbox_binding meta_bound ≠
+      decide_prewarm_startup_action_with_intent true has_active_sandbox_binding meta_bound false ≠
         ok PrewarmStartupAction.ReclaimUnboundPrewarmed ∧
-      decide_prewarm_startup_action true has_active_sandbox_binding meta_bound ≠
+      decide_prewarm_startup_action_with_intent true has_active_sandbox_binding meta_bound false ≠
         ok PrewarmStartupAction.HandOffToDurableAudit) ∧
-  (∀ (has_active_sandbox_binding ever_bound_to_tenant : Bool),
-    decide_prewarm_startup_action false has_active_sandbox_binding ever_bound_to_tenant =
+  (∀ (has_active_sandbox_binding ever_bound_to_tenant referenced_by_unlaunched_intent : Bool),
+    decide_prewarm_startup_action_with_intent false has_active_sandbox_binding
+        ever_bound_to_tenant referenced_by_unlaunched_intent =
       ok PrewarmStartupAction.HandOffToDurableAudit ∧
-    decide_prewarm_startup_action false has_active_sandbox_binding ever_bound_to_tenant ≠
+    decide_prewarm_startup_action_with_intent false has_active_sandbox_binding
+        ever_bound_to_tenant referenced_by_unlaunched_intent ≠
       ok PrewarmStartupAction.ReclaimUnboundPrewarmed ∧
-    decide_prewarm_startup_action false has_active_sandbox_binding ever_bound_to_tenant ≠
+    decide_prewarm_startup_action_with_intent false has_active_sandbox_binding
+        ever_bound_to_tenant referenced_by_unlaunched_intent ≠
       ok PrewarmStartupAction.RejectAmbiguousResource) ∧
   (∀ (durable : SvcContext) (durable_phase : SvcPhase)
     (observed : Option (SvcContext × SvcPhase))
-    (can_install has_active_sandbox_binding ever_bound_to_tenant : Bool),
+    (can_install has_active_sandbox_binding ever_bound_to_tenant
+      referenced_by_unlaunched_intent : Bool),
     let admission :=
       Extracted.SandproofControllerService.startup_inventory.audit_host_slot_context_pair
         durable durable_phase observed can_install
@@ -166,7 +199,8 @@ def PrewarmAndDurableInventoryDisjoint : Prop :=
           durable_phase obsPhase
       let physAct :=
         Extracted.SandproofNode.linux.inventory.classify_physical_slot_record nodePhase
-      decide_prewarm_startup_action false has_active_sandbox_binding ever_bound_to_tenant =
+      decide_prewarm_startup_action_with_intent false has_active_sandbox_binding
+          ever_bound_to_tenant referenced_by_unlaunched_intent =
         ok PrewarmStartupAction.HandOffToDurableAudit ∧
       (launchAct = ok Extracted.SandproofControllerService.startup_inventory.StartupSlotLaunchAction.IncludeLaunchOptions ↔
         physAct = ok Extracted.SandproofNode.linux.inventory.PhysicalSlotRecordAction.InspectOccupied) ∧

@@ -10,7 +10,9 @@ leaf propositions, and enforces:
   - class2_internal_duplicates == 0
   - cross_class_overlap == 0
   - orphaned_unit_specs == 0
+  - orphaned_model_specs == 0 (all `@[qedup.spec]` leaves in `proofs/Models/*.lean`)
   - orphaned_properties == 0 (outside the explicit 6-item allowlist)
+  - uncovered_dispatcher_leaves == 0 (every leaf of `V9RefinementDispatcherContracts` covered in Class 1 ∪ Class 2)
 
 Run `--self-test` to execute unit tests verifying duplicate, cross-class overlap,
 and orphan detection.
@@ -100,7 +102,7 @@ def _iter_qedup_attrs(cleaned: str) -> list[tuple[str, int]]:
 @dataclass(frozen=True)
 class DeclInfo:
     name: str
-    kind: str | None  # "unit_spec", "property", or None (unannotated helper def/abbrev)
+    kind: str | None  # "unit_spec", "model_spec", "property", or None (unannotated helper def/abbrev)
     rel_path: str
     conjuncts: tuple[str, ...] | None  # non-None iff body is a pure conjunction of identifiers
     is_prop_annotated: bool
@@ -321,6 +323,7 @@ def _parse_file(path: Path, proofs_root: Path) -> list[DeclInfo]:
     cleaned = strip_lean_comments(text)
     rel = path.relative_to(proofs_root).as_posix()
     in_units = rel.startswith("Units/")
+    in_models = rel.startswith("Models/")
 
     # First locate all `@[qedup.spec]` / `@[qedup.property]` spans (balanced brackets)
     # and associate with the immediately following declaration.
@@ -338,7 +341,9 @@ def _parse_file(path: Path, proofs_root: Path) -> list[DeclInfo]:
             name_start = decl_start + decl_m.start(1)
             attr_for_decl_pos[name_start] = (
                 "unit_spec" if (attr_kind == "spec" and in_units) else (
-                    "property" if attr_kind == "property" else "spec"
+                    "model_spec" if (attr_kind == "spec" and in_models) else (
+                        "property" if attr_kind == "property" else "spec"
+                    )
                 )
             )
 
@@ -357,7 +362,7 @@ def _parse_file(path: Path, proofs_root: Path) -> list[DeclInfo]:
         )
         # Only treat `def`/`abbrev` with a pure conjunction of >= 1 identifiers as expandable if
         # it is either unannotated or a `@[qedup.property]`; never expand a `@[qedup.spec]`.
-        if raw_kind == "unit_spec":
+        if raw_kind in {"unit_spec", "model_spec"}:
             conj = None
         decls.append(
             DeclInfo(
@@ -365,7 +370,7 @@ def _parse_file(path: Path, proofs_root: Path) -> list[DeclInfo]:
                 kind=raw_kind,
                 rel_path=rel,
                 conjuncts=conj,
-                is_prop_annotated=(raw_kind in {"unit_spec", "property"}),
+                is_prop_annotated=(raw_kind in {"unit_spec", "model_spec", "property"}),
             )
         )
 
@@ -381,15 +386,23 @@ def _parse_file(path: Path, proofs_root: Path) -> list[DeclInfo]:
                     kind=raw_kind,
                     rel_path=rel,
                     conjuncts=None,
-                    is_prop_annotated=(raw_kind in {"unit_spec", "property"}),
+                    is_prop_annotated=(raw_kind in {"unit_spec", "model_spec", "property"}),
                 )
             )
     return decls
 
 
-def scan_proofs(proofs_root: Path) -> tuple[dict[str, list[DeclInfo]], dict[str, DeclInfo], dict[str, DeclInfo]]:
+def scan_proofs(
+    proofs_root: Path,
+) -> tuple[
+    dict[str, list[DeclInfo]],
+    dict[str, DeclInfo],
+    dict[str, DeclInfo],
+    dict[str, DeclInfo],
+]:
     by_name: dict[str, list[DeclInfo]] = defaultdict(list)
     unit_specs: dict[str, DeclInfo] = {}
+    model_specs: dict[str, DeclInfo] = {}
     properties: dict[str, DeclInfo] = {}
     collisions: list[str] = []
 
@@ -407,6 +420,13 @@ def scan_proofs(proofs_root: Path) -> tuple[dict[str, list[DeclInfo]], dict[str,
                             f"{unit_specs[decl.name].rel_path} and {decl.rel_path}"
                         )
                     unit_specs[decl.name] = decl
+                elif decl.kind == "model_spec":
+                    if decl.name in model_specs and model_specs[decl.name].rel_path != decl.rel_path:
+                        collisions.append(
+                            f"model_spec '{decl.name}' collides across "
+                            f"{model_specs[decl.name].rel_path} and {decl.rel_path}"
+                        )
+                    model_specs[decl.name] = decl
                 elif decl.kind == "property":
                     if decl.name in properties and properties[decl.name].rel_path != decl.rel_path:
                         collisions.append(
@@ -418,7 +438,7 @@ def scan_proofs(proofs_root: Path) -> tuple[dict[str, list[DeclInfo]], dict[str,
     if collisions:
         raise ValueError("Short-name declaration collisions detected:\n  " + "\n  ".join(collisions))
 
-    return by_name, unit_specs, properties
+    return by_name, unit_specs, model_specs, properties
 
 
 def _pick_expandable_decl(by_name: dict[str, list[DeclInfo]], name: str) -> DeclInfo | None:
@@ -478,6 +498,10 @@ class AuditResult:
     class2_internal_duplicates: dict[str, int]
     cross_class_overlap: list[str]
     orphaned_unit_specs: list[tuple[str, str]]
+    model_specs_total: int
+    orphaned_model_specs: list[tuple[str, str]]
+    dispatcher_bundle_leaves: list[str]
+    uncovered_dispatcher_leaves: list[str]
     orphaned_properties: list[tuple[str, str]]
 
     @property
@@ -487,6 +511,8 @@ class AuditResult:
             and not self.class2_internal_duplicates
             and not self.cross_class_overlap
             and not self.orphaned_unit_specs
+            and not self.orphaned_model_specs
+            and not self.uncovered_dispatcher_leaves
             and not self.orphaned_properties
         )
 
@@ -498,7 +524,7 @@ def audit_proofs(
     master_root: str = MASTER_ROOT,
     allowlist: frozenset[str] = ALLOWLIST_STANDALONE_PROPERTIES,
 ) -> AuditResult:
-    by_name, unit_specs, properties = scan_proofs(proofs_root)
+    by_name, unit_specs, model_specs, properties = scan_proofs(proofs_root)
 
     if class1_root not in by_name:
         raise ValueError(f"Missing Class 1 root declaration: {class1_root}")
@@ -518,6 +544,11 @@ def audit_proofs(
     orphaned_units = sorted(
         (name, info.rel_path)
         for name, info in unit_specs.items()
+        if name not in covered
+    )
+    orphaned_models = sorted(
+        (name, info.rel_path)
+        for name, info in model_specs.items()
         if name not in covered
     )
     orphaned_props = sorted(
@@ -540,6 +571,32 @@ def audit_proofs(
         if missing:
             orphaned_props.append((cx_name, f"{cx_decl.rel_path} (uncovered conjuncts: {','.join(missing)})"))
 
+    # Ensure `V9RefinementDispatcherContracts` (when present) parses cleanly and every
+    # leaf conjunct is already covered inside Class 1 ∪ Class 2 with zero duplicates.
+    dispatcher_leaves: list[str] = []
+    uncovered_dispatcher: list[str] = []
+    dispatcher_name = "V9RefinementDispatcherContracts"
+    if dispatcher_name in properties:
+        disp_decl = properties[dispatcher_name]
+        if disp_decl.conjuncts is None:
+            orphaned_props.append(
+                (dispatcher_name, f"{disp_decl.rel_path} (unparseable dispatcher bundle)")
+            )
+        else:
+            dispatcher_leaves, _ = expand_conjunction_tree(dispatcher_name, by_name)
+            disp_counts = Counter(dispatcher_leaves)
+            disp_dups = sorted(k for k, v in disp_counts.items() if v > 1)
+            if disp_dups:
+                orphaned_props.append(
+                    (
+                        dispatcher_name,
+                        f"{disp_decl.rel_path} (duplicate dispatcher leaves: {','.join(disp_dups)})",
+                    )
+                )
+            uncovered_dispatcher = sorted(
+                leaf for leaf in set(dispatcher_leaves) if leaf not in all_leaves
+            )
+
     return AuditResult(
         class1_leaves=c1_leaves,
         class2_leaves=c2_leaves,
@@ -547,6 +604,10 @@ def audit_proofs(
         class2_internal_duplicates=c2_dups,
         cross_class_overlap=overlap,
         orphaned_unit_specs=orphaned_units,
+        model_specs_total=len(model_specs),
+        orphaned_model_specs=orphaned_models,
+        dispatcher_bundle_leaves=dispatcher_leaves,
+        uncovered_dispatcher_leaves=uncovered_dispatcher,
         orphaned_properties=orphaned_props,
     )
 
@@ -735,6 +796,79 @@ class CheckV9CompositionSelfTest(unittest.TestCase):
             self.assertFalse(res.ok)
             self.assertTrue(any(n == "V9CounterexampleM1Rejected" for n, _ in res.orphaned_properties))
 
+    def test_detects_orphaned_model_spec(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write(
+                root,
+                "Models/Kernel.lean",
+                '@[qedup.spec id := "m1", stack := "pure_lean"]\ndef ModelSpecCovered : Prop := ∀ x : Nat, x = x\n'
+                '@[qedup.spec id := "m2", stack := "pure_lean"]\ndef ModelSpecOrphan : Prop := ∀ x : Nat, x = x\n',
+            )
+            self._write(
+                root,
+                "Units/A/Contract.lean",
+                '@[qedup.spec id := "a1"]\ndef SpecA1 : Prop := ∀ x : Nat, x = x\n',
+            )
+            self._write(
+                root,
+                "Properties/Comp.lean",
+                '@[qedup.property id := "c1"]\ndef V9CrashSafeLifecyclePersistence : Prop := ModelSpecCovered\n'
+                '@[qedup.property id := "c2"]\ndef V9IsolationAndAccessContainment : Prop := SpecA1\n',
+            )
+            res = audit_proofs(root)
+            self.assertEqual(res.model_specs_total, 2)
+            self.assertEqual([n for n, _ in res.orphaned_model_specs], ["ModelSpecOrphan"])
+            self.assertFalse(res.ok)
+
+    def test_detects_uncovered_refinement_dispatcher_contract_leaf(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write(
+                root,
+                "Units/A/Contract.lean",
+                '@[qedup.spec id := "a1"]\ndef SpecA1 : Prop := ∀ x : Nat, x = x\n'
+                '@[qedup.spec id := "a2"]\ndef SpecA2 : Prop := ∀ x : Nat, x = x\n',
+            )
+            self._write(
+                root,
+                "Properties/Comp.lean",
+                '@[qedup.property id := "c1"]\ndef V9CrashSafeLifecyclePersistence : Prop := SpecA1\n'
+                '@[qedup.property id := "c2"]\ndef V9IsolationAndAccessContainment : Prop := SpecA2\n'
+                '@[qedup.property id := "disp"]\ndef V9RefinementDispatcherContracts : Prop := SpecA1 ∧ UncoveredDispLeaf\n',
+            )
+            res = audit_proofs(root)
+            self.assertEqual(res.uncovered_dispatcher_leaves, ["UncoveredDispLeaf"])
+            self.assertFalse(res.ok)
+
+    def test_clean_model_specs_and_dispatcher_contracts_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write(
+                root,
+                "Models/Kernel.lean",
+                '@[qedup.spec id := "m1", stack := "pure_lean"]\ndef ModelSpec1 : Prop := ∀ x : Nat, x = x\n',
+            )
+            self._write(
+                root,
+                "Units/A/Contract.lean",
+                '@[qedup.spec id := "a1"]\ndef SpecA1 : Prop := ∀ x : Nat, x = x\n'
+                '@[qedup.spec id := "a2"]\ndef SpecA2 : Prop := ∀ x : Nat, x = x\n',
+            )
+            self._write(
+                root,
+                "Properties/Comp.lean",
+                '@[qedup.property id := "c1"]\ndef V9CrashSafeLifecyclePersistence : Prop := ModelSpec1 ∧ SpecA1\n'
+                '@[qedup.property id := "c2"]\ndef V9IsolationAndAccessContainment : Prop := SpecA2\n'
+                '@[qedup.property id := "disp"]\ndef V9RefinementDispatcherContracts : Prop := SpecA1\n',
+            )
+            res = audit_proofs(root)
+            self.assertEqual(res.model_specs_total, 1)
+            self.assertEqual(res.orphaned_model_specs, [])
+            self.assertEqual(res.dispatcher_bundle_leaves, ["SpecA1"])
+            self.assertEqual(res.uncovered_dispatcher_leaves, [])
+            self.assertTrue(res.ok)
+
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -770,6 +904,15 @@ def main(argv: list[str] | None = None) -> int:
     print(f"orphaned_unit_specs={len(res.orphaned_unit_specs)}")
     for name, rel in res.orphaned_unit_specs:
         print(f"  ORPHAN_UNIT: {name} ({rel})")
+    print(f"model_specs_total={res.model_specs_total} orphaned_model_specs={len(res.orphaned_model_specs)}")
+    for name, rel in res.orphaned_model_specs:
+        print(f"  ORPHAN_MODEL: {name} ({rel})")
+    print(
+        f"dispatcher_bundle_leaves={len(res.dispatcher_bundle_leaves)} "
+        f"uncovered_dispatcher_leaves={len(res.uncovered_dispatcher_leaves)}"
+    )
+    for name in res.uncovered_dispatcher_leaves:
+        print(f"  UNCOVERED_DISPATCHER: {name}")
     print(f"orphaned_properties={len(res.orphaned_properties)}")
     for name, rel in res.orphaned_properties:
         print(f"  ORPHAN_PROP: {name} ({rel})")

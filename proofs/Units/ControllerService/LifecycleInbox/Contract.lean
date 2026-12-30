@@ -89,8 +89,10 @@ def SqlI64Iff : Prop :=
 
 /-- Exact bidirectional characterization of `source_work_rows_valid`: SQLite
 `controller_source_work_records` integrity holds iff `reserve` fits within `max_sql_value_bytes`
-and 64 MiB, row count and min/max IDs span `1..=expected_rows_sql`, all reserve sizes equal
-`reserve_sql`, and `0 ≤ max_len ≤ reserve`. -/
+and 64 MiB, `0 ≤ row_count ≤ expected_rows_sql`, and either the table is sparsely empty
+(`row_count = 0 ∧ min_id = 0 ∧ max_id = 0 ∧ max_len = 0`) or all populated rows satisfy
+`1 ≤ min_id`, `max_id ≤ expected_rows_sql`, `min_reserve = max_reserve = reserve_sql`, and
+`0 ≤ max_len ≤ reserve`. -/
 @[qedup.spec id := "source_work_rows_valid_iff", root := "sandproof_controller_service::controller::lifecycle_inbox::source_work::codec::source_work_rows_valid"]
 def SourceWorkRowsValidIff : Prop :=
   ∀ (expected_rows_sql : Std.I64) (reserve : Std.U64) (reserve_sql : Std.I64)
@@ -99,13 +101,16 @@ def SourceWorkRowsValidIff : Prop :=
       row_count min_id max_id min_reserve max_reserve max_len = ok true ↔
       (reserve.val ≤ max_sql_value_bytes.val ∧
        reserve.val ≤ 67108864 ∧
-       row_count = expected_rows_sql ∧
-       min_id.val = 1 ∧
-       max_id = expected_rows_sql ∧
-       min_reserve = reserve_sql ∧
-       max_reserve = reserve_sql ∧
-       0 ≤ max_len.val ∧
-       max_len.val ≤ (reserve.val : Int))
+       0 ≤ row_count.val ∧
+       row_count.val ≤ expected_rows_sql.val ∧
+       ((row_count.val = 0 ∧ min_id.val = 0 ∧ max_id.val = 0 ∧ max_len.val = 0) ∨
+        (0 < row_count.val ∧
+         1 ≤ min_id.val ∧
+         max_id.val ≤ expected_rows_sql.val ∧
+         min_reserve = reserve_sql ∧
+         max_reserve = reserve_sql ∧
+         0 ≤ max_len.val ∧
+         max_len.val ≤ (reserve.val : Int))))
 
 /-- Exact bidirectional characterization of `inbox_row_bounds_valid`: SQLite inbox row bounds
 hold iff both `length` and `reserve` are non-negative and `length ≤ reserve ≤ min(max_sql_value_bytes, 64 MiB)`. -/

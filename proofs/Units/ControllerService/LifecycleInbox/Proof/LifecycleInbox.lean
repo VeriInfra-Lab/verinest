@@ -305,36 +305,95 @@ theorem source_work_rows_valid_iff_ok : SourceWorkRowsValidIff := by
     subst hr2eq
     simp [hr, hr2, bind_tc_ok]
   unfold source_work_rows_valid
-  rw [hlim, bind_tc_ok]
-  by_cases h1 : reserve ≤ max_sql_value_bytes
-  swap; · simp [h1]; scalar_tac
-  by_cases h2 : reserve ≤ 67108864#u64
-  swap; · simp [h1, h2]; scalar_tac
-  by_cases h3 : row_count = expected_rows_sql
-  swap; · simp [h1, h2, h3]
-  by_cases h4 : min_id = 1#i64
-  swap; · simp [h1, h2, h3, h4]; intro _; scalar_tac
-  by_cases h5 : max_id = expected_rows_sql
-  swap; · simp [h1, h2, h3, h4, h5]
-  by_cases h6 : min_reserve = reserve_sql
-  swap; · simp [h1, h2, h3, h4, h5, h6]
-  by_cases h7 : max_reserve = reserve_sql
-  swap; · simp [h1, h2, h3, h4, h5, h6, h7]
-  by_cases h8 : max_len ≥ 0#i64
-  swap; · simp [h1, h2, h3, h4, h5, h6, h7, h8]; scalar_tac
-  have hcast := hcast_i64_to_u64_val max_len (by scalar_tac)
-  simp only [h1, h2, h3, h4, h5, h6, h7, h8, ↓reduceIte, lift, bind_tc_ok,
-    ok.injEq, decide_eq_true_eq]
-  have h2' : reserve.val ≤ 67108864 := h2
-  have h4' : min_id.val = 1 := by scalar_tac
-  have h8' : 0 ≤ max_len.val := h8
-  constructor
-  · intro h
-    have hle : (IScalar.hcast .U64 max_len).val ≤ reserve.val := h
-    exact ⟨h1, h2', trivial, by scalar_tac, trivial, trivial, trivial, h8', by omega⟩
-  · intro ⟨_, _, _, _, _, _, _, _, hle⟩
-    change (IScalar.hcast .U64 max_len).val ≤ reserve.val
-    omega
+  by_cases h1 : reserve > max_sql_value_bytes
+  · rw [if_pos h1]; simp only [ok.injEq, Bool.false_eq_true, false_iff]; scalar_tac
+  rw [if_neg h1, hlim, bind_tc_ok]
+  have h1' : reserve.val ≤ max_sql_value_bytes.val := by scalar_tac
+  by_cases h2 : reserve > 67108864#u64
+  · rw [if_pos h2]; simp only [ok.injEq, Bool.false_eq_true, false_iff]; scalar_tac
+  rw [if_neg h2]
+  have h2' : reserve.val ≤ 67108864 := by scalar_tac
+  by_cases h3 : row_count < 0#i64
+  · rw [if_pos h3]; simp only [ok.injEq, Bool.false_eq_true, false_iff]; scalar_tac
+  rw [if_neg h3]
+  have h3' : 0 ≤ row_count.val := by scalar_tac
+  by_cases h4 : row_count > expected_rows_sql
+  · rw [if_pos h4]; simp only [ok.injEq, Bool.false_eq_true, false_iff]; scalar_tac
+  rw [if_neg h4]
+  have h4' : row_count.val ≤ expected_rows_sql.val := by scalar_tac
+  by_cases h0 : row_count = 0#i64
+  · rw [if_pos h0]
+    have h0v : row_count.val = 0 := by scalar_tac
+    by_cases hmin0 : min_id = 0#i64
+    · rw [if_pos hmin0]
+      have hmin0v : min_id.val = 0 := by scalar_tac
+      by_cases hmax0 : max_id = 0#i64
+      · rw [if_pos hmax0]
+        have hmax0v : max_id.val = 0 := by scalar_tac
+        simp only [ok.injEq, decide_eq_true_eq]
+        constructor
+        · intro hml
+          have hmlv : max_len.val = 0 := by scalar_tac
+          exact ⟨h1', h2', h3', h4', Or.inl ⟨h0v, hmin0v, hmax0v, hmlv⟩⟩
+        · rintro ⟨_, _, _, _, ⟨_, _, _, hmlv⟩ | ⟨hpos, _⟩⟩
+          · apply IScalar.eq_of_val_eq; scalar_tac
+          · omega
+      · rw [if_neg hmax0]
+        simp only [ok.injEq, Bool.false_eq_true, false_iff]
+        rintro ⟨_, _, _, _, ⟨_, _, hmax0v, _⟩ | ⟨hpos, _⟩⟩
+        · exact hmax0 (IScalar.eq_of_val_eq (by scalar_tac))
+        · omega
+    · rw [if_neg hmin0]
+      simp only [ok.injEq, Bool.false_eq_true, false_iff]
+      rintro ⟨_, _, _, _, ⟨_, hmin0v, _, _⟩ | ⟨hpos, _⟩⟩
+      · exact hmin0 (IScalar.eq_of_val_eq (by scalar_tac))
+      · omega
+  · rw [if_neg h0]
+    have hpos : 0 < row_count.val := by
+      have hne : row_count.val ≠ 0 := fun hv => h0 (IScalar.eq_of_val_eq (by scalar_tac))
+      omega
+    by_cases hmin1 : min_id ≥ 1#i64
+    swap
+    · rw [if_neg hmin1]; simp only [ok.injEq, Bool.false_eq_true, false_iff]
+      rintro ⟨_, _, _, _, ⟨h0v, _⟩ | ⟨_, hge, _⟩⟩ <;> scalar_tac
+    rw [if_pos hmin1]
+    have hmin1' : 1 ≤ min_id.val := by scalar_tac
+    by_cases hmaxe : max_id ≤ expected_rows_sql
+    swap
+    · rw [if_neg hmaxe]; simp only [ok.injEq, Bool.false_eq_true, false_iff]
+      rintro ⟨_, _, _, _, ⟨h0v, _⟩ | ⟨_, _, hle, _⟩⟩ <;> scalar_tac
+    rw [if_pos hmaxe]
+    have hmaxe' : max_id.val ≤ expected_rows_sql.val := by scalar_tac
+    by_cases hminr : min_reserve = reserve_sql
+    swap
+    · rw [if_neg hminr]; simp only [ok.injEq, Bool.false_eq_true, false_iff]
+      rintro ⟨_, _, _, _, ⟨h0v, _⟩ | ⟨_, _, _, hEq, _⟩⟩
+      · omega
+      · exact hminr hEq
+    rw [if_pos hminr]
+    by_cases hmaxr : max_reserve = reserve_sql
+    swap
+    · rw [if_neg hmaxr]; simp only [ok.injEq, Bool.false_eq_true, false_iff]
+      rintro ⟨_, _, _, _, ⟨h0v, _⟩ | ⟨_, _, _, _, hEq, _⟩⟩
+      · omega
+      · exact hmaxr hEq
+    rw [if_pos hmaxr]
+    by_cases hml0 : max_len ≥ 0#i64
+    swap
+    · rw [if_neg hml0]; simp only [ok.injEq, Bool.false_eq_true, false_iff]
+      rintro ⟨_, _, _, _, ⟨h0v, _⟩ | ⟨_, _, _, _, _, hge, _⟩⟩ <;> scalar_tac
+    rw [if_pos hml0]
+    have hml0' : 0 ≤ max_len.val := by scalar_tac
+    have hcast := hcast_i64_to_u64_val max_len hml0'
+    simp only [lift, bind_tc_ok, ok.injEq, decide_eq_true_eq]
+    constructor
+    · intro hle
+      have hle' : (IScalar.hcast .U64 max_len).val ≤ reserve.val := hle
+      exact ⟨h1', h2', h3', h4', Or.inr ⟨hpos, hmin1', hmaxe', hminr, hmaxr, hml0', by omega⟩⟩
+    · rintro ⟨_, _, _, _, ⟨h0v, _⟩ | ⟨_, _, _, _, _, _, hle⟩⟩
+      · omega
+      · change (IScalar.hcast .U64 max_len).val ≤ reserve.val
+        omega
 
 @[qedup.proof of := InboxRowBoundsValidIff]
 theorem inbox_row_bounds_valid_iff_ok : InboxRowBoundsValidIff := by

@@ -36,6 +36,7 @@ import Proofs.Units.ControllerService.StartupInventory.Proof.StartupInventory
 import Proofs.Units.GuestService.SessionAuth.Proof.SessionAuth
 import Proofs.Units.HostNode.Inventory.Proof.Inventory
 import Proofs.Units.HostNode.PrewarmPool.Proof.PrewarmPool
+import Proofs.Units.HostNode.Recovery.Proof.Recovery
 import Proofs.Units.HostService.IdlePolicy.Proof.IdlePolicy
 import Proofs.Units.HostService.Scheduler.Proof.Scheduler
 import Proofs.Units.Protocol.Lifecycle.Proof.Lifecycle
@@ -119,6 +120,7 @@ open Proofs.Units.ControllerService.StartupInventory
 open Proofs.Units.GuestService.SessionAuth
 open Proofs.Units.HostNode.Inventory
 open Proofs.Units.HostNode.PrewarmPool
+open Proofs.Units.HostNode.Recovery
 open Proofs.Units.HostService.IdlePolicy
 open Proofs.Units.HostService.Scheduler
 open Proofs.Units.Protocol.Lifecycle
@@ -1027,8 +1029,9 @@ theorem v9_host_scheduler_safety_ok : V9HostSchedulerSafety :=
    maintenance_never_self_wakes_ok,
    decide_resume_candidate_scheduling_classified_ok⟩
 
-/-- `sandproof-node` fresh-empty prewarmed slot pool & template fast-create eligibility
-invariants (`L3:KernelProved`, 0 external axioms). -/
+/-- `sandproof-node` fresh-empty prewarmed slot pool, H-2 unlaunched-intent startup
+reclamation, template fast-create eligibility, and non-restore `Create` prepare-reclaim
+classification invariants (`L3:KernelProved`, 0 external axioms). -/
 @[qedup.property id := "v9_host_prewarm_pool_safety",
   uses := [
     "unit:host_node::prewarm_pool#prewarm_claim_exhaustive",
@@ -1036,8 +1039,11 @@ invariants (`L3:KernelProved`, 0 external axioms). -/
     "unit:host_node::prewarm_pool#prewarm_rejects_stale_boot_or_epoch",
     "unit:host_node::prewarm_pool#prewarm_replenish_bounded_and_quiescent",
     "unit:host_node::prewarm_pool#prewarm_startup_reclaim_safety",
+    "unit:host_node::prewarm_pool#prewarm_startup_active_binding_overrides_intent",
     "unit:host_node::prewarm_pool#prewarm_and_durable_inventory_disjoint",
-    "unit:host_node::prewarm_pool#template_fast_create_eligibility_iff"
+    "unit:host_node::prewarm_pool#template_fast_create_eligibility_iff",
+    "unit:host_node::recovery#classify_create_prepare_reclaim_exhaustive",
+    "unit:host_node::recovery#classify_create_prepare_reclaim_never_stops_running_or_unknown"
   ],
   stack := "pure_lean"]
 def V9HostPrewarmPoolSafety : Prop :=
@@ -1046,8 +1052,11 @@ def V9HostPrewarmPoolSafety : Prop :=
   PrewarmRejectsStaleBootOrEpoch ∧
   PrewarmReplenishBoundedAndQuiescent ∧
   PrewarmStartupReclaimSafety ∧
+  PrewarmStartupActiveBindingOverridesIntent ∧
   PrewarmAndDurableInventoryDisjoint ∧
-  TemplateFastCreateEligibilityIff
+  TemplateFastCreateEligibilityIff ∧
+  ClassifyCreatePrepareReclaimExhaustive ∧
+  ClassifyCreatePrepareReclaimNeverStopsRunningOrUnknown
 
 @[qedup.proof of := V9HostPrewarmPoolSafety]
 theorem v9_host_prewarm_pool_safety_ok : V9HostPrewarmPoolSafety :=
@@ -1056,8 +1065,11 @@ theorem v9_host_prewarm_pool_safety_ok : V9HostPrewarmPoolSafety :=
    prewarm_rejects_stale_boot_or_epoch_ok,
    prewarm_replenish_bounded_and_quiescent_ok,
    prewarm_startup_reclaim_safety_ok,
+   prewarm_startup_active_binding_overrides_intent_ok,
    prewarm_and_durable_inventory_disjoint_ok,
-   template_fast_create_eligibility_iff_ok⟩
+   template_fast_create_eligibility_iff_ok,
+   classify_create_prepare_reclaim_exhaustive_ok,
+   classify_create_prepare_reclaim_never_stops_running_or_unknown_ok⟩
 
 /-- Top-level `sandbox_controller_core` dispatcher contracts (all 21 verified specs covering
 `request::handle`, `scheduler::handle_scheduler`, `effect::handle_effect`,

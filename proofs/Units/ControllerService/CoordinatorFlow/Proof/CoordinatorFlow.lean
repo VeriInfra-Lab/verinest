@@ -333,15 +333,17 @@ theorem should_poll_capture_ends_iff_ok : ShouldPollCaptureEndsIff := by
 @[qedup.proof of := DecideWorkflowBatchTransitionExhaustive]
 theorem decide_workflow_batch_transition_exhaustive_ok :
     DecideWorkflowBatchTransitionExhaustive := by
-  intro next_barrier_class allow_claim_next has_input_room progressed batch_len max_batch_steps
+  intro next_barrier_class is_freeze_vm allow_claim_next has_input_room progressed
+    batch_len max_batch_steps
   unfold decide_workflow_batch_transition
   cases next_barrier_class with
   | RejectInvalid =>
     simp
   | MustCommitBeforeExecute =>
-    cases allow_claim_next <;> cases has_input_room <;> cases progressed <;> simp
+    cases is_freeze_vm <;> cases allow_claim_next <;> cases has_input_room <;> cases progressed <;>
+      simp
   | CoalesceStutteringStep =>
-    cases allow_claim_next <;> cases has_input_room <;> cases progressed
+    cases allow_claim_next <;> cases has_input_room <;> cases progressed <;> cases is_freeze_vm
     all_goals try (simp; done)
     all_goals
       by_cases hLt : batch_len < max_batch_steps

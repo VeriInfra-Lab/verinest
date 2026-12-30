@@ -334,42 +334,49 @@ def ShouldPollCaptureEndsIff : Prop :=
 
 /-- Exact exhaustive 4-way classification of `decide_workflow_batch_transition`:
 partitions every input combination across `CoalesceNextStutter`, `CommitNextBarrier`,
-`FlushCurrentBatch`, and `StopBlocked` with exact `↔` conditions. -/
+`FlushCurrentBatch`, and `StopBlocked` with exact `↔` conditions, ensuring pre-commit
+`FreezeVm` (`is_freeze_vm = true`) and unprogressed steps (`progressed = false`) always
+commit `Dispatched` before host execution rather than coalescing. -/
 @[qedup.spec id := "decide_workflow_batch_transition_exhaustive", root := "sandproof_controller_service::application::coordinator::stuttering::decide_workflow_batch_transition"]
 def DecideWorkflowBatchTransitionExhaustive : Prop :=
   ∀ (next_barrier_class : CommandBarrierClass)
-    (allow_claim_next has_input_room progressed : Bool)
+    (is_freeze_vm allow_claim_next has_input_room progressed : Bool)
     (batch_len max_batch_steps : Std.U64),
     let coalesce_next :=
       next_barrier_class = CommandBarrierClass.CoalesceStutteringStep ∧
       allow_claim_next = true ∧
       has_input_room = true ∧
+      progressed = true ∧
+      is_freeze_vm = false ∧
       batch_len.val < max_batch_steps.val
     let commit_next :=
-      next_barrier_class = CommandBarrierClass.MustCommitBeforeExecute ∧
       allow_claim_next = true ∧
-      has_input_room = true
+      has_input_room = true ∧
+      (next_barrier_class = CommandBarrierClass.MustCommitBeforeExecute ∨
+       (next_barrier_class = CommandBarrierClass.CoalesceStutteringStep ∧
+        (progressed = false ∨ is_freeze_vm = true)))
     let flush_current :=
       next_barrier_class ≠ CommandBarrierClass.RejectInvalid ∧
       ((allow_claim_next = false ∧ progressed = true) ∨
        (allow_claim_next = true ∧ has_input_room = false) ∨
        (next_barrier_class = CommandBarrierClass.CoalesceStutteringStep ∧
         allow_claim_next = true ∧ has_input_room = true ∧
+        progressed = true ∧ is_freeze_vm = false ∧
         max_batch_steps.val ≤ batch_len.val))
     let stop_blocked :=
       next_barrier_class = CommandBarrierClass.RejectInvalid ∨
       (allow_claim_next = false ∧ progressed = false)
-    (decide_workflow_batch_transition next_barrier_class allow_claim_next has_input_room
-        progressed batch_len max_batch_steps =
+    (decide_workflow_batch_transition next_barrier_class is_freeze_vm allow_claim_next
+        has_input_room progressed batch_len max_batch_steps =
         ok WorkflowBatchTransitionDecision.CoalesceNextStutter ↔ coalesce_next) ∧
-    (decide_workflow_batch_transition next_barrier_class allow_claim_next has_input_room
-        progressed batch_len max_batch_steps =
+    (decide_workflow_batch_transition next_barrier_class is_freeze_vm allow_claim_next
+        has_input_room progressed batch_len max_batch_steps =
         ok WorkflowBatchTransitionDecision.CommitNextBarrier ↔ commit_next) ∧
-    (decide_workflow_batch_transition next_barrier_class allow_claim_next has_input_room
-        progressed batch_len max_batch_steps =
+    (decide_workflow_batch_transition next_barrier_class is_freeze_vm allow_claim_next
+        has_input_room progressed batch_len max_batch_steps =
         ok WorkflowBatchTransitionDecision.FlushCurrentBatch ↔ flush_current) ∧
-    (decide_workflow_batch_transition next_barrier_class allow_claim_next has_input_room
-        progressed batch_len max_batch_steps =
+    (decide_workflow_batch_transition next_barrier_class is_freeze_vm allow_claim_next
+        has_input_room progressed batch_len max_batch_steps =
         ok WorkflowBatchTransitionDecision.StopBlocked ↔ stop_blocked)
 
 end Proofs.Units.ControllerService.CoordinatorFlow
