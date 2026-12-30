@@ -101,7 +101,16 @@ def service_fixture(root):
     def host_file(native):
         # Explicit typed shape for static Python preflight only. No TLS, cache
         # or native activation is claimed by these component placeholders.
-        return dict(native=native,inbox={},internal={},template_cache={},artifact_source={})
+        return dict(
+            native=native,
+            inbox={},
+            protected_bootstrap_path="",
+            source_observation={},
+            capture={},
+            internal={},
+            template_cache={},
+            artifact_source={},
+        )
     for path, value in ((Path(config["runtime_config"]), host_file(runtime)), (Path(config["builder_config"]), host_file(builder)),
                         (root / "service.json", config)):
         path.write_text(json.dumps(value))

@@ -89,6 +89,22 @@ def make_handler(state: LongPollMockState):
                     payload = _session_payload(session, state)
                 self._send_json(200, payload)
                 return
+            if path.startswith("/sandboxes/"):
+                sb_id = path[len("/sandboxes/") :]
+                self._send_json(
+                    200,
+                    {
+                        "sandboxID": sb_id,
+                        "templateID": "base-r1",
+                        "clientID": "tenant-1",
+                        "envdVersion": "0.9.0",
+                        "envdAccessToken": "tok-lp",
+                        "domain": "verinest.local",
+                        "state": "running",
+                        "lifecycle": {"onTimeout": "kill", "autoResume": False},
+                    },
+                )
+                return
             self._send_json(404, {"code": 404, "message": "Not Found"})
 
         def do_POST(self) -> None:  # noqa: N802

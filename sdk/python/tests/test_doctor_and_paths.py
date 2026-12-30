@@ -82,19 +82,18 @@ class SunPathAndAliasTests(unittest.TestCase):
         self.assertFalse(utf8_budget.valid)
 
     def test_short_run_vn_alias_layout_and_cleanup(self):
-        # Verify planned /run/vn/<4-char> path fits comfortably under 108 bytes.
+        # Verify planned /run/vn/<8-char> path fits comfortably under 108 bytes.
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("VERINEST_ALIAS_ROOT", None)
-            os.environ.pop("CERTIBOX_ALIAS_ROOT", None)
             planned = allocate_short_alias(
                 "/very/long/operator/workspace/path/exceeding/sun/path/limit/host/capture",
                 materialize=False,
             )
         self.assertTrue(str(planned.alias_path).startswith("/run/vn/"))
-        self.assertEqual(len(planned.alias_path.name), 4)
+        self.assertEqual(len(planned.alias_path.name), 8)
         budget = validate_sun_path(planned.chroot_base)
         self.assertTrue(budget.valid)
-        self.assertEqual(budget.encoded_bytes, 83)  # "/run/vn/xxxx/v" (14) + 69 = 83 < 108
+        self.assertEqual(budget.encoded_bytes, 87)  # "/run/vn/xxxxxxxx/v" (18) + 69 = 87 < 108
 
         # Materialize symlink alias under a short temporary root and clean it up
         with tempfile.TemporaryDirectory(dir="/tmp", prefix="vn") as tmp:
@@ -119,7 +118,6 @@ class SunPathAndAliasTests(unittest.TestCase):
     def test_resolve_alias_root_env_and_nonroot_fallback(self):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("VERINEST_ALIAS_ROOT", None)
-            os.environ.pop("CERTIBOX_ALIAS_ROOT", None)
             # Root strictly keeps /run/vn
             self.assertEqual(resolve_alias_root(effective_euid=0), DEFAULT_ALIAS_ROOT)
             # Planning mode keeps canonical /run/vn
@@ -140,11 +138,8 @@ class SunPathAndAliasTests(unittest.TestCase):
                     DEFAULT_ALIAS_ROOT,
                 )
 
-        # VERINEST_ALIAS_ROOT overrides default and legacy CERTIBOX_ALIAS_ROOT
-        with mock.patch.dict(
-            os.environ,
-            {"VERINEST_ALIAS_ROOT": "/tmp/vn-env", "CERTIBOX_ALIAS_ROOT": "/tmp/legacy-env"},
-        ):
+        # VERINEST_ALIAS_ROOT overrides default
+        with mock.patch.dict(os.environ, {"VERINEST_ALIAS_ROOT": "/tmp/vn-env"}):
             self.assertEqual(resolve_alias_root(effective_euid=0), Path("/tmp/vn-env"))
             self.assertEqual(resolve_alias_root(effective_euid=1000), Path("/tmp/vn-env"))
             # Explicit argument still takes top precedence
@@ -153,52 +148,28 @@ class SunPathAndAliasTests(unittest.TestCase):
                 Path("/tmp/vn-arg"),
             )
 
-        # Legacy CERTIBOX_ALIAS_ROOT still works when VERINEST_ALIAS_ROOT is unset
-        with mock.patch.dict(os.environ, {"CERTIBOX_ALIAS_ROOT": "/tmp/legacy-env"}, clear=False):
-            os.environ.pop("VERINEST_ALIAS_ROOT", None)
-            self.assertEqual(resolve_alias_root(effective_euid=0), Path("/tmp/legacy-env"))
-            self.assertEqual(resolve_alias_root(effective_euid=1000), Path("/tmp/legacy-env"))
-
-    def test_legacy_env_var_fallbacks_and_precedence(self):
+    def test_env_var_precedence_no_certibox_fallback(self):
         from verinest.client import VeriNestClient
         from verinest.ops import default_state_dir
 
-        # default_state_dir: VERINEST_STATE_DIR > VERINEST_DATA_DIR > CERTIBOX_STATE_DIR > CERTIBOX_DATA_DIR
+        # default_state_dir: VERINEST_STATE_DIR > VERINEST_DATA_DIR
         with mock.patch.dict(
             os.environ,
-            {
-                "VERINEST_STATE_DIR": "/tmp/vn-state",
-                "VERINEST_DATA_DIR": "/tmp/vn-data",
-                "CERTIBOX_STATE_DIR": "/tmp/legacy-state",
-                "CERTIBOX_DATA_DIR": "/tmp/legacy-data",
-            },
+            {"VERINEST_STATE_DIR": "/tmp/vn-state", "VERINEST_DATA_DIR": "/tmp/vn-data"},
             clear=False,
         ):
             self.assertEqual(default_state_dir(), Path("/tmp/vn-state"))
 
-        with mock.patch.dict(
-            os.environ,
-            {"CERTIBOX_STATE_DIR": "/tmp/legacy-state", "CERTIBOX_DATA_DIR": "/tmp/legacy-data"},
-            clear=False,
-        ):
+        with mock.patch.dict(os.environ, {"VERINEST_DATA_DIR": "/tmp/vn-data"}, clear=False):
             os.environ.pop("VERINEST_STATE_DIR", None)
-            os.environ.pop("VERINEST_DATA_DIR", None)
-            self.assertEqual(default_state_dir(), Path("/tmp/legacy-state"))
+            self.assertEqual(default_state_dir(), Path("/tmp/vn-data"))
 
-        with mock.patch.dict(os.environ, {"CERTIBOX_DATA_DIR": "/tmp/legacy-data"}, clear=False):
-            os.environ.pop("VERINEST_STATE_DIR", None)
-            os.environ.pop("VERINEST_DATA_DIR", None)
-            os.environ.pop("CERTIBOX_STATE_DIR", None)
-            self.assertEqual(default_state_dir(), Path("/tmp/legacy-data"))
-
-        # VeriNestClient URL & API key: VERINEST_* > CERTIBOX_* > SANDPROOF_*
+        # VeriNestClient URL & API key: VERINEST_* > SANDPROOF_*
         with mock.patch.dict(
             os.environ,
             {
                 "VERINEST_URL": "http://127.0.0.1:4101",
                 "VERINEST_API_KEY": "vn-key",
-                "CERTIBOX_URL": "http://127.0.0.1:4102",
-                "CERTIBOX_API_KEY": "legacy-key",
                 "SANDPROOF_URL": "http://127.0.0.1:4103",
                 "SANDPROOF_API_KEY": "sp-key",
             },
@@ -210,32 +181,11 @@ class SunPathAndAliasTests(unittest.TestCase):
 
         with mock.patch.dict(
             os.environ,
-            {
-                "CERTIBOX_URL": "http://127.0.0.1:4102",
-                "CERTIBOX_API_KEY": "legacy-key",
-                "SANDPROOF_URL": "http://127.0.0.1:4103",
-                "SANDPROOF_API_KEY": "sp-key",
-            },
+            {"SANDPROOF_URL": "http://127.0.0.1:4103", "SANDPROOF_API_KEY": "sp-key"},
             clear=False,
         ):
             os.environ.pop("VERINEST_URL", None)
             os.environ.pop("VERINEST_API_KEY", None)
-            c_legacy = VeriNestClient()
-            self.assertEqual(c_legacy.base_url, "http://127.0.0.1:4102")
-            self.assertEqual(c_legacy.api_key, "legacy-key")
-
-        with mock.patch.dict(
-            os.environ,
-            {
-                "SANDPROOF_URL": "http://127.0.0.1:4103",
-                "SANDPROOF_API_KEY": "sp-key",
-            },
-            clear=False,
-        ):
-            os.environ.pop("VERINEST_URL", None)
-            os.environ.pop("VERINEST_API_KEY", None)
-            os.environ.pop("CERTIBOX_URL", None)
-            os.environ.pop("CERTIBOX_API_KEY", None)
             c_sp = VeriNestClient()
             self.assertEqual(c_sp.base_url, "http://127.0.0.1:4103")
             self.assertEqual(c_sp.api_key, "sp-key")
@@ -1024,7 +974,8 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
 
             # With 64 MiB MAX_BLOCK_BYTES, slots=32 at ops=8 now fits; slots=64 with ops=32 exceeds 64 MiB.
             env32 = compute_host_metadata_envelope(32, 16, max_live_sandboxes=64)
-            self.assertEqual(env32["envelope_inode_count"], 13 + 85 * 32)
+            # +1 directory/inode for state_dir/.staging/ (storage_envelope.rs @w1 #129)
+            self.assertEqual(env32["envelope_inode_count"], 14 + 85 * 32)
             self.assertGreater(env32["host_metadata_inodes"], 2048)
             self.assertGreater(env32["host_metadata_bytes"], 768 * MIB)
             cfg32 = build_host_config(

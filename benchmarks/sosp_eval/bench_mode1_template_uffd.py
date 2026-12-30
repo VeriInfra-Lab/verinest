@@ -34,11 +34,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from uffd_pager import UffdPagerSession
 
 EVAL_SCHEMA = "sandproof-sosp-eval-v1"
-DEFAULT_FC_BIN = Path("/var/lib/sp-01a0e1bd/bin/firecracker")
-DEFAULT_JAILER_BIN = Path("/var/lib/sp-01a0e1bd/bin/jailer")
-DEFAULT_KERNEL = Path("/var/lib/sp-01a0e1bd/images/vmlinux")
-DEFAULT_ROOTFS = Path("/var/lib/sp-01a0e1bd/images/base-ipv4-default.ext4")
-DEFAULT_OUTPUT_DIR = Path("/mnt/data2tb/ning/perf-opt/bench-run/results/m4-template-uffd")
+DEFAULT_FC_BIN = Path(os.environ.get("VERINEST_FC_BIN", shutil.which("firecracker") or "firecracker"))
+DEFAULT_JAILER_BIN = Path(os.environ.get("VERINEST_JAILER_BIN", shutil.which("jailer") or "jailer"))
+DEFAULT_KERNEL = Path(os.environ.get("VERINEST_KERNEL", "vmlinux"))
+DEFAULT_ROOTFS = Path(os.environ.get("VERINEST_ROOTFS", "rootfs.ext4"))
+DEFAULT_OUTPUT_DIR = Path(os.environ.get("VERINEST_BENCH_OUTPUT_DIR", "results/m4-template-uffd"))
 
 ENVD_PORT = 49983
 GUEST_IP = "172.16.0.2"
@@ -755,7 +755,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--memory-mib", type=int, nargs="+", default=[2048], help="Guest RAM sizes in MiB (e.g. 2048 or 128 2048)")
     parser.add_argument("--iterations", type=int, default=5, help="Iterations per mode")
     parser.add_argument("--dirty-mib", type=int, default=4, help="MiB dirtied inside guest before Cycle 0 Diff Pause")
-    parser.add_argument("--work-parent", type=Path, default=Path("/e2"), help="XFS directory supporting jailer /dev/kvm and FICLONE")
+    parser.add_argument(
+        "--work-parent",
+        type=Path,
+        default=Path(os.environ.get("VERINEST_BENCH_WORK_DIR", tempfile.gettempdir())),
+        help="XFS directory supporting jailer /dev/kvm and FICLONE",
+    )
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR, help="Directory for sandproof-sosp-eval-v1 JSON outputs")
     parser.add_argument("--fc-bin", type=Path, default=DEFAULT_FC_BIN)
     parser.add_argument("--jailer-bin", type=Path, default=DEFAULT_JAILER_BIN)

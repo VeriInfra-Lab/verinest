@@ -11,128 +11,27 @@ import json
 import os
 from pathlib import Path
 import stat
+import sys
 
-MAXIMUM = 2**63 - 1
-PROFILE_FIELDS = {"version", "coordination_file", "pools", "public_build", "host_template_caches", "service_data", "filesystem_overhead_bytes", "filesystem_overhead_inodes"}
-POOL_FIELDS = {"role", "namespace", "database", "node_state_dir", "chroot_base", "rootfs_budget_bytes", "max_host_slots",
-               "kernel_copy_bytes", "runtime_copy_bytes", "cleanup_reserve_bytes", "host_metadata_bytes", "host_metadata_inodes", "jail_inodes_per_slot"}
-PUBLIC_FIELDS = {"workspace_owner_uid", "registry_owner_uid", "root", "registry_root", "workspace_bytes", "registry_bytes", "max_jobs", "max_templates", "inode_budget"}
-CACHE_FIELDS = {"namespace", "root", "max_entries", "max_downloads", "max_entry_bytes", "artifact_bytes",
-                "temporary_bytes", "metadata_bytes", "inode_budget"}
-SERVICE_FIELDS = {'root','owner_uid','peak_bytes','inode_budget'}
+_SDK_PYTHON = str(Path(__file__).resolve().parents[1] / "sdk" / "python")
+if _SDK_PYTHON not in sys.path:
+    sys.path.insert(0, _SDK_PYTHON)
 
+from verinest import capacity as _vn_capacity
 
-def positive(value):
-    if type(value) is not int or not 0 < value <= MAXIMUM:
-        raise ValueError("explicit representable physical budget required")
-    return value
+MAXIMUM = _vn_capacity.MAXIMUM
+PROFILE_FIELDS = _vn_capacity.PROFILE_FIELDS
+POOL_FIELDS = _vn_capacity.POOL_FIELDS
+PUBLIC_FIELDS = _vn_capacity.PUBLIC_FIELDS
+CACHE_FIELDS = _vn_capacity.CACHE_FIELDS
+SERVICE_FIELDS = _vn_capacity.SERVICE_FIELDS
 
-
-def envelope(profile):
-    parts, inodes = envelope_breakdown(profile)
-    return sum(item["bytes"] for item in parts), inodes
-
-
-def _envelope_components(profile):
-    """Validate the allocation components and count their inode peaks."""
-    if (type(profile) is not dict or set(profile) != PROFILE_FIELDS or type(profile["version"]) is not int or profile["version"] != 1
-            or type(profile["pools"]) is not list or not 1 <= len(profile["pools"]) <= 2):
-        raise ValueError("invalid fixed physical profile")
-    parts = [{"kind": "filesystem_overhead", "bytes": positive(profile["filesystem_overhead_bytes"])}]
-    inodes = 1
-    roots, namespaces, roles = [profile["coordination_file"]], set(), []
-    for pool in profile["pools"]:
-        if type(pool) is not dict or set(pool) != POOL_FIELDS:
-            raise ValueError("invalid physical pool")
-        namespace = pool["namespace"]
-        if (not isinstance(namespace, str) or len(namespace) != 16 or any(c not in "0123456789abcdef" for c in namespace)
-                or namespace in namespaces):
-            raise ValueError("physical pool namespace mismatch")
-        namespaces.add(namespace)
-        roles.append(pool["role"])
-        for field in POOL_FIELDS - {"role", "namespace", "database", "node_state_dir", "chroot_base"}:
-            positive(pool[field])
-        if pool["jail_inodes_per_slot"] < 4 or pool["host_metadata_bytes"] > pool["cleanup_reserve_bytes"]:
-            raise ValueError("physical pool metadata bound is insufficient")
-        roots.extend(pool[field] for field in ("database", "node_state_dir", "chroot_base"))
-        parts.extend((
-            {"kind": "working_disks", "role": pool["role"], "bytes": pool["rootfs_budget_bytes"]},
-            {"kind": "runtime_copies", "role": pool["role"],
-             "bytes": pool["max_host_slots"] * (pool["kernel_copy_bytes"] + pool["runtime_copy_bytes"])},
-            {"kind": "cleanup", "role": pool["role"], "bytes": pool["cleanup_reserve_bytes"]},
-        ))
-        inodes += pool["host_metadata_inodes"] + pool["max_host_slots"] * pool["jail_inodes_per_slot"] + 7
-    public = profile["public_build"]
-    if sorted(roles) != (["runtime"] if public is None else ["builder", "runtime"]):
-        raise ValueError("unsupported physical pool roles")
-    if public is not None:
-        if type(public) is not dict or set(public) != PUBLIC_FIELDS:
-            raise ValueError("invalid physical public build profile")
-        if any(type(public[name]) is not int or not 0 <= public[name] <= 2**32-1
-                for name in ('workspace_owner_uid','registry_owner_uid')):
-            raise ValueError('explicit representable public build owner required')
-        parts.extend((
-            {"kind": "build_workspace", "bytes": positive(public["workspace_bytes"])},
-            {"kind": "build_registry", "bytes": positive(public["registry_bytes"])},
-        ))
-        inodes += positive(public["inode_budget"])
-        if public["inode_budget"] < 8 + 19 * positive(public["max_jobs"]) + 5 * positive(public["max_templates"]):
-            raise ValueError("physical public inode provision is insufficient")
-        roots.extend((public["root"], public["registry_root"]))
-    caches = profile['host_template_caches']
-    if type(caches) is not list or len(caches) > 2:
-        raise ValueError('explicit finite physical host template caches required')
-    cache_namespaces = set()
-    for cache in caches:
-        if type(cache) is not dict or set(cache) != CACHE_FIELDS:
-            raise ValueError('invalid physical host template cache profile')
-        namespace = cache['namespace']
-        if not isinstance(namespace, str) or namespace not in namespaces or namespace in cache_namespaces:
-            raise ValueError('physical cache must name one distinct original pool')
-        cache_namespaces.add(namespace)
-        for name in CACHE_FIELDS - {'root', 'namespace'}:
-            positive(cache[name])
-        if (cache['max_downloads'] > cache['max_entries']
-                or cache['max_entry_bytes'] > cache['artifact_bytes']
-                or cache['temporary_bytes'] < cache['max_downloads'] * cache['max_entry_bytes']
-                or cache['metadata_bytes'] < 4096 + cache['max_entries'] * 2 * (64 * 1024 + 4096)
-                or cache['inode_budget'] < 4 + 5 * cache['max_entries'] + 5 * cache['max_downloads']):
-            raise ValueError('host template cache omits retained, unknown-download or metadata provision')
-        # Ready and pending payloads share artifact_bytes. The temporary
-        # sublimit above still bounds downloads, including interrupted ones.
-        parts.extend(
-            {"kind": "host_template_cache_" + field, "root": cache["root"], "bytes": cache[field + "_bytes"]}
-            for field in ("artifact", "metadata")
-        )
-        inodes += cache['inode_budget']
-        roots.append(cache['root'])
-    services = profile['service_data']
-    if type(services) is not list or len(services) > 8:
-        raise ValueError('explicit finite physical service data required')
-    for service in services:
-        if (type(service) is not dict or set(service) not in (SERVICE_FIELDS, SERVICE_FIELDS | {'on_demand_capture'})
-                or type(service['owner_uid']) is not int or not 0 <= service['owner_uid'] <= 2**32-1):
-            raise ValueError('invalid fixed physical service data owner or fields')
-        size = positive(service['peak_bytes'])
-        if 'on_demand_capture' in service:
-            jail = Path(profile['pools'][0]['chroot_base'])
-            if (service['on_demand_capture'] is not True or len(profile['pools']) != 1
-                    or service['owner_uid'] != 0 or jail.name != 'v'
-                    or service['root'] != str(jail.with_name('s'))):
-                raise ValueError('on-demand capture requires the single runtime snapshot root')
-        else:
-            parts.append({"kind": "service_data", "root": service["root"], "bytes": size})
-        inodes += positive(service['inode_budget'])
-        roots.append(service['root'])
-    paths = []
-    for value in roots:
-        if not isinstance(value, str) or not value.startswith("/") or "\0" in value or any(p in ("", ".", "..") for p in value.split("/")[1:]):
-            raise ValueError("absolute canonical physical profile path required")
-        path = Path(value)
-        if path == Path("/") or any(path == other or path in other.parents or other in path.parents for other in paths):
-            raise ValueError("physical allocation roots overlap")
-        paths.append(path)
-    return parts, inodes
+positive = _vn_capacity.positive_int
+envelope = _vn_capacity.physical_envelope
+_envelope_components = _vn_capacity.physical_envelope_components
+envelope_breakdown = _vn_capacity.physical_envelope_breakdown
+_new_work_headroom = _vn_capacity.physical_new_work_headroom
+activation_budget = _vn_capacity.physical_activation_budget
 
 
 def minimum_inode_provision(profile):
@@ -141,33 +40,8 @@ def minimum_inode_provision(profile):
     return max(positive(profile["filesystem_overhead_inodes"]), inodes)
 
 
-def envelope_breakdown(profile):
-    """Validate the original profile and explain every byte in its envelope."""
-    parts, inodes = _envelope_components(profile)
-    peak = sum(item["bytes"] for item in parts)
-    if peak + _new_work_headroom(profile) > MAXIMUM or 2 * positive(profile["filesystem_overhead_inodes"]) > MAXIMUM or profile["filesystem_overhead_inodes"] < inodes:
-        raise ValueError("physical envelope overflow or insufficient inode provision")
-    return parts, profile["filesystem_overhead_inodes"]
-
-
 def _cleanup_headroom(profile):
     return profile['filesystem_overhead_bytes'] + sum(pool['cleanup_reserve_bytes'] for pool in profile['pools'])
-
-
-def _new_work_headroom(profile):
-    """Single-operation transient headroom not already reserved inside peak bytes.
-
-    Matches Rust ``PhysicalStorageProfile::new_work_headroom_bytes()``: peak
-    already reserves every pool's ``rootfs_budget_bytes``,
-    ``cleanup_reserve_bytes``, ``filesystem_overhead_bytes``, ``public_build``,
-    and cache ``artifact_bytes``; do not double-count them at activation.
-    """
-    largest = 0
-    for pool in profile['pools']:
-        largest = max(largest, pool['kernel_copy_bytes'] + pool['runtime_copy_bytes'])
-    for cache in profile['host_template_caches']:
-        largest = max(largest, cache['metadata_bytes'])
-    return largest
 
 
 def publication_headroom(profile):
@@ -177,15 +51,6 @@ def publication_headroom(profile):
     if public is None:
         raise ValueError('public build physical provision required')
     return _cleanup_headroom(profile) + public['workspace_bytes'] + public['registry_bytes']
-
-
-def activation_budget(profile):
-    """The complete activation budget, before observing any filesystem."""
-    parts, inodes = envelope_breakdown(profile)
-    peak = sum(item["bytes"] for item in parts)
-    headroom = _new_work_headroom(profile)
-    return dict(parts=parts, peak_bytes=peak, headroom_bytes=headroom,
-                required_bytes=peak + headroom, required_inodes=2 * inodes)
 
 
 def activation_capacity(profile, filesystem):

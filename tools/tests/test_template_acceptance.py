@@ -72,8 +72,16 @@ def configured(root, deployment, *, builder_bytes=32 * GIB, **extra_config):
     (root / 'private.key').chmod(0o600)
     complete_pool_policy(root, pools[0], pools[1], config)
     for path, pool in zip(pool_files, pools):
-        path.write_text(json.dumps({'native': pool, 'inbox': {}, 'internal': {},
-                                    'template_cache': {}, 'artifact_source': {}}))
+        path.write_text(json.dumps({
+            'native': pool,
+            'inbox': {},
+            'protected_bootstrap_path': '',
+            'source_observation': {},
+            'capture': {},
+            'internal': {},
+            'template_cache': {},
+            'artifact_source': {},
+        }))
     config.update(extra_config)
     path = root / 'build.json'
     path.write_text(json.dumps(config))

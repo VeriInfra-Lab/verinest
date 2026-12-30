@@ -831,7 +831,7 @@ class CliMcpOpsIdleTests(unittest.TestCase):
         self.assertEqual(MIN_OPERATIONS_PER_SANDBOX, 8)
         self.assertEqual(MAX_OPERATIONS_PER_SANDBOX, 128)
 
-        with tempfile.TemporaryDirectory(dir="/tmp", prefix="vn-ops-bound-") as tmp:
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="vnb-") as tmp:
             root = Path(tmp)
             for valid_ops, slots, ret in ((8, 2, 4), (16, 2, 4), (32, 2, 4), (128, 1, 1)):
                 host_cfg = build_host_config(

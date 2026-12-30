@@ -28,11 +28,24 @@ def protected_json(path, maximum=65536):
 
 
 def host_native(path):
-    """Read only the unique typed host format, never resurrect flat inputs."""
+    """Read only the unique typed 8-key host format, never resurrect flat inputs."""
     value = protected_json(path)
-    fields = {"native", "inbox", "internal", "template_cache", "artifact_source"}
-    if type(value) is not dict or set(value) != fields or type(value["native"]) is not dict:
+    required = {
+        "native",
+        "inbox",
+        "protected_bootstrap_path",
+        "source_observation",
+        "capture",
+        "internal",
+        "template_cache",
+        "artifact_source",
+    }
+    optional = {"checkpoint_save", "checkpoint_preparation"}
+    if type(value) is not dict or type(value.get("native")) is not dict:
         raise ValueError("typed host config required")
+    keys = set(value)
+    if not required.issubset(keys) or keys - (required | optional):
+        raise ValueError("typed 8-key host config required")
     native = value["native"]
     retired = {"bind", "domain", "credentials", "template_registry", "internal_build_vms",
                "build_retry_windows", "request_admission"}

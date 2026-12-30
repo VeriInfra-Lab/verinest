@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -27,6 +28,7 @@ import tempfile
 import time
 from typing import Any
 
+from . import capacity as _capacity
 from .client import VeriNestClient
 from .protocol import U64_MAX, VeriNestError, ReadyStatus
 
@@ -47,8 +49,8 @@ DEFAULT_REDIS_OPERATION_TIMEOUT_MS = 5000
 MAX_PREWARM_POOL_SIZE = 256
 DEFAULT_MAX_PREWARM_POOL_SIZE = 64
 DEFAULT_OPERATIONS_PER_SANDBOX = 32
-MIN_OPERATIONS_PER_SANDBOX = 8
-MAX_OPERATIONS_PER_SANDBOX = 128
+MIN_OPERATIONS_PER_SANDBOX = _capacity.MIN_OPERATIONS_PER_SANDBOX
+MAX_OPERATIONS_PER_SANDBOX = _capacity.MAX_OPERATIONS_PER_SANDBOX
 DEFAULT_MAX_TRANSFERS_PER_VM = 16
 MIN_MAX_TRANSFERS_PER_VM = 2
 DEFAULT_RESULT_RETENTION_MS = 15_000
@@ -56,28 +58,25 @@ DEFAULT_MAX_TIMEOUT_SECS = 3600
 DEFAULT_MAX_TEMPLATE_SIZE_GIB = 12
 MIN_MAX_TEMPLATES = 2
 MAX_MAX_TEMPLATES = 256
-DEFAULT_RETRY_LIMIT = 3
-SCALAR_BYTES = 4096
-# Tight defaults satisfying Rust capacity.rs invariants with headroom:
-# - max_input_bytes >= SCALAR_BYTES + 9 (4105); 4608 leaves 512 B for network policy JSON
-# - max_receipt_bytes >= max_input_bytes + SCALAR_BYTES (8704)
-# - max_transaction_bytes (131072) >= max_transaction_inputs (16) * max_input_bytes (4608)
-# - max_tail_inputs >= max(max_transaction_inputs, prune_batch_rows=500)
-# - max_tail_bytes >= max_transaction_bytes (131072)
-DEFAULT_MAX_INPUT_BYTES = 4608
-DEFAULT_MAX_RECEIPT_BYTES = DEFAULT_MAX_INPUT_BYTES + SCALAR_BYTES  # 8704
-DEFAULT_MAX_TAIL_INPUTS = 500
-DEFAULT_MAX_TAIL_BYTES = 512 * 1024
-OPTIONS_BYTES = 65536
-RESULT_CONFIRMATION_BODY_BYTES = 8192
-RENEWAL_CONFIRMATION_BODY_BYTES = 8192
-TERMINAL_RESULT_BODY_BYTES = 8192
-RETENTION_LANE_BYTES = RESULT_CONFIRMATION_BODY_BYTES + 1024
-HOST_METADATA_BYTES = 768 * 1024 * 1024
-MAX_BLOCK_BYTES = 64 * 1024 * 1024
-LIFECYCLE_16MIB_LIMIT = MAX_BLOCK_BYTES
-MIB = 1024 * 1024
-GIB = 1024 * 1024 * 1024
+DEFAULT_RETRY_LIMIT = _capacity.DEFAULT_RETRY_LIMIT
+SCALAR_BYTES = _capacity.SCALAR_BYTES
+DEFAULT_MAX_INPUT_BYTES = _capacity.DEFAULT_MAX_INPUT_BYTES
+DEFAULT_MAX_RECEIPT_BYTES = _capacity.DEFAULT_MAX_RECEIPT_BYTES
+DEFAULT_MAX_TAIL_INPUTS = _capacity.DEFAULT_MAX_TAIL_INPUTS
+DEFAULT_MAX_TAIL_BYTES = _capacity.DEFAULT_MAX_TAIL_BYTES
+OPTIONS_BYTES = _capacity.OPTIONS_BYTES
+RESULT_CONFIRMATION_BODY_BYTES = _capacity.RESULT_CONFIRMATION_BODY_BYTES
+RENEWAL_CONFIRMATION_BODY_BYTES = _capacity.RENEWAL_CONFIRMATION_BODY_BYTES
+TERMINAL_RESULT_BODY_BYTES = _capacity.TERMINAL_RESULT_BODY_BYTES
+RETENTION_LANE_BYTES = _capacity.RETENTION_LANE_BYTES
+HOST_METADATA_BYTES = _capacity.HOST_METADATA_BYTES
+MAX_BLOCK_BYTES = _capacity.MAX_BLOCK_BYTES
+LIFECYCLE_16MIB_LIMIT = _capacity.LIFECYCLE_16MIB_LIMIT
+MIB = _capacity.MIB
+GIB = _capacity.GIB
+MAX_TEMPLATE_ARCHIVE_BYTES = 16 * GIB
+MAX_TEMPLATE_ARCHIVE_ENTRIES = 200_000
+TAR_STREAM_CHUNK_BYTES = 1 * MIB
 
 # Exact top-level keys accepted by Rust #[serde(deny_unknown_fields)] parsers.
 CENTER_TOP_LEVEL_KEYS = frozenset(
@@ -584,10 +583,91 @@ def validate_sun_path(
 
 
 def make_short_alias_id(seed: str | Path | None = None) -> str:
-    """Produce a 4-char lowercase hex identifier for ``/run/vn/<4-char>``."""
+    """Produce an 8-char lowercase hex identifier for ``/run/vn/<8-char>``."""
     if seed is None:
-        return secrets.token_hex(2)
-    return hashlib.sha256(os.fsencode(str(seed))).hexdigest()[:4]
+        return secrets.token_hex(4)
+    return hashlib.sha256(os.fsencode(str(seed))).hexdigest()[:8]
+
+
+def _parse_bind_host(bind: str) -> str:
+    raw_host = bind.strip()
+    if raw_host.startswith("["):
+        end = raw_host.find("]")
+        return raw_host[1:end] if end > 0 else raw_host
+    return raw_host.rsplit(":", 1)[0]
+
+
+def _validate_public_bind(bind: str) -> bool:
+    """Validate ``public_bind`` and return True if non-loopback.
+
+    Rejects unspecified wildcard addresses (``0.0.0.0`` / ``::``) so operators
+    always specify an explicit loopback or private NIC IP matching Rust W3.
+    """
+    host = _parse_bind_host(bind)
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return host.lower() not in ("localhost",)
+    if ip.is_unspecified:
+        raise OpsError(
+            f"unspecified wildcard bind address {bind!r} is rejected; "
+            "pass an explicit loopback or private NIC IP (e.g. 127.0.0.1:3000 or 10.0.0.5:3000)"
+        )
+    return not ip.is_loopback
+
+
+def _is_non_loopback_bind(bind: str) -> bool:
+    """Return True if ``host:port`` binds to a non-loopback IP address."""
+    return _validate_public_bind(bind)
+
+
+def _bind_mount_source(path: Path) -> Path | None:
+    """Return the backing source path for a Linux bind mount, or None if unavailable."""
+    try:
+        proc = subprocess.run(
+            ["findmnt", "-no", "SOURCE", "--mountpoint", str(path)],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except OSError:
+        return None
+    if proc.returncode != 0:
+        return None
+    raw = proc.stdout.strip()
+    if not raw:
+        return None
+    # Strip trailing bind-mount subpath bracket e.g. /dev/loop0[/host/x] -> /host/x
+    if "[" in raw and raw.endswith("]"):
+        raw = raw[raw.index("[") + 1 : -1]
+    return Path(raw)
+
+
+def _ensure_bind_mount(target: Path, alias_path: Path) -> None:
+    """Idempotently ensure ``alias_path`` is bind-mounted from ``target`` (samefile verified)."""
+    target.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(target, 0o700)
+    alias_path.parent.mkdir(parents=True, exist_ok=True, mode=0o711)
+    if os.geteuid() == 0 or alias_path.parent.stat().st_uid == os.geteuid():
+        os.chmod(alias_path.parent, 0o711)
+    alias_path.mkdir(exist_ok=True, mode=0o700)
+    os.chmod(alias_path, 0o700)
+    if _is_mountpoint(alias_path):
+        if os.path.samefile(alias_path, target):
+            return
+        src = _bind_mount_source(alias_path)
+        if src is not None and src.exists() and os.path.samefile(src, target):
+            return
+        raise OpsError(
+            f"short alias path {alias_path} is already mounted from a different source "
+            f"(expected {target}, got {src})"
+        )
+    subprocess.run(
+        ["mount", "--bind", str(target), str(alias_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
 
 
 def _path_writable_for_mkdir(path: Path) -> bool:
@@ -614,7 +694,7 @@ def resolve_alias_root(
     """
     if alias_root is not None:
         return Path(alias_root)
-    env_root = os.environ.get("VERINEST_ALIAS_ROOT") or os.environ.get("CERTIBOX_ALIAS_ROOT")
+    env_root = os.environ.get("VERINEST_ALIAS_ROOT")
     if env_root:
         return Path(env_root)
     euid = os.geteuid() if effective_euid is None else effective_euid
@@ -635,7 +715,7 @@ def allocate_short_alias(
     prefer_bind_mount: bool = True,
     materialize: bool = True,
 ) -> ShortPathAlias:
-    """Create or plan a short ``/run/vn/<4-char>`` alias for ``capture.layout_parent``.
+    """Create or plan a short ``/run/vn/<8-char>`` alias for ``capture.layout_parent``.
 
     On Linux as root with ``prefer_bind_mount=True``, uses ``mount --bind`` so
     ``sandproof-host`` sees a real non-symlink directory on the same XFS device;
@@ -644,8 +724,8 @@ def allocate_short_alias(
     target = Path(target_capture_parent).resolve(strict=False)
     root = resolve_alias_root(alias_root, materialize=materialize)
     short_id = alias_id if alias_id is not None else make_short_alias_id(target)
-    if not re.fullmatch(r"[0-9a-z]{4}", short_id):
-        raise ValueError(f"short alias ID must be 4 lowercase alphanumeric chars, got {short_id!r}")
+    if not re.fullmatch(r"[0-9a-z]{8}", short_id):
+        raise ValueError(f"short alias ID must be 8 lowercase alphanumeric chars, got {short_id!r}")
 
     alias_path = root / short_id
     budget = validate_sun_path(
@@ -674,15 +754,7 @@ def allocate_short_alias(
         os.chmod(root, 0o711)
 
     if prefer_bind_mount and sys.platform == "linux" and os.geteuid() == 0:
-        alias_path.mkdir(exist_ok=True, mode=0o700)
-        os.chmod(alias_path, 0o700)
-        if not _is_mountpoint(alias_path):
-            subprocess.run(
-                ["mount", "--bind", str(target), str(alias_path)],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
+        _ensure_bind_mount(target, alias_path)
         return ShortPathAlias(alias_path=alias_path, target_path=target, mode="bind_mount")
 
     if alias_path.is_symlink():
@@ -1302,313 +1374,17 @@ def _validate_max_transfers_per_vm(value: Any) -> int:
     return int(value)
 
 
-def _ceil_mib(value: int) -> int:
-    return ((value + MIB - 1) // MIB) * MIB
-
-
-def single_pause_graph() -> dict[str, int]:
-    """Mirror ``capacity::single_pause_graph()`` in ``crates/host/controller/service``."""
-    logical_base = 10
-    attempts_base = logical_base * (DEFAULT_RETRY_LIMIT + 1)
-    receipts_base = attempts_base * 2
-    records_base = 11 + logical_base + attempts_base
-    references_base = 2 * attempts_base + 4 + 2
-    policy_copies_base = 3 + 1 + 1 + 1 + 3 * (DEFAULT_RETRY_LIMIT + 1)
-    inputs_base = (
-        4 * attempts_base
-        + logical_base * DEFAULT_RETRY_LIMIT
-        + logical_base
-        + (DEFAULT_RETRY_LIMIT + 1)
-        + 6
-        + 3
-        + 3
-        + 5
-        + 2
-        + 2
-    )
-    sql_rows_base = 1 + 2 + attempts_base + receipts_base + logical_base + 7
-
-    logical = logical_base + 6
-    attempts = logical * (DEFAULT_RETRY_LIMIT + 1)
-    receipts = attempts * 2
-    return {
-        "logical": logical,
-        "attempts": attempts,
-        "receipts": receipts,
-        "records": records_base + (logical - logical_base) + (attempts - attempts_base) + 3,
-        "references": references_base + 2 * (attempts - attempts_base) + 8,
-        "policy_copies": policy_copies_base,
-        "inputs": (
-            inputs_base
-            + 4 * (attempts - attempts_base)
-            + (logical - logical_base) * (DEFAULT_RETRY_LIMIT + 1)
-            + 16
-            + (DEFAULT_RETRY_LIMIT + 1)
-            + 2
-        ),
-        "sql_rows": (
-            sql_rows_base
-            + (attempts - attempts_base)
-            + (receipts - receipts_base)
-            + (logical - logical_base)
-            + 1
-        ),
-        "operations": 3,
-    }
-
-
-def graph(n: int) -> dict[str, int]:
-    """Mirror ``capacity::graph()`` for ``3 <= n <= 128``."""
-    if isinstance(n, bool) or not isinstance(n, int) or n < 3 or n > MAX_OPERATIONS_PER_SANDBOX:
-        raise ValueError(
-            f"operations_per_sandbox for graph() must be in 3..={MAX_OPERATIONS_PER_SANDBOX}, got {n!r}"
-        )
-    base = single_pause_graph()
-    factor = n - 2
-    plan_refs = 0 if n == 3 else 2 * n * n
-    return {
-        "logical": base["logical"] * factor,
-        "attempts": base["attempts"] * factor,
-        "receipts": base["receipts"] * factor,
-        "records": base["records"] * factor,
-        "references": base["references"] * factor + plan_refs,
-        "policy_copies": base["policy_copies"] * factor,
-        "inputs": base["inputs"] * factor,
-        "sql_rows": base["sql_rows"] * factor,
-        "operations": n,
-    }
-
-
-def sql_lease(
-    g: dict[str, int],
-    *,
-    max_input_bytes: int = DEFAULT_MAX_INPUT_BYTES,
-    max_receipt_bytes: int = DEFAULT_MAX_RECEIPT_BYTES,
-) -> int:
-    """Mirror ``capacity::sql_lease()`` in ``crates/host/controller/service``."""
-    actions = g["attempts"] * (max_input_bytes + SCALAR_BYTES)
-    receipts = (g["attempts"] + g["receipts"]) * max_receipt_bytes
-    keys = g["logical"] * (max_input_bytes + SCALAR_BYTES)
-    return (
-        actions
-        + receipts
-        + keys
-        + 4 * max_input_bytes
-        + 3 * OPTIONS_BYTES
-        + g["sql_rows"] * SCALAR_BYTES
-    )
-
-
-def compute_host_metadata_envelope(
-    max_active: int,
-    max_transfers_per_vm: int,
-    *,
-    max_live_sandboxes: int | None = None,
-    max_identity_bytes: int = 4096,
-    max_lease_bytes: int = 1 * MIB,
-) -> dict[str, int]:
-    """Mirror ``HostMetadataEnvelope::derive()`` in ``crates/host/node/src/storage_envelope.rs``.
-
-    Computes exact conservative payload bytes and inode counts, plus padded
-    ``host_metadata_bytes`` and ``host_metadata_inodes`` suitable for ``host.json``.
-    """
-    positions = int(max_active)
-    if positions <= 0:
-        raise ValueError(f"max_active must be positive, got {max_active!r}")
-    routes_per_slot = int(max_transfers_per_vm)
-    if routes_per_slot <= 0:
-        raise ValueError(f"max_transfers_per_vm must be positive, got {max_transfers_per_vm!r}")
-    live_cap = positions if max_live_sandboxes is None else int(max_live_sandboxes)
-    if live_cap <= 0:
-        raise ValueError(f"max_live_sandboxes must be positive, got {max_live_sandboxes!r}")
-    live = min(positions, live_cap)
-    incarnation_targets = 5  # host_slots::retirement_paths().len()
-    claim_record_names = 11  # sandbox_runtime::CLAIM_RECORD_NAMES.len()
-    stage_files = 2  # node_staging::STAGE_FILES.len()
-    max_node_payload = 16 * MIB  # node_staging::MAX_PAYLOAD
-    max_claim_record_bytes = 1 * MIB  # sandbox_runtime::MAX_CLAIM_RECORD_BYTES
-    max_helper_marker_bytes = 16_384  # sandbox_runtime::MAX_HELPER_MARKER_BYTES
-    roots = 2 + 4 + 2  # state_dir, .claims, NODE_STATE_DIRECTORIES(4), BOUNDED_STATE_DIRECTORIES(2)
-
-    targets = 1 + 2 * positions + incarnation_targets * live
-    claim_files = 2 * claim_record_names * live
-    helper_files = 2 * positions * (1 + routes_per_slot)
-    node_payload = targets * (2 * max_node_payload + max_identity_bytes)
-    payload_bytes = (
-        node_payload
-        + max_lease_bytes
-        + claim_files * max_claim_record_bytes
-        + helper_files * max_helper_marker_bytes
-    )
-    file_count = targets * (1 + stage_files) + 1 + claim_files + helper_files
-    directory_count = roots + live + targets
-    inode_count = file_count + directory_count
-    host_metadata_bytes = max(HOST_METADATA_BYTES, _ceil_mib(payload_bytes) + 64 * MIB)
-    host_metadata_inodes = max(2048, ((inode_count + 512 + 255) // 256) * 256)
-    return {
-        "envelope_payload_bytes": payload_bytes,
-        "envelope_file_count": file_count,
-        "envelope_directory_count": directory_count,
-        "envelope_inode_count": inode_count,
-        "host_metadata_bytes": host_metadata_bytes,
-        "host_metadata_inodes": host_metadata_inodes,
-    }
-
-
-def compute_host_capacity_budget(
-    operations_per_sandbox: int,
-    max_active: int,
-    effective_retention: int,
-    *,
-    max_input_bytes: int = DEFAULT_MAX_INPUT_BYTES,
-    max_receipt_bytes: int = DEFAULT_MAX_RECEIPT_BYTES,
-    max_tail_inputs: int = DEFAULT_MAX_TAIL_INPUTS,
-    max_tail_bytes: int = DEFAULT_MAX_TAIL_BYTES,
-    max_options_bytes: int = 4096,
-    max_profile_bytes: int = 4096,
-    max_manifest_bytes: int = 32768,
-    max_work_bytes: int = 65536,
-    max_configuration_bytes: int = 16384,
-    host_metadata_bytes: int = HOST_METADATA_BYTES,
-) -> dict[str, int]:
-    """Compute coupled controller maintenance, SQLite, WAL, SHM, and cleanup budgets."""
-    g = graph(operations_per_sandbox)
-    lease = sql_lease(g, max_input_bytes=max_input_bytes, max_receipt_bytes=max_receipt_bytes)
-    live_budget = max(max_active, effective_retention)
-    base = 1 + max_active + 2
-    max_retained_results = max(128, effective_retention * max(8, g["operations"] * 2))
-    max_records = max(10000, base + live_budget * g["records"] + max_retained_results + 1024)
-    max_references = max(
-        4194304,
-        live_budget * (g["references"] + g["policy_copies"] * 16) + 1024,
-    )
-    min_single_checkpoint = (
-        base + 6 + g["records"] + g["references"] + 2
-    ) * SCALAR_BYTES + g["policy_copies"] * 9
-    per_sb_checkpoint = (g["records"] + g["references"] + 2) * SCALAR_BYTES + g["policy_copies"] * 256
-    needed_checkpoint = max(
-        min_single_checkpoint,
-        (base + 6) * SCALAR_BYTES
-        + live_budget * per_sb_checkpoint
-        + max_retained_results * SCALAR_BYTES,
-    )
-    max_checkpoint_bytes = max(32 * MIB, _ceil_mib(needed_checkpoint))
-    checkpoint_scratch_bytes = max(64 * MIB, 2 * max_checkpoint_bytes)
-    # Global pre-reserved SQLite table charges (see capacity.rs, lifecycle_inbox/codec.rs,
-    # capture/source.rs, and source_work/codec.rs).
-    inbox_sql_bytes = (
-        host_inbox_required_bytes(
-            max_sessions=effective_retention,
-            max_operations_per_session=operations_per_sandbox,
-            max_options_bytes=max_options_bytes,
-            max_profile_bytes=max_profile_bytes,
-            max_manifest_bytes=max_manifest_bytes,
-        )
-        + 48
-    )
-    source_work_rows = effective_retention * (operations_per_sandbox - 2)
-    source_work_row_bytes = (
-        max_work_bytes
-        + 4 * max_configuration_bytes
-        + 8192
-        + 131_072
-        + 69_632
-        + 4096
-        + 8192
-    ) + 80
-    source_work_sql_bytes = (8192 + 48) + source_work_rows * source_work_row_bytes
-    max_sql_rows = max(
-        8192,
-        live_budget * g["sql_rows"] + source_work_rows + 2 + 10 + max_active + 1024,
-    )
-    fixed_sql_upper = (
-        211 + 256 * 1024 + max_active * SCALAR_BYTES + inbox_sql_bytes + source_work_sql_bytes
-    )
-    max_sql_bytes = max(256 * MIB, _ceil_mib(fixed_sql_upper + live_budget * lease))
-    max_sql_value_bytes = min(MAX_BLOCK_BYTES, max(16 * MIB, _ceil_mib(inbox_sql_bytes)))
-
-    page = 4096
-    logical_db = max_sql_bytes + 2 * max_checkpoint_bytes + 2 * max_tail_bytes
-    rows_db = max_sql_rows + 2 * max_tail_inputs + 2
-    minimum_database = 8 * logical_db + (8 * rows_db + 64) * page
-    max_database_bytes = max(4 * GIB, _ceil_mib(minimum_database))
-    db_pages = max_database_bytes // page
-    frame = page + 24
-    raw_wal = 32 + db_pages * frame + 65536 + frame
-    max_wal_bytes = _ceil_mib(raw_wal)
-    frames = (max_wal_bytes + frame - 1) // frame
-    regions = max(1, (frames + 4061) // 4062)
-    max_shm_bytes = _ceil_mib(regions * 32768)
-    max_online_storage_bytes = (
-        max_database_bytes + max_wal_bytes + max_shm_bytes + checkpoint_scratch_bytes
-    )
-    cleanup_reserve_bytes = max_online_storage_bytes + host_metadata_bytes
-    return {
-        "max_input_bytes": max_input_bytes,
-        "max_receipt_bytes": max_receipt_bytes,
-        "max_tail_inputs": max_tail_inputs,
-        "max_tail_bytes": max_tail_bytes,
-        "max_retained_results": max_retained_results,
-        "max_records": max_records,
-        "max_references": max_references,
-        "max_checkpoint_bytes": max_checkpoint_bytes,
-        "checkpoint_scratch_bytes": checkpoint_scratch_bytes,
-        "max_sql_rows": max_sql_rows,
-        "max_sql_bytes": max_sql_bytes,
-        "max_sql_value_bytes": max_sql_value_bytes,
-        "inbox_sql_bytes": inbox_sql_bytes,
-        "source_work_sql_bytes": source_work_sql_bytes,
-        "max_database_bytes": max_database_bytes,
-        "max_wal_bytes": max_wal_bytes,
-        "max_shm_bytes": max_shm_bytes,
-        "max_online_storage_bytes": max_online_storage_bytes,
-        "cleanup_reserve_bytes": cleanup_reserve_bytes,
-        "sql_lease_bytes": lease,
-        "min_single_checkpoint_bytes": min_single_checkpoint,
-    }
-
-
-def center_bounds_required_bytes(
-    *,
-    max_nodes: int = 1,
-    max_templates_per_node: int = 2,
-    max_sandboxes: int,
-    operations_per_sandbox: int,
-    max_options_bytes: int = 4096,
-) -> int:
-    """Mirror ``Bounds::required_block_bytes`` in ``crates/center/core/src/model.rs``."""
-    per_sandbox = (
-        max_options_bytes * 8
-        + operations_per_sandbox * (8192 + 128)
-        + 8192
-        + RESULT_CONFIRMATION_BODY_BYTES
-        + RENEWAL_CONFIRMATION_BODY_BYTES
-        + TERMINAL_RESULT_BODY_BYTES
-        + 256
-    )
-    per_node = 4096 + max_templates_per_node * 512 + max_sandboxes * RETENTION_LANE_BYTES
-    return max_sandboxes * per_sandbox + max_nodes * per_node + max_sandboxes * 256 + 8192
-
-
-def center_required_bytes(
-    *,
-    max_sandboxes: int,
-    operations_per_sandbox: int,
-    max_options_bytes: int = 4096,
-    max_nodes: int = 1,
-    max_templates_per_node: int = 2,
-    tenants_count: int = 1,
-) -> int:
-    """Mirror ``CenterState::required_authority_bytes`` in ``crates/center/core/src/{model,lifecycle}.rs``."""
-    bounds_bytes = center_bounds_required_bytes(
-        max_nodes=max_nodes,
-        max_templates_per_node=max_templates_per_node,
-        max_sandboxes=max_sandboxes,
-        operations_per_sandbox=operations_per_sandbox,
-        max_options_bytes=max_options_bytes,
-    )
-    lifecycle_bytes = tenants_count * (2 * 512) + 8192
-    return bounds_bytes + lifecycle_bytes
+_ceil_mib = _capacity.ceil_mib
+single_pause_graph = _capacity.single_pause_graph
+graph = _capacity.graph
+sql_lease = _capacity.sql_lease
+compute_host_metadata_envelope = _capacity.compute_host_metadata_envelope
+compute_host_capacity_budget = _capacity.compute_host_capacity_budget
+registry_record_bytes = _capacity.registry_record_bytes
+registry_metadata_required_bytes = _capacity.registry_metadata_required_bytes
+center_bounds_required_bytes = _capacity.center_bounds_required_bytes
+center_required_bytes = _capacity.center_required_bytes
+host_inbox_required_bytes = _capacity.host_inbox_required_bytes
 
 
 def _default_max_options_bytes(inbox_sessions: int) -> int:
@@ -1622,9 +1398,12 @@ def _default_retention_slots(
     operations_per_sandbox: int,
     max_options_bytes: int | None = None,
     max_templates_per_node: int = 2,
+    max_templates_global: int | None = None,
+    max_certificate_bytes: int = _capacity.REGISTRY_DEFAULT_CERTIFICATE_BYTES,
 ) -> int:
-    """Default retention_slots = max(max_active * 4, 64), clamped to the 64 MiB byte budget."""
-    target = max(max_active * 4, 64)
+    """Default retention_slots = max(max_active, 64), clamped to the 64 MiB Redis block budget."""
+    target = max(max_active, 64)
+    tpl_global = max_templates_per_node if max_templates_global is None else int(max_templates_global)
     for candidate in range(target, max_active - 1, -1):
         eff_opts = (
             _default_max_options_bytes(candidate)
@@ -1636,6 +1415,8 @@ def _default_retention_slots(
             operations_per_sandbox=operations_per_sandbox,
             max_options_bytes=eff_opts,
             max_templates_per_node=max_templates_per_node,
+            max_templates_global=tpl_global,
+            max_certificate_bytes=max_certificate_bytes,
         )
         h_bytes = host_inbox_required_bytes(
             max_sessions=candidate,
@@ -1647,28 +1428,6 @@ def _default_retention_slots(
     return max_active
 
 
-def host_inbox_required_bytes(
-    *,
-    max_sessions: int,
-    max_operations_per_session: int,
-    max_options_bytes: int = 4096,
-    max_profile_bytes: int = 4096,
-    max_manifest_bytes: int = 32768,
-) -> int:
-    """Mirror ``config_required_bytes`` in ``lifecycle_inbox/model.rs``."""
-    return (
-        max_sessions
-        * (
-            4 * max_options_bytes
-            + max_operations_per_session * 8192
-            + 2 * max_manifest_bytes
-            + max_profile_bytes
-            + 4 * 8192
-        )
-        + 8192
-    )
-
-
 def max_supported_operations_per_sandbox(
     *,
     inbox_sessions: int,
@@ -1678,9 +1437,12 @@ def max_supported_operations_per_sandbox(
     tenants_count: int = 1,
     max_profile_bytes: int = 4096,
     max_manifest_bytes: int = 32768,
+    max_templates_global: int | None = None,
+    max_certificate_bytes: int = _capacity.REGISTRY_DEFAULT_CERTIFICATE_BYTES,
+    config_json_bytes: int = _capacity.DEFAULT_PROTECTED_CONFIG_JSON_BYTES,
     limit_bytes: int = LIFECYCLE_16MIB_LIMIT,
 ) -> int:
-    """Return the largest ``operations_per_sandbox`` fitting within ``16 MiB`` for ``inbox_sessions``."""
+    """Return the largest ``operations_per_sandbox`` fitting within ``limit_bytes`` for ``inbox_sessions``."""
     best = 0
     for ops in range(MIN_OPERATIONS_PER_SANDBOX, MAX_OPERATIONS_PER_SANDBOX + 1):
         c_bytes = center_required_bytes(
@@ -1690,6 +1452,9 @@ def max_supported_operations_per_sandbox(
             max_nodes=max_nodes,
             max_templates_per_node=max_templates_per_node,
             tenants_count=tenants_count,
+            max_templates_global=max_templates_global,
+            max_certificate_bytes=max_certificate_bytes,
+            config_json_bytes=config_json_bytes,
         )
         h_bytes = host_inbox_required_bytes(
             max_sessions=inbox_sessions,
@@ -1715,6 +1480,10 @@ def _enforce_lifecycle_16mib_budget(
     tenants_count: int = 1,
     max_profile_bytes: int = 4096,
     max_manifest_bytes: int = 32768,
+    max_templates_global: int | None = None,
+    max_certificate_bytes: int = _capacity.REGISTRY_DEFAULT_CERTIFICATE_BYTES,
+    config_json_bytes: int = _capacity.DEFAULT_PROTECTED_CONFIG_JSON_BYTES,
+    limit_bytes: int = MAX_BLOCK_BYTES,
 ) -> None:
     c_bytes = center_required_bytes(
         max_sandboxes=inbox_sessions,
@@ -1723,6 +1492,9 @@ def _enforce_lifecycle_16mib_budget(
         max_nodes=max_nodes,
         max_templates_per_node=max_templates_per_node,
         tenants_count=tenants_count,
+        max_templates_global=max_templates_global,
+        max_certificate_bytes=max_certificate_bytes,
+        config_json_bytes=config_json_bytes,
     )
     h_bytes = host_inbox_required_bytes(
         max_sessions=inbox_sessions,
@@ -1731,7 +1503,7 @@ def _enforce_lifecycle_16mib_budget(
         max_profile_bytes=max_profile_bytes,
         max_manifest_bytes=max_manifest_bytes,
     )
-    if c_bytes > MAX_BLOCK_BYTES or h_bytes > MAX_BLOCK_BYTES:
+    if c_bytes > limit_bytes or h_bytes > MAX_BLOCK_BYTES:
         max_ops = max_supported_operations_per_sandbox(
             inbox_sessions=inbox_sessions,
             max_options_bytes=max_options_bytes,
@@ -1740,10 +1512,14 @@ def _enforce_lifecycle_16mib_budget(
             tenants_count=tenants_count,
             max_profile_bytes=max_profile_bytes,
             max_manifest_bytes=max_manifest_bytes,
+            max_templates_global=max_templates_global,
+            max_certificate_bytes=max_certificate_bytes,
+            config_json_bytes=config_json_bytes,
+            limit_bytes=limit_bytes,
         )
         raise OpsError(
             f"operations_per_sandbox={operations_per_sandbox} with inbox_sessions={inbox_sessions} "
-            f"exceeds the 64 MiB ({MAX_BLOCK_BYTES} bytes) authority/inbox budget: "
+            f"exceeds the {limit_bytes // MIB} MiB ({limit_bytes} bytes) authority/inbox budget: "
             f"center_required_bytes={c_bytes}, host_inbox_required_bytes={h_bytes}; "
             f"maximum supported operations_per_sandbox for inbox_sessions={inbox_sessions} is {max_ops}"
         )
@@ -1786,6 +1562,7 @@ def build_host_config(
     max_options_bytes: int | None = None,
     max_templates: int | None = None,
     max_template_size_gib: int = DEFAULT_MAX_TEMPLATE_SIZE_GIB,
+    max_vm_vcpu: int | None = None,
     max_vm_memory_mib: int | None = None,
     max_vm_disk_gib: int | None = None,
     rootfs_budget_gib: int | None = None,
@@ -1808,6 +1585,14 @@ def build_host_config(
     effective_max_template_size_gib = int(max_template_size_gib)
     if vcpu_count <= 0:
         raise ValueError(f"vcpu_count must be positive, got {vcpu_count}")
+    if max_vm_vcpu is not None:
+        if isinstance(max_vm_vcpu, bool) or int(max_vm_vcpu) < vcpu_count:
+            raise ValueError(
+                f"max_vm_vcpu must be >= vcpu_count={vcpu_count}, got {max_vm_vcpu!r}"
+            )
+        effective_max_vm_vcpu = int(max_vm_vcpu)
+    else:
+        effective_max_vm_vcpu = vcpu_count
     if memory_mib < 128:
         raise ValueError(f"memory_mib must be >= 128, got {memory_mib}")
     if max_vm_memory_mib is not None:
@@ -1905,7 +1690,7 @@ def build_host_config(
         raise OpsError(
             f"chroot_base {chroot_base} violates Linux sun_path limit "
             f"({budget.encoded_bytes} >= {UNIX_SUN_PATH_MAX} bytes); "
-            "use allocate_short_alias('/run/vn/<4-char>')"
+            "use allocate_short_alias('/run/vn/<8-char>')"
         )
 
     resolved_chattr = chattr_path or _resolve_tool_binary("chattr", "/usr/bin/chattr")
@@ -1938,7 +1723,12 @@ def build_host_config(
     rootfs_budget_bytes = (
         effective_rootfs_budget_gib * GIB
         if effective_rootfs_budget_gib is not None
-        else max(rootfs_bytes * max_active, 2 * GIB)
+        else max(
+            rootfs_bytes * max_active,
+            ((effective_max_vm_disk_gib * GIB) if effective_max_vm_disk_gib is not None else 0)
+            * max_active,
+            2 * GIB,
+        )
     )
     host_mem_per_vm = memory_mib * MIB + 256 * MIB
     max_host_mem_per_vm = effective_max_vm_memory_mib * MIB + 256 * MIB
@@ -1974,7 +1764,11 @@ def build_host_config(
     max_cache_downloads = min(effective_max_templates, 4)
     cache_metadata_bytes = 4096 + effective_max_templates * 2 * (64 * 1024 + 4096)
     cache_inode_budget = 4 + 5 * effective_max_templates + 5 * max_cache_downloads
-    center_peak_bytes = max(12 * GIB, (rootfs_bytes + kernel_bytes) * 3 + 4 * GIB)
+    center_peak_bytes = max(
+        12 * GIB,
+        (rootfs_bytes + kernel_bytes) * 3 + 4 * GIB,
+        effective_max_templates * max_entry_bytes + 4 * GIB,
+    )
     host_control_peak_bytes = max(2 * GIB, (rootfs_bytes + kernel_bytes) + 1 * GIB)
 
     # Exact inode lower bound checked by PhysicalStorageProfile::required_inodes():
@@ -2144,8 +1938,8 @@ def build_host_config(
                     "max_sql_bytes": cap_budget["max_sql_bytes"],
                     "max_sql_value_bytes": cap_budget["max_sql_value_bytes"],
                     "max_receipt_bytes": cap_budget["max_receipt_bytes"],
-                    "max_transaction_inputs": 16,
-                    "max_transaction_bytes": 131072,
+                    "max_transaction_inputs": cap_budget["max_transaction_inputs"],
+                    "max_transaction_bytes": cap_budget["max_transaction_bytes"],
                     "max_database_bytes": cap_budget["max_database_bytes"],
                     "max_wal_bytes": cap_budget["max_wal_bytes"],
                     "max_shm_bytes": cap_budget["max_shm_bytes"],
@@ -2185,8 +1979,8 @@ def build_host_config(
                 "templates": [descriptor],
                 "aliases": {"default": "base"},
                 "compute_limits": {
-                    "max_vcpus_global": vcpu_count * max_active,
-                    "max_vcpus_per_tenant": vcpu_count * max_active,
+                    "max_vcpus_global": effective_max_vm_vcpu * max_active,
+                    "max_vcpus_per_tenant": effective_max_vm_vcpu * max_active,
                     "max_memory_bytes_global": max_memory_total,
                     "max_memory_bytes_per_tenant": max_memory_total,
                 },
@@ -2307,6 +2101,11 @@ def build_center_config(
     deployment_id = node_identity["deployment_id"]
     center_id = inbox["center"]["center"]
     retention_slots = inbox["max_sessions"]
+    resolved_max_templates = (
+        int(host_config["template_cache"]["max_entries"])
+        if max_templates is None
+        else int(max_templates)
+    )
     _enforce_lifecycle_16mib_budget(
         inbox_sessions=retention_slots,
         operations_per_sandbox=inbox["max_operations_per_session"],
@@ -2316,6 +2115,8 @@ def build_center_config(
         tenants_count=1,
         max_profile_bytes=inbox["max_profile_bytes"],
         max_manifest_bytes=inbox["max_manifest_bytes"],
+        max_templates_global=resolved_max_templates,
+        max_certificate_bytes=65536,
     )
     data_transfer = dict(native["data_transfer"])
     max_transfers = int(data_transfer["max_transfers"])
@@ -2352,8 +2153,16 @@ def build_center_config(
             }
         )
 
-    max_artifact_per_tenant = max(8 * GIB, total_template_bytes * 4)
-    max_artifact_global = max_artifact_per_tenant * 2
+    max_entry_bytes = int(host_config["template_cache"]["max_entry_bytes"])
+    max_artifact_per_tenant = max(
+        8 * GIB,
+        total_template_bytes * 4,
+        resolved_max_templates * max_entry_bytes,
+    )
+    max_artifact_global = max(
+        max_artifact_per_tenant * 2,
+        resolved_max_templates * max_entry_bytes,
+    )
 
     common_tls = {
         "certificate_chain_der": [str(center_tls / "center.der")],
@@ -2441,16 +2250,8 @@ def build_center_config(
         ],
         "template_registry": {
             "root": str(center_root / "registry"),
-            "max_templates_global": (
-                int(host_config["template_cache"]["max_entries"])
-                if max_templates is None
-                else int(max_templates)
-            ),
-            "max_templates_per_tenant": (
-                int(host_config["template_cache"]["max_entries"])
-                if max_templates is None
-                else int(max_templates)
-            ),
+            "max_templates_global": resolved_max_templates,
+            "max_templates_per_tenant": resolved_max_templates,
             "max_artifact_bytes_global": max_artifact_global,
             "max_artifact_bytes_per_tenant": max_artifact_per_tenant,
             "validation_timeout_secs": 300,
@@ -2476,6 +2277,8 @@ def build_center_config(
             "stream_timeout_ms": 900000,
         },
     }
+    if _is_non_loopback_bind(public_bind):
+        config["allow_non_loopback_bind"] = True
     validate_center_config(config)
     return config
 
@@ -2533,6 +2336,9 @@ def validate_center_config(config: dict[str, Any]) -> None:
             f"{MIN_OPERATIONS_PER_SANDBOX}..={MAX_OPERATIONS_PER_SANDBOX}"
         )
     bounds = config["bounds"]
+    reg_cfg = config.get("template_registry") or {}
+    meta_budget = config.get("metadata_budget") or {}
+    redis_max_block = int(config["redis"]["max_block_bytes"])
     _enforce_lifecycle_16mib_budget(
         inbox_sessions=int(bounds["max_sandboxes"]),
         operations_per_sandbox=ops_per_sandbox,
@@ -2540,9 +2346,17 @@ def validate_center_config(config: dict[str, Any]) -> None:
         max_nodes=int(bounds["max_nodes"]),
         max_templates_per_node=int(bounds["max_templates_per_node"]),
         tenants_count=max(1, len(config["tenants"])),
+        max_templates_global=int(
+            reg_cfg.get("max_templates_global", bounds["max_templates_per_node"])
+        ),
+        max_certificate_bytes=int(
+            meta_budget.get("max_certificate_bytes", _capacity.REGISTRY_DEFAULT_CERTIFICATE_BYTES)
+        ),
+        limit_bytes=redis_max_block,
     )
 
     bind = config["bind"]
+    _validate_public_bind(bind)
     artifact_bind = config["artifact_service"]["bind"]
     if bind == artifact_bind:
         raise OpsError("center.json bind and artifact_service.bind must differ")
@@ -3174,12 +2988,7 @@ def format_doctor_report(report: DoctorReport) -> str:
 
 
 def default_state_dir() -> Path:
-    env = (
-        os.environ.get("VERINEST_STATE_DIR")
-        or os.environ.get("VERINEST_DATA_DIR")
-        or os.environ.get("CERTIBOX_STATE_DIR")
-        or os.environ.get("CERTIBOX_DATA_DIR")
-    )
+    env = os.environ.get("VERINEST_STATE_DIR") or os.environ.get("VERINEST_DATA_DIR")
     if env:
         return Path(env)
     if os.geteuid() == 0:
@@ -3233,6 +3042,7 @@ def init_deployment(
     max_options_bytes: int | None = None,
     max_templates: int | None = None,
     max_template_size_gib: int = DEFAULT_MAX_TEMPLATE_SIZE_GIB,
+    max_vm_vcpu: int | None = None,
     max_vm_memory_mib: int | None = None,
     max_vm_disk_gib: int | None = None,
     rootfs_budget_gib: int | None = None,
@@ -3467,7 +3277,7 @@ def init_deployment(
         openssl_bin=openssl_bin,
     )
 
-    api_key = "cb_" + secrets.token_hex(24)  # 51 chars, printable ASCII
+    api_key = "vn_" + secrets.token_hex(24)  # 51 chars, printable ASCII
     redis_password = secrets.token_hex(24)
     token_key_path = root / "center" / "control" / "token.key"
     _write_private_bytes(token_key_path, secrets.token_bytes(32), uid=c_uid, gid=c_gid)
@@ -3486,11 +3296,27 @@ def init_deployment(
             else (alias.alias_path / "t")
         )
     if resolved_snapshot_dir is not None:
-        resolved_snapshot_dir = (
-            resolved_snapshot_dir
-            if (alias.mode != "direct" and template_snapshot_dir is None)
-            else Path(resolved_snapshot_dir).resolve(strict=False)
-        )
+        if alias.mode == "bind_mount" and template_snapshot_dir is not None:
+            explicit_snap = Path(template_snapshot_dir).resolve(strict=False)
+            alias_resolved = alias.alias_path.resolve(strict=False)
+            target_resolved = alias.target_path.resolve(strict=False)
+            if explicit_snap == alias_resolved or alias_resolved in explicit_snap.parents:
+                resolved_snapshot_dir = explicit_snap
+            elif explicit_snap == target_resolved or target_resolved in explicit_snap.parents:
+                # Remap into alias tree so stx_mnt_id is identical with zero nested mountpoint.
+                resolved_snapshot_dir = alias_resolved / explicit_snap.relative_to(target_resolved)
+            else:
+                raise OpsError(
+                    f"explicit template_snapshot_dir ({explicit_snap}) must reside under "
+                    f"{target_resolved} or {alias_resolved} when bind-mount short alias is active "
+                    "(nested bind mounts produce a different stx_mnt_id and break down/up)"
+                )
+        else:
+            resolved_snapshot_dir = (
+                resolved_snapshot_dir
+                if (alias.mode != "direct" and template_snapshot_dir is None)
+                else Path(resolved_snapshot_dir).resolve(strict=False)
+            )
         resolved_snapshot_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(resolved_snapshot_dir, 0o700)
         _maybe_chown(resolved_snapshot_dir, 0, 0)
@@ -3527,6 +3353,7 @@ def init_deployment(
         max_options_bytes=effective_max_options_bytes,
         max_templates=effective_max_templates,
         max_template_size_gib=max_template_size_gib,
+        max_vm_vcpu=max_vm_vcpu,
         max_vm_memory_mib=max_vm_memory_mib,
         max_vm_disk_gib=max_vm_disk_gib,
         rootfs_budget_gib=rootfs_budget_gib,
@@ -3851,6 +3678,19 @@ def up_deployment(
     logs_dir = root / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True, mode=0o711 if is_root else 0o700)
 
+    # Ensure /run/vn/<id> -> <state_dir>/host/x bind-mount exists BEFORE starting
+    # services or creating subdirectories (recovers cleanly from `down -> up` / reboot).
+    short_alias = meta.get("short_alias")
+    if (
+        isinstance(short_alias, dict)
+        and short_alias.get("mode") == "bind_mount"
+        and is_root
+        and sys.platform == "linux"
+    ):
+        alias_target = Path(str(short_alias["target_path"]))
+        alias_mount = Path(str(short_alias["alias_path"]))
+        _ensure_bind_mount(alias_target, alias_mount)
+
     # Ensure VM cgroup parent exists with 0o700 and cpu/memory delegated on Linux root.
     cgroup_parent_str = meta.get("cgroup_parent") or host_cfg["native"].get("host_resources", {}).get(
         "cgroup_parent"
@@ -4012,17 +3852,20 @@ def up_deployment(
             try:
                 status = client.readyz()
                 last_status = status
-                if status.ready and status.has_templates(expected_templates):
+                req_templates = set(expected_templates)
+                templates_ok = (not req_templates) or any(
+                    node.healthy
+                    and node.role == "runtime"
+                    and node.mode == "accepting"
+                    and node.templates is not None
+                    and req_templates.issubset(node.templates)
+                    for node in status.nodes
+                )
+                if status.ready and templates_ok:
                     ready_payload = status.to_dict()
                     break
-            except VeriNestError as exc:
-                if exc.status_code == 404:
-                    try:
-                        client.list(limit=1)
-                        ready_payload = {"ready": True, "fallback": "/v2/sandboxes"}
-                        break
-                    except VeriNestError:
-                        pass
+            except VeriNestError:
+                pass
             time.sleep(0.2)
         if ready_payload is None:
             if last_status is not None and last_status.ready and expected_templates:
@@ -4260,27 +4103,9 @@ def import_template_tar(
     member paths against traversal/escapes before extracting layers, and emits
     a ``template.json`` manifest recording image digest, layers, and startup defaults.
     """
-    import io
+    import tempfile as _tempfile
     import tarfile
     import urllib.request
-
-    source_str = str(source)
-    if _is_remote_url(source_str):
-        if not allow_remote_url:
-            raise OpsError(
-                f"remote URL {source_str!r} rejected; pass --allow-remote-url to permit downloading"
-            )
-        if not source_str.lower().startswith(("http://", "https://")):
-            raise OpsError(f"unsupported remote URL scheme for template import: {source_str!r}")
-        raw_tar_bytes = urllib.request.urlopen(source_str, timeout=120).read()
-        tar_ctx: Any = tarfile.open(fileobj=io.BytesIO(raw_tar_bytes), mode="r:*")
-        source_sha256 = hashlib.sha256(raw_tar_bytes).hexdigest()
-    else:
-        src_path = Path(source_str).resolve(strict=True)
-        if not src_path.is_file():
-            raise OpsError(f"template archive not found: {src_path}")
-        tar_ctx = tarfile.open(src_path, mode="r:*")
-        source_sha256, _ = _sha256_and_size(src_path)
 
     dest = Path(output_dir).resolve(strict=False)
     if dest.exists() and any(dest.iterdir()):
@@ -4289,6 +4114,49 @@ def import_template_tar(
     rootfs_dir = dest / "rootfs"
     rootfs_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
     rootfs_root = rootfs_dir.resolve(strict=True)
+
+    downloaded_tar: Path | None = None
+    source_str = str(source)
+    if _is_remote_url(source_str):
+        if not allow_remote_url:
+            raise OpsError(
+                f"remote URL {source_str!r} rejected; pass --allow-remote-url to permit downloading"
+            )
+        if not source_str.lower().startswith(("http://", "https://")):
+            raise OpsError(f"unsupported remote URL scheme for template import: {source_str!r}")
+        hasher = hashlib.sha256()
+        fd, tmp_name = _tempfile.mkstemp(prefix="verinest-import-", suffix=".tar")
+        downloaded_tar = Path(tmp_name)
+        total_written = 0
+        try:
+            with os.fdopen(fd, "wb") as out_f, urllib.request.urlopen(source_str, timeout=120) as resp:
+                while True:
+                    chunk = resp.read(TAR_STREAM_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    total_written += len(chunk)
+                    if total_written > MAX_TEMPLATE_ARCHIVE_BYTES:
+                        raise OpsError(
+                            f"template archive exceeds maximum size ({MAX_TEMPLATE_ARCHIVE_BYTES} bytes)"
+                        )
+                    hasher.update(chunk)
+                    out_f.write(chunk)
+        except BaseException:
+            downloaded_tar.unlink(missing_ok=True)
+            raise
+        src_path = downloaded_tar
+        source_sha256 = hasher.hexdigest()
+    else:
+        src_path = Path(source_str).resolve(strict=True)
+        if not src_path.is_file():
+            raise OpsError(f"template archive not found: {src_path}")
+        if src_path.stat().st_size > MAX_TEMPLATE_ARCHIVE_BYTES:
+            raise OpsError(
+                f"template archive exceeds maximum size ({MAX_TEMPLATE_ARCHIVE_BYTES} bytes)"
+            )
+        source_sha256, _ = _sha256_and_size(src_path)
+
+    tar_ctx: Any = tarfile.open(src_path, mode="r:*")
 
     def _safe_rel_parts(raw_name: str) -> tuple[str, ...]:
         if not raw_name or "\x00" in raw_name or raw_name.startswith("/"):
@@ -4325,144 +4193,211 @@ def import_template_tar(
         else:
             victim.unlink(missing_ok=True)
 
-    def _apply_layer_tar(layer_bytes: bytes) -> int:
+    total_extracted_bytes = 0
+    total_entries = 0
+
+    def _copy_stream(src_obj: Any, dst_path: Path, *, expected_sha256: str | None = None) -> int:
+        nonlocal total_extracted_bytes
+        written = 0
+        hasher = hashlib.sha256() if expected_sha256 is not None else None
+        with dst_path.open("wb") as out_f:
+            while True:
+                chunk = src_obj.read(TAR_STREAM_CHUNK_BYTES)
+                if not chunk:
+                    break
+                written += len(chunk)
+                total_extracted_bytes += len(chunk)
+                if total_extracted_bytes > MAX_TEMPLATE_ARCHIVE_BYTES:
+                    raise OpsError(
+                        f"extracted template contents exceed limit ({MAX_TEMPLATE_ARCHIVE_BYTES} bytes)"
+                    )
+                if hasher is not None:
+                    hasher.update(chunk)
+                out_f.write(chunk)
+        if hasher is not None and hasher.hexdigest() != expected_sha256:
+            raise OpsError(f"template layer digest mismatch (expected sha256:{expected_sha256})")
+        return written
+
+    def _apply_layer_stream(layer_fobj: Any, *, expected_sha256: str | None = None) -> int:
+        nonlocal total_entries
         extracted = 0
-        with tarfile.open(fileobj=io.BytesIO(layer_bytes), mode="r:*") as layer_tf:
-            for member in layer_tf.getmembers():
-                parts = _safe_rel_parts(member.name)
-                if not parts:
-                    continue
-                leaf = parts[-1]
-                if leaf.startswith(".wh."):
-                    # Handle OCI whiteout markers without traversing symlinks outside rootfs.
-                    parent = _resolve_safe_parent(parts[:-1], create=False)
-                    if not parent.exists() or parent.is_symlink() or not parent.is_dir():
+        with _tempfile.NamedTemporaryFile(prefix="verinest-layer-", suffix=".tar", delete=True) as tmp_layer:
+            hasher = hashlib.sha256() if expected_sha256 is not None else None
+            layer_bytes = 0
+            while True:
+                chunk = layer_fobj.read(TAR_STREAM_CHUNK_BYTES)
+                if not chunk:
+                    break
+                layer_bytes += len(chunk)
+                if layer_bytes > MAX_TEMPLATE_ARCHIVE_BYTES:
+                    raise OpsError(
+                        f"template layer exceeds limit ({MAX_TEMPLATE_ARCHIVE_BYTES} bytes)"
+                    )
+                if hasher is not None:
+                    hasher.update(chunk)
+                tmp_layer.write(chunk)
+            tmp_layer.flush()
+            if hasher is not None and hasher.hexdigest() != expected_sha256:
+                raise OpsError(f"OCI layer digest mismatch for sha256:{expected_sha256}")
+            tmp_layer.seek(0)
+            with tarfile.open(fileobj=tmp_layer, mode="r:*") as layer_tf:
+                for member in layer_tf:
+                    total_entries += 1
+                    if total_entries > MAX_TEMPLATE_ARCHIVE_ENTRIES:
+                        raise OpsError(
+                            f"template archive exceeds entry limit ({MAX_TEMPLATE_ARCHIVE_ENTRIES})"
+                        )
+                    parts = _safe_rel_parts(member.name)
+                    if not parts:
                         continue
-                    if leaf == ".wh..wh..opq":
-                        for child in list(parent.iterdir()):
-                            _remove_entry_safely(child)
-                    else:
-                        target_name = leaf[len(".wh.") :]
-                        if target_name and target_name not in (".", ".."):
-                            _remove_entry_safely(parent / target_name)
-                    continue
-                parent = _resolve_safe_parent(parts[:-1], create=True)
-                target = parent / leaf
-                if member.isdir():
-                    if target.is_symlink():
-                        raise OpsError(f"cannot replace symlink with directory: {target}")
-                    target.mkdir(exist_ok=True)
-                elif member.isfile():
-                    if target.is_symlink():
-                        target.unlink(missing_ok=True)
-                    elif target.is_dir():
-                        shutil.rmtree(target)
-                    fobj = layer_tf.extractfile(member)
-                    if fobj is not None:
-                        target.write_bytes(fobj.read())
-                        target.chmod(member.mode & 0o777)
+                    leaf = parts[-1]
+                    if leaf.startswith(".wh."):
+                        # Handle OCI whiteout markers without traversing symlinks outside rootfs.
+                        parent = _resolve_safe_parent(parts[:-1], create=False)
+                        if not parent.exists() or parent.is_symlink() or not parent.is_dir():
+                            continue
+                        if leaf == ".wh..wh..opq":
+                            for child in list(parent.iterdir()):
+                                _remove_entry_safely(child)
+                        else:
+                            target_name = leaf[len(".wh.") :]
+                            if target_name and target_name not in (".", ".."):
+                                _remove_entry_safely(parent / target_name)
+                        continue
+                    parent = _resolve_safe_parent(parts[:-1], create=True)
+                    target = parent / leaf
+                    if member.isdir():
+                        if target.is_symlink():
+                            raise OpsError(f"cannot replace symlink with directory: {target}")
+                        target.mkdir(exist_ok=True)
+                    elif member.isfile():
+                        if target.is_symlink():
+                            target.unlink(missing_ok=True)
+                        elif target.is_dir():
+                            shutil.rmtree(target)
+                        fobj = layer_tf.extractfile(member)
+                        if fobj is not None:
+                            _copy_stream(fobj, target)
+                            target.chmod(member.mode & 0o777)
+                            extracted += 1
+                    elif member.issym():
+                        if "\x00" in member.linkname:
+                            raise OpsError(f"unsafe symlink target in layer: {member.linkname!r}")
+                        if target.is_dir() and not target.is_symlink():
+                            shutil.rmtree(target)
+                        else:
+                            target.unlink(missing_ok=True)
+                        target.symlink_to(member.linkname)
                         extracted += 1
-                elif member.issym():
-                    if "\x00" in member.linkname:
-                        raise OpsError(f"unsafe symlink target in layer: {member.linkname!r}")
-                    if target.is_dir() and not target.is_symlink():
-                        shutil.rmtree(target)
-                    else:
-                        target.unlink(missing_ok=True)
-                    target.symlink_to(member.linkname)
-                    extracted += 1
-                elif member.islnk():
-                    link_parts = _safe_rel_parts(member.linkname)
-                    if not link_parts:
-                        raise OpsError(f"empty hardlink target in layer: {member.linkname!r}")
-                    link_parent = _resolve_safe_parent(link_parts[:-1], create=False)
-                    link_src = link_parent / link_parts[-1]
-                    if link_src.is_symlink() or not link_src.is_file():
-                        raise OpsError(f"unsafe or missing hardlink target: {member.linkname!r}")
-                    resolved_src = link_src.resolve(strict=True)
-                    if not resolved_src.is_relative_to(rootfs_root):
-                        raise OpsError(f"hardlink target escapes rootfs: {member.linkname!r}")
-                    if target.is_dir() and not target.is_symlink():
-                        shutil.rmtree(target)
-                    else:
-                        target.unlink(missing_ok=True)
-                    os.link(resolved_src, target)
-                    extracted += 1
+                    elif member.islnk():
+                        link_parts = _safe_rel_parts(member.linkname)
+                        if not link_parts:
+                            raise OpsError(f"empty hardlink target in layer: {member.linkname!r}")
+                        link_parent = _resolve_safe_parent(link_parts[:-1], create=False)
+                        link_src = link_parent / link_parts[-1]
+                        if link_src.is_symlink() or not link_src.is_file():
+                            raise OpsError(f"unsafe or missing hardlink target: {member.linkname!r}")
+                        resolved_src = link_src.resolve(strict=True)
+                        if not resolved_src.is_relative_to(rootfs_root):
+                            raise OpsError(f"hardlink target escapes rootfs: {member.linkname!r}")
+                        if target.is_dir() and not target.is_symlink():
+                            shutil.rmtree(target)
+                        else:
+                            target.unlink(missing_ok=True)
+                        os.link(resolved_src, target)
+                        extracted += 1
         return extracted
 
-    with tar_ctx as tf:
-        members: dict[str, tarfile.TarInfo] = {}
-        for m in tf.getmembers():
-            parts = _safe_rel_parts(m.name)
-            if parts:
-                members["/".join(parts)] = m
+    try:
+        with tar_ctx as tf:
+            members: dict[str, tarfile.TarInfo] = {}
+            for m in tf.getmembers():
+                if len(members) >= MAX_TEMPLATE_ARCHIVE_ENTRIES:
+                    raise OpsError(
+                        f"template archive exceeds entry limit ({MAX_TEMPLATE_ARCHIVE_ENTRIES})"
+                    )
+                parts = _safe_rel_parts(m.name)
+                if parts:
+                    members["/".join(parts)] = m
 
-        def _read_member(key: str) -> bytes:
-            info = members.get(key)
-            if info is None or not info.isfile():
-                raise OpsError(f"missing expected archive entry {key!r}")
-            fobj = tf.extractfile(info)
-            if fobj is None:
-                raise OpsError(f"unreadable archive entry {key!r}")
-            return fobj.read()
+            def _read_member(key: str) -> bytes:
+                info = members.get(key)
+                if info is None or not info.isfile():
+                    raise OpsError(f"missing expected archive entry {key!r}")
+                if info.size > 64 * MIB:
+                    raise OpsError(f"metadata entry {key!r} exceeds 64 MiB limit")
+                fobj = tf.extractfile(info)
+                if fobj is None:
+                    raise OpsError(f"unreadable archive entry {key!r}")
+                return fobj.read()
 
-        if "oci-layout" in members and "index.json" in members:
-            archive_format = "oci"
-            index = json.loads(_read_member("index.json").decode("utf-8"))
-            manifests = index.get("manifests") or []
-            if not manifests:
-                raise OpsError("OCI archive index.json contains no manifests")
-            desc = manifests[0]
-            digest = str(desc.get("digest", ""))
-            if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
-                raise OpsError(f"invalid OCI manifest digest: {digest!r}")
-            image_digest = digest
-            manifest_obj = json.loads(_read_member(f"blobs/sha256/{digest[7:]}").decode("utf-8"))
-            cfg_digest = str(manifest_obj["config"]["digest"])
-            if not re.fullmatch(r"sha256:[0-9a-f]{64}", cfg_digest):
-                raise OpsError(f"invalid OCI config digest: {cfg_digest!r}")
-            config_obj = json.loads(_read_member(f"blobs/sha256/{cfg_digest[7:]}").decode("utf-8"))
-            container_cfg = config_obj.get("config") or {}
-            layer_ids: list[str] = []
-            files_extracted = 0
-            for layer_desc in manifest_obj.get("layers") or []:
-                ldigest = str(layer_desc.get("digest", ""))
-                if not re.fullmatch(r"sha256:[0-9a-f]{64}", ldigest):
-                    raise OpsError(f"invalid OCI layer digest: {ldigest!r}")
-                layer_bytes = _read_member(f"blobs/sha256/{ldigest[7:]}")
-                if hashlib.sha256(layer_bytes).hexdigest() != ldigest[7:]:
-                    raise OpsError(f"OCI layer digest mismatch for {ldigest}")
-                files_extracted += _apply_layer_tar(layer_bytes)
-                layer_ids.append(ldigest)
-        elif "manifest.json" in members:
-            archive_format = "docker"
-            manifest_list = json.loads(_read_member("manifest.json").decode("utf-8"))
-            if not isinstance(manifest_list, list) or not manifest_list:
-                raise OpsError("Docker manifest.json must be a non-empty list")
-            entry = manifest_list[0]
-            cfg_name = entry.get("Config", "")
-            cfg_parts = _safe_rel_parts(cfg_name)
-            if not cfg_parts:
-                raise OpsError("Docker manifest.json missing Config path")
-            cfg_bytes = _read_member("/".join(cfg_parts))
-            config_obj = json.loads(cfg_bytes.decode("utf-8"))
-            container_cfg = config_obj.get("config") or {}
-            image_digest = "sha256:" + hashlib.sha256(cfg_bytes).hexdigest()
-            layer_ids = []
-            files_extracted = 0
-            for layer_name in entry.get("Layers") or []:
-                l_parts = _safe_rel_parts(layer_name)
-                if not l_parts:
-                    raise OpsError(f"invalid Docker layer path: {layer_name!r}")
-                l_key = "/".join(l_parts)
-                layer_bytes = _read_member(l_key)
-                files_extracted += _apply_layer_tar(layer_bytes)
-                layer_ids.append(l_key)
-        else:
-            raise OpsError(
-                "unsupported template tar format: expected OCI (oci-layout + index.json) "
-                "or Docker save (manifest.json)"
-            )
+            def _open_member(key: str) -> Any:
+                info = members.get(key)
+                if info is None or not info.isfile():
+                    raise OpsError(f"missing expected archive entry {key!r}")
+                fobj = tf.extractfile(info)
+                if fobj is None:
+                    raise OpsError(f"unreadable archive entry {key!r}")
+                return fobj
+
+            if "oci-layout" in members and "index.json" in members:
+                archive_format = "oci"
+                index = json.loads(_read_member("index.json").decode("utf-8"))
+                manifests = index.get("manifests") or []
+                if not manifests:
+                    raise OpsError("OCI archive index.json contains no manifests")
+                desc = manifests[0]
+                digest = str(desc.get("digest", ""))
+                if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+                    raise OpsError(f"invalid OCI manifest digest: {digest!r}")
+                image_digest = digest
+                manifest_obj = json.loads(_read_member(f"blobs/sha256/{digest[7:]}").decode("utf-8"))
+                cfg_digest = str(manifest_obj["config"]["digest"])
+                if not re.fullmatch(r"sha256:[0-9a-f]{64}", cfg_digest):
+                    raise OpsError(f"invalid OCI config digest: {cfg_digest!r}")
+                config_obj = json.loads(_read_member(f"blobs/sha256/{cfg_digest[7:]}").decode("utf-8"))
+                container_cfg = config_obj.get("config") or {}
+                layer_ids: list[str] = []
+                files_extracted = 0
+                for layer_desc in manifest_obj.get("layers") or []:
+                    ldigest = str(layer_desc.get("digest", ""))
+                    if not re.fullmatch(r"sha256:[0-9a-f]{64}", ldigest):
+                        raise OpsError(f"invalid OCI layer digest: {ldigest!r}")
+                    with _open_member(f"blobs/sha256/{ldigest[7:]}") as lf:
+                        files_extracted += _apply_layer_stream(lf, expected_sha256=ldigest[7:])
+                    layer_ids.append(ldigest)
+            elif "manifest.json" in members:
+                archive_format = "docker"
+                manifest_list = json.loads(_read_member("manifest.json").decode("utf-8"))
+                if not isinstance(manifest_list, list) or not manifest_list:
+                    raise OpsError("Docker manifest.json must be a non-empty list")
+                entry = manifest_list[0]
+                cfg_name = entry.get("Config", "")
+                cfg_parts = _safe_rel_parts(cfg_name)
+                if not cfg_parts:
+                    raise OpsError("Docker manifest.json missing Config path")
+                cfg_bytes = _read_member("/".join(cfg_parts))
+                config_obj = json.loads(cfg_bytes.decode("utf-8"))
+                container_cfg = config_obj.get("config") or {}
+                image_digest = "sha256:" + hashlib.sha256(cfg_bytes).hexdigest()
+                layer_ids = []
+                files_extracted = 0
+                for layer_name in entry.get("Layers") or []:
+                    l_parts = _safe_rel_parts(layer_name)
+                    if not l_parts:
+                        raise OpsError(f"invalid Docker layer path: {layer_name!r}")
+                    l_key = "/".join(l_parts)
+                    with _open_member(l_key) as lf:
+                        files_extracted += _apply_layer_stream(lf)
+                    layer_ids.append(l_key)
+            else:
+                raise OpsError(
+                    "unsupported template tar format: expected OCI (oci-layout + index.json) "
+                    "or Docker save (manifest.json)"
+                )
+    finally:
+        if downloaded_tar is not None:
+            downloaded_tar.unlink(missing_ok=True)
 
     raw_env = container_cfg.get("Env") or []
     env_vars: dict[str, str] = {}

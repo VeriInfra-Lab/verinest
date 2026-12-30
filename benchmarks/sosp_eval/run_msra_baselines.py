@@ -29,10 +29,10 @@ from typing import Any, Sequence
 from .competitor_runner import EVAL_SCHEMA, _latency_summary_ms
 from .report import load_benchmark_rows, render_csv, render_latex, render_markdown
 
-DEFAULT_FC_BIN = Path("/var/lib/sp-01a0e1bd/bin/firecracker")
-DEFAULT_KERNEL = Path("/var/lib/sp-01a0e1bd/images/vmlinux")
-DEFAULT_ROOTFS = Path("/var/lib/sp-01a0e1bd/images/base-ipv4-default.ext4")
-DEFAULT_OUTPUT_DIR = Path("/mnt/data2tb/ning/perf-opt/bench-run/results/competitors")
+DEFAULT_FC_BIN = Path(os.environ.get("VERINEST_FC_BIN", shutil.which("firecracker") or "firecracker"))
+DEFAULT_KERNEL = Path(os.environ.get("VERINEST_KERNEL", "vmlinux"))
+DEFAULT_ROOTFS = Path(os.environ.get("VERINEST_ROOTFS", "rootfs.ext4"))
+DEFAULT_OUTPUT_DIR = Path(os.environ.get("VERINEST_BENCH_OUTPUT_DIR", "results/competitors"))
 DEFAULT_DOCKER_IMAGE = "caddy:2-alpine"
 ENVD_PORT = 49983
 GUEST_IP = "172.16.0.2"
@@ -684,14 +684,12 @@ def audit_host_capabilities(
             "docker_checkpoint_supported": False if criu_path is None else True,
         },
         "e2b_local": {
-            "installed_control_plane": False,
-            "found_paths": ["/mnt/data2tb/e2b-local.7m3Dr9mq (stopped Ubuntu cloudimg QEMU harness, not E2B control plane)"],
+            "installed_control_plane": shutil.which("e2b") is not None,
             "runnable_without_cloud_keys": False,
         },
         "opensandbox_local": {
             "installed": shutil.which("opensandbox") is not None,
             "runnable_locally": False,
-            "reason": "Neither opensandbox daemon/CLI nor Kubernetes Fastlet runtime images are installed on msra",
         },
     }
 
@@ -760,7 +758,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--memory-mib", type=int, default=128)
     parser.add_argument("--disk-write-mib", type=int, default=4)
     parser.add_argument("--docker-image", default=DEFAULT_DOCKER_IMAGE)
-    parser.add_argument("--work-dir", type=Path, default=Path("/e2"))
+    parser.add_argument(
+        "--work-dir",
+        type=Path,
+        default=Path(os.environ.get("VERINEST_BENCH_WORK_DIR", tempfile.gettempdir())),
+    )
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--skip-firecracker", action="store_true")
     parser.add_argument("--skip-docker", action="store_true")

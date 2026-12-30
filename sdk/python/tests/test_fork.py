@@ -127,7 +127,7 @@ def make_handler(state: ForkMockState):
                         "envdVersion": "1.0.0",
                         "envdAccessToken": "tok-child-secret",
                         "domain": "child.local",
-                        "lifecycle": {"auto_resume": True},
+                        "lifecycle": {"onTimeout": "pause", "autoResume": True},
                     },
                 )
                 return

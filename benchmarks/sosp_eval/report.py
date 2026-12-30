@@ -4,8 +4,7 @@ Ingests JSON result payloads from:
   1. Mode 1 (`diff_workload_stage.py` / `run-member.py` / `lifecycle_unload_scenario.py`)
   2. Mode 2 Hot-Branching (`tests/system/hot_fanout_product.py` and `hot_fanout_comparison.py`)
   3. Btrfs Delta Save (`test_btrfs_delta`)
-  4. `sandproof-branchd` density (`N=4/16/64`)
-  5. Competitor / baseline runs (`E2B`, `OpenSandbox`, `CubeSandbox`, `Docker+CRIU`, `Firecracker Cold`)
+  4. Competitor / baseline runs (`E2B`, `OpenSandbox`, `CubeSandbox`, `Docker+CRIU`, `Firecracker Cold`)
 """
 
 from __future__ import annotations
@@ -206,38 +205,6 @@ def _parse_hot_fanout_product(data: dict[str, Any]) -> BenchmarkRow:
         create_p95_ms=c95,
         passed=data.get("passed") if isinstance(data.get("passed"), bool) else None,
         notes=", ".join(note_parts),
-    )
-
-
-def _parse_branchd_density(data: dict[str, Any]) -> BenchmarkRow:
-    n_inst = int(
-        data.get("n_branches")
-        or data.get("density")
-        or data.get("requested_branches")
-        or data.get("n")
-        or 1
-    )
-    c50 = _num(data.get("create_p50_ms")) or _num(data.get("fork_p50_ms"))
-    c95 = _num(data.get("create_p95_ms")) or _num(data.get("fork_p95_ms"))
-    if c50 is None and _num(data.get("fork_p50_us")) is not None:
-        c50 = float(data["fork_p50_us"]) / 1000.0
-    if c95 is None and _num(data.get("fork_p95_us")) is not None:
-        c95 = float(data["fork_p95_us"]) / 1000.0
-    total_rss_mib = _bytes_to_mib(data.get("total_rss_bytes") or data.get("branchd_rss_bytes"))
-    per_rss_mib = _bytes_to_mib(data.get("per_branch_rss_bytes") or data.get("per_instance_rss_bytes"))
-    if per_rss_mib is None and total_rss_mib is not None and n_inst > 0:
-        per_rss_mib = total_rss_mib / n_inst
-    return BenchmarkRow(
-        system=str(data.get("system") or "Sandproof (branchd)"),
-        workload=str(data.get("workload") or f"branchd-density-N{n_inst}"),
-        n_instances=n_inst,
-        create_p50_ms=c50,
-        create_p95_ms=c95,
-        per_instance_rss_mib=per_rss_mib,
-        total_rss_mib=total_rss_mib,
-        disk_delta_mib=_bytes_to_mib(data.get("disk_delta_bytes")),
-        passed=data.get("passed") if isinstance(data.get("passed"), bool) else None,
-        notes=str(data.get("notes") or ""),
     )
 
 
@@ -478,13 +445,6 @@ def parse_result_payload(payload: Any, *, source_name: str = "") -> list[Benchma
         or "branches" in payload
     ):
         return [_parse_hot_fanout_product(payload)]
-    if (
-        "branchd" in str(payload.get("system", "")).lower()
-        or "branchd" in str(payload.get("component", "")).lower()
-        or "branchd" in str(payload.get("suite", "")).lower()
-        or ("n_branches" in payload and "branchd_rss_bytes" in payload)
-    ):
-        return [_parse_branchd_density(payload)]
     if (
         "btrfs_delta" in str(payload.get("suite", "")).lower()
         or "btrfs_delta" in str(payload.get("test", "")).lower()

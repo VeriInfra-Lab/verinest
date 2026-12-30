@@ -177,7 +177,12 @@ def image_identity(image):
 
 
 def mount_image(image, data):
-    run(['/usr/bin/mount', '-t', 'xfs', '-o', 'loop,prjquota', str(image), str(data)])
+    loop = run(['/usr/sbin/losetup', '--find', '--show', '--direct-io=on', str(image)]).strip()
+    try:
+        run(['/usr/bin/mount', '-t', 'xfs', '-o', 'prjquota', loop, str(data)])
+    except BaseException:
+        subprocess.run(['/usr/sbin/losetup', '-d', loop], check=False, capture_output=True)
+        raise
 
 
 def check_loop(entry, data, image):
