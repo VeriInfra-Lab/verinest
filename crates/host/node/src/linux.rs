@@ -843,29 +843,35 @@ impl LinuxWorker {
     }
 
     fn sync_node_record(&self, path: &Path) -> NodeResult<()> {
-        let _guard = self
-            .node_state_lock
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        node_staging::cleanup(&self.config, path)?;
+        {
+            let _guard = self
+                .node_state_lock
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            node_staging::cleanup(&self.config, path)?;
+        }
         File::open(path.parent().ok_or("node record parent")?)?.sync_all()?;
         Ok(())
     }
 
     fn write_node_json<T: Serialize>(&self, path: &Path, value: &T) -> NodeResult<()> {
-        let _guard = self
-            .node_state_lock
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        node_staging::write(&self.config, path, &serde_json::to_vec(value)?, false)
+        node_staging::write_with_lock(
+            &self.config,
+            path,
+            &serde_json::to_vec(value)?,
+            false,
+            Some(&self.node_state_lock),
+        )
     }
 
     fn replace_node_json<T: Serialize>(&self, path: &Path, value: &T) -> NodeResult<()> {
-        let _guard = self
-            .node_state_lock
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        node_staging::write(&self.config, path, &serde_json::to_vec(value)?, true)
+        node_staging::write_with_lock(
+            &self.config,
+            path,
+            &serde_json::to_vec(value)?,
+            true,
+            Some(&self.node_state_lock),
+        )
     }
 }
 

@@ -352,9 +352,16 @@ impl SnapshotLayout {
         Ok(self)
     }
 
-    pub(super) fn assign_new_capture_project(&self, directory: &File) -> Result<(), RuntimeError> {
+    pub(crate) fn assign_new_capture_project(&self, directory: &File) -> Result<(), RuntimeError> {
         if let Some(project) = &self.material_project {
             project.assign_new_empty(directory)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_capture_project(&self, directory: &File) -> Result<(), RuntimeError> {
+        if let Some(project) = &self.material_project {
+            project.require(directory)?;
         }
         Ok(())
     }

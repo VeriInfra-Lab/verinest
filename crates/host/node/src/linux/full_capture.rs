@@ -282,14 +282,14 @@ impl LinuxWorker {
         })
     }
 
-    pub(crate) fn prepare_full_capture(
+    fn prepare_full_capture_checked(
         &self,
         provider: &ProtectedHostEpochSource,
         profile: &ProtectedCaptureProfile,
         pause: &PauseWorkRequest,
         original: &SourceObservationRequirement,
         proposed_roster: Option<bool>,
-    ) -> NodeResult<FullCaptureWorkRequest> {
+    ) -> NodeResult<ExpectedColdWork> {
         let expected = self.expected_cold_work(provider, profile, pause, original)?;
         // Workers use the original Full already admitted beside its freeze receipt.
         if proposed_roster.is_some_and(|present| present != expected.protected_parent) {
@@ -311,7 +311,20 @@ impl LinuxWorker {
                 "Full source context or original template changed during preparation".into(),
             );
         }
-        Ok(expected.request)
+        Ok(expected)
+    }
+
+    pub(crate) fn prepare_full_capture(
+        &self,
+        provider: &ProtectedHostEpochSource,
+        profile: &ProtectedCaptureProfile,
+        pause: &PauseWorkRequest,
+        original: &SourceObservationRequirement,
+        proposed_roster: Option<bool>,
+    ) -> NodeResult<FullCaptureWorkRequest> {
+        Ok(self
+            .prepare_full_capture_checked(provider, profile, pause, original, proposed_roster)?
+            .request)
     }
 
     fn require_full_action(
@@ -353,14 +366,10 @@ impl LinuxWorker {
         let context = self.require_full_action(action, request)?;
         let slot = self.runtime_host_slot(context.position, context.binding.vm)?;
         let gate = slot.helper_gate.try_acquire(Some(&slot))?;
-        let actual =
-            self.prepare_full_capture(provider, profile, &request.pause, original, None)?;
-        require_expected_request(request, &actual)?;
-        let expected = self.expected_cold_work(provider, profile, &request.pause, original)?;
-        if expected.context != context
-            || expected.request != actual
-            || self.require_full_action(action, request)? != context
-        {
+        let expected =
+            self.prepare_full_capture_checked(provider, profile, &request.pause, original, None)?;
+        require_expected_request(request, &expected.request)?;
+        if expected.context != context {
             return Err("capture worker source changed before preparation".into());
         }
         let verified_kernel = crate::source_observation::expected_source(original)

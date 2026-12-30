@@ -474,6 +474,8 @@ impl LinuxWorker {
         slot: core::NetSlotId,
         policy: &core::NetworkPolicy,
     ) -> NodeResult<ObservedResult> {
+        let position = self.physical_slot_for_vm(vm)?;
+        let _permit = self.slot_namespace_lock(position.0)?.acquire()?;
         self.require_slot(sandbox, generation, vm, slot)?;
         let name = self.vm_name(vm);
         let runtime = self.runtime(sandbox, vm)?;

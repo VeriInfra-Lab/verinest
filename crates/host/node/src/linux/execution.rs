@@ -711,7 +711,11 @@ impl LinuxWorker {
                     *fork_target.work_binding.as_bytes(),
                     sandbox_runtime::SnapshotRestoreOptions {
                         timeout: profile.api_timeout,
-                        track_dirty_pages: self.config.enable_memory_diff,
+                        // Fork children restore read-only from the immutable parent
+                        // snapshot so they share one POSIX-ACL memory inode instead
+                        // of cloning private per-child memory files. Resume and
+                        // template creation retain `self.config.enable_memory_diff`.
+                        track_dirty_pages: false,
                         protected_boot_plan: None,
                     },
                     prewarm_shell_id,
@@ -1187,13 +1191,13 @@ impl LinuxWorker {
             .state_dir
             .join("startup")
             .join(format!("{name}.request"));
-        {
-            let _guard = self
-                .node_state_lock
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            node_staging::write(&self.config, &durable_path, &payload, false)?;
-        }
+        node_staging::write_with_lock(
+            &self.config,
+            &durable_path,
+            &payload,
+            false,
+            Some(&self.node_state_lock),
+        )?;
         let (gate, mut command) = self.namespace_command(name)?;
         command
             .args([
