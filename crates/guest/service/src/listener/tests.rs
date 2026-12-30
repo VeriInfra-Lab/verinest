@@ -657,6 +657,21 @@ async fn original_connection_deadline_covers_body_handler_response_and_keepalive
             entered.acquire().await.unwrap().forget();
         }
         tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        if phase == "handler" {
+            // Active handlers outlive connection_timeout (never cut at 5 min).
+            assert!(!task.is_finished(), "active handler must stay alive");
+            task.abort();
+            let _ = task.await;
+            assert_eq!(dropped.load(Ordering::SeqCst), 1, "{phase}");
+            continue;
+        }
+        if phase == "body" || phase == "keepalive" {
+            // Activity at t=9s refreshed the idle deadline to t=19s; both expire
+            // after connection_timeout of silence (no Slowloris leak on body).
+            assert!(!task.is_finished(), "{phase} must refresh idle timeout");
+            tokio::time::advance(Duration::from_secs(9)).await;
+        }
         assert_eq!(task.await.unwrap(), Outcome::Expired, "{phase}");
         assert_eq!(
             dropped.load(Ordering::SeqCst),

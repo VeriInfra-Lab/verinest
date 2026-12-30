@@ -111,97 +111,120 @@ impl<H: ProtectedHttp> ProtectedServer<H> {
                     let limits = self.limits;
                     let stream_connections = Arc::clone(&self.stream_connections);
                     let handler = Arc::clone(&self.handler);
-                    tasks.spawn(async move {
-                        let _permit = permit;
-                        let mut stream_permit = None;
-                        let (streaming, mut stream_status) = watch::channel(false);
-                        let (req_deadline_tx, mut req_deadline_rx) =
-                            watch::channel(Some(tokio::time::Instant::now() + limits.request_timeout));
-                        let work = async {
-                            let stream = timeout(limits.handshake_timeout, TlsAcceptor::from(Arc::clone(&tls.config)).accept(socket)).await
-                                .map_err(|_| TransportError::Deadline)?.map_err(|_| TransportError::Authentication)?;
-                            let peer = tls.peer_pin(stream.get_ref().1.peer_certificates())?;
-                            if stream.get_ref().1.alpn_protocol() != Some(b"http/1.1") { return Err(TransportError::Authentication); }
-                            let first_request = Arc::new(std::sync::atomic::AtomicBool::new(true));
-                            let service = service_fn(move |request| {
-                                let handler = Arc::clone(&handler);
-                                let streaming = streaming.clone();
-                                let streaming_reset = streaming.clone();
-                                let req_deadline_tx = req_deadline_tx.clone();
-                                let first_request = Arc::clone(&first_request);
-                                async move {
-                                    // Reset streaming flag and re-arm the short request deadline
-                                    // at the entry of EVERY subsequent request (including after
-                                    // a prior streaming request on the same kept-alive connection),
-                                    // while preserving the original accept-time deadline for the
-                                    // first request.
-                                    let is_first = first_request
-                                        .swap(false, std::sync::atomic::Ordering::Relaxed);
-                                    let _ = streaming_reset.send_if_modified(|flag| {
-                                        let was = *flag;
-                                        *flag = false;
-                                        was
-                                    });
-                                    if !is_first {
-                                        let _ = req_deadline_tx.send(Some(
-                                            tokio::time::Instant::now() + limits.request_timeout,
-                                        ));
-                                    }
-                                    let response = handler.respond(peer, request, streaming).await;
-                                    if !*streaming_reset.borrow() {
-                                        let _ = req_deadline_tx.send(None);
-                                    }
-                                    response
-                                }
-                            });
-                            let idle_timeout = limits.request_timeout.min(std::time::Duration::from_mins(1));
-                            http1::Builder::new()
-                                .keep_alive(true)
-                                .max_headers(HTTP_MAX_HEADERS)
-                                .max_buf_size(HTTP_HEADER_BUFFER_BYTES)
-                                .timer(TokioTimer::new())
-                                .header_read_timeout(idle_timeout)
-                                .serve_connection(TokioIo::new(WriteIdle::new(stream, Some(limits.request_timeout))), service)
-                                .await
-                                .map_err(|_| TransportError::Communication)
-                        };
-                        tokio::pin!(work);
-                        loop {
-                            let is_streaming = *stream_status.borrow_and_update();
-                            if is_streaming && stream_permit.is_none() {
-                                let Ok(permit) = Arc::clone(&stream_connections).try_acquire_owned()
-                                else {
-                                    break Err(TransportError::Overloaded);
-                                };
-                                stream_permit = Some(permit);
-                            } else if !is_streaming {
-                                stream_permit = None;
-                            }
-                            let current_deadline = if is_streaming {
-                                None
-                            } else {
-                                *req_deadline_rx.borrow_and_update()
-                            };
-                            let sleep_fut = async {
-                                match current_deadline {
-                                    Some(at) => tokio::time::sleep_until(at).await,
-                                    None => std::future::pending().await,
-                                }
-                            };
-                            tokio::select! {
-                                biased;
-                                result = &mut work => break result,
-                                Ok(()) = stream_status.changed() => {},
-                                Ok(()) = req_deadline_rx.changed() => {},
-                                () = sleep_fut => break Err(TransportError::Deadline),
-                            }
-                        }
-                    });
+                    tasks.spawn(serve_accepted_connection(
+                        socket,
+                        permit,
+                        tls,
+                        limits,
+                        stream_connections,
+                        handler,
+                    ));
                 }
             }
         };
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
         result
+    }
+}
+
+async fn serve_accepted_connection<H: ProtectedHttp>(
+    socket: tokio::net::TcpStream,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    tls: ServerTls,
+    limits: Limits,
+    stream_connections: Arc<Semaphore>,
+    handler: Arc<H>,
+) -> Result<(), TransportError> {
+    let mut stream_permit = None;
+    let (streaming, mut stream_status) = watch::channel(false);
+    let (req_deadline_tx, mut req_deadline_rx) =
+        watch::channel(Some(tokio::time::Instant::now() + limits.request_timeout));
+    let work = async {
+        let stream = timeout(
+            limits.handshake_timeout,
+            TlsAcceptor::from(Arc::clone(&tls.config)).accept(socket),
+        )
+        .await
+        .map_err(|_| TransportError::Deadline)?
+        .map_err(|_| TransportError::Authentication)?;
+        let peer = tls.peer_pin(stream.get_ref().1.peer_certificates())?;
+        if stream.get_ref().1.alpn_protocol() != Some(b"http/1.1") {
+            return Err(TransportError::Authentication);
+        }
+        let first_request = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let service = service_fn(move |request| {
+            let handler = Arc::clone(&handler);
+            let streaming = streaming.clone();
+            let streaming_reset = streaming.clone();
+            let req_deadline_tx = req_deadline_tx.clone();
+            let first_request = Arc::clone(&first_request);
+            async move {
+                // Reset streaming flag and re-arm the short request deadline
+                // at the entry of EVERY subsequent request (including after
+                // a prior streaming request on the same kept-alive connection),
+                // while preserving the original accept-time deadline for the
+                // first request.
+                let is_first = first_request.swap(false, std::sync::atomic::Ordering::Relaxed);
+                let _ = streaming_reset.send_if_modified(|flag| {
+                    let was = *flag;
+                    *flag = false;
+                    was
+                });
+                if !is_first {
+                    let _ = req_deadline_tx.send(Some(
+                        tokio::time::Instant::now() + limits.request_timeout,
+                    ));
+                }
+                let response = handler.respond(peer, request, streaming).await;
+                if !*streaming_reset.borrow() {
+                    let _ = req_deadline_tx.send(None);
+                }
+                response
+            }
+        });
+        let idle_timeout = limits.request_timeout.min(std::time::Duration::from_mins(1));
+        http1::Builder::new()
+            .keep_alive(true)
+            .max_headers(HTTP_MAX_HEADERS)
+            .max_buf_size(HTTP_HEADER_BUFFER_BYTES)
+            .timer(TokioTimer::new())
+            .header_read_timeout(idle_timeout)
+            .serve_connection(
+                TokioIo::new(WriteIdle::new(stream, Some(limits.request_timeout))),
+                service,
+            )
+            .await
+            .map_err(|_| TransportError::Communication)
+    };
+    tokio::pin!(work);
+    loop {
+        let is_streaming = *stream_status.borrow_and_update();
+        if is_streaming && stream_permit.is_none() {
+            let Ok(permit) = Arc::clone(&stream_connections).try_acquire_owned() else {
+                break Err(TransportError::Overloaded);
+            };
+            stream_permit = Some(permit);
+        } else if !is_streaming {
+            stream_permit = None;
+        }
+        let current_deadline = if is_streaming {
+            None
+        } else {
+            *req_deadline_rx.borrow_and_update()
+        };
+        let sleep_fut = async {
+            match current_deadline {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            result = &mut work => break result,
+            Ok(()) = stream_status.changed() => {},
+            Ok(()) = req_deadline_rx.changed() => {},
+            () = sleep_fut => break Err(TransportError::Deadline),
+        }
     }
 }

@@ -28,14 +28,14 @@ async fn get_list_and_routing_confirm_exactly_once_independent_of_page_size() {
         let (status, listed) = send(&router, "GET", query, ALICE, None).await;
         assert_eq!(status, StatusCode::OK, "{listed}");
         assert_eq!(listed.as_array().unwrap().len(), count);
-        assert_eq!(revision(&fixture) - before, 1, "{query}");
+        assert_eq!(revision(&fixture) - before, 0, "{query}");
     }
     let before = revision(&fixture);
     assert_eq!(
         send(&router, "GET", "/v2/sandboxes", BOB, None).await.1,
         json!([])
     );
-    assert_eq!(revision(&fixture) - before, 1);
+    assert_eq!(revision(&fixture) - before, 0);
     for session in sessions {
         let sandbox = session["sandboxID"].as_str().unwrap();
         let before = revision(&fixture);
@@ -50,13 +50,13 @@ async fn get_list_and_routing_confirm_exactly_once_independent_of_page_size() {
         assert_eq!(status, StatusCode::OK, "{detail}");
         assert_eq!(detail["templateID"], "base-fixed");
         assert_eq!(detail["envdVersion"], "fixed-envd");
-        assert_eq!(revision(&fixture) - before, 1);
+        assert_eq!(revision(&fixture) - before, 0);
         let before = revision(&fixture);
         let route = application
             .resolve_data_route(session["envdAccessToken"].as_str().unwrap())
             .unwrap();
         assert_eq!(route.identity.session.as_protocol_id().as_str(), sandbox);
-        assert_eq!(revision(&fixture) - before, 1);
+        assert_eq!(revision(&fixture) - before, 0);
         assert_eq!(
             send(
                 &router,

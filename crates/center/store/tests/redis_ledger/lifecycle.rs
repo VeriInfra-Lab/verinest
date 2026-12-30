@@ -74,9 +74,10 @@ fn lifecycle_same_cas_reopen_retains_both_owners_original_requests_and_unload() 
         original_state.reserved(None, None),
         Some(lifecycle_fixture::resources(2))
     );
+    // pending_lifecycle() prioritizes Create (1) ahead of Unload (2).
     assert_eq!(
         authority.lifecycle_dispatch_batch().unwrap(),
-        vec![accepted.clone(), b]
+        vec![b, accepted.clone()]
     );
     let count: u64 = redis::cmd("DBSIZE")
         .query(&mut connect(fixture.address))

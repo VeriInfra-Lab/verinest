@@ -133,7 +133,7 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
     pub fn fork_lifecycle(
         &self,
         owner: &str,
-        parent_session: SessionId,
+        parent_session: &SessionId,
         request: &PublicForkRequest,
     ) -> Result<PublicAcceptance, PortError> {
         let started = timing_log_enabled().then(Instant::now);
@@ -141,7 +141,7 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
             let owner = tenant_id(owner)?;
             self.fork_lifecycle_with_retry(
                 &owner,
-                &parent_session,
+                parent_session,
                 || {
                     self.authority
                         .lock()
@@ -158,7 +158,7 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
                     self.authority
                         .lock()
                         .ok()?
-                        .parent_fork_resources(&owner, &parent_session)
+                        .parent_fork_resources(&owner, parent_session)
                 },
                 || self.snapshot(),
             )
@@ -800,7 +800,7 @@ impl<H: HostPort, T: TemplateProvider> LifecyclePort for CenterPort<SharedBusine
         request: PublicForkRequest,
     ) -> Result<PublicAcceptance, PortError> {
         self.application()
-            .fork_lifecycle(owner, parent_session, &request)
+            .fork_lifecycle(owner, &parent_session, &request)
     }
     fn unload_lifecycle(
         &self,

@@ -22,16 +22,40 @@ use tokio::{
 pub(super) struct ObservedBody {
     inner: Incoming,
     abandoned: Arc<AtomicBool>,
+    open_bodies: Arc<std::sync::atomic::AtomicUsize>,
+    changed: Arc<tokio::sync::Notify>,
     ended: bool,
+    counted: bool,
 }
 
 impl ObservedBody {
-    pub(super) fn new(inner: Incoming, abandoned: Arc<AtomicBool>) -> Self {
+    pub(super) fn new(
+        inner: Incoming,
+        abandoned: Arc<AtomicBool>,
+        open_bodies: Arc<std::sync::atomic::AtomicUsize>,
+        changed: Arc<tokio::sync::Notify>,
+    ) -> Self {
         let ended = inner.is_end_stream();
+        let counted = !ended;
+        if counted {
+            open_bodies.fetch_add(1, Ordering::AcqRel);
+            changed.notify_one();
+        }
         Self {
             inner,
             abandoned,
+            open_bodies,
+            changed,
             ended,
+            counted,
+        }
+    }
+
+    fn finish_open_body(&mut self) {
+        if self.counted {
+            self.counted = false;
+            self.open_bodies.fetch_sub(1, Ordering::AcqRel);
+            self.changed.notify_one();
         }
     }
 }
@@ -47,6 +71,7 @@ impl Body for ObservedBody {
         let result = Pin::new(&mut self.inner).poll_frame(cx);
         if matches!(result, Poll::Ready(None | Some(Err(_)))) || self.inner.is_end_stream() {
             self.ended = true;
+            self.finish_open_body();
         }
         result
     }
@@ -64,6 +89,7 @@ impl Drop for ObservedBody {
         if !self.ended {
             self.abandoned.store(true, Ordering::Release);
         }
+        self.finish_open_body();
     }
 }
 
