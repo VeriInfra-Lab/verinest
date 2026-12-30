@@ -13,7 +13,7 @@
   - `HostExecution/Mode2Contracts.lean`：Mode 2 Linux namespace 与 Btrfs COW 子卷隔离原语边界（2 条）；
   - `CenterStore/RedisBoundary.lean`、`ControllerService/SqliteBoundary.lean`：Redis CAS/AOF/`flock`（3 条）与 SQLite WAL ACID（1 条）。
 - `Units/`（`rust_lean`）：真实 Rust → Charon → Aeneas → Lean 4 抽取证明，强制 `Contract.lean` 与 `Proof/` 分离，覆盖 11 个生产 crate：
-  - V1 `CenterCore`（含 `Leaf`/`Transitions`/`ValidityProof`/`LifecycleState`；其中 `ValidityProof` 的 `check_center_bounds` 在已抽取路径上强制执行 `required_bytes ≤ 64 MiB`，而去重后的 `Bounds::required_block_bytes` / `CenterState::required_authority_bytes` 属于 `impl` 固有方法、不在 `qedup` 自由函数根抽取范围内，由 Rust 单元测试含 `populated_worst_case_state_fits_required_authority_bytes` 与 S4 参数一致性校验覆盖）、`CenterService/LifecycleDispatch`、`CenterService/AutoResume`（5 条）；
+  - V1 `CenterCore`（含 `Leaf`/`Transitions`/`ValidityProof`/`LifecycleState`；其中 `ValidityProof` 的 `check_center_bounds` 在已抽取路径上强制执行 `required_bytes ≤ 64 MiB`，而去重后的 `Bounds::required_block_bytes` / `CenterState::required_authority_bytes` 以及 `CenterState::pending_lifecycle` 对含活跃 fork pin 的父 `Destroy` 延迟派发门禁属于 `impl` 固有方法、不在 `qedup` 自由函数根抽取范围内，由 Rust 单元测试含 `populated_worst_case_state_fits_required_authority_bytes` 与 S4 参数一致性校验覆盖）、`CenterService/LifecycleDispatch`、`CenterService/AutoResume`（5 条）；
   - V2 `CenterStore`；
   - V3 `Protocol/Lifecycle`（含 M1 `Promote` 与 `PromoteDiff`）；
   - V4 `ControllerCore`（含 `CoreSteps` 21 条 / 7 个顶层调度器、`StateMachine` 15 条/`Promote` 7 条/`WorkflowEffects` 20 条/`AccessGate` 14 条唯一规约/`NetworkPolicy` 10 条等）；

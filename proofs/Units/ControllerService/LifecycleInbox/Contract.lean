@@ -11,7 +11,6 @@ open Extracted.SandproofControllerService.sandbox_controller_core.model
 open Extracted.SandproofControllerService.sandbox_controller_core.ids
 open Extracted.SandproofControllerService.sandbox_controller_core.maintenance.retirement
 open Extracted.SandproofControllerService.sandproof_protocol.lifecycle.request
-open Extracted.SandproofControllerService.controller.internal_inbox.model
 open Extracted.SandproofControllerService.controller.admission
 open Extracted.SandproofControllerService.capture.work
 open Extracted.SandproofControllerService.controller.lifecycle_inbox.model

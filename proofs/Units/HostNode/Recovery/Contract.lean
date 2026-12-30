@@ -56,4 +56,15 @@ def ClassifyCreatePrepareReclaimNeverStopsRunningOrUnknown : Prop :=
    classify_create_prepare_reclaim (core.result.Result.Err false) ≠
       ok CreatePrepareReclaim.StopAndReclaimStopped)
 
+/-- Exact total bidirectional characterization of `fork_network_reclaim_state_allowed`:
+network teardown reclaim returns `ok true` iff the loaded snapshot state is not `Exited`,
+and returns `ok false` iff the loaded snapshot state is `Exited`. -/
+@[qedup.spec id := "fork_network_reclaim_state_allowed_iff", root := "sandproof_node::linux::recovery::fork_network_reclaim_state_allowed"]
+def ForkNetworkReclaimStateAllowedIff : Prop :=
+  ∀ (state : sandbox_runtime.snapshot_restore.LoadedSnapshotState),
+    (fork_network_reclaim_state_allowed state = ok true ↔
+      state ≠ sandbox_runtime.snapshot_restore.LoadedSnapshotState.Exited) ∧
+    (fork_network_reclaim_state_allowed state = ok false ↔
+      state = sandbox_runtime.snapshot_restore.LoadedSnapshotState.Exited)
+
 end Proofs.Units.HostNode.Recovery

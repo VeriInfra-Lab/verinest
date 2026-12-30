@@ -26,4 +26,10 @@ theorem classify_create_prepare_reclaim_never_stops_running_or_unknown_ok :
     rcases hst with rfl | rfl <;> simp [classify_create_prepare_reclaim]
   · simp [classify_create_prepare_reclaim]
 
+@[qedup.proof of := ForkNetworkReclaimStateAllowedIff]
+theorem fork_network_reclaim_state_allowed_iff_ok :
+    ForkNetworkReclaimStateAllowedIff := by
+  intro state
+  cases state <;> simp [fork_network_reclaim_state_allowed]
+
 end Proofs.Units.HostNode.Recovery

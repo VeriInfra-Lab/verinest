@@ -503,6 +503,7 @@ class AuditResult:
     dispatcher_bundle_leaves: list[str]
     uncovered_dispatcher_leaves: list[str]
     orphaned_properties: list[tuple[str, str]]
+    master_root_issues: list[str]
 
     @property
     def ok(self) -> bool:
@@ -514,6 +515,7 @@ class AuditResult:
             and not self.orphaned_model_specs
             and not self.uncovered_dispatcher_leaves
             and not self.orphaned_properties
+            and not self.master_root_issues
         )
 
 
@@ -597,6 +599,27 @@ def audit_proofs(
                 leaf for leaf in set(dispatcher_leaves) if leaf not in all_leaves
             )
 
+    master_issues: list[str] = []
+    if master_root not in by_name:
+        master_issues.append(f"missing master root declaration: {master_root}")
+    else:
+        master_decl = _pick_expandable_decl(by_name, master_root)
+        if master_decl is None or master_decl.kind != "property" or not master_decl.is_prop_annotated:
+            master_issues.append(f"{master_root} must be annotated with @[qedup.property]")
+        elif master_decl.conjuncts is None:
+            master_issues.append(f"{master_root} is not a pure conjunction of identifiers")
+        elif master_decl.conjuncts != (class1_root, class2_root):
+            master_issues.append(
+                f"{master_root} conjuncts {master_decl.conjuncts} != ({class1_root!r}, {class2_root!r})"
+            )
+        else:
+            master_leaves, _ = expand_conjunction_tree(master_root, by_name)
+            expected_leaves = c1_leaves + c2_leaves
+            if master_leaves != expected_leaves:
+                master_issues.append(
+                    f"{master_root} expands to {len(master_leaves)} leaves != expected {len(expected_leaves)}"
+                )
+
     return AuditResult(
         class1_leaves=c1_leaves,
         class2_leaves=c2_leaves,
@@ -609,6 +632,7 @@ def audit_proofs(
         dispatcher_bundle_leaves=dispatcher_leaves,
         uncovered_dispatcher_leaves=uncovered_dispatcher,
         orphaned_properties=orphaned_props,
+        master_root_issues=master_issues,
     )
 
 
@@ -730,7 +754,9 @@ class CheckV9CompositionSelfTest(unittest.TestCase):
                 root,
                 "Properties/Comp.lean",
                 '@[qedup.property id := "c--1"]\ndef V9CrashSafeLifecyclePersistence : Prop := SpecA1\n'
-                '@[qedup.property id := "c--2"]\ndef V9IsolationAndAccessContainment : Prop := True\n',
+                '@[qedup.property id := "c--2"]\ndef V9IsolationAndAccessContainment : Prop := True\n'
+                '@[qedup.property id := "m"]\ndef V9SystemCompositionMaster : Prop :=\n'
+                "  V9CrashSafeLifecyclePersistence ∧ V9IsolationAndAccessContainment\n",
             )
             res = audit_proofs(root)
             self.assertTrue(res.ok, f"Expected clean pass with dashes in strings, got {res}")
@@ -860,6 +886,8 @@ class CheckV9CompositionSelfTest(unittest.TestCase):
                 "Properties/Comp.lean",
                 '@[qedup.property id := "c1"]\ndef V9CrashSafeLifecyclePersistence : Prop := ModelSpec1 ∧ SpecA1\n'
                 '@[qedup.property id := "c2"]\ndef V9IsolationAndAccessContainment : Prop := SpecA2\n'
+                '@[qedup.property id := "m"]\ndef V9SystemCompositionMaster : Prop :=\n'
+                "  V9CrashSafeLifecyclePersistence ∧ V9IsolationAndAccessContainment\n"
                 '@[qedup.property id := "disp"]\ndef V9RefinementDispatcherContracts : Prop := SpecA1\n',
             )
             res = audit_proofs(root)
@@ -867,7 +895,68 @@ class CheckV9CompositionSelfTest(unittest.TestCase):
             self.assertEqual(res.orphaned_model_specs, [])
             self.assertEqual(res.dispatcher_bundle_leaves, ["SpecA1"])
             self.assertEqual(res.uncovered_dispatcher_leaves, [])
+            self.assertEqual(res.master_root_issues, [])
             self.assertTrue(res.ok)
+
+    def test_detects_missing_master_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write(
+                root,
+                "Units/A/Contract.lean",
+                '@[qedup.spec id := "a1"]\ndef SpecA1 : Prop := ∀ x : Nat, x = x\n'
+                '@[qedup.spec id := "a2"]\ndef SpecA2 : Prop := ∀ x : Nat, x + 0 = x\n',
+            )
+            self._write(
+                root,
+                "Properties/Comp.lean",
+                '@[qedup.property id := "c1"]\ndef V9CrashSafeLifecyclePersistence : Prop := SpecA1\n'
+                '@[qedup.property id := "c2"]\ndef V9IsolationAndAccessContainment : Prop := SpecA2\n',
+            )
+            res = audit_proofs(root)
+            self.assertFalse(res.ok)
+            self.assertTrue(any("missing master root" in msg for msg in res.master_root_issues))
+
+    def test_detects_malformed_master_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write(
+                root,
+                "Units/A/Contract.lean",
+                '@[qedup.spec id := "a1"]\ndef SpecA1 : Prop := ∀ x : Nat, x = x\n'
+                '@[qedup.spec id := "a2"]\ndef SpecA2 : Prop := ∀ x : Nat, x + 0 = x\n',
+            )
+            self._write(
+                root,
+                "Properties/Comp.lean",
+                '@[qedup.property id := "c1"]\ndef V9CrashSafeLifecyclePersistence : Prop := SpecA1\n'
+                '@[qedup.property id := "c2"]\ndef V9IsolationAndAccessContainment : Prop := SpecA2\n'
+                '@[qedup.property id := "m"]\ndef V9SystemCompositionMaster : Prop := V9CrashSafeLifecyclePersistence\n',
+            )
+            res = audit_proofs(root)
+            self.assertFalse(res.ok)
+            self.assertTrue(any("conjuncts" in msg for msg in res.master_root_issues))
+
+    def test_detects_unannotated_master_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write(
+                root,
+                "Units/A/Contract.lean",
+                '@[qedup.spec id := "a1"]\ndef SpecA1 : Prop := ∀ x : Nat, x = x\n'
+                '@[qedup.spec id := "a2"]\ndef SpecA2 : Prop := ∀ x : Nat, x + 0 = x\n',
+            )
+            self._write(
+                root,
+                "Properties/Comp.lean",
+                '@[qedup.property id := "c1"]\ndef V9CrashSafeLifecyclePersistence : Prop := SpecA1\n'
+                '@[qedup.property id := "c2"]\ndef V9IsolationAndAccessContainment : Prop := SpecA2\n'
+                "def V9SystemCompositionMaster : Prop :=\n"
+                "  V9CrashSafeLifecyclePersistence ∧ V9IsolationAndAccessContainment\n",
+            )
+            res = audit_proofs(root)
+            self.assertFalse(res.ok)
+            self.assertTrue(any("@[qedup.property]" in msg for msg in res.master_root_issues))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -916,6 +1005,9 @@ def main(argv: list[str] | None = None) -> int:
     print(f"orphaned_properties={len(res.orphaned_properties)}")
     for name, rel in res.orphaned_properties:
         print(f"  ORPHAN_PROP: {name} ({rel})")
+    print(f"master_root_issues={len(res.master_root_issues)}")
+    for msg in res.master_root_issues:
+        print(f"  MASTER_ISSUE: {msg}")
 
     if not res.ok:
         return 1

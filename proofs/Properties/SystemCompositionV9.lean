@@ -1043,7 +1043,8 @@ classification invariants (`L3:KernelProved`, 0 external axioms). -/
     "unit:host_node::prewarm_pool#prewarm_and_durable_inventory_disjoint",
     "unit:host_node::prewarm_pool#template_fast_create_eligibility_iff",
     "unit:host_node::recovery#classify_create_prepare_reclaim_exhaustive",
-    "unit:host_node::recovery#classify_create_prepare_reclaim_never_stops_running_or_unknown"
+    "unit:host_node::recovery#classify_create_prepare_reclaim_never_stops_running_or_unknown",
+    "unit:host_node::recovery#fork_network_reclaim_state_allowed_iff"
   ],
   stack := "pure_lean"]
 def V9HostPrewarmPoolSafety : Prop :=
@@ -1056,7 +1057,8 @@ def V9HostPrewarmPoolSafety : Prop :=
   PrewarmAndDurableInventoryDisjoint ∧
   TemplateFastCreateEligibilityIff ∧
   ClassifyCreatePrepareReclaimExhaustive ∧
-  ClassifyCreatePrepareReclaimNeverStopsRunningOrUnknown
+  ClassifyCreatePrepareReclaimNeverStopsRunningOrUnknown ∧
+  ForkNetworkReclaimStateAllowedIff
 
 @[qedup.proof of := V9HostPrewarmPoolSafety]
 theorem v9_host_prewarm_pool_safety_ok : V9HostPrewarmPoolSafety :=
@@ -1069,7 +1071,8 @@ theorem v9_host_prewarm_pool_safety_ok : V9HostPrewarmPoolSafety :=
    prewarm_and_durable_inventory_disjoint_ok,
    template_fast_create_eligibility_iff_ok,
    classify_create_prepare_reclaim_exhaustive_ok,
-   classify_create_prepare_reclaim_never_stops_running_or_unknown_ok⟩
+   classify_create_prepare_reclaim_never_stops_running_or_unknown_ok,
+   fork_network_reclaim_state_allowed_iff_ok⟩
 
 /-- Top-level `sandbox_controller_core` dispatcher contracts (all 21 verified specs covering
 `request::handle`, `scheduler::handle_scheduler`, `effect::handle_effect`,
