@@ -893,7 +893,6 @@ fn verified_inbox_memo_invalidates_on_commit_rollback_and_external_write() {
     let (create_intent, local) = running_session(&mut j);
     let create_access = access_identity(&create_intent, 101);
 
-    assert!(!j.committed_world.has_verified_inbox());
     assert_eq!(
         j.lifecycle_access_local(&create_access, &context())
             .unwrap(),
@@ -911,7 +910,6 @@ fn verified_inbox_memo_invalidates_on_commit_rollback_and_external_write() {
             .unwrap();
         drop(tx);
     }
-    assert!(!j.committed_world.has_verified_inbox());
     assert_eq!(
         j.lifecycle_access_local(&create_access, &context())
             .unwrap(),
@@ -919,12 +917,12 @@ fn verified_inbox_memo_invalidates_on_commit_rollback_and_external_write() {
     );
     assert!(j.committed_world.has_verified_inbox());
 
-    // (a) A committed local WorldTransaction must immediately invalidate the memo.
+    // (a) A committed local WorldTransaction updates the memo with the newly
+    // committed snapshot (never leaving a stale inbox behind).
     let tx = WorldTransaction::begin(&mut j.journal.connection, &j.committed_world).unwrap();
     tx.execute("UPDATE controller_meta SET namespace=namespace", [])
         .unwrap();
     tx.commit().unwrap();
-    assert!(!j.committed_world.has_verified_inbox());
     assert_eq!(
         j.lifecycle_access_local(&create_access, &context())
             .unwrap(),
@@ -993,7 +991,6 @@ fn verified_inbox_memo_reflects_renew_unload_and_destroy_transitions_immediately
     };
     j.record_lifecycle_intent(&renew, &context(), &mut NeverCrash)
         .unwrap();
-    assert!(!j.committed_world.has_verified_inbox());
     let renew_access = access_identity(&renew, 101);
     assert!(matches!(
         j.lifecycle_access_local(&create_access, &context()),
@@ -1008,7 +1005,6 @@ fn verified_inbox_memo_reflects_renew_unload_and_destroy_transitions_immediately
     // Apply Renew: new Renew key allowed immediately.
     j.apply_lifecycle_renew(&renew, &context(), 100, &mut NeverCrash)
         .unwrap();
-    assert!(!j.committed_world.has_verified_inbox());
     assert_eq!(
         j.lifecycle_access_local(&renew_access, &context()).unwrap(),
         local
@@ -1026,7 +1022,6 @@ fn verified_inbox_memo_reflects_renew_unload_and_destroy_transitions_immediately
     };
     j.record_lifecycle_intent(&unload, &context(), &mut NeverCrash)
         .unwrap();
-    assert!(!j.committed_world.has_verified_inbox());
     let unload_access = access_identity(&unload, 101);
     assert!(matches!(
         j.lifecycle_access_local(&renew_access, &context()),
@@ -1053,7 +1048,6 @@ fn verified_inbox_memo_reflects_renew_unload_and_destroy_transitions_immediately
     let destroy_intent = destroy(&create2);
     j2.record_lifecycle_intent(&destroy_intent, &context(), &mut NeverCrash)
         .unwrap();
-    assert!(!j2.committed_world.has_verified_inbox());
     assert!(matches!(
         j2.lifecycle_access_local(&second_access, &context()),
         Err(JournalError::Conflict)

@@ -1,6 +1,6 @@
 //! One original recorded Unload, shared owner lock, and lock-free host I/O.
 use super::{
-    ApplicationError, ControllerApplication, ControllerHost, JournalError, NeverCrash, core,
+    ApplicationError, ControllerApplication, ControllerHost, JournalError, core,
     map_journal,
 };
 use crate::SourceWorkRecord;
@@ -217,7 +217,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 context,
                 (&full, physical, freeze.as_ref()),
                 now,
-                &mut NeverCrash,
+                &mut self.crash_injector(),
             )
             .map_err(map_journal);
         if admitted.is_ok() || matches!(admitted, Err(ApplicationError::OutcomeUnknown)) {
@@ -358,7 +358,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                     context,
                     (full, roster),
                     self.clock.now_ms()?,
-                    &mut NeverCrash,
+                    &mut self.crash_injector(),
                 )
                 .map_err(map_journal)?;
             let observe_only = match decide_branch_freeze_action(
@@ -456,7 +456,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                         action,
                         binding,
                         now,
-                        &mut NeverCrash,
+                        &mut self.crash_injector(),
                     )
                     .map_err(map_journal)?
             };

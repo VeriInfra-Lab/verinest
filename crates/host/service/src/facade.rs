@@ -48,6 +48,13 @@ impl<H: ControllerHost + Send + 'static> HostFacade<H> {
         })
     }
 
+    /// Override the derived [`crate::HostScalingProfile`] before serving.
+    #[must_use]
+    pub fn with_scaling(mut self, profile: crate::HostScalingProfile) -> Self {
+        self.lifecycle = self.lifecycle.with_scaling(profile);
+        self
+    }
+
     /// Attach the cleaner responsible for deleting pinned Mode 2 winners after Mode 1 commit.
     #[must_use]
     pub fn with_mode2_winner_cleaner(

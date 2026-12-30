@@ -1,7 +1,7 @@
 //! Short journal decisions, one physical executor per logical sandbox, and
 //! shared host calls outside the application lock. The outbox remains durable.
 use super::{
-    ApplicationError, ControllerApplication, ControllerHost, DataLease, Inner, NeverCrash, core,
+    ApplicationError, ControllerApplication, ControllerHost, DataLease, Inner, core,
     data_credentials, map_admission, map_journal, same_secret, stuttering, token,
 };
 use crate::controller::{FlushStutterRequest, StutterReceipt, WorkflowBatchOutcome};
@@ -69,15 +69,16 @@ impl<H: ControllerHost> ControllerApplication<H> {
     pub fn accept_due_work(&self) -> Result<(), ApplicationError> {
         let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
         let now = self.clock.now_ms()?;
+        let mut crashes = self.crash_injector();
         inner
             .journal
-            .abort_due_startups(now, &mut NeverCrash)
+            .abort_due_startups(now, &mut crashes)
             .map_err(map_admission)?;
         for sandbox in inner.journal.due_lifetimes(now).map_err(map_admission)? {
             let operation = super::next_operation(&inner.journal, sandbox)?;
             let result = inner
                 .journal
-                .accept_expiry(sandbox, operation, now, &mut NeverCrash);
+                .accept_expiry(sandbox, operation, now, &mut crashes);
             if result.is_ok()
                 || matches!(
                     result,
@@ -320,7 +321,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             }
             None if unclaimed => inner
                 .journal
-                .register_data_credential(sandbox, generation, digest, &mut NeverCrash)
+                .register_data_credential(sandbox, generation, digest, &mut self.crash_injector())
                 .map_err(map_journal),
             Some(_) | None => Err(ApplicationError::OutcomeUnknown),
         }
@@ -331,7 +332,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
             inner
                 .journal
-                .close_released_lifecycle_execution(sandbox, &mut NeverCrash)
+                .close_released_lifecycle_execution(sandbox, &mut self.crash_injector())
                 .map_err(map_journal)?;
             Arc::clone(&inner.host)
         };
@@ -365,7 +366,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             let now = self.clock.now_ms()?;
             let aborted = inner
                 .journal
-                .abort_due_startups(now, &mut NeverCrash)
+                .abort_due_startups(now, &mut self.crash_injector())
                 .map_err(map_admission)?;
             if aborted > 0 {
                 sqlite_commits = sqlite_commits.saturating_add(1);
@@ -691,11 +692,21 @@ impl<H: ControllerHost> ControllerApplication<H> {
                                 allow_claim_next: allow_accumulate,
                                 claim_transition: decide_claim_transition,
                             },
-                            &mut NeverCrash,
+                            &mut self.crash_injector(),
                         )
                         .map_err(map_journal)?;
                     if outcome.committed() {
                         sqlite_commits = sqlite_commits.saturating_add(1);
+                        if pub_ms.is_some()
+                            && let Ok(world) = inner.journal.world()
+                            && let Some(row) = world.sandbox_record(sandbox)
+                            && row.phase == core::Phase::Running
+                            && !row.terminal
+                        {
+                            inner
+                                .fresh_file_policy_activations
+                                .insert(sandbox.0, (row.generation, row.epoch));
+                        }
                     }
                     (outcome, slot_release_ctx)
                 };
@@ -1041,10 +1052,23 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
                 // complete loads the latest World and validates the full action.
                 // A terminal result can add physical facts, never grant access.
-                inner
-                    .journal
-                    .reconcile_observed(&action, &receipt)
-                    .map_err(map_journal)?;
+                match inner.journal.reconcile_observed(&action, &receipt) {
+                    Ok(_) => {}
+                    Err(crate::JournalError::ObsoleteReceipt)
+                        if inner
+                            .journal
+                            .world()
+                            .map_err(map_journal)?
+                            .sandbox_record(action.command.command().sandbox())
+                            .is_some_and(|row| row.terminal) =>
+                    {
+                        // Concurrent Destroy already marked this sandbox terminal;
+                        // ignore the obsolete receipt idempotently and continue
+                        // advancing Revoking without recording a bogus FaultRecord.
+                        continue;
+                    }
+                    Err(error) => return Err(map_journal(error)),
+                }
             }
         }
         Ok(())
@@ -1070,7 +1094,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                     allow_claim_next: false,
                     claim_transition: decide_claim_transition,
                 },
-                &mut NeverCrash,
+                &mut self.crash_injector(),
             )
             .map_err(map_journal)?;
         if outcome.committed() {
@@ -1224,7 +1248,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             // and durable pins and commits Releasing before touching the host.
             inner
                 .journal
-                .begin_host_slot_release(context, &mut NeverCrash)
+                .begin_host_slot_release(context, &mut self.crash_injector())
                 .map_err(map_journal)?;
             *sqlite_commits = sqlite_commits.saturating_add(1);
         }
@@ -1316,7 +1340,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         }
         inner
             .journal
-            .confirm_host_slot_release(context, backing.as_ref(), &mut NeverCrash)
+            .confirm_host_slot_release(context, backing.as_ref(), &mut self.crash_injector())
             .map_err(map_journal)?;
         *sqlite_commits = sqlite_commits.saturating_add(1);
         inner.data_revocations.remove(&sandbox.0);
@@ -1350,8 +1374,10 @@ fn decide_claim_transition(
 ) -> crate::controller::ClaimTransition {
     let class =
         stuttering::classify_command_barrier(command, phase, sandbox_terminal, capture_commit);
+    let is_freeze_vm = matches!(command, core::Command::FreezeVm { .. });
     match stuttering::decide_workflow_batch_transition(
         class,
+        is_freeze_vm,
         allow_claim_next,
         has_input_room,
         progressed,

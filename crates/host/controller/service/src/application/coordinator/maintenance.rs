@@ -171,6 +171,8 @@ impl<H: ControllerHost> ControllerApplication<H> {
         self.maintain_lifecycle_materials()?;
         let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
         let now = u64::try_from(self.clock.now_ms()?).map_err(|_| ApplicationError::Busy)?;
-        maintain_locked(&mut inner, now)
+        let report = maintain_locked(&mut inner, now)?;
+        let _ = inner.journal.checkpoint_wal_idle();
+        Ok(report)
     }
 }

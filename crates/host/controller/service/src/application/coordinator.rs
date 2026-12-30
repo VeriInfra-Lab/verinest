@@ -157,6 +157,11 @@ struct Inner<H: ControllerHost> {
     data_drains: BTreeMap<u64, DataLease>,
     original_data_drains: BTreeMap<u64, DataLease>,
     branch_data_pins: BTreeMap<u64, BTreeMap<String, branching::BranchPins>>,
+    /// One-shot fresh activation markers populated immediately after
+    /// `PublishRunning` commits so the first `observe_create_wait` /
+    /// `observe_resume_wait` skips the redundant `setns` second Guest `/files`
+    /// probe while still probing `ActivateVm` live. Never persisted.
+    fresh_file_policy_activations: BTreeMap<u64, (core::Generation, core::Epoch)>,
 }
 
 impl<H: ControllerHost> Inner<H> {
@@ -187,6 +192,7 @@ impl<H: ControllerHost> Inner<H> {
     }
 
     fn revoke_data(&mut self, sandbox: core::SandboxId) {
+        self.fresh_file_policy_activations.remove(&sandbox.0);
         self.revoke_branch_data(sandbox);
         if let Some(signals) = self.data_revocations.get(&sandbox.0) {
             for signal in signals {
@@ -213,7 +219,23 @@ pub struct ControllerApplication<H: ControllerHost> {
     internal_build_vms: bool,
     _evidence: PhantomData<fn() -> H::Evidence>,
     clock: Arc<dyn Clock>,
+    crash_hook: Option<Arc<dyn Fn(crate::CrashPoint) -> Result<(), JournalError> + Send + Sync>>,
     last_advance_sqlite_commits: std::sync::atomic::AtomicU64,
+}
+
+/// Wrapper adapting an optional shared crash hook into a `CrashInjector`.
+/// Defaults to a no-op (`NeverCrash` equivalent) in production.
+pub(super) struct SharedCrashInjector(
+    Option<Arc<dyn Fn(crate::CrashPoint) -> Result<(), JournalError> + Send + Sync>>,
+);
+
+impl crate::CrashInjector for SharedCrashInjector {
+    fn hit(&mut self, point: crate::CrashPoint) -> Result<(), JournalError> {
+        match &self.0 {
+            Some(hook) => hook(point),
+            None => Ok(()),
+        }
+    }
 }
 
 fn token() -> Result<String, ApplicationError> {
@@ -371,6 +393,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 data_drains: BTreeMap::new(),
                 original_data_drains: BTreeMap::new(),
                 branch_data_pins: BTreeMap::new(),
+                fresh_file_policy_activations: BTreeMap::new(),
             }),
             config,
             templates: None,
@@ -378,8 +401,36 @@ impl<H: ControllerHost> ControllerApplication<H> {
             internal_build_vms: false,
             _evidence: PhantomData,
             clock: Arc::new(SystemClock),
+            crash_hook: None,
             last_advance_sqlite_commits: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// Configured admission limits for this host application.
+    #[must_use]
+    pub fn limits(&self) -> AdmissionLimits {
+        self.config.limits
+    }
+
+    /// Maximum globally active sandboxes configured for this host application.
+    #[must_use]
+    pub fn max_active_global(&self) -> usize {
+        usize::try_from(self.config.limits.max_active_global).unwrap_or(usize::MAX)
+    }
+
+    /// Inject a deterministic crash hook for fault-injection testing.
+    /// Production assemblies leave this unset (no-op, matching `NeverCrash`).
+    #[must_use]
+    pub fn with_crash_hook(
+        mut self,
+        hook: Arc<dyn Fn(crate::CrashPoint) -> Result<(), JournalError> + Send + Sync>,
+    ) -> Self {
+        self.crash_hook = Some(hook);
+        self
+    }
+
+    pub(super) fn crash_injector(&self) -> SharedCrashInjector {
+        SharedCrashInjector(self.crash_hook.clone())
     }
 
     #[doc(hidden)]

@@ -42,6 +42,17 @@ impl ReadyCandidate {
             && self.view.readiness
                 == CreateReadiness::Pending(CreateReadinessPending::HostUnobserved)
     }
+
+    pub(crate) fn verified_receipt<E: HostEvidence + DeserializeOwned>(
+        &self,
+        index: usize,
+    ) -> Option<WorkReceipt<E>> {
+        let bytes = self.receipts.get(index)?;
+        let action = self.actions.get(index)?;
+        let receipt: WorkReceipt<E> = serde_json::from_slice(bytes).ok()?;
+        receipt.validate_for(action).ok()?;
+        Some(receipt)
+    }
 }
 
 fn expected_commands(

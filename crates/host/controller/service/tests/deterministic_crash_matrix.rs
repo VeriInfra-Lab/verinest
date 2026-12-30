@@ -322,10 +322,20 @@ impl PreparedFullCapture<MatrixEvidence> for MatrixPreparedCapture {
     ) -> FullCaptureResult<MatrixEvidence> {
         let mut st = self.matrix.lock().unwrap();
         if st.take_before(CommandCut::SealSnapshot) {
+            let ungraceful = st.maybe_abort_ungraceful();
+            drop(st);
+            if ungraceful {
+                std::panic::panic_any(AbortUngracefulPanic);
+            }
             return FullCaptureResult::UnknownCapture;
         }
         st.mark_command_executed(self.action.command.command());
         if st.take_after(CommandCut::SealSnapshot) {
+            let ungraceful = st.maybe_abort_ungraceful();
+            drop(st);
+            if ungraceful {
+                std::panic::panic_any(AbortUngracefulPanic);
+            }
             return FullCaptureResult::UnknownCapture;
         }
         FullCaptureResult::Captured(MatrixHost::receipt(&self.action, None))
@@ -720,6 +730,11 @@ impl HostSlots for MatrixHost {
         {
             let mut st = self.matrix.lock().unwrap();
             if st.take_slot_cut(CutPoint::HostSlotAfterBeginRelease) {
+                let ungraceful = st.maybe_abort_ungraceful();
+                drop(st);
+                if ungraceful {
+                    std::panic::panic_any(AbortUngracefulPanic);
+                }
                 return Err(ApplicationError::Busy);
             }
         }
@@ -727,6 +742,11 @@ impl HostSlots for MatrixHost {
         let mut st = self.matrix.lock().unwrap();
         st.physical_slot_phase = Some(HostSlotPhase::Free);
         if st.take_slot_cut(CutPoint::HostSlotBeforeConfirmRelease) {
+            let ungraceful = st.maybe_abort_ungraceful();
+            drop(st);
+            if ungraceful {
+                std::panic::panic_any(AbortUngracefulPanic);
+            }
             return Err(ApplicationError::Busy);
         }
         Ok(())
@@ -1048,21 +1068,26 @@ fn create_path_before_and_after_execute_cuts_converge_without_leaks() {
             let dir = tempfile::tempdir().unwrap();
             let db = dir.path().join("controller.db");
             let base = base_state();
-            let matrix = Arc::new(Mutex::new(MatrixState::new(cut)));
+            let mut initial = MatrixState::new(cut);
+            initial.abort_ungraceful = true;
+            let matrix = Arc::new(Mutex::new(initial));
             let create = local::request();
             let context = local::context();
             {
                 let app = open_app(&db, Arc::clone(&base), Arc::clone(&matrix), true, false);
                 app.record_lifecycle_intent(&create, &context).unwrap();
                 app.establish_lifecycle_host_epoch().unwrap();
-                let _ = app.advance_lifecycle_create_with_verification(
-                    &create,
-                    &context,
-                    Some(local::fixture::template()),
-                    local::fixture::compute(),
-                    None,
-                );
+                let _ = run_catching_ungraceful(|| {
+                    let _ = app.advance_lifecycle_create_with_verification(
+                        &create,
+                        &context,
+                        Some(local::fixture::template()),
+                        local::fixture::compute(),
+                        None,
+                    );
+                });
             }
+            clear_drained_cgroups_on_restart();
             assert!(
                 matrix.lock().unwrap().cut_fired,
                 "{cut:?}: fault cut must actually fire during Create"
@@ -1186,24 +1211,32 @@ fn pause_unload_path_before_and_after_execute_cuts_preserve_data_and_free_slot()
             )
             .unwrap();
             // Arm the cut AFTER Create finishes so Pause's own OpenFence (C-1) is hit.
-            matrix.lock().unwrap().active_cut = Some(cut);
-            unload = prepare_unload(&app, &base, &create);
-            let _ = app.advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node);
-            // Under PR-6 fast-commit, advance_recorded_lifecycle_unload may return
-            // right after PublicationInput::Paused; advance background reclaim so
-            // post-commit cleanup/release cuts actually fire.
-            if !matrix.lock().unwrap().cut_fired
-                && let Ok(work) = app.lifecycle_work_state(&unload, &context)
-                && let Some(local_binding) = work.local
             {
-                for _ in 0..4 {
-                    if matrix.lock().unwrap().cut_fired {
-                        break;
-                    }
-                    let _ = app.advance_current_workflow(local_binding.sandbox);
-                }
+                let mut st = matrix.lock().unwrap();
+                st.active_cut = Some(cut);
+                st.abort_ungraceful = true;
             }
+            unload = prepare_unload(&app, &base, &create);
+            let _ = run_catching_ungraceful(|| {
+                let _ =
+                    app.advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node);
+                // Under PR-6 fast-commit, advance_recorded_lifecycle_unload may return
+                // right after PublicationInput::Paused; advance background reclaim so
+                // post-commit cleanup/release cuts actually fire.
+                if !matrix.lock().unwrap().cut_fired
+                    && let Ok(work) = app.lifecycle_work_state(&unload, &context)
+                    && let Some(local_binding) = work.local
+                {
+                    for _ in 0..4 {
+                        if matrix.lock().unwrap().cut_fired {
+                            break;
+                        }
+                        let _ = app.advance_current_workflow(local_binding.sandbox);
+                    }
+                }
+            });
         }
+        clear_drained_cgroups_on_restart();
         assert!(
             matrix.lock().unwrap().cut_fired,
             "{cut:?}: fault cut must actually fire during Pause/Unload"
@@ -1275,6 +1308,7 @@ fn run_abort_prepare_cut(cut: CutPoint) {
     let base = base_state();
     let mut initial = MatrixState::new(cut);
     initial.fail_prepare_for_abort = true;
+    initial.abort_ungraceful = true;
     let matrix = Arc::new(Mutex::new(initial));
     let create = local::request();
     let context = local::context();
@@ -1283,13 +1317,15 @@ fn run_abort_prepare_cut(cut: CutPoint) {
         let app = open_app(&db, Arc::clone(&base), Arc::clone(&matrix), true, true);
         app.record_lifecycle_intent(&create, &context).unwrap();
         app.establish_lifecycle_host_epoch().unwrap();
-        let _ = app.advance_lifecycle_create_with_verification(
-            &create,
-            &context,
-            Some(local::fixture::template()),
-            local::fixture::compute(),
-            None,
-        );
+        let _ = run_catching_ungraceful(|| {
+            let _ = app.advance_lifecycle_create_with_verification(
+                &create,
+                &context,
+                Some(local::fixture::template()),
+                local::fixture::compute(),
+                None,
+            );
+        });
         sandbox_id = app
             .lifecycle_work_state(&create, &context)
             .unwrap()
@@ -1297,6 +1333,7 @@ fn run_abort_prepare_cut(cut: CutPoint) {
             .unwrap()
             .sandbox;
     }
+    clear_drained_cgroups_on_restart();
     assert!(
         matrix.lock().unwrap().cut_fired,
         "{cut:?}: AbortPrepare cut must actually fire"
@@ -3010,5 +3047,306 @@ fn background_reclaim_commit_count_and_dual_gen_interleaved_abort() {
     assert_eq!(
         matrix2.lock().unwrap().committed_payload_bytes.as_deref(),
         Some(PAYLOAD)
+    );
+}
+
+#[test]
+fn workflow_tx_crash_hook_before_and_after_commit_roundtrip() {
+    for target in [CrashPoint::BeforeCommit, CrashPoint::AfterCommit] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("controller.db");
+        let base = base_state();
+        let matrix = Arc::new(Mutex::new(MatrixState {
+            user_payload_bytes: PAYLOAD.to_vec(),
+            ..MatrixState::default()
+        }));
+        let create = local::request();
+        let context = local::context();
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fired_hook = Arc::clone(&fired);
+        let sandbox;
+        {
+            let app = open_app_with_tx_inputs(
+                &db,
+                Arc::clone(&base),
+                Arc::clone(&matrix),
+                true,
+                false,
+                4,
+                16,
+            )
+            .with_crash_hook(Arc::new(move |point| {
+                if point == target
+                    && !fired_hook.swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Err(JournalError::InjectedCrash(point));
+                }
+                Ok(())
+            }));
+            app.record_lifecycle_intent(&create, &context).unwrap();
+            app.establish_lifecycle_host_epoch().unwrap();
+            let result = app.advance_lifecycle_create_with_verification(
+                &create,
+                &context,
+                Some(local::fixture::template()),
+                local::fixture::compute(),
+                None,
+            );
+            assert!(
+                result.is_err(),
+                "workflow_tx {target:?}: injected crash hook must abort commit"
+            );
+            sandbox = app
+                .lifecycle_work_state(&create, &context)
+                .unwrap()
+                .local
+                .unwrap()
+                .sandbox;
+        }
+        assert!(
+            fired.load(std::sync::atomic::Ordering::SeqCst),
+            "workflow_tx {target:?}: crash hook must actually fire"
+        );
+        clear_drained_cgroups_on_restart();
+        let reopened = open_app_with_tx_inputs(
+            &db,
+            Arc::clone(&base),
+            Arc::clone(&matrix),
+            false,
+            false,
+            4,
+            16,
+        );
+        reopened.establish_lifecycle_host_epoch().unwrap();
+        let _ = reopened.recover_on_startup();
+        for _ in 0..8 {
+            if reopened.pending_workflows().unwrap().is_empty() {
+                break;
+            }
+            let _ = reopened.advance_current_workflow(sandbox);
+        }
+        let reserve = local::CLEANUP_BYTES + 1000;
+        let host_cfg =
+            local::fixture::complete_fixture::host(&db, NAMESPACE, 4, 2 * 1024 * 1024, reserve);
+        drop(reopened);
+        let journal = ControllerJournal::open_complete(
+            &db,
+            NAMESPACE,
+            host_cfg,
+            maintenance_with_tx_inputs(16),
+            0,
+        )
+        .unwrap();
+        let world = journal.world().unwrap();
+        let row = world.sandbox_record(sandbox).unwrap();
+        assert!(
+            matches!(row.phase, core::Phase::Running | core::Phase::Destroyed),
+            "workflow_tx {target:?}: must converge to Running or Destroyed, got {:?}",
+            row.phase
+        );
+    }
+}
+
+#[test]
+fn configure_network_ipv4_ungraceful_abort_cuts_converge_without_leaks() {
+    for cut in [
+        CutPoint::BeforeCommand(CommandCut::ConfigureNetwork),
+        CutPoint::AfterCommand(CommandCut::ConfigureNetwork),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("controller.db");
+        let base = base_state();
+        let mut initial = MatrixState::new(cut);
+        initial.abort_ungraceful = true;
+        let matrix = Arc::new(Mutex::new(initial));
+        let create = local::request();
+        let context = local::context();
+        let sandbox;
+        {
+            let app = open_app_with_tx_inputs(
+                &db,
+                Arc::clone(&base),
+                Arc::clone(&matrix),
+                true,
+                false,
+                4,
+                16,
+            );
+            app.record_lifecycle_intent(&create, &context).unwrap();
+            app.establish_lifecycle_host_epoch().unwrap();
+            let aborted = run_catching_ungraceful(|| {
+                let _ = app.advance_lifecycle_create_with_verification(
+                    &create,
+                    &context,
+                    Some(local::fixture::template()),
+                    local::fixture::compute(),
+                    None,
+                );
+            });
+            assert!(
+                aborted,
+                "ConfigureNetwork(Ipv4) {cut:?}: ungraceful abort must unwind"
+            );
+            sandbox = app
+                .lifecycle_work_state(&create, &context)
+                .unwrap()
+                .local
+                .unwrap()
+                .sandbox;
+        }
+        assert!(matrix.lock().unwrap().cut_fired);
+        clear_drained_cgroups_on_restart();
+        let reopened = open_app_with_tx_inputs(
+            &db,
+            Arc::clone(&base),
+            Arc::clone(&matrix),
+            false,
+            false,
+            4,
+            16,
+        );
+        reopened.establish_lifecycle_host_epoch().unwrap();
+        let _ = reopened.recover_on_startup();
+        for _ in 0..8 {
+            if reopened.pending_workflows().unwrap().is_empty() {
+                break;
+            }
+            let _ = reopened.advance_current_workflow(sandbox);
+        }
+        assert!(
+            reopened.pending_workflows().unwrap().is_empty(),
+            "ConfigureNetwork(Ipv4) {cut:?}: zero pending workflows expected"
+        );
+        drop(reopened);
+        let reserve = local::CLEANUP_BYTES + 1000;
+        let host_cfg =
+            local::fixture::complete_fixture::host(&db, NAMESPACE, 4, 2 * 1024 * 1024, reserve);
+        let journal = ControllerJournal::open_complete(
+            &db,
+            NAMESPACE,
+            host_cfg,
+            maintenance_with_tx_inputs(16),
+            0,
+        )
+        .unwrap();
+        let phase = journal.world().unwrap().sandbox_record(sandbox).unwrap().phase;
+        assert!(
+            matches!(phase, core::Phase::Running | core::Phase::Destroyed),
+            "ConfigureNetwork(Ipv4) {cut:?}: must recover to Running or Destroyed, got {phase:?}"
+        );
+    }
+}
+
+#[test]
+fn paused_fast_commit_reclaim_with_queued_destroy_dual_gen_abort() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("controller.db");
+    let base = base_state();
+    let matrix = Arc::new(Mutex::new(MatrixState {
+        user_payload_bytes: PAYLOAD.to_vec(),
+        ..MatrixState::default()
+    }));
+    let create = local::request();
+    let context = local::context();
+    let mut destroy = create.clone();
+    destroy.accepted_version = 3;
+    destroy.request.binding.expected = ExpectedSession::Version(2);
+    destroy.request.binding.key.sequence = 3.try_into().unwrap();
+    destroy.request.operation = LifecycleOperation::Destroy {};
+    let sandbox;
+    {
+        let app = open_app_with_tx_inputs(
+            &db,
+            Arc::clone(&base),
+            Arc::clone(&matrix),
+            true,
+            false,
+            4,
+            16,
+        );
+        app.record_lifecycle_intent(&create, &context).unwrap();
+        app.establish_lifecycle_host_epoch().unwrap();
+        sandbox = app
+            .advance_lifecycle_create_with_verification(
+                &create,
+                &context,
+                Some(local::fixture::template()),
+                local::fixture::compute(),
+                None,
+            )
+            .unwrap()
+            .local
+            .unwrap()
+            .sandbox;
+        let unload = prepare_unload(&app, &base, &create);
+        assert!(
+            app.advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
+                .unwrap()
+        );
+        // Arm ungraceful crash mid-reclaim while queued Destroy arrives.
+        {
+            let mut st = matrix.lock().unwrap();
+            st.active_cut = Some(CutPoint::BeforeCommand(CommandCut::PostCommitCleanupVm));
+            st.abort_ungraceful = true;
+        }
+        let _ = app.record_lifecycle_intent(&destroy, &context);
+        let aborted = run_catching_ungraceful(|| {
+            let _ = app.advance_current_workflow(sandbox);
+        });
+        assert!(
+            aborted,
+            "dual-gen queued Destroy cut must abort during background CleanupVm"
+        );
+    }
+    clear_drained_cgroups_on_restart();
+    let reopened = open_app_with_tx_inputs(
+        &db,
+        Arc::clone(&base),
+        Arc::clone(&matrix),
+        false,
+        true,
+        4,
+        16,
+    );
+    reopened.establish_lifecycle_host_epoch().unwrap();
+    let _ = reopened.recover_on_startup();
+    let _ = reopened.record_lifecycle_intent(&destroy, &context);
+    for _ in 0..8 {
+        if reopened.pending_workflows().unwrap().is_empty() {
+            break;
+        }
+        let _ = reopened.advance_current_workflow(sandbox);
+    }
+    assert!(
+        reopened.pending_workflows().unwrap().is_empty(),
+        "dual-gen queued Destroy must converge cleanly after mid-reclaim crash"
+    );
+    assert_eq!(
+        matrix.lock().unwrap().committed_payload_bytes.as_deref(),
+        Some(PAYLOAD)
+    );
+    drop(reopened);
+    let reserve = local::CLEANUP_BYTES + 1000;
+    let host_cfg =
+        local::fixture::complete_fixture::host(&db, NAMESPACE, 4, 2 * 1024 * 1024, reserve);
+    let journal = ControllerJournal::open_complete(
+        &db,
+        NAMESPACE,
+        host_cfg,
+        maintenance_with_tx_inputs(16),
+        0,
+    )
+    .unwrap();
+    assert!(
+        journal.uncertain_actions().unwrap().is_empty(),
+        "dual-gen-paused-destroy: zero uncertain actions expected"
+    );
+    assert!(
+        journal
+            .host_slot_inventory()
+            .unwrap()
+            .iter()
+            .all(|(_, p)| *p == HostSlotPhase::Free),
+        "dual-gen-paused-destroy: all host slots must be free"
     );
 }

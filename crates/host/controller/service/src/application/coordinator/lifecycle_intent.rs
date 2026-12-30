@@ -566,8 +566,8 @@ impl<H: ControllerHost> ControllerApplication<H> {
         selected: Option<&RestoreRouteIdentity>,
         require_branch_readback: bool,
     ) -> Result<crate::LifecycleCreateObservation, JournalError> {
-        let (candidate, host, credential, restore) = {
-            let inner = self
+        let (candidate, host, credential, restore, skip_fresh_file_policy_probe) = {
+            let mut inner = self
                 .inner
                 .lock()
                 .map_err(|_| JournalError::ControllerBusy)?;
@@ -592,19 +592,44 @@ impl<H: ControllerHost> ControllerApplication<H> {
             } else {
                 None
             };
+            // Right after `PublishRunning` commits with a fresh activation
+            // receipt in this process, consume the one-shot marker to skip the
+            // redundant `setns` second Guest `/files` probe for `ApplyFilePolicy`
+            // while still probing `ActivateVm` live.
+            let skip_fresh_file_policy_probe = candidate.view.local.zip(candidate.view.native.as_ref()).is_some_and(
+                |(local, native)| {
+                    if let Some(&(generation, epoch)) = inner.fresh_file_policy_activations.get(&local.sandbox.0)
+                        && generation == native.generation
+                        && epoch == native.epoch
+                    {
+                        inner.fresh_file_policy_activations.remove(&local.sandbox.0);
+                        true
+                    } else {
+                        false
+                    }
+                },
+            );
             (
                 candidate,
                 std::sync::Arc::clone(&inner.host),
                 credential,
                 restore,
+                skip_fresh_file_policy_probe,
             )
         };
         let probes = if let Some(credential) = &credential {
             candidate
                 .actions
                 .iter()
-                .map(|action| {
+                .enumerate()
+                .map(|(index, action)| {
                     let command = action.command.command();
+                    if skip_fresh_file_policy_probe
+                        && matches!(command, sandbox_controller_core::Command::ApplyFilePolicy { .. })
+                        && let Some(cached) = candidate.verified_receipt::<H::Evidence>(index)
+                    {
+                        return Some(cached);
+                    }
                     if let Some(work) = candidate.continuation.as_ref() {
                         host.observe_lifecycle_original_continue(action, work)
                     } else if let Some(work) = &restore

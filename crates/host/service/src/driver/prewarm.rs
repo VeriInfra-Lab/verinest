@@ -44,9 +44,10 @@ impl Default for PrewarmDriverConfig {
         Self {
             interval: Duration::from_millis(250),
             base_backoff: Duration::from_millis(100),
-            max_backoff: Duration::from_secs(30),
-            circuit_breaker_threshold: 5,
-            circuit_breaker_cooldown: Duration::from_mins(1),
+            max_backoff: Duration::from_secs(10),
+            // No hard 60s lockout in production: bounded exponential backoff only.
+            circuit_breaker_threshold: 0,
+            circuit_breaker_cooldown: Duration::from_secs(10),
         }
     }
 }
@@ -160,38 +161,65 @@ pub async fn run_prewarm_driver<P: PrewarmPoolPort>(
             shutdown_requested,
         ) {
             PrewarmReplenishDecision::SpawnOneFresh => {
-                let p = Arc::clone(&port);
-                let result = tokio::task::spawn_blocking(move || p.spawn_one_fresh()).await;
-                match result {
-                    Ok(Ok(())) => {
+                // Bounded parallel refill derived from pool capacity: (slots / 8).clamp(2, 8).
+                let max_parallel = (snap.max_pool_size as usize / 8).clamp(2, 8);
+                let deficit = snap
+                    .target_pool_size
+                    .saturating_sub(snap.ready_count.saturating_add(snap.preparing_count))
+                    as usize;
+                let headroom = snap
+                    .max_pool_size
+                    .saturating_sub(snap.ready_count.saturating_add(snap.preparing_count))
+                    as usize;
+                let batch = if consecutive_failures > 0 {
+                    // Slow-start to single spawn while backing off from errors.
+                    1
+                } else {
+                    deficit
+                        .min(headroom)
+                        .min(free_exec_slots as usize)
+                        .clamp(1, max_parallel)
+                };
+                let mut spawns = tokio::task::JoinSet::new();
+                for _ in 0..batch {
+                    let p = Arc::clone(&port);
+                    spawns.spawn_blocking(move || p.spawn_one_fresh());
+                }
+                let mut first_error: Option<String> = None;
+                let mut succeeded = 0_usize;
+                while let Some(joined) = spawns.join_next().await {
+                    match joined {
+                        Ok(Ok(())) => {
+                            succeeded += 1;
+                        }
+                        Ok(Err(msg)) => {
+                            if first_error.is_none() {
+                                first_error = Some(msg);
+                            }
+                        }
+                        Err(join_err) => {
+                            if first_error.is_none() {
+                                first_error = Some(format!("prewarm spawn task failed: {join_err}"));
+                            }
+                        }
+                    }
+                }
+                if succeeded > 0 && first_error.is_none() {
+                    consecutive_failures = 0;
+                } else if let Some(msg) = first_error {
+                    if succeeded > 0 {
                         consecutive_failures = 0;
                     }
-                    Ok(Err(msg)) => {
-                        if handle_prewarm_failure(
-                            "spawn_one_fresh",
-                            &msg,
-                            &config,
-                            &mut consecutive_failures,
-                            &mut shutdown,
-                        )
-                        .await
-                        {
-                            break;
-                        }
-                    }
-                    Err(join_err) => {
-                        let msg = format!("prewarm spawn task failed: {join_err}");
-                        if handle_prewarm_failure(
-                            "spawn_one_fresh",
-                            &msg,
-                            &config,
-                            &mut consecutive_failures,
-                            &mut shutdown,
-                        )
-                        .await
-                        {
-                            break;
-                        }
+                    if handle_prewarm_failure(
+                        "spawn_one_fresh",
+                        &msg,
+                        &config,
+                        &mut consecutive_failures,
+                        &mut shutdown,
+                    )
+                    .await
+                    {
+                        break;
                     }
                 }
             }

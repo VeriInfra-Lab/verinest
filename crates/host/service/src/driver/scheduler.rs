@@ -337,21 +337,28 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
     ) {
         for candidate in candidates {
             let work_class = classify_candidate(candidate.kind());
-            let (counted_in_scan, cleanup, emits_progress) = match work_class {
-                CandidateWorkClass::ForegroundWork => (true, false, true),
-                CandidateWorkClass::TerminalCleanup => (true, true, true),
-                CandidateWorkClass::BackgroundMaintenance => (false, true, false),
+            let (counted_in_scan, permit_result, emits_progress) = match work_class {
+                CandidateWorkClass::ForegroundWork => (true, self.work_permit(false), true),
+                CandidateWorkClass::TerminalCleanup => (true, self.work_permit(true), true),
+                CandidateWorkClass::BackgroundMaintenance => {
+                    (false, self.maintenance_permit(), false)
+                }
             };
             if counted_in_scan {
                 report.scanned += 1;
             }
-            let Ok(permit) = self.work_permit(cleanup) else {
+            let Ok(permit) = permit_result else {
                 if counted_in_scan {
                     report.unavailable += 1;
                 }
                 continue;
             };
-            if workers.len() > self.max_work {
+            let max_concurrent = self
+                .scaling
+                .max_work
+                .saturating_add(self.scaling.terminal_cleanup)
+                .saturating_add(self.scaling.maintenance);
+            if workers.len() > max_concurrent {
                 if counted_in_scan {
                     report.unavailable += 1;
                 }
@@ -398,12 +405,8 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
                     .await;
                 match outcome {
                     Ok((worker_outcome, advanced)) => {
-                        if advanced {
-                            if let Some(session) = target_session.as_deref() {
-                                host.notify_session_changed(session);
-                            } else {
-                                host.notify_all_sessions_changed();
-                            }
+                        if advanced && let Some(session) = target_session.as_deref() {
+                            host.notify_session_changed(session);
                         }
                         Ok(worker_outcome)
                     }
@@ -421,7 +424,7 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
     ) -> Result<DriveReport, ApplicationError> {
         let node = config.node.clone();
         let mut candidates = self
-            .blocking(move |app| recorded_candidates(app, &node))
+            .scheduler_blocking(move |app| recorded_candidates(app, &node))
             .await?;
         let mut pending_intents = 0usize;
         let mut transitional_workflows = 0usize;

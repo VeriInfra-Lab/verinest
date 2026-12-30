@@ -408,13 +408,19 @@ impl ControllerJournal {
             }
             if !matches!(
                 effect.command(),
-                core::Command::CleanupVm { .. } | core::Command::CleanupSlot { .. }
+                core::Command::CleanupVm { .. }
+                    | core::Command::CleanupSlot { .. }
+                    | core::Command::ConfigureNetwork {
+                        policy: core::NetworkPolicy::DenyAll,
+                        ..
+                    }
             ) {
                 continue;
             }
             let generation = match effect.command() {
                 core::Command::CleanupVm { generation, .. }
-                | core::Command::CleanupSlot { generation, .. } => *generation,
+                | core::Command::CleanupSlot { generation, .. }
+                | core::Command::ConfigureNetwork { generation, .. } => *generation,
                 _ => record.generation,
             };
             let action = WorkAction {
@@ -779,17 +785,12 @@ impl ControllerJournal {
                         MAX_COALESCED_BATCH_STEPS,
                     );
                     match decision {
-                        ClaimTransition::CoalesceNextStutter
-                            if progressed
-                                && !matches!(
-                                    next_action.command.command(),
-                                    core::Command::FreezeVm { .. }
-                                ) =>
-                        {
+                        ClaimTransition::CoalesceNextStutter => {
                             // Yield back to the stuttering batch executor so newly derived
-                            // post-Paused / idempotent steps (e.g., CleanupVm -> CleanupSlot)
-                            // execute and coalesce into one commit while pre-commit FreezeVm
-                            // always commits Dispatched before execution.
+                            // post-Paused / idempotent steps (e.g., CleanupVm -> CleanupSlot,
+                            // ConfigureNetwork(DenyAll)) execute and coalesce into one commit.
+                            // FreezeVm and unprogressed barriers are classified as
+                            // `CommitNextBarrier` inside pure `decide_workflow_batch_transition`.
                             crashes.hit(CrashPoint::BeforeCommit)?;
                             tx.commit()?;
                             crashes.hit(CrashPoint::AfterCommit)?;
@@ -826,8 +827,7 @@ impl ControllerJournal {
                                 committed,
                             });
                         }
-                        ClaimTransition::CommitNextBarrier
-                        | ClaimTransition::CoalesceNextStutter => {}
+                        ClaimTransition::CommitNextBarrier => {}
                     }
                     let Some(action) = claim_next_in_tx(
                         &tx,

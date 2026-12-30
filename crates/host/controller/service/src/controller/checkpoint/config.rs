@@ -199,6 +199,14 @@ impl ControllerJournal {
         )
     }
 
+    /// Best-effort idle WAL checkpoint (`RESTART`/`TRUNCATE`) for background
+    /// maintenance. Tolerates concurrent readers without returning 429.
+    /// # Errors
+    /// Returns an error only if the SQLite pragma itself fails.
+    pub fn checkpoint_wal_idle(&mut self) -> Result<(), JournalError> {
+        super::super::capacity::checkpoint_wal_idle(&self.journal.connection)
+    }
+
     /// Inspect the sole current lifecycle store without a writer lease or host
     /// effects. Old, partial, foreign and changed configurations are rejected.
     /// # Errors

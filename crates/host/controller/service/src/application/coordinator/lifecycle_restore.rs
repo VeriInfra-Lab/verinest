@@ -1,7 +1,7 @@
 //! Original Resume admission and action routing; slow Host work stays outside
 //! the shared application lock and original `SQLite` decision transaction.
 use super::{
-    ApplicationError, ControllerApplication, ControllerHost, NeverCrash, core, map_journal,
+    ApplicationError, ControllerApplication, ControllerHost, core, map_journal,
 };
 use crate::application::branching::{
     BranchResumeMemberReceipt, BranchResumePermit, BranchResumeReceipt,
@@ -119,7 +119,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                     now_ms,
                     (self.config.limits, compute),
                     permit,
-                    &mut NeverCrash,
+                    &mut self.crash_injector(),
                 )
                 .map_err(map_journal)?;
             let local = state.local.ok_or(ApplicationError::OutcomeUnknown)?;

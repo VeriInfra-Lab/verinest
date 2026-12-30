@@ -231,19 +231,19 @@ fn source_and_inbox_initialize_atomically_with_exact_immutable_limits() {
         journal.initialize_lifecycle_inbox(v3::config(), config(), &mut NeverCrash),
         Err(JournalError::UnsupportedStore)
     ));
-    let reserve: i64 = journal
+    // Lazy insertion: `initialize_lifecycle_inbox` stores only the metadata row
+    // and pre-validates the full envelope without inserting empty placeholder rows.
+    let (count, reserve): (i64, i64) = journal
         .journal
         .connection
         .query_row(
-            "SELECT 8192+sum(reserve_bytes) FROM controller_source_work_records",
+            "SELECT (SELECT count(*) FROM controller_source_work_records), reserve_bytes FROM controller_source_work WHERE id=1",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
-    assert_eq!(
-        u64::try_from(reserve).unwrap(),
-        8192 + 2 * (8 - 2) * config().required_bytes(1)
-    );
+    assert_eq!(count, 0);
+    assert_eq!(u64::try_from(reserve).unwrap(), 8192);
     drop(journal);
     v3::open(&path)
         .check_lifecycle_source_observations(&config())
@@ -284,13 +284,18 @@ fn per_work_reservation_cannot_shrink_below_its_declared_envelope() {
         .initialize_lifecycle_inbox(v3::config(), config(), &mut NeverCrash)
         .unwrap();
     // Leave the original canonical source bytes and checksum unchanged. A
-    // smaller reserve must not silently authorize its original work row.
+    // smaller reserve on any materialized row must fail closed with CorruptStore.
+    let empty = b"null";
     journal
         .journal
         .connection
         .execute(
-            "UPDATE controller_source_work_records SET reserve_bytes=?1 WHERE id=1",
-            [i64::try_from(config().required_bytes(1) - 1).unwrap()],
+            "INSERT INTO controller_source_work_records(id,state_json,sha256,reserve_bytes,work_key) VALUES(1,?1,?2,?3,NULL)",
+            rusqlite::params![
+                empty.as_slice(),
+                sha2::Sha256::digest(empty).as_slice(),
+                i64::try_from(config().required_bytes(1) - 1).unwrap()
+            ],
         )
         .unwrap();
     assert!(matches!(
@@ -2477,16 +2482,20 @@ fn source_gc_plan_budget_is_reserved_per_work_for_six_sessions_without_a_global_
         &journal.world().unwrap(),
     )
     .unwrap();
-    assert_eq!(after.0 - before.0, rows + 2);
-    assert_eq!(
-        after.1 - before.1,
-        inbox_bytes + 48 + 8192 + 48 + rows * (per_row + 80)
-    );
-    let (actual,sum,small,large):(i64,i64,i64,i64)=journal.journal.connection.query_row("SELECT count(*),sum(reserve_bytes),min(reserve_bytes),max(reserve_bytes) FROM controller_source_work_records",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
-    assert_eq!(u64::try_from(actual).unwrap(), rows);
-    assert_eq!(u64::try_from(sum).unwrap(), rows * per_row);
-    assert_eq!(u64::try_from(small).unwrap(), per_row);
-    assert_eq!(small, large);
+    // Lazy insertion: only the inbox row and source metadata row are created at
+    // startup; `rows` empty placeholder rows are NOT pre-inserted.
+    assert_eq!(after.0 - before.0, 2);
+    assert_eq!(after.1 - before.1, inbox_bytes + 48 + 8192 + 48);
+    let actual: i64 = journal
+        .journal
+        .connection
+        .query_row(
+            "SELECT count(*) FROM controller_source_work_records",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(actual, 0);
     let max_plan = vec![255_u8; crate::capture::MATERIAL_RETIREMENT_PLAN_MAX_BYTES];
     assert_eq!(serde_json::to_vec(&max_plan).unwrap().len(), 65_537);
     assert!(
@@ -2536,12 +2545,27 @@ fn source_work_rows_reject_missing_slots_hash_changes_and_single_row_overflow() 
         journal
             .initialize_lifecycle_inbox(inbox, source, &mut NeverCrash)
             .unwrap();
+        let empty = b"null";
+        let empty_sha = Sha256::digest(empty);
+        journal
+            .journal
+            .connection
+            .execute(
+                "INSERT INTO controller_source_work_records(id,state_json,sha256,reserve_bytes,work_key) VALUES(1,?1,?2,?3,NULL)",
+                rusqlite::params![empty.as_slice(), empty_sha.as_slice(), i64::try_from(per_row).unwrap()],
+            )
+            .unwrap();
         match mode {
             0 => {
+                // Out-of-bounds id above `max_rows` must fail closed.
+                let over_id = i64::from(6) * (8 - 2) + 1;
                 journal
                     .journal
                     .connection
-                    .execute("DELETE FROM controller_source_work_records WHERE id=2", [])
+                    .execute(
+                        "UPDATE controller_source_work_records SET id=?1 WHERE id=1",
+                        [over_id],
+                    )
                     .unwrap();
             }
             1 => {
@@ -2582,7 +2606,9 @@ fn original_work_key_and_payload_are_already_charged_before_source_admission() {
         &journal.world().unwrap(),
     )
     .unwrap();
-    assert_eq!((after.0, after.1), (before.0, before.1));
+    // Lazy insertion allocates exactly one row on demand when source work is admitted.
+    assert_eq!(after.0, before.0 + 1);
+    assert!(after.1 > before.1);
     let key: Vec<u8> = journal
         .journal
         .connection
