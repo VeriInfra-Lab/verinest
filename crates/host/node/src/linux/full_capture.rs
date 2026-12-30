@@ -395,7 +395,7 @@ impl LinuxWorker {
             executable,
             super::capture_worker::CaptureWorkerJob {
                 action: action.clone(),
-                full: actual,
+                full: expected.request,
                 source: original.clone(),
                 runtime: expected.runtime_config,
                 template: expected.template,

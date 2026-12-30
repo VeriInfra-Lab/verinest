@@ -1679,7 +1679,7 @@ impl LinuxWorker {
             row.require_occupied(row.context.binding)?;
             self.runtime_host_slot(row.context.position, vm)?
         };
-        let permit = self.slot_namespace_lock(context.position.0)?.acquire()?;
+        let permit = self.slot_namespace_lock(context.position)?.acquire()?;
         let guard = if exclusive {
             context.helper_gate.try_acquire(Some(&context))?
         } else {
