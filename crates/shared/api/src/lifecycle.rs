@@ -798,122 +798,143 @@ mod long_poll_tests {
         assert_eq!(view.phase, PublicSessionPhase::Resuming);
     }
 
+    struct RetryQuotaPort {
+        create_attempts: std::sync::atomic::AtomicUsize,
+        fork_attempts: std::sync::atomic::AtomicUsize,
+        notify: Arc<Notify>,
+    }
+
+    impl LifecyclePort for RetryQuotaPort {
+        fn request_window(&self, _: &str) -> Result<PublicRequestWindow, PortError> {
+            Err(PortError::NotFound)
+        }
+        fn create_lifecycle(
+            &self,
+            owner: &str,
+            request: PublicCreateRequest,
+        ) -> Result<PublicAcceptance, PortError> {
+            self.create_lifecycle_once(owner, request)
+        }
+        fn create_lifecycle_once(
+            &self,
+            owner: &str,
+            request: PublicCreateRequest,
+        ) -> Result<PublicAcceptance, PortError> {
+            let attempt = self
+                .create_attempts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if attempt == 0 {
+                return Err(PortError::QuotaExceeded);
+            }
+            Ok(PublicAcceptance {
+                key: sandproof_protocol::lifecycle::OperationKey {
+                    deployment: "dep".try_into().unwrap(),
+                    owner: owner.try_into().unwrap(),
+                    window: request.window,
+                    sequence: request.sequence,
+                },
+                session: sandproof_protocol::lifecycle::SessionId::try_from("sb-create-ok")
+                    .unwrap(),
+                accepted_version: 1,
+            })
+        }
+        fn is_create_quota_retryable(&self, _: &str, _: &PublicCreateRequest) -> bool {
+            true
+        }
+        fn fork_lifecycle(
+            &self,
+            owner: &str,
+            parent: sandproof_protocol::lifecycle::SessionId,
+            request: PublicForkRequest,
+        ) -> Result<PublicAcceptance, PortError> {
+            self.fork_lifecycle_once(owner, parent, request)
+        }
+        fn fork_lifecycle_once(
+            &self,
+            owner: &str,
+            _parent: sandproof_protocol::lifecycle::SessionId,
+            request: PublicForkRequest,
+        ) -> Result<PublicAcceptance, PortError> {
+            let attempt = self
+                .fork_attempts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if attempt == 0 {
+                return Err(PortError::QuotaExceeded);
+            }
+            Ok(PublicAcceptance {
+                key: sandproof_protocol::lifecycle::OperationKey {
+                    deployment: "dep".try_into().unwrap(),
+                    owner: owner.try_into().unwrap(),
+                    window: request.window,
+                    sequence: request.sequence,
+                },
+                session: sandproof_protocol::lifecycle::SessionId::try_from("sb-fork-ok").unwrap(),
+                accepted_version: 1,
+            })
+        }
+        fn is_fork_quota_retryable(&self, _: &str, _: &SessionId) -> bool {
+            true
+        }
+        fn unload_lifecycle(
+            &self,
+            _: &str,
+            _: sandproof_protocol::lifecycle::SessionId,
+            _: PublicUnloadRequest,
+        ) -> Result<PublicAcceptance, PortError> {
+            Err(PortError::NotFound)
+        }
+        fn resume_lifecycle(
+            &self,
+            _: &str,
+            _: sandproof_protocol::lifecycle::SessionId,
+            _: PublicResumeRequest,
+        ) -> Result<PublicAcceptance, PortError> {
+            Err(PortError::NotFound)
+        }
+        fn destroy_lifecycle(
+            &self,
+            _: &str,
+            _: sandproof_protocol::lifecycle::SessionId,
+            _: PublicDestroyRequest,
+        ) -> Result<PublicAcceptance, PortError> {
+            Err(PortError::NotFound)
+        }
+        fn query_lifecycle(&self, _: &str, _: SessionId) -> Result<PublicSessionView, PortError> {
+            Err(PortError::NotFound)
+        }
+        fn lifecycle_state_notify(&self) -> Option<Arc<Notify>> {
+            Some(Arc::clone(&self.notify))
+        }
+    }
+
+    fn spawn_permit_probe_and_wake(
+        port: Arc<RetryQuotaPort>,
+        admission: Arc<RequestAdmission>,
+        is_fork: bool,
+        label: &'static str,
+    ) {
+        tokio::spawn(async move {
+            loop {
+                let attempts = if is_fork {
+                    port.fork_attempts.load(std::sync::atomic::Ordering::SeqCst)
+                } else {
+                    port.create_attempts
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                };
+                if attempts >= 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let lease = admission.try_acquire(RequestClass::Ordinary).expect(label);
+            drop(lease);
+            port.notify.notify_waiters();
+        });
+    }
+
     #[tokio::test]
     async fn async_create_and_fork_quota_retry_releases_admission_permit_during_backoff() {
-        struct RetryQuotaPort {
-            create_attempts: std::sync::atomic::AtomicUsize,
-            fork_attempts: std::sync::atomic::AtomicUsize,
-            notify: Arc<Notify>,
-        }
-
-        impl LifecyclePort for RetryQuotaPort {
-            fn request_window(&self, _: &str) -> Result<PublicRequestWindow, PortError> {
-                Err(PortError::NotFound)
-            }
-            fn create_lifecycle(
-                &self,
-                owner: &str,
-                request: PublicCreateRequest,
-            ) -> Result<PublicAcceptance, PortError> {
-                self.create_lifecycle_once(owner, request)
-            }
-            fn create_lifecycle_once(
-                &self,
-                owner: &str,
-                request: PublicCreateRequest,
-            ) -> Result<PublicAcceptance, PortError> {
-                let attempt = self
-                    .create_attempts
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                if attempt == 0 {
-                    return Err(PortError::QuotaExceeded);
-                }
-                Ok(PublicAcceptance {
-                    key: sandproof_protocol::lifecycle::OperationKey {
-                        deployment: "dep".try_into().unwrap(),
-                        owner: owner.try_into().unwrap(),
-                        window: request.window,
-                        sequence: request.sequence,
-                    },
-                    session: sandproof_protocol::lifecycle::SessionId::try_from("sb-create-ok")
-                        .unwrap(),
-                    accepted_version: 1,
-                })
-            }
-            fn is_create_quota_retryable(&self, _: &str, _: &PublicCreateRequest) -> bool {
-                true
-            }
-            fn fork_lifecycle(
-                &self,
-                owner: &str,
-                parent: sandproof_protocol::lifecycle::SessionId,
-                request: PublicForkRequest,
-            ) -> Result<PublicAcceptance, PortError> {
-                self.fork_lifecycle_once(owner, parent, request)
-            }
-            fn fork_lifecycle_once(
-                &self,
-                owner: &str,
-                _parent: sandproof_protocol::lifecycle::SessionId,
-                request: PublicForkRequest,
-            ) -> Result<PublicAcceptance, PortError> {
-                let attempt = self
-                    .fork_attempts
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                if attempt == 0 {
-                    return Err(PortError::QuotaExceeded);
-                }
-                Ok(PublicAcceptance {
-                    key: sandproof_protocol::lifecycle::OperationKey {
-                        deployment: "dep".try_into().unwrap(),
-                        owner: owner.try_into().unwrap(),
-                        window: request.window,
-                        sequence: request.sequence,
-                    },
-                    session: sandproof_protocol::lifecycle::SessionId::try_from("sb-fork-ok")
-                        .unwrap(),
-                    accepted_version: 1,
-                })
-            }
-            fn is_fork_quota_retryable(&self, _: &str, _: &SessionId) -> bool {
-                true
-            }
-            fn unload_lifecycle(
-                &self,
-                _: &str,
-                _: sandproof_protocol::lifecycle::SessionId,
-                _: PublicUnloadRequest,
-            ) -> Result<PublicAcceptance, PortError> {
-                Err(PortError::NotFound)
-            }
-            fn resume_lifecycle(
-                &self,
-                _: &str,
-                _: sandproof_protocol::lifecycle::SessionId,
-                _: PublicResumeRequest,
-            ) -> Result<PublicAcceptance, PortError> {
-                Err(PortError::NotFound)
-            }
-            fn destroy_lifecycle(
-                &self,
-                _: &str,
-                _: sandproof_protocol::lifecycle::SessionId,
-                _: PublicDestroyRequest,
-            ) -> Result<PublicAcceptance, PortError> {
-                Err(PortError::NotFound)
-            }
-            fn query_lifecycle(
-                &self,
-                _: &str,
-                _: SessionId,
-            ) -> Result<PublicSessionView, PortError> {
-                Err(PortError::NotFound)
-            }
-            fn lifecycle_state_notify(&self) -> Option<Arc<Notify>> {
-                Some(Arc::clone(&self.notify))
-            }
-        }
-
         let port = Arc::new(RetryQuotaPort {
             create_attempts: std::sync::atomic::AtomicUsize::new(0),
             fork_attempts: std::sync::atomic::AtomicUsize::new(0),
@@ -934,28 +955,14 @@ mod long_poll_tests {
         )
         .unwrap();
 
-        // 1) POST /sandboxes retries transient QuotaExceeded asynchronously and wakes on Notify
+        // 1) POST /sandproof/lifecycle/create retries transient QuotaExceeded asynchronously
         // while releasing the single Ordinary admission permit during backoff.
-        let port_bg = Arc::clone(&port);
-        let admission_bg = Arc::clone(&admission);
-        tokio::spawn(async move {
-            loop {
-                if port_bg
-                    .create_attempts
-                    .load(std::sync::atomic::Ordering::SeqCst)
-                    >= 1
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-            let lease = admission_bg
-                .try_acquire(RequestClass::Ordinary)
-                .expect("ordinary permit must be free during async create retry backoff");
-            drop(lease);
-            port_bg.notify.notify_waiters();
-        });
+        spawn_permit_probe_and_wake(
+            Arc::clone(&port),
+            Arc::clone(&admission),
+            false,
+            "ordinary permit must be free during async create retry backoff",
+        );
         let create_body = serde_json::to_vec(&PublicCreateRequest {
             window: 1.try_into().unwrap(),
             sequence: 1.try_into().unwrap(),
@@ -997,26 +1004,12 @@ mod long_poll_tests {
         );
 
         // 2) POST /sandproof/lifecycle/sessions/{id}/fork also retries transient QuotaExceeded asynchronously.
-        let port_bg2 = Arc::clone(&port);
-        let admission_bg2 = Arc::clone(&admission);
-        tokio::spawn(async move {
-            loop {
-                if port_bg2
-                    .fork_attempts
-                    .load(std::sync::atomic::Ordering::SeqCst)
-                    >= 1
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-            let lease = admission_bg2
-                .try_acquire(RequestClass::Ordinary)
-                .expect("ordinary permit must be free during async fork retry backoff");
-            drop(lease);
-            port_bg2.notify.notify_waiters();
-        });
+        spawn_permit_probe_and_wake(
+            Arc::clone(&port),
+            Arc::clone(&admission),
+            true,
+            "ordinary permit must be free during async fork retry backoff",
+        );
         let fork_body = serde_json::to_vec(&PublicForkRequest {
             window: 1.try_into().unwrap(),
             sequence: 2.try_into().unwrap(),

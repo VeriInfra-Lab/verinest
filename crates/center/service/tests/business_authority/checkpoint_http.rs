@@ -221,10 +221,12 @@ async fn public_delete_replays_the_redis_cutoff_and_retains_the_storage_charge()
         &authority,
         &plan.host.clone(),
         plan,
-        ContentDigest::from_sha256([7; 32]),
-        ContentDigest::from_sha256([11; 32]),
-        100,
-        Vec::new(),
+        WholeRootSaveEvidence {
+            manifest: ContentDigest::from_sha256([7; 32]),
+            adoption: ContentDigest::from_sha256([11; 32]),
+            reserved_bytes: 100,
+            physical_parents: Vec::new(),
+        },
         NOW,
     )
     .unwrap();
