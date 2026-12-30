@@ -1245,6 +1245,42 @@ impl Runtime {
         Ok(LoadedSnapshotObservation { process, state })
     }
 
+    /// Activate the loaded candidate under `helper_gate` using a single
+    /// initial `observe_loaded_snapshot` check (avoiding a duplicate pre-lock
+    /// observation on fork activation).
+    /// # Errors
+    /// Rejects exited, replaced or unobservable candidates.
+    pub fn activate_loaded_snapshot_verified(
+        &self,
+        id: &str,
+        manifest_sha256: [u8; 32],
+        work_sha256: [u8; 32],
+    ) -> Result<LoadedSnapshotObservation, RuntimeError> {
+        let _gate = self.acquire_helper_gate()?;
+        let before = self.observe_loaded_snapshot(id, manifest_sha256, work_sha256)?;
+        if decide_activation_step(before.state, true).is_none() {
+            return Err(invalid(
+                "restore activation original candidate differs or exited",
+            ));
+        }
+        let expected = before.process.clone();
+        activate_same_loaded_candidate(
+            &before,
+            &expected,
+            || {
+                self.configure_access_metadata(id)?;
+                self.api(
+                    id,
+                    "PATCH",
+                    "/vm",
+                    Some(&serde_json::to_vec(&json!({"state":"Resumed"}))?),
+                )?;
+                Ok(())
+            },
+            || self.observe_loaded_snapshot(id, manifest_sha256, work_sha256),
+        )
+    }
+
     /// Continue the same loaded candidate only after the controller has
     /// durably recorded `MayHaveExecuted`. Repeated calls do not reload bytes.
     /// Current credential metadata is replaced while still paused, before any

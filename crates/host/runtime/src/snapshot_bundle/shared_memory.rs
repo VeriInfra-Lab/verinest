@@ -19,7 +19,7 @@ use super::{
 use crate::RuntimeError;
 use rustix::fs::{self, AtFlags, Mode, OFlags, XattrFlags};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs::{File, Permissions},
     os::unix::fs::{MetadataExt, PermissionsExt},
@@ -47,6 +47,10 @@ const MAX_ACL_XATTR_BYTES: usize =
     ACL_HEADER_BYTES + (4 + MAX_SHARED_MEMORY_ACL_USERS) * ACL_ENTRY_BYTES;
 
 static SHARED_MEMORY_LOCK: Mutex<()> = Mutex::new(());
+// Guarded by SHARED_MEMORY_LOCK: maps (store_dev, store_ino) -> verified
+// (fork_shared_dev, fork_shared_ino) so K=64 concurrent restores skip 63/64
+// serialized `lsattr -pd` subprocess forks while still verifying matches_entry().
+static VERIFIED_SHARED_DIRS: Mutex<BTreeMap<(u64, u64), (u64, u64)>> = Mutex::new(BTreeMap::new());
 static SHARED_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -219,6 +223,9 @@ fn open_or_create_fork_shared_dir(
         return Err(invalid("fork-shared directory owner or mode invalid"));
     }
     matches_entry(store_dir, OsStr::new(FORK_SHARED_DIR), &dir)?;
+    let store_meta = store_dir.metadata()?;
+    let cache_key = (store_meta.dev(), store_meta.ino());
+    let dir_id = (meta.dev(), meta.ino());
     if created {
         if layout.assign_new_capture_project(&dir).is_err() {
             // Avoid leaving an unlabelled directory that would cause EXDEV later.
@@ -227,8 +234,26 @@ fn open_or_create_fork_shared_dir(
             return Ok(None);
         }
         store_dir.sync_all()?;
-    } else if layout.require_capture_project(&dir).is_err() {
-        return Ok(None);
+        VERIFIED_SHARED_DIRS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(cache_key, dir_id);
+    } else {
+        let already_verified = VERIFIED_SHARED_DIRS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&cache_key)
+            .copied()
+            == Some(dir_id);
+        if !already_verified {
+            if layout.require_capture_project(&dir).is_err() {
+                return Ok(None);
+            }
+            VERIFIED_SHARED_DIRS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(cache_key, dir_id);
+        }
     }
     Ok(Some(dir))
 }
