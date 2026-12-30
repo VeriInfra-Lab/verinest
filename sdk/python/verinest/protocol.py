@@ -214,9 +214,9 @@ class IdlePolicy:
 class RetryConfig:
     """Bounded exponential backoff parameters for idempotent retries."""
 
-    max_retries: int = 5
-    base_delay_s: float = 0.05
-    max_delay_s: float = 2.0
+    max_retries: int = 8
+    base_delay_s: float = 0.1
+    max_delay_s: float = 10.0
     jitter: float = 0.1
 
     def delay_for_attempt(self, attempt: int, rand: Callable[[], float] = random.random) -> float:
@@ -449,6 +449,7 @@ class SessionStatus:
     phase: str
     unload_outcome: dict[str, Any] | None = None
     create_refusal: str | None = None
+    auto_resume: bool = False
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SessionStatus:
@@ -460,6 +461,7 @@ class SessionStatus:
                 phase=str(data["phase"]),
                 unload_outcome=data.get("unload_outcome"),
                 create_refusal=data.get("create_refusal"),
+                auto_resume=bool(data.get("auto_resume", False)),
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise VeriNestProtocolError(f"malformed PublicSessionView: {exc}", body=data) from exc
@@ -472,6 +474,7 @@ class SessionStatus:
             "phase": self.phase,
             "unload_outcome": self.unload_outcome,
             "create_refusal": self.create_refusal,
+            "auto_resume": self.auto_resume,
         }
 
 
@@ -1206,7 +1209,7 @@ def _response_requests_close(resp: http.client.HTTPResponse) -> bool:
 class HttpTransport:
     """Stdlib-only HTTP/1.1 keep-alive pooled transport with safe retry classification."""
 
-    _MAX_IDLE_PER_HOST = 16
+    _MAX_IDLE_PER_HOST = 128
 
     def __init__(
         self,
@@ -1388,6 +1391,11 @@ class HttpTransport:
                 and error.status_code == 503
                 and error.retry_after is not None
             )
+            has_server_retry_after = (
+                isinstance(error, VeriNestUnavailableError)
+                and error.status_code == 503
+                and error.retry_after is not None
+            )
             retryable = (
                 isinstance(error, VeriNestAdmissionLimitError)
                 or (idempotent and isinstance(error, VeriNestUnavailableError))
@@ -1396,7 +1404,7 @@ class HttpTransport:
             if not retryable or attempt >= self.retry_config.max_retries:
                 raise error
 
-            if retry_after_503:
+            if has_server_retry_after:
                 assert isinstance(error, VeriNestUnavailableError)
                 assert error.retry_after is not None
                 delay = (

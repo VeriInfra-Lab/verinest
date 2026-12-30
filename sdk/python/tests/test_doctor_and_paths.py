@@ -1033,6 +1033,18 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
                 max_active=32,
             )
             self.assertEqual(cfg32["native"]["max_active_global"], 32)
+            # With Contract C3 deduplicated center_required_bytes, 64 x 32 fits inside 64 MiB;
+            # 64 x 128 exceeds the 64 MiB authority/inbox budget and fails closed.
+            cfg64 = build_host_config(
+                state_dir=root / "st-64-fit",
+                capture_layout_parent=root / "cap-64-fit",
+                deployment_id="dep-env",
+                center_id="ctr-env",
+                max_active=64,
+                retention_slots=64,
+                operations_per_sandbox=32,
+            )
+            self.assertEqual(cfg64["native"]["max_active_global"], 64)
             with self.assertRaises(OpsError):
                 build_host_config(
                     state_dir=root / "st-64-over",
@@ -1040,7 +1052,8 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
                     deployment_id="dep-env",
                     center_id="ctr-env",
                     max_active=64,
-                    operations_per_sandbox=32,
+                    retention_slots=64,
+                    operations_per_sandbox=128,
                 )
 
             # Artificially lowering host_metadata_inodes or host_metadata_bytes must fail closed.

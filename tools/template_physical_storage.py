@@ -155,15 +155,19 @@ def _cleanup_headroom(profile):
 
 
 def _new_work_headroom(profile):
-    cleanup = _cleanup_headroom(profile)
-    growth = [0]
-    growth.extend(pool['rootfs_budget_bytes'] + pool['kernel_copy_bytes'] + pool['runtime_copy_bytes']
-                  for pool in profile['pools'])
-    growth.extend(cache['max_entry_bytes'] + cache['metadata_bytes'] for cache in profile['host_template_caches'])
-    public = profile['public_build']
-    if public is not None:
-        growth.append(public['workspace_bytes'] + public['registry_bytes'])
-    return cleanup + max(growth)
+    """Single-operation transient headroom not already reserved inside peak bytes.
+
+    Matches Rust ``PhysicalStorageProfile::new_work_headroom_bytes()``: peak
+    already reserves every pool's ``rootfs_budget_bytes``,
+    ``cleanup_reserve_bytes``, ``filesystem_overhead_bytes``, ``public_build``,
+    and cache ``artifact_bytes``; do not double-count them at activation.
+    """
+    largest = 0
+    for pool in profile['pools']:
+        largest = max(largest, pool['kernel_copy_bytes'] + pool['runtime_copy_bytes'])
+    for cache in profile['host_template_caches']:
+        largest = max(largest, cache['metadata_bytes'])
+    return largest
 
 
 def publication_headroom(profile):

@@ -47,24 +47,26 @@ class PhaseLogTests(unittest.TestCase):
                         raise failure
                 self.assertIs(result.exception, failure)
 
-    def test_diagnostics_share_daemon_budget_and_cannot_exceed_limit(self):
+    def test_diagnostics_share_daemon_budget_and_truncate_instead_of_failing(self):
         budget = LogBudget(30)
         budget.take(23)  # Bytes already consumed by the separate daemon log.
         log = io.BytesIO()
         runner = Commands(120, log, 9999, budget=budget)
-        with self.assertRaisesRegex(InvalidTemplate, 'build log limit'):
-            with runner.phase('acquire'):
-                self.fail('work must not start after logging exceeds the budget')
+        entered = []
+        with runner.phase('acquire'):
+            entered.append(True)
+        self.assertEqual(entered, [True])
         self.assertEqual(len(log.getvalue()), 7)
         self.assertEqual(budget.remaining, 0)
+        self.assertTrue(budget.truncated)
 
-    def test_successful_work_still_rejects_diagnostic_log_overflow(self):
+    def test_successful_work_truncates_diagnostic_log_overflow(self):
         log = io.BytesIO()
         runner = Commands(120, log, 4096)
-        with self.assertRaisesRegex(InvalidTemplate, 'build log limit'):
-            with runner.phase('disk_digest'):
-                runner.budget.remaining = 0
+        with runner.phase('disk_digest'):
+            runner.budget.remaining = 0
         self.assertEqual([e['state'] for e in self.events(log)], ['started'])
+        self.assertTrue(runner.budget.truncated)
 
     @staticmethod
     def events(log):

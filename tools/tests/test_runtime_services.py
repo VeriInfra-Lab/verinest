@@ -645,7 +645,7 @@ class RuntimeServicesTests(unittest.TestCase):
             with patch.object(services.os,'statvfs',return_value=SimpleNamespace(
                     f_bavail=10**12,f_frsize=4096,f_favail=10**9)):
                 with self.assertRaisesRegex(ValueError,'exceeds prepared CI ceiling; no quota is reduced'):
-                    bind(4)
+                    bind(8)
                 self.assertEqual(native['bounded_host']['physical_storage']['pools'],original)
                 self.assertEqual(native['bounded_host']['physical_storage']['host_template_caches'],[])
                 profile=bind(1)
@@ -655,7 +655,7 @@ class RuntimeServicesTests(unittest.TestCase):
                 for invalid in (0,True,PREPARED_CI_MAX_ACTIVATION_BYTES+1):
                     with self.subTest(ceiling=invalid),self.assertRaisesRegex(ValueError,'explicit prepared CI activation ceiling'):
                         bind(2,invalid)
-                generic_profile=bind(4,None)
+                generic_profile=bind(8,None)
             self.assertLessEqual(activation_budget(profile)['required_bytes'],services.MAX_ACTIVATION_BYTES)
             self.assertEqual(profile['pools'],original)
             # General template/build probes keep their own original approved
