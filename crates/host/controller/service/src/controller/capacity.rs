@@ -374,22 +374,38 @@ pub(super) fn passive_checkpoint_if_needed(connection: &Connection, cap: &Capaci
     });
 }
 
-/// Best-effort idle WAL checkpoint for background `Maintenance`. Tries
-/// `RESTART` then `TRUNCATE`; concurrent readers (`busy != 0`) are tolerated
-/// instead of failing with `MaintenanceCapacity`.
+/// Best-effort idle WAL checkpoint for background `Maintenance`. Runs
+/// `RESTART` to fold frames back into the main DB and reset the WAL offset
+/// without shrinking the file on every idle tick (keeping extents preallocated
+/// avoids repeated filesystem `i_size` metadata `fdatasync`s on direct-I/O
+/// filesystems); runs `TRUNCATE` only when the WAL file exceeds half of
+/// `max_wal_bytes`. Concurrent readers (`busy != 0`) are tolerated instead of
+/// failing with `MaintenanceCapacity`.
 pub(super) fn checkpoint_wal_idle(connection: &Connection) -> Result<(), JournalError> {
     let restart: (i64, i64, i64) =
         connection.query_row("PRAGMA wal_checkpoint(RESTART)", [], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?;
     if restart.0 == 0 && restart.1 > 0 {
-        let _ = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-            ))
-        });
+        let should_truncate = config(connection)?
+            .map(|cap| cap.max_wal_bytes / 2)
+            .and_then(|limit| {
+                connection
+                    .path()
+                    .filter(|path| !path.is_empty())
+                    .and_then(|path| std::fs::metadata(format!("{path}-wal")).ok())
+                    .map(|meta| meta.len() >= limit)
+            })
+            .unwrap_or(false);
+        if should_truncate {
+            let _ = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            });
+        }
     }
     Ok(())
 }
@@ -994,22 +1010,31 @@ pub(super) fn validate_and_snapshot(
 /// O(1) commit-time capacity validation: checks `PRAGMA page_count` against
 /// `max_database_bytes` and validates reservations/world bounds against the
 /// incrementally maintained `SqlUsageSnapshot` without scanning all 25 tables.
-/// Falls back to a full scan only when `snapshot` is absent.
+/// Takes `snapshot` by value to move `owned` without cloning on every commit.
+/// Falls back to a full scan only when `snapshot` is absent or a bound is hit.
 pub(super) fn validate_commit(
     connection: &Connection,
     world: &core::World,
-    snapshot: Option<&SqlUsageSnapshot>,
+    snapshot: Option<SqlUsageSnapshot>,
     delta_changes: u64,
+    cached_policy: Option<(&checkpoint::MaintenanceConfig, &super::BoundedHostConfig, &str)>,
 ) -> Result<SqlUsageSnapshot, JournalError> {
     let Some(base) = snapshot else {
         return validate_and_snapshot(connection, world);
     };
-    let policy = checkpoint::config(connection)?.ok_or(JournalError::UnsupportedStore)?;
+    let owned_policy;
+    let owned_host;
+    let (policy, host, cached_namespace) = if let Some((p, h, ns)) = cached_policy {
+        (p, h, Some(ns))
+    } else {
+        owned_policy = checkpoint::config(connection)?.ok_or(JournalError::UnsupportedStore)?;
+        owned_host = bounded::config(connection)?.ok_or(JournalError::CorruptStore)?;
+        (&owned_policy, &owned_host, None)
+    };
     let cap = policy
         .capacity
         .as_ref()
         .ok_or(JournalError::UnsupportedStore)?;
-    let host = bounded::config(connection)?.ok_or(JournalError::CorruptStore)?;
     let page_size: u64 = connection.query_row("PRAGMA page_size", [], |row| read(row, 0))?;
     let page_count: u64 = connection.query_row("PRAGMA page_count", [], |row| read(row, 0))?;
     let max_pages = cap.max_database_bytes / page_size;
@@ -1034,14 +1059,16 @@ pub(super) fn validate_commit(
         }
         sql_base.bytes = estimated_bytes;
     }
-    match validate_with_usage(
+    let owned_map = base.owned;
+    match validate_with_usage_ns(
         connection,
         world,
-        &policy,
+        policy,
         cap,
-        &host,
+        host,
         sql_base,
-        &base.owned,
+        &owned_map,
+        cached_namespace,
     ) {
         Ok(()) => {}
         Err(JournalError::MaintenanceCapacity) => {
@@ -1052,7 +1079,7 @@ pub(super) fn validate_commit(
     Ok(SqlUsageSnapshot::new(
         connection.total_changes(),
         sql_base,
-        base.owned.clone(),
+        owned_map,
         page_count,
     ))
 }
@@ -1063,8 +1090,25 @@ fn validate_with_usage(
     policy: &checkpoint::MaintenanceConfig,
     cap: &CapacityConfig,
     host: &super::BoundedHostConfig,
+    sql: SqlUsage,
+    owned: &BTreeMap<String, SqlUsage>,
+) -> Result<(), JournalError> {
+    validate_with_usage_ns(connection, world, policy, cap, host, sql, owned, None)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal helper forwards cached immutable policy/host/namespace to avoid repeated SQL JSON decodes"
+)]
+fn validate_with_usage_ns(
+    connection: &Connection,
+    world: &core::World,
+    policy: &checkpoint::MaintenanceConfig,
+    cap: &CapacityConfig,
+    host: &super::BoundedHostConfig,
     mut sql: SqlUsage,
     owned: &BTreeMap<String, SqlUsage>,
+    cached_namespace: Option<&str>,
 ) -> Result<(), JournalError> {
     let sql_bytes = sql_lease(policy, cap)?;
     let g = graph(policy)?;
@@ -1073,13 +1117,19 @@ fn validate_with_usage(
     let mut refs = 0_u64;
     let mut bytes = 0_u64;
     let mut reserved = [0_u64; 4];
-    let namespace: String = connection.query_row(
-        "SELECT namespace FROM controller_meta WHERE id=1",
-        [],
-        |row| row.get(0),
-    )?;
+    let owned_namespace: String;
+    let namespace = if let Some(ns) = cached_namespace {
+        ns
+    } else {
+        owned_namespace = connection.query_row(
+            "SELECT namespace FROM controller_meta WHERE id=1",
+            [],
+            |row| row.get(0),
+        )?;
+        owned_namespace.as_str()
+    };
     let (sandbox_by_id, ops_per_sandbox, effects_per_sandbox) =
-        sandbox_index_maps(world, &namespace);
+        sandbox_index_maps(world, namespace);
     for row in q.query_map([], |row| {
         Ok((
             row.get::<_, String>(0)?,
@@ -1151,6 +1201,20 @@ fn validate_with_usage(
     validate_ids(connection, reserved, state)
 }
 
+struct ByteCounter(u64);
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| std::io::Error::other("retained size overflow"))?;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn retained_usage(state: &core::maintenance::MaintenanceState) -> Result<(u64, u64), JournalError> {
     let mut references = 0;
     let mut bytes = 0;
@@ -1158,7 +1222,9 @@ fn retained_usage(state: &core::maintenance::MaintenanceState) -> Result<(u64, u
         if let core::OperationInput::Create { network, .. } = &result.ledger.input {
             references = add(references, policy_size(network)?.0)?;
         }
-        bytes = add(bytes, serde_json::to_vec(result)?.len() as u64 + 64)?;
+        let mut counter = ByteCounter(0);
+        serde_json::to_writer(&mut counter, result)?;
+        bytes = add(bytes, add(counter.0, 64)?)?;
     }
     Ok((references, bytes))
 }
@@ -1612,7 +1678,7 @@ mod tests {
             [],
         )
         .unwrap();
-        let err = validate_commit(&tx, &world, Some(&baseline), 1);
+        let err = validate_commit(&tx, &world, Some(baseline), 1, None);
         assert!(
             matches!(err, Err(JournalError::CorruptStore)),
             "expected CorruptStore, got {err:?}"

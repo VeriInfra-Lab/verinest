@@ -281,6 +281,16 @@ pub(in crate::controller) fn validate_and_load(
     connection: &Connection,
     world: &sandbox_controller_core::World,
 ) -> Result<Option<Inbox>, JournalError> {
+    let mut verified_options = std::collections::BTreeSet::new();
+    validate_and_load_with_options(connection, world, None, &mut verified_options)
+}
+
+pub(in crate::controller) fn validate_and_load_with_options(
+    connection: &Connection,
+    world: &sandbox_controller_core::World,
+    cached_namespace: Option<&str>,
+    verified_options: &mut std::collections::BTreeSet<u64>,
+) -> Result<Option<Inbox>, JournalError> {
     #[cfg(test)]
     INBOX_FULL_LOADS.with(|c| c.set(c.get() + 1));
     let Some(inbox) = load(connection)? else {
@@ -288,26 +298,35 @@ pub(in crate::controller) fn validate_and_load(
         return Ok(None);
     };
     super::source_work::validate_with_inbox(connection, world, &inbox)?;
-    validate_cached(connection, world, &inbox)?;
+    validate_cached_with_options(
+        connection,
+        world,
+        &inbox,
+        cached_namespace,
+        Some(verified_options),
+    )?;
     Ok(Some(inbox))
 }
 
 /// Fast in-memory world-consistency check for a cached, previously verified
 /// `Inbox` when no `controller_lifecycle_inbox` or `controller_source_work*`
 /// SQL rows were mutated in this transaction. Skips re-reading, JSON-parsing,
-/// and SHA-256ing unchanged `inbox/source_work` blobs.
+/// and SHA-256ing unchanged `inbox/source_work` blobs and immutable
+/// `sandbox_create_options` rows already verified in this connection epoch.
 #[expect(
     clippy::too_many_lines,
     reason = "keeps single-pass inbox validation and namespace caching localized"
 )]
-pub(in crate::controller) fn validate_cached(
+pub(in crate::controller) fn validate_cached_with_options(
     connection: &Connection,
     world: &sandbox_controller_core::World,
     inbox: &Inbox,
+    cached_namespace_in: Option<&str>,
+    mut verified_options: Option<&mut std::collections::BTreeSet<u64>>,
 ) -> Result<(), JournalError> {
     validate_confirmed(connection, world, inbox)?;
     super::refusal::validate(connection, inbox)?;
-    let mut cached_namespace: Option<String> = None;
+    let mut cached_namespace: Option<String> = cached_namespace_in.map(str::to_owned);
     for session in &inbox.sessions {
         let Some(local) = session.local else {
             continue;
@@ -347,37 +366,45 @@ pub(in crate::controller) fn validate_cached(
         {
             return Err(JournalError::CorruptStore);
         }
-        let create = session
-            .entries
-            .iter()
-            .find_map(|e| match &e.intent.request.operation {
-                sandproof_protocol::lifecycle::LifecycleOperation::Create { create, .. } => {
-                    Some(create)
-                }
-                _ => None,
-            })
-            .ok_or(JournalError::CorruptStore)?;
-        let namespace = if let Some(namespace) = cached_namespace.as_deref() {
-            namespace
-        } else {
-            cached_namespace
-                .insert(super::super::checkpoint::namespace(connection)?)
-                .as_str()
-        };
-        let options: Vec<u8> = connection.query_row(
-            "SELECT options_json FROM sandbox_create_options WHERE sandbox_id=?1",
-            [super::super::identity::sandbox_id(namespace, local.sandbox)?.as_str()],
-            |r| r.get(0),
-        )?;
-        let mut options: crate::CreateOptions = serde_json::from_slice(&options)?;
-        let template = options.template.take().ok_or(JournalError::CorruptStore)?;
-        if options.encoded().map_err(|_| JournalError::CorruptStore)? != create.options
-            || template.resources.disk_bytes != create.resources.disk_bytes
-            || u64::from(template.resources.cpu_count) != create.resources.cpu
-            || template.resources.host_memory_bytes != create.resources.memory_bytes
-            || template.owner.is_some_and(|o| o != local.owner.0)
-        {
-            return Err(JournalError::CorruptStore);
+        let options_already_verified = verified_options
+            .as_deref()
+            .is_some_and(|set| set.contains(&local.sandbox.0));
+        if !options_already_verified {
+            let create = session
+                .entries
+                .iter()
+                .find_map(|e| match &e.intent.request.operation {
+                    sandproof_protocol::lifecycle::LifecycleOperation::Create { create, .. } => {
+                        Some(create)
+                    }
+                    _ => None,
+                })
+                .ok_or(JournalError::CorruptStore)?;
+            let namespace = if let Some(namespace) = cached_namespace.as_deref() {
+                namespace
+            } else {
+                cached_namespace
+                    .insert(super::super::checkpoint::namespace(connection)?)
+                    .as_str()
+            };
+            let options: Vec<u8> = connection.query_row(
+                "SELECT options_json FROM sandbox_create_options WHERE sandbox_id=?1",
+                [super::super::identity::sandbox_id(namespace, local.sandbox)?.as_str()],
+                |r| r.get(0),
+            )?;
+            let mut options: crate::CreateOptions = serde_json::from_slice(&options)?;
+            let template = options.template.take().ok_or(JournalError::CorruptStore)?;
+            if options.encoded().map_err(|_| JournalError::CorruptStore)? != create.options
+                || template.resources.disk_bytes != create.resources.disk_bytes
+                || u64::from(template.resources.cpu_count) != create.resources.cpu
+                || template.resources.host_memory_bytes != create.resources.memory_bytes
+                || template.owner.is_some_and(|o| o != local.owner.0)
+            {
+                return Err(JournalError::CorruptStore);
+            }
+            if let Some(set) = verified_options.as_deref_mut() {
+                set.insert(local.sandbox.0);
+            }
         }
         for entry in &session.entries {
             if let Some(operation) = entry.local_operation
@@ -396,6 +423,13 @@ pub(in crate::controller) fn validate_cached(
             .iter()
             .any(|entry| entry.applied_deadline.is_some())
         {
+            let namespace = if let Some(namespace) = cached_namespace.as_deref() {
+                namespace
+            } else {
+                cached_namespace
+                    .insert(super::super::checkpoint::namespace(connection)?)
+                    .as_str()
+            };
             let lifetime = super::super::admission::read_lifetime(
                 connection,
                 namespace,
