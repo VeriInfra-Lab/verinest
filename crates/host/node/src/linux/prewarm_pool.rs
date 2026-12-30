@@ -803,7 +803,10 @@ impl PrewarmPool {
     /// cleanly deleted.
     pub fn reclaim_idle_ready_shells_on_shutdown(&self) -> NodeResult<u32> {
         let mut reclaimed: u32 = 0;
-        while let Some(entry) = self.lock_inner().ready.pop_front() {
+        loop {
+            let Some(entry) = self.lock_inner().ready.pop_front() else {
+                break;
+            };
             if entry.meta.ever_bound_to_tenant || entry.meta.state != PrewarmSlotState::ReadyFresh {
                 let err: Box<dyn std::error::Error> = format!(
                     "refusing shutdown reclaim of non-fresh shell {}",

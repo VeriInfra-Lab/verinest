@@ -26,7 +26,9 @@ fn canonical_domains_and_linear_subset_preserve_every_cpu() {
         assert!(!covered(&allowed, &observed));
     }
     assert!(validate(&(0..256).collect::<Vec<_>>()).is_ok());
-    assert!(validate(&(0..257).collect::<Vec<_>>()).is_err());
+    assert!(validate(&(0..257).collect::<Vec<_>>()).is_ok());
+    assert!(validate(&(0..2048).collect::<Vec<_>>()).is_ok());
+    assert!(validate(&(0..2049).collect::<Vec<_>>()).is_err());
 }
 
 #[test]
