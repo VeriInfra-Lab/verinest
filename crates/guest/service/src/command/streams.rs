@@ -331,10 +331,12 @@ mod tests {
 
     #[tokio::test]
     async fn burst_32mib_stream_delivers_all_bytes_without_lagged() {
-        assert!(crate::command::DEFAULT_OUTPUT_BUFFER_BYTES >= 16 * 1024 * 1024);
         const TOTAL_BYTES: usize = 32 * 1024 * 1024;
         const CHUNK_BYTES: usize = 512 * 1024;
         const BUF_BYTES: usize = 1024 * 1024;
+        const {
+            assert!(crate::command::DEFAULT_OUTPUT_BUFFER_BYTES >= 16 * 1024 * 1024);
+        }
 
         let slot_sem = Arc::new(Semaphore::new(1));
         let slot = Arc::new(slot_sem.acquire_owned().await.unwrap());

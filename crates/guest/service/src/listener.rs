@@ -329,7 +329,7 @@ where
         let is_active = active_handlers.load(std::sync::atomic::Ordering::Acquire) > 0;
         let current_deadline = *idle_rx.borrow_and_update();
         let idle_sleep = async {
-            if is_active {
+            if is_active && !shutting_down {
                 std::future::pending::<()>().await;
             } else {
                 tokio::time::sleep_until(current_deadline).await;
