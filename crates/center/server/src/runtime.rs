@@ -344,6 +344,14 @@ enum RoundOutcome {
 
 const FAST_RECONCILE_INTERVAL: Duration = Duration::from_millis(15);
 const FAST_RECONCILE_WINDOW: Duration = Duration::from_secs(15);
+const NO_PROGRESS_BACKOFF_MS: [u64; 5] = [25, 50, 100, 250, 500];
+
+fn no_progress_backoff(stalled_rounds: u32, interval: Duration) -> Duration {
+    let idx = usize::try_from(stalled_rounds.saturating_sub(1))
+        .unwrap_or(NO_PROGRESS_BACKOFF_MS.len() - 1)
+        .min(NO_PROGRESS_BACKOFF_MS.len() - 1);
+    Duration::from_millis(NO_PROGRESS_BACKOFF_MS[idx]).min(interval)
+}
 
 fn should_refresh_observation(
     last_refresh: Option<tokio::time::Instant>,
@@ -433,41 +441,92 @@ async fn coordinate(
     interval: Duration,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<(), &'static str> {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     let wakeup = Arc::clone(application.lifecycle_wakeup());
+    coordinate_lifecycle_loop(
+        &admission,
+        interval,
+        shutdown,
+        &wakeup,
+        Arc::new(move || application.lifecycle_background_round_status(|| Ok(()))),
+    )
+    .await
+}
+
+async fn coordinate_lifecycle_loop(
+    admission: &RequestAdmission,
+    interval: Duration,
+    shutdown: &mut watch::Receiver<bool>,
+    wakeup: &tokio::sync::Notify,
+    run_round: Arc<dyn Fn() -> sandproof_center_service::BackgroundRoundStatus + Send + Sync>,
+) -> Result<(), &'static str> {
+    use std::sync::Mutex;
+
     let mut fast_until: Option<tokio::time::Instant> = None;
+    let mut stalled_rounds: u32 = 0;
     while !*shutdown.borrow() {
+        let round_start = tokio::time::Instant::now();
+        let runner = Arc::clone(&run_round);
+        let status_slot = Arc::new(Mutex::new(None));
+        let status_out = Arc::clone(&status_slot);
+        blocking_round(admission, RequestClass::Background, move || {
+            let status = runner();
+            if let Ok(mut guard) = status_out.lock() {
+                *guard = Some(status);
+            }
+        })
+        .await?;
+        let status = status_slot
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
+            .unwrap_or(sandproof_center_service::BackgroundRoundStatus {
+                has_pending: false,
+                all_foreground_owned: false,
+                made_progress: false,
+            });
         let now = tokio::time::Instant::now();
-        let round_interval = if fast_until.is_some_and(|deadline| now < deadline) {
+        let wait_duration = if status.has_pending && !status.made_progress {
+            // Stuck/zero-progress background pending intent: back off
+            // exponentially (25 -> 50 -> 100 -> 250 -> 500ms, capped at
+            // `interval`) instead of spinning thousands of ticks.
+            stalled_rounds = stalled_rounds.saturating_add(1);
+            fast_until = None;
+            no_progress_backoff(stalled_rounds, interval)
+        } else if status.has_pending && status.made_progress {
+            stalled_rounds = 0;
+            fast_until = Some(now + FAST_RECONCILE_WINDOW);
             interval.min(FAST_RECONCILE_INTERVAL)
         } else {
-            fast_until = None;
-            interval
+            stalled_rounds = 0;
+            if fast_until.is_some_and(|deadline| now < deadline) {
+                interval.min(FAST_RECONCILE_INTERVAL)
+            } else {
+                fast_until = None;
+                interval
+            }
         };
-        let app = Arc::clone(&application);
-        let has_pending = Arc::new(AtomicBool::new(false));
-        let all_foreground_owned = Arc::new(AtomicBool::new(false));
-        let has_pending_flag = Arc::clone(&has_pending);
-        let all_fg_flag = Arc::clone(&all_foreground_owned);
-        let outcome = observation_round_outcome(
-            &admission,
-            round_interval,
-            shutdown,
-            Some(&wakeup),
-            move || {
-                let status = app.lifecycle_background_round_status(|| Ok(()));
-                has_pending_flag.store(status.has_pending, Ordering::Relaxed);
-                all_fg_flag.store(status.all_foreground_owned, Ordering::Relaxed);
-            },
-        )
-        .await?;
+        let next = if status.has_pending && !status.made_progress {
+            // Post-round cooldown so slow failed/stalled rounds cannot
+            // collapse the backoff to zero sleep.
+            now + wait_duration
+        } else {
+            round_start + wait_duration
+        };
+        let outcome = tokio::select! {
+            biased;
+            () = wait_shutdown(shutdown) => RoundOutcome::Shutdown,
+            () = wakeup.notified() => RoundOutcome::Woken,
+            () = tokio::time::sleep_until(next) => RoundOutcome::Timer,
+        };
         if outcome == RoundOutcome::Shutdown {
             break;
         }
-        let fg_only = all_foreground_owned.load(Ordering::Relaxed);
-        let bg_pending = has_pending.load(Ordering::Relaxed);
-        if let Some(backoff) = foreground_wakeup_backoff(outcome, bg_pending, fg_only, interval) {
+        if let Some(backoff) = foreground_wakeup_backoff(
+            outcome,
+            status.has_pending,
+            status.all_foreground_owned,
+            interval,
+        ) {
             // All pending lifecycle intents are foreground-owned; back off
             // instead of 0.25ms busy-spinning on foreground wakeups.
             tokio::select! {
@@ -477,12 +536,17 @@ async fn coordinate(
             }
             continue;
         }
-        fast_until = next_fast_until_after_outcome(
-            fast_until,
-            outcome,
-            bg_pending,
-            tokio::time::Instant::now(),
-        );
+        if outcome == RoundOutcome::Woken {
+            stalled_rounds = 0;
+        }
+        if !(status.has_pending && !status.made_progress && outcome == RoundOutcome::Timer) {
+            fast_until = next_fast_until_after_outcome(
+                fast_until,
+                outcome,
+                status.has_pending && status.made_progress,
+                tokio::time::Instant::now(),
+            );
+        }
     }
     Ok(())
 }
@@ -511,6 +575,7 @@ async fn observation_round_with_wakeup(
     )
 }
 
+#[cfg(test)]
 async fn observation_round_outcome(
     admission: &RequestAdmission,
     interval: Duration,
@@ -884,5 +949,91 @@ mod tests {
             foreground_wakeup_backoff(RoundOutcome::Timer, false, true, interval),
             None
         );
+    }
+
+    #[test]
+    fn no_progress_backoff_follows_schedule_and_caps_at_interval() {
+        let interval = Duration::from_secs(1);
+        assert_eq!(no_progress_backoff(1, interval), Duration::from_millis(25));
+        assert_eq!(no_progress_backoff(2, interval), Duration::from_millis(50));
+        assert_eq!(no_progress_backoff(3, interval), Duration::from_millis(100));
+        assert_eq!(no_progress_backoff(4, interval), Duration::from_millis(250));
+        assert_eq!(no_progress_backoff(5, interval), Duration::from_millis(500));
+        assert_eq!(
+            no_progress_backoff(100, interval),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            no_progress_backoff(5, Duration::from_millis(80)),
+            Duration::from_millis(80)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stuck_pending_intent_backs_off_without_busy_spin_and_resets_on_wakeup() {
+        use sandproof_center_service::BackgroundRoundStatus;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let admission = Arc::new(RequestAdmission::default());
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let wakeup = Arc::new(tokio::sync::Notify::new());
+        let rounds = Arc::new(AtomicUsize::new(0));
+        let progress = Arc::new(AtomicBool::new(false));
+
+        let rounds_ref = Arc::clone(&rounds);
+        let progress_ref = Arc::clone(&progress);
+        let admission_ref = Arc::clone(&admission);
+        let wakeup_ref = Arc::clone(&wakeup);
+        let task = tokio::spawn(async move {
+            coordinate_lifecycle_loop(
+                &admission_ref,
+                Duration::from_secs(1),
+                &mut shutdown_rx,
+                &wakeup_ref,
+                Arc::new(move || {
+                    rounds_ref.fetch_add(1, Ordering::SeqCst);
+                    BackgroundRoundStatus {
+                        has_pending: true,
+                        all_foreground_owned: false,
+                        made_progress: progress_ref.swap(false, Ordering::SeqCst),
+                    }
+                }),
+            )
+            .await
+        });
+
+        // Over 1.1s with a permanently stuck pending intent, exponential
+        // backoff (25 + 50 + 100 + 250 + 500 = 925ms) keeps rounds <= 10.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let stuck_rounds = rounds.load(Ordering::SeqCst);
+        assert!(
+            (4..=10).contains(&stuck_rounds),
+            "expected bounded backoff (4..=10 rounds in 1.1s), got {stuck_rounds}"
+        );
+
+        // A mutation wakeup interrupts the 500ms backoff immediately and resets it.
+        let before_wake = rounds.load(Ordering::SeqCst);
+        let wake_start = tokio::time::Instant::now();
+        wakeup.notify_one();
+        while rounds.load(Ordering::SeqCst) == before_wake {
+            assert!(
+                wake_start.elapsed() < Duration::from_millis(150),
+                "mutation wakeup must interrupt no-progress backoff promptly"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+
+        // Making progress also resets backoff to FAST_RECONCILE_INTERVAL (15ms).
+        progress.store(true, Ordering::SeqCst);
+        let before_progress = rounds.load(Ordering::SeqCst);
+        wakeup.notify_one();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            rounds.load(Ordering::SeqCst) >= before_progress + 2,
+            "progress round must reset backoff for immediate follow-up"
+        );
+
+        shutdown_tx.send(true).unwrap();
+        task.await.unwrap().unwrap();
     }
 }

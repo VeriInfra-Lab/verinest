@@ -81,15 +81,72 @@ type StreamHttp1Connection = Pin<
     >,
 >;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SocketProbe {
+    IdleAlive,
+    Readable,
+    Dead,
+}
+
+pub(super) struct SocketProbeHandle {
+    #[cfg(unix)]
+    fd: std::os::fd::OwnedFd,
+}
+
+impl SocketProbeHandle {
+    pub(super) fn from_tcp(socket: &TcpStream) -> Result<Self, TransportError> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsFd as _;
+            let fd = socket
+                .as_fd()
+                .try_clone_to_owned()
+                .map_err(|_| TransportError::Communication)?;
+            Ok(Self { fd })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = socket;
+            Ok(Self {})
+        }
+    }
+
+    pub(super) fn probe(&self) -> SocketProbe {
+        #[cfg(unix)]
+        {
+            if !matches!(rustix::net::sockopt::socket_error(&self.fd), Ok(Ok(()))) {
+                return SocketProbe::Dead;
+            }
+            let mut byte = [0u8; 1];
+            match rustix::net::recv(
+                &self.fd,
+                &mut byte,
+                rustix::net::RecvFlags::PEEK | rustix::net::RecvFlags::DONTWAIT,
+            ) {
+                Ok((_, 0)) => SocketProbe::Dead,
+                Ok((_, _)) => SocketProbe::Readable,
+                Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => SocketProbe::IdleAlive,
+                Err(_) => SocketProbe::Dead,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            SocketProbe::IdleAlive
+        }
+    }
+}
+
 struct PooledConnection {
     sender: Http1Sender,
     connection: Http1Connection,
+    probe: SocketProbeHandle,
     last_used: Instant,
 }
 
 struct PooledStreamConnection {
     sender: StreamHttp1Sender,
     connection: StreamHttp1Connection,
+    probe: SocketProbeHandle,
     last_used: Instant,
 }
 
@@ -280,12 +337,32 @@ impl InternalClient {
         }
     }
 
-    async fn connect_http1(&self) -> Result<(Http1Sender, Http1Connection), TransportError> {
+    pub(crate) fn evict_all_idle_connections(&self) {
+        let evicted_control = self
+            .pool
+            .idle
+            .lock()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .ok();
+        let evicted_stream = self
+            .stream_pool
+            .idle
+            .lock()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .ok();
+        drop(evicted_control);
+        drop(evicted_stream);
+    }
+
+    async fn connect_http1(
+        &self,
+    ) -> Result<(Http1Sender, Http1Connection, SocketProbeHandle), TransportError> {
         self.trim_pool_for_new_connection().await;
         let socket = TcpStream::connect(self.endpoint.address)
             .await
             .map_err(|_| TransportError::Communication)?;
         let _ = socket.set_nodelay(true);
+        let probe = SocketProbeHandle::from_tcp(&socket)?;
         let stream = timeout(
             self.limits.handshake_timeout,
             TlsConnector::from(Arc::clone(&self.tls.config))
@@ -305,10 +382,12 @@ impl InternalClient {
             .handshake(TokioIo::new(stream))
             .await
             .map_err(|_| TransportError::Communication)?;
-        Ok((sender, Box::pin(connection)))
+        Ok((sender, Box::pin(connection), probe))
     }
 
-    async fn checkout_connection(&self) -> Option<(Http1Sender, Http1Connection)> {
+    async fn checkout_connection(
+        &self,
+    ) -> Option<(Http1Sender, Http1Connection, SocketProbeHandle)> {
         loop {
             let entry = {
                 let mut guard = self.pool.idle.lock().ok()?;
@@ -316,13 +395,26 @@ impl InternalClient {
                 guard.pop_back()
             };
             let mut entry = entry?;
-            if is_connection_alive(&mut entry.sender, &mut entry.connection).await {
-                return Some((entry.sender, entry.connection));
+            if entry.probe.probe() == SocketProbe::Dead {
+                self.evict_all_idle_connections();
+                return None;
+            }
+            if is_connection_alive(&mut entry.sender, &mut entry.connection, &entry.probe).await {
+                return Some((entry.sender, entry.connection, entry.probe));
+            }
+            if entry.probe.probe() == SocketProbe::Dead {
+                self.evict_all_idle_connections();
+                return None;
             }
         }
     }
 
-    fn checkin_connection(&self, sender: Http1Sender, connection: Http1Connection) {
+    fn checkin_connection(
+        &self,
+        sender: Http1Sender,
+        connection: Http1Connection,
+        probe: SocketProbeHandle,
+    ) {
         if self.pool.max_size == 0 {
             return;
         }
@@ -335,6 +427,7 @@ impl InternalClient {
             guard.push_back(PooledConnection {
                 sender,
                 connection,
+                probe,
                 last_used: now,
             });
         }
@@ -350,7 +443,7 @@ impl InternalClient {
         if encoded.len() > request_limit {
             return Err(TransportError::Rejected);
         }
-        let (mut sender, mut connection) = match self.checkout_connection().await {
+        let (mut sender, mut connection, probe) = match self.checkout_connection().await {
             Some(pair) => pair,
             None => self.connect_http1().await?,
         };
@@ -403,12 +496,18 @@ impl InternalClient {
             };
             output
         };
+        if matches!(
+            result,
+            Err(TransportError::Communication | TransportError::Deadline)
+        ) {
+            self.evict_all_idle_connections();
+        }
         if result.is_ok()
             && !peer_closed
             && !conn_done
-            && is_connection_alive(&mut sender, &mut connection).await
+            && is_connection_alive(&mut sender, &mut connection, &probe).await
         {
-            self.checkin_connection(sender, connection);
+            self.checkin_connection(sender, connection, probe);
         }
         result
         // Any errored, closed, timed-out, or cancelled TLS stream is dropped before permit return.
@@ -451,7 +550,34 @@ impl InternalClient {
     }
 }
 
-async fn is_connection_alive(sender: &mut Http1Sender, connection: &mut Http1Connection) -> bool {
+async fn is_connection_alive(
+    sender: &mut Http1Sender,
+    connection: &mut Http1Connection,
+    probe: &SocketProbeHandle,
+) -> bool {
+    match probe.probe() {
+        SocketProbe::Dead => return false,
+        SocketProbe::Readable => {
+            // Drain any buffered TLS record (e.g. close_notify or TLS 1.3
+            // NewSessionTicket) before deciding whether the connection is alive.
+            for _ in 0..4 {
+                tokio::select! {
+                    biased;
+                    _ = &mut *connection => return false,
+                    () = tokio::task::yield_now() => {}
+                }
+                match probe.probe() {
+                    SocketProbe::IdleAlive => break,
+                    SocketProbe::Dead => return false,
+                    SocketProbe::Readable => {}
+                }
+            }
+            if probe.probe() != SocketProbe::IdleAlive {
+                return false;
+            }
+        }
+        SocketProbe::IdleAlive => {}
+    }
     tokio::select! {
         biased;
         _ = connection => false,
