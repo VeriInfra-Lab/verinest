@@ -827,6 +827,8 @@ V1 寿命合同：创建与连接省略寿命时按固定 SDK v2 的 300 秒处�
 
 ### 故障域与驻留预算
 
+> **PR-16（`42d89b8c`）实现对齐说明**：宿主机控制器写路径通过 `GroupCommitJournal`（`SAVEPOINT` 批隔离、并发门控 `8ms` 自适应 linger、$N=1$ 零等待、`observed_prior_mutation` 防幻觉回执）与 `WalReadService`（`Arc<CommittedProjection>` 零 SQL 读 + 16 连接只读 WAL 池 + `PRAGMA data_version` 外部篡改检测）协同执行；Center 控制面使用两波严格可线性化 `BatchedAuthority` 与无进展指数退避（`BackgroundRoundStatus.made_progress`）；`InternalClient` 在 `connect_http1`/`data_connection` 失败时立即清空 `pool` 与 `stream_pool`，并基于 Hyper 线性 `try_send_request`（仅当 `take_message()` 确认未序列化/未写字节时单次重拨，杜绝活连接双执行）消除宿主 `SIGKILL` 冷重启后首条流请求 `HTTP 502`。`C-1` 保持纯私有 XFS `FICLONE`（无 `.fork-shared` 硬链接），`node_staging` 统一使用 `state_dir/.staging/`，`HostScalingProfile` 按槽位与 CPU 派生 `max_work` / `control` 上限至 `64`。
+
 区分请求/流局部、实例局部和真正共享依赖故障。坏请求、失效订阅或单实例恢复错误按原身份保留/收尾，不经自有错误传播、扫描、队列、引用或锁无限阻断可独立处理的健康实例；共享 Redis/SQLite 权威损坏可按范围失败关闭。中心决定锁不跨远程 I/O；本地串行路径在声明期限/调度条件下释放等待，跨实例并行优化仍归 #284，不新增固定 SLA。外部持续不返回的影响须明示，不能把自身工作启用/出队/引用释放/无环等待假定正确。
 
 受管驻留计费包括零计数键、已结束订阅、请求/响应关联、连接池、取消监听、排队/重试任务与库内在途队列。每类按活跃＋在途＋显式保留＋固定开销列条数/字节界，连接实际分配、引用和回收；unknown 继续占有限预算并限制新准入。并发驱逐与引用/计费一致，不分裂使用中的计数器或遗失未知责任。
