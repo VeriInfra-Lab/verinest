@@ -391,6 +391,15 @@ async fn handle_prepared_for_session_relay<P: DataAuthorization>(
 }
 
 #[cfg(unix)]
+fn log_gateway_502(transport: &'static str, stage: &'static str, path: &str, detail: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "host_data_gateway_502 transport={transport} stage={stage} path={path} detail={detail}"
+    );
+}
+
+#[cfg(unix)]
 async fn forward_via_mux_with_activity(
     mut permit: impl DataAuthorization,
     stream: std::os::unix::net::UnixStream,
@@ -399,11 +408,16 @@ async fn forward_via_mux_with_activity(
     lease: Option<Arc<admission::Lease>>,
     activity_lease: Option<Arc<ActivityLeaseGuard>>,
 ) -> Response<Body> {
-    let Ok(stream) = stream
+    let request_path = request.uri().path().to_owned();
+    let stream = match stream
         .set_nonblocking(true)
         .and_then(|()| tokio::net::UnixStream::from_std(stream))
-    else {
-        return response(StatusCode::BAD_GATEWAY);
+    {
+        Ok(stream) => stream,
+        Err(err) => {
+            log_gateway_502("mux", "unix_from_std", &request_path, &err.to_string());
+            return response(StatusCode::BAD_GATEWAY);
+        }
     };
     let tunnel = WriteIdle::new(
         stream,
@@ -415,12 +429,13 @@ async fn forward_via_mux_with_activity(
     }
     let handshake =
         until_revoked(permit.revocation(), builder.handshake(TokioIo::new(tunnel))).await;
-    let Some(Ok((mut sender, connection))) = handshake else {
-        return response(if handshake.is_none() {
-            StatusCode::UNAUTHORIZED
-        } else {
-            StatusCode::BAD_GATEWAY
-        });
+    let (mut sender, connection) = match handshake {
+        Some(Ok(pair)) => pair,
+        None => return response(StatusCode::UNAUTHORIZED),
+        Some(Err(err)) => {
+            log_gateway_502("mux", "http1_handshake", &request_path, &err.to_string());
+            return response(StatusCode::BAD_GATEWAY);
+        }
     };
     let connection_lease = lease.clone();
     let connection_activity_lease = activity_lease.clone();
@@ -438,6 +453,14 @@ async fn forward_via_mux_with_activity(
     )
     .await
     .unwrap_or_else(|| response(StatusCode::UNAUTHORIZED));
+    if response.status() == StatusCode::BAD_GATEWAY {
+        log_gateway_502(
+            "mux",
+            "forward_request",
+            &request_path,
+            "upstream_transport_or_protocol_error",
+        );
+    }
     let response = drain::DrainBody::wrap(response, permit.drain().clone());
     match (lease, activity_lease) {
         (Some(lease), Some(activity_lease)) => {
@@ -468,8 +491,11 @@ async fn forward_via_relay_with_activity(
     lease: Option<Arc<admission::Lease>>,
     activity_lease: Option<Arc<ActivityLeaseGuard>>,
 ) -> Response<Body> {
+    let request_path = request.uri().path().to_owned();
     let mut relay_exit = drain::RelayExit::new(permit.drain().clone());
     let Ok((read, write)) = child.take_pipes() else {
+        #[cfg(unix)]
+        log_gateway_502("relay", "take_pipes", &request_path, "missing_stdio_pipes");
         return response(StatusCode::BAD_GATEWAY);
     };
     let tunnel = StdioTunnel { read, write };
@@ -483,13 +509,18 @@ async fn forward_via_relay_with_activity(
     }
     let handshake =
         until_revoked(permit.revocation(), builder.handshake(TokioIo::new(tunnel))).await;
-    let Some(Ok((mut sender, connection))) = handshake else {
-        relay_exit.stop(&mut child).await;
-        return response(if handshake.is_none() {
-            StatusCode::UNAUTHORIZED
-        } else {
-            StatusCode::BAD_GATEWAY
-        });
+    let (mut sender, connection) = match handshake {
+        Some(Ok(pair)) => pair,
+        None => {
+            relay_exit.stop(&mut child).await;
+            return response(StatusCode::UNAUTHORIZED);
+        }
+        Some(Err(err)) => {
+            #[cfg(unix)]
+            log_gateway_502("relay", "http1_handshake", &request_path, &err.to_string());
+            relay_exit.stop(&mut child).await;
+            return response(StatusCode::BAD_GATEWAY);
+        }
     };
     let connection_lease = lease.clone();
     let connection_activity_lease = activity_lease.clone();
@@ -514,6 +545,15 @@ async fn forward_via_relay_with_activity(
     )
     .await
     .unwrap_or_else(|| response(StatusCode::UNAUTHORIZED));
+    #[cfg(unix)]
+    if response.status() == StatusCode::BAD_GATEWAY {
+        log_gateway_502(
+            "relay",
+            "forward_request",
+            &request_path,
+            "upstream_transport_or_protocol_error",
+        );
+    }
     let response = drain::DrainBody::wrap(response, permit.drain().clone());
     match (lease, activity_lease) {
         (Some(lease), Some(activity_lease)) => {
@@ -667,6 +707,69 @@ impl Drop for SocketUnlinkGuard {
 }
 
 #[cfg(unix)]
+const RELAY_MUX_CONNECT_BACKOFF_MS: [u64; 8] = [5, 10, 20, 40, 80, 100, 100, 150];
+
+#[cfg(unix)]
+fn is_transient_relay_connect_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::AddrNotAvailable
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+    )
+}
+
+#[cfg(unix)]
+async fn connect_relay_mux_target(
+    target: std::net::SocketAddr,
+) -> Result<tokio::net::TcpStream, (usize, io::Error)> {
+    let mut attempt = 0usize;
+    loop {
+        attempt += 1;
+        match tokio::net::TcpStream::connect(target).await {
+            Ok(stream) => return Ok(stream),
+            Err(err) => {
+                let Some(&delay_ms) = RELAY_MUX_CONNECT_BACKOFF_MS.get(attempt - 1) else {
+                    return Err((attempt, err));
+                };
+                if !is_transient_relay_connect_error(&err) {
+                    return Err((attempt, err));
+                }
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn relay_mux_connection(
+    mut unix_stream: tokio::net::UnixStream,
+    target: std::net::SocketAddr,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) {
+    use std::io::Write as _;
+
+    let _permit = permit;
+    match connect_relay_mux_target(target).await {
+        Ok(mut tcp_stream) => {
+            let _ = tcp_stream.set_nodelay(true);
+            let _ = tokio::io::copy_bidirectional(&mut unix_stream, &mut tcp_stream).await;
+        }
+        Err((attempts, err)) => {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "relay_mux_connect_failed target={target} attempts={attempts} kind={:?} err={err}",
+                err.kind()
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
 async fn relay_mux_to(
     sock_path: std::path::PathBuf,
     target: std::net::SocketAddr,
@@ -755,18 +858,16 @@ async fn relay_mux_to(
             },
             None => listener.accept().await?,
         };
-        let (mut unix_stream, _) = accepted;
+        let (unix_stream, _) = accepted;
         let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "relay_mux_connection_limit_reached target={target} max_connections={max_connections}"
+            );
             drop(unix_stream);
             continue;
         };
-        tokio::spawn(async move {
-            let _permit = permit;
-            if let Ok(mut tcp_stream) = tokio::net::TcpStream::connect(target).await {
-                let _ = tcp_stream.set_nodelay(true);
-                let _ = tokio::io::copy_bidirectional(&mut unix_stream, &mut tcp_stream).await;
-            }
-        });
+        tokio::spawn(relay_mux_connection(unix_stream, target, permit));
     }
     drop(listener);
     Ok(())
@@ -970,6 +1071,58 @@ mod relay_mux_tests {
             .unwrap();
         assert!(sock_path.exists(), "pre-triggered shutdown must not unlink");
         assert_eq!(std::fs::read(&sock_path).unwrap(), b"keep-me");
+    }
+
+    #[tokio::test]
+    async fn relay_mux_retries_transient_connect_refused_until_listener_ready() {
+        // Reserve a free ephemeral port and drop the listener so initial
+        // `TcpStream::connect` calls immediately hit `ConnectionRefused`.
+        let reserved = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let delayed_addr = reserved.local_addr().unwrap();
+        drop(reserved);
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock_path = dir.path().join("delayed.s");
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let server_path = sock_path.clone();
+        let server_task = tokio::spawn(async move {
+            relay_mux_to(server_path, delayed_addr, 4, Some(shutdown_rx)).await
+        });
+
+        for _ in 0..300 {
+            if sock_path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(sock_path.exists(), "relay-mux socket was not created");
+
+        // Start the TCP echo listener ~60ms AFTER the Unix client connects.
+        let delayed_echo = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let listener = tokio::net::TcpListener::bind(delayed_addr).await.unwrap();
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0_u8; 64];
+            let n = socket.read(&mut buf).await.unwrap();
+            socket.write_all(&buf[..n]).await.unwrap();
+            let _ = socket.shutdown().await;
+        });
+
+        // Immediately connect as the very 1st client while TCP target is still refusing.
+        let mut stream = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+        stream.write_all(b"first-after-restart").await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut out = String::new();
+        stream.read_to_string(&mut out).await.unwrap();
+        assert_eq!(
+            out, "first-after-restart",
+            "1st relay-mux connection must succeed across transient 60ms ConnectionRefused"
+        );
+
+        delayed_echo.await.unwrap();
+        let _ = shutdown_tx.send(());
+        server_task.await.unwrap().unwrap();
     }
 }
 

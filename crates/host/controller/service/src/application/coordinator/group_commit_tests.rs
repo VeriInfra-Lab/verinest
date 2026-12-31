@@ -2753,3 +2753,214 @@ fn maintain_handles_non_free_reclaimed_paused_and_pinned_slots_then_takes_zero_e
         "after slot is Free and sandbox retired, idle maintain() must take 0 exclusive locks"
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn group_commit_adaptive_linger_has_zero_wait_on_n1_and_coalesces_64_staggered_forks() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("adaptive_linger.db");
+    let state = Arc::new(Mutex::new(State {
+        epoch: TestEpoch::Matching,
+        source: Some(SourceProcessIdentity {
+            pid: 1234,
+            start_time_ticks: 5678,
+            boot_id: "fixture-boot".into(),
+        }),
+        ..State::default()
+    }));
+    let app = Arc::new(open_sized_app_with_host(
+        &db,
+        ForkTestHost {
+            base: TestHost(Arc::clone(&state)),
+            executed: Mutex::new(Vec::new()),
+        },
+        66,
+        true,
+    ));
+    let ctx = fixture::context();
+    let node = fixture::config().node;
+    app.establish_lifecycle_host_epoch().unwrap();
+
+    // Part A: Pure N=1 sequential Create + Pause must trigger ZERO adaptive
+    // linger waits (strictly 0ms added latency on Gate 1 N=1 workloads).
+    let parent_create = make_create_intent(1, "linger-n1-parent", "account-alpha");
+    app.record_lifecycle_intent(&parent_create, &ctx).unwrap();
+    let parent_local = app
+        .advance_lifecycle_create_with_verification(
+            &parent_create,
+            &ctx,
+            Some(fixture::fixture::template()),
+            fixture::fixture::compute(),
+            None,
+        )
+        .unwrap()
+        .local
+        .unwrap();
+    assert_eq!(
+        app.writer.adaptive_linger_wait_count(),
+        0,
+        "N=1 Create must incur 0 adaptive linger waits"
+    );
+
+    let mut parent_unload = parent_create.clone();
+    parent_unload.accepted_version = 2;
+    parent_unload.request.binding.expected = ExpectedSession::Version(1);
+    parent_unload.request.binding.key.sequence = 2.try_into().unwrap();
+    parent_unload.request.operation = LifecycleOperation::Unload {
+        source_incarnation: IncarnationId::try_from(101).unwrap(),
+        capture: 1.try_into().unwrap(),
+    };
+    app.record_lifecycle_intent(&parent_unload, &ctx).unwrap();
+    let question = app
+        .prepare_lifecycle_source_work(&parent_unload, &ctx)
+        .unwrap();
+    state.lock().unwrap().source_probe = Some(Box::new(|r| {
+        Ok(RawSourceObservation {
+            work_binding: r.work_binding,
+            resource: r.resource.clone(),
+            source: r.source.clone(),
+            configuration: br#"{"vcpu_count":1}"#.to_vec(),
+            executable_sha256: [11; 32],
+            kernel_sha256: [12; 32],
+            kernel_bytes: 100,
+            disk_bytes: 4096,
+        })
+    }));
+    let source = app
+        .observe_lifecycle_source_work(&question.work, &ctx)
+        .unwrap();
+    state.lock().unwrap().full_proposal = Some(FullCaptureWorkRequest {
+        pause: source.work.pause_request().unwrap(),
+        compatibility: VmCompatibility {
+            snapshot_format: 1,
+            tool: ContentDigest::from_sha256([1; 32]),
+            cpu: ContentDigest::from_sha256([2; 32]),
+            devices: ContentDigest::from_sha256([3; 32]),
+            image_configuration: ContentDigest::from_sha256([4; 32]),
+            writable_drives: vec![WritableDrive {
+                drive_id: "rootfs".try_into().unwrap(),
+                jail_relative_path: "rootfs.ext4".into(),
+            }],
+        },
+        state_bytes: 4096,
+        memory_bytes: 4096,
+        disk_bytes: 4096,
+        api_timeout_ms: 1000,
+        worker_timeout_ms: 1000,
+    });
+    assert!(
+        app.advance_recorded_lifecycle_unload(&parent_unload, &node)
+            .unwrap()
+    );
+    app.advance_current_workflow(parent_local.sandbox).unwrap();
+    assert_eq!(
+        app.writer.adaptive_linger_wait_count(),
+        0,
+        "N=1 Create + Unload must incur strictly 0 adaptive linger waits"
+    );
+
+    let fork_source = {
+        let inner = app.lock_exclusive().unwrap();
+        let record = inner
+            .journal
+            .lifecycle_source_work(&node)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.source_sandbox() == parent_local.sandbox)
+            .expect("parent source work record");
+        let manifest_digest = record
+            .captured_manifest()
+            .expect("parent captured manifest");
+        ForkSnapshotSource {
+            parent_session: parent_create.request.binding.session.clone(),
+            parent_incarnation: IncarnationId::try_from(101).unwrap(),
+            capture: 1.try_into().unwrap(),
+            manifest_digest,
+        }
+    };
+
+    // Part B: 64-way staggered concurrent Fork arrivals (1–2ms jitter across
+    // threads without any post-record barrier) must coalesce into <= 25
+    // physical SQLite commits via concurrency-gated adaptive linger.
+    let fork_intents: Vec<AcceptedLifecycleIntent> = (0..64_u16)
+        .map(|i| {
+            let slot = i + 2;
+            let mut req = make_create_intent(slot, &format!("stagger-fork-{i}"), "account-alpha");
+            let LifecycleOperation::Create { create, .. } = req.request.operation else {
+                panic!("create intent");
+            };
+            req.request.operation = LifecycleOperation::Create {
+                create,
+                target_incarnation: IncarnationId::try_from(500 + u64::from(i)).unwrap(),
+                fork_source: Some(fork_source.clone()),
+            };
+            req
+        })
+        .collect();
+
+    let compute = crate::templates::ComputeLimits {
+        max_vcpus_global: 128,
+        max_vcpus_per_tenant: 128,
+        max_memory_bytes_global: 64 * 1024 * 1024 * 1024,
+        max_memory_bytes_per_tenant: 64 * 1024 * 1024 * 1024,
+    };
+
+    let before_commits = app.physical_sqlite_commits();
+    let start_barrier = Arc::new(Barrier::new(64));
+    let observed_ok = Arc::new(AtomicUsize::new(0));
+
+    let handles: Vec<_> = fork_intents
+        .into_iter()
+        .enumerate()
+        .map(|(idx, intent)| {
+            let app = Arc::clone(&app);
+            let ctx = ctx.clone();
+            let b = Arc::clone(&start_barrier);
+            let ok_count = Arc::clone(&observed_ok);
+            let tpl = fixture::fixture::template();
+            std::thread::spawn(move || {
+                b.wait();
+                // Deterministic 1–2ms arrival jitter across concurrent Fork requests
+                // (spread over ~32ms total, simulating Center staggered dispatch).
+                let jitter_us = ((idx as u64 % 16) + 1) * 1_500;
+                std::thread::sleep(std::time::Duration::from_micros(jitter_us));
+                let rec = app.record_lifecycle_intent(&intent, &ctx).unwrap();
+                assert!(rec.current && !rec.terminal);
+                // Small per-worker stagger between record and advance.
+                std::thread::sleep(std::time::Duration::from_micros((idx as u64 % 4) * 500));
+                let st = app
+                    .advance_lifecycle_create_with_verification(
+                        &intent,
+                        &ctx,
+                        Some(tpl),
+                        compute,
+                        None,
+                    )
+                    .unwrap();
+                assert!(st.local.is_some());
+                let obs = app.observe_lifecycle_create(&intent, &ctx).unwrap();
+                assert!(matches!(obs.readiness, crate::CreateReadiness::Observed(_)));
+                ok_count.fetch_add(1, Ordering::Relaxed);
+            })
+        })
+        .collect();
+
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let delta_commits = app.physical_sqlite_commits() - before_commits;
+    let linger_waits = app.writer.adaptive_linger_wait_count();
+    eprintln!(
+        "[pr16.2-w2] 64 staggered Fork launches: commits={delta_commits}, adaptive_linger_waits={linger_waits}"
+    );
+    assert_eq!(observed_ok.load(Ordering::Relaxed), 64);
+    assert!(
+        linger_waits > 0,
+        "staggered 64-way Fork wave must activate concurrency-gated adaptive linger"
+    );
+    assert!(
+        delta_commits <= 25,
+        "64 staggered concurrent Fork launches must coalesce into <= 25 physical SQLite commits, got {delta_commits}"
+    );
+}

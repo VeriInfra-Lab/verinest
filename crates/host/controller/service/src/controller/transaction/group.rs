@@ -46,6 +46,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 pub(crate) const MAX_GROUP_BATCH: usize = 32;
+/// Maximum adaptive linger window when concurrent contention is active (`K >= 2`).
+/// Never incurred on idle / `N = 1` traffic (strictly `0 ms` wait when no
+/// concurrent batch waiter is queued and no recent multi-participant batch occurred).
+const ADAPTIVE_LINGER_WINDOW: std::time::Duration = std::time::Duration::from_millis(8);
+/// Recent-burst memory window so staggered waves in a `K=64` burst coalesce
+/// across phases without ever affecting idle / `N = 1` single-sandbox traffic.
+const BURST_MEMORY_WINDOW: std::time::Duration = std::time::Duration::from_millis(150);
 
 type CrashHook = Arc<dyn Fn(CrashPoint) -> Result<(), JournalError> + Send + Sync>;
 
@@ -317,6 +324,8 @@ struct GroupQueue<E> {
     pending: VecDeque<QueueEntry<E>>,
     next_commit_gen: u64,
     crash_hook: Option<CrashHook>,
+    last_batch_len: usize,
+    last_batch_finished: Option<std::time::Instant>,
     #[cfg(test)]
     test_min_batch: Option<usize>,
     #[cfg(test)]
@@ -695,7 +704,6 @@ pub(crate) struct GroupCommitJournal<
     E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send,
 > {
     queue: Mutex<GroupQueue<E>>,
-    #[cfg(test)]
     queue_cv: Condvar,
     readers: Arc<WalReadService>,
     on_post_commit: PostCommitCallback,
@@ -703,6 +711,8 @@ pub(crate) struct GroupCommitJournal<
     wal_bytes_since_checkpoint: AtomicU64,
     #[cfg(test)]
     exclusive_acquires: AtomicU64,
+    #[cfg(test)]
+    adaptive_linger_waits: AtomicU64,
 }
 
 impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCommitJournal<E> {
@@ -723,12 +733,13 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
                 pending: VecDeque::new(),
                 next_commit_gen: 1,
                 crash_hook: None,
+                last_batch_len: 0,
+                last_batch_finished: None,
                 #[cfg(test)]
                 test_min_batch: None,
                 #[cfg(test)]
                 test_max_batch_override: None,
             }),
-            #[cfg(test)]
             queue_cv: Condvar::new(),
             readers,
             on_post_commit,
@@ -736,6 +747,8 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
             wal_bytes_since_checkpoint: AtomicU64::new(initial_wal_bytes),
             #[cfg(test)]
             exclusive_acquires: AtomicU64::new(0),
+            #[cfg(test)]
+            adaptive_linger_waits: AtomicU64::new(0),
         }
     }
 
@@ -746,6 +759,11 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
     #[cfg(test)]
     pub(crate) fn exclusive_acquire_count(&self) -> u64 {
         self.exclusive_acquires.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn adaptive_linger_wait_count(&self) -> u64 {
+        self.adaptive_linger_waits.load(Ordering::Relaxed)
     }
 
     pub(crate) fn set_crash_hook(&self, hook: Option<CrashHook>) {
@@ -950,7 +968,6 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
                 queue
                     .pending
                     .push_back(QueueEntry::Batch(Arc::clone(&slot)));
-                #[cfg(test)]
                 self.queue_cv.notify_all();
                 false
             } else {
@@ -989,7 +1006,7 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
                 .map_err(|_| GroupWriteError::Journal(JournalError::ControllerBusy))?;
             let max_batch = Self::effective_max_batch(&queue);
             #[cfg(test)]
-            if let Some(min_batch) = queue.test_min_batch {
+            let used_test_min_batch = if let Some(min_batch) = queue.test_min_batch {
                 let target = min_batch.min(max_batch).saturating_sub(1);
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
                 while queue.pending.len() < target {
@@ -999,6 +1016,9 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
                     }
                     let wait = deadline.saturating_duration_since(now);
                     let Ok((g, timeout)) = self.queue_cv.wait_timeout(queue, wait) else {
+                        for p in &batch {
+                            p.deliver_if_pending(JournalError::ControllerBusy);
+                        }
                         return Err(GroupWriteError::Journal(JournalError::ControllerBusy));
                     };
                     queue = g;
@@ -1006,19 +1026,68 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
                         break;
                     }
                 }
-            }
-            while batch.len() < max_batch {
-                match queue.pending.front() {
-                    Some(QueueEntry::Batch(_)) => {
-                        if let Some(QueueEntry::Batch(p)) = queue.pending.pop_front() {
-                            batch.push(p);
+                true
+            } else {
+                false
+            };
+            #[cfg(not(test))]
+            let used_test_min_batch = false;
+            let drain_leading_batches =
+                |queue: &mut GroupQueue<E>, batch: &mut Vec<Arc<BatchSlot<E>>>, limit: usize| {
+                    while batch.len() < limit {
+                        match queue.pending.front() {
+                            Some(QueueEntry::Batch(_)) => {
+                                if let Some(QueueEntry::Batch(p)) = queue.pending.pop_front() {
+                                    batch.push(p);
+                                }
+                            }
+                            _ => break,
                         }
                     }
-                    _ => break,
+                };
+            drain_leading_batches(&mut queue, &mut batch, max_batch);
+            // Strictly concurrency-gated adaptive linger: ONLY wait up to
+            // `ADAPTIVE_LINGER_WINDOW` when contention is proven (`batch.len() >= 2`
+            // already queued OR a recent multi-participant batch finished within
+            // `BURST_MEMORY_WINDOW`), never waiting on idle / `N = 1` traffic
+            // (`0 ms` added latency) and never delaying a queued `Exclusive` barrier.
+            let in_recent_burst = queue.last_batch_len >= 2
+                && queue
+                    .last_batch_finished
+                    .is_some_and(|ts| ts.elapsed() < BURST_MEMORY_WINDOW);
+            if !used_test_min_batch
+                && batch.len() < max_batch
+                && (batch.len() >= 2 || in_recent_burst)
+                && !matches!(queue.pending.front(), Some(QueueEntry::Exclusive(_)))
+            {
+                #[cfg(test)]
+                self.adaptive_linger_waits.fetch_add(1, Ordering::Relaxed);
+                let deadline = std::time::Instant::now() + ADAPTIVE_LINGER_WINDOW;
+                while batch.len() < max_batch
+                    && !matches!(queue.pending.front(), Some(QueueEntry::Exclusive(_)))
+                {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let wait = deadline.saturating_duration_since(now);
+                    let Ok((g, timeout)) = self.queue_cv.wait_timeout(queue, wait) else {
+                        for p in &batch {
+                            p.deliver_if_pending(JournalError::ControllerBusy);
+                        }
+                        return Err(GroupWriteError::Journal(JournalError::ControllerBusy));
+                    };
+                    queue = g;
+                    drain_leading_batches(&mut queue, &mut batch, max_batch);
+                    if timeout.timed_out() {
+                        break;
+                    }
                 }
             }
             queue.crash_hook.clone()
         };
+
+        let batch_submitted_len = batch.len();
 
         // Declared AFTER `guard` so on leader unwind (or error before disarm)
         // every undelivered follower wakes fail-closed and `readers` is marked
@@ -1032,16 +1101,19 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
 
         let journal_mut = guard.journal.as_mut().expect("leader holds journal");
         let deferred = self.execute_batch(journal_mut, batch, crash_hook.as_ref());
+        let executed_len = batch_submitted_len.saturating_sub(deferred.len());
 
-        if !deferred.is_empty() {
-            if let Ok(mut queue) = self.queue.lock() {
+        if let Ok(mut queue) = self.queue.lock() {
+            queue.last_batch_len = executed_len;
+            queue.last_batch_finished = Some(std::time::Instant::now());
+            if !deferred.is_empty() {
                 for p in deferred.into_iter().rev() {
                     queue.pending.push_front(QueueEntry::Batch(p));
                 }
-            } else {
-                for p in deferred {
-                    p.deliver_if_pending(JournalError::ControllerBusy);
-                }
+            }
+        } else if !deferred.is_empty() {
+            for p in deferred {
+                p.deliver_if_pending(JournalError::ControllerBusy);
             }
         }
         unwind_guard.armed = false;
@@ -1066,6 +1138,7 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
                 queue
                     .pending
                     .push_back(QueueEntry::Exclusive(Arc::clone(&slot)));
+                self.queue_cv.notify_all();
                 wait_slot = Some(slot);
                 false
             } else {
