@@ -3017,7 +3017,7 @@ pub(crate) mod tests {
         // Same VM on a different sandbox conflicts.
         assert!(
             check_no_conflicting_slot_for_prepare(
-                &[target.clone()],
+                std::slice::from_ref(&target),
                 core::SandboxId(b.sandbox.0 + 1),
                 b.generation,
                 b.vm,
