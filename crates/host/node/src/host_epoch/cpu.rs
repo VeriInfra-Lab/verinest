@@ -235,16 +235,19 @@ fn cached_descriptions(online: &[u32], allowed: &[u32]) -> Result<Vec<CpuDescrip
     })
 }
 
+fn is_thread_gone_io_error(io_err: &std::io::Error) -> bool {
+    io_err.kind() == std::io::ErrorKind::NotFound
+        || io_err.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error())
+}
+
 fn read_thread_status_if_alive(path: &Path) -> Result<Option<String>> {
     match host_text(path, 128 * 1024) {
         Ok(text) => Ok(Some(text)),
         // Under high concurrency (e.g. K=64 forks spawning short-lived netns/
         // relay/transport threads), a thread can exit between readdir of
-        // /proc/self/task and open of its status file. Skip only ENOENT; any
-        // other I/O or permission error still fails closed.
-        Err(sandbox_runtime::RuntimeError::Io(io_err))
-            if io_err.kind() == std::io::ErrorKind::NotFound =>
-        {
+        // /proc/self/task and open (ENOENT) or read (ESRCH) of its status file.
+        // Skip only ENOENT/ESRCH; any other I/O or permission error still fails closed.
+        Err(sandbox_runtime::RuntimeError::Io(io_err)) if is_thread_gone_io_error(&io_err) => {
             Ok(None)
         }
         Err(err) => Err(err),
@@ -403,10 +406,25 @@ mod tests {
         let text = read_thread_status_if_alive(&live).unwrap().unwrap();
         assert_eq!(status_allowed(&text).unwrap(), vec![0, 1, 2, 3]);
 
-        // Non-NotFound errors (e.g. directory instead of regular file) still fail closed.
+        // Non-NotFound/ESRCH errors (e.g. directory instead of regular file) still fail closed.
         let sub = dir.path().join("not-a-file");
         fs::create_dir(&sub).unwrap();
         assert!(read_thread_status_if_alive(&sub).is_err());
+
+        assert!(is_thread_gone_io_error(&std::io::Error::from_raw_os_error(
+            rustix::io::Errno::NOENT.raw_os_error()
+        )));
+        assert!(is_thread_gone_io_error(&std::io::Error::from_raw_os_error(
+            rustix::io::Errno::SRCH.raw_os_error()
+        )));
+        for errno in [
+            rustix::io::Errno::ACCESS,
+            rustix::io::Errno::PERM,
+            rustix::io::Errno::IO,
+        ] {
+            let err = std::io::Error::from_raw_os_error(errno.raw_os_error());
+            assert!(!is_thread_gone_io_error(&err));
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -430,7 +448,7 @@ mod tests {
             for _ in 0..64 {
                 scope.spawn(|| {
                     for _ in 0..8 {
-                        let _ = read_domain().expect("read_domain must not fail on ENOENT");
+                        let _ = read_domain().expect("read_domain must not fail on ENOENT/ESRCH");
                     }
                 });
             }
