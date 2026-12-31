@@ -501,6 +501,35 @@ impl Runtime {
             });
     }
 
+    /// Cache an already-proven-absent cgroup leaf after a full `LegacyProcScan`
+    /// confirms zero live processes for this exclusive slot UID and namespace,
+    /// so repeated retirement observations on the same `Free` slot avoid
+    /// re-scanning `/proc`. Immediately cleared when the slot is reused.
+    pub(super) fn record_proven_absent_cgroup_for_slot(&self, id: &str) {
+        if self.config.host_slot.is_none() {
+            return;
+        }
+        let Ok(Some(settings)) = self.cgroup_settings(id) else {
+            return;
+        };
+        if !cgroup_v2_kill_supported(&settings.cgroup_parent) {
+            return;
+        }
+        if self.require_cgroup_absent(id).is_ok() {
+            drained_cgroups_registry()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(
+                    (
+                        self.config.chroot_base.clone(),
+                        settings.cgroup_parent.clone(),
+                        self.config.vm_uid,
+                    ),
+                    id.to_owned(),
+                );
+        }
+    }
+
     pub(super) fn cgroup_leaf_proven_empty_and_removed(
         &self,
         id: &str,

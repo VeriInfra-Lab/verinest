@@ -235,6 +235,22 @@ fn cached_descriptions(online: &[u32], allowed: &[u32]) -> Result<Vec<CpuDescrip
     })
 }
 
+fn read_thread_status_if_alive(path: &Path) -> Result<Option<String>> {
+    match host_text(path, 128 * 1024) {
+        Ok(text) => Ok(Some(text)),
+        // Under high concurrency (e.g. K=64 forks spawning short-lived netns/
+        // relay/transport threads), a thread can exit between readdir of
+        // /proc/self/task and open of its status file. Skip only ENOENT; any
+        // other I/O or permission error still fails closed.
+        Err(sandbox_runtime::RuntimeError::Io(io_err))
+            if io_err.kind() == std::io::ErrorKind::NotFound =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 pub(super) fn read_domain() -> Result<CpuDomain> {
     let online = list(
         &host_text(Path::new("/sys/devices/system/cpu/online"), 65536)?,
@@ -250,18 +266,23 @@ pub(super) fn read_domain() -> Result<CpuDomain> {
     let descriptions = cached_descriptions(&online, &allowed)?;
     let mut count = 0;
     for entry in fs::read_dir("/proc/self/task")? {
-        count += 1;
-        if count > 1024 {
-            return Err(error("manager thread observation budget exceeded"));
-        }
         let entry = entry?;
         if !entry
             .file_name()
             .as_encoded_bytes()
             .iter()
             .all(u8::is_ascii_digit)
-            || status_allowed(&host_text(&entry.path().join("status"), 128 * 1024)?)? != allowed
         {
+            return Err(error("manager threads differ in declared CPU domain"));
+        }
+        let Some(status_text) = read_thread_status_if_alive(&entry.path().join("status"))? else {
+            continue;
+        };
+        count += 1;
+        if count > 1024 {
+            return Err(error("manager thread observation budget exceeded"));
+        }
+        if status_allowed(&status_text)? != allowed {
             return Err(error("manager threads differ in declared CPU domain"));
         }
     }
@@ -369,5 +390,54 @@ mod tests {
         .unwrap();
         assert_eq!(reads, 2);
         assert_eq!(updated, first);
+    }
+
+    #[test]
+    fn read_thread_status_if_alive_skips_enoent_and_reads_live_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("exited-tid-status");
+        assert_eq!(read_thread_status_if_alive(&missing).unwrap(), None);
+
+        let live = dir.path().join("live-tid-status");
+        fs::write(&live, "Name:\tworker\nCpus_allowed_list:\t0-3\n").unwrap();
+        let text = read_thread_status_if_alive(&live).unwrap().unwrap();
+        assert_eq!(status_allowed(&text).unwrap(), vec![0, 1, 2, 3]);
+
+        // Non-NotFound errors (e.g. directory instead of regular file) still fail closed.
+        let sub = dir.path().join("not-a-file");
+        fs::create_dir(&sub).unwrap();
+        assert!(read_thread_status_if_alive(&sub).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn read_domain_concurrent_64_threads_survives_ephemeral_thread_exits() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut churn = Vec::new();
+        for _ in 0..8 {
+            let stop = Arc::clone(&stop);
+            churn.push(std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = std::thread::spawn(|| std::hint::black_box(1_u64)).join();
+                }
+            }));
+        }
+        std::thread::scope(|scope| {
+            for _ in 0..64 {
+                scope.spawn(|| {
+                    for _ in 0..8 {
+                        let _ = read_domain().expect("read_domain must not fail on ENOENT");
+                    }
+                });
+            }
+        });
+        stop.store(true, Ordering::Relaxed);
+        for handle in churn {
+            handle.join().unwrap();
+        }
     }
 }
