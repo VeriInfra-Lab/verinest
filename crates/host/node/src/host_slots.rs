@@ -2006,6 +2006,48 @@ impl LinuxWorker {
     ) -> NodeResult<()> {
         check_occupied_action(&self.read_host_positions()?, action)
     }
+
+    pub(super) fn require_no_conflicting_slot_for_prepare(
+        &self,
+        sandbox: core::SandboxId,
+        generation: core::Generation,
+        vm: core::VmId,
+        slot: core::NetSlotId,
+    ) -> NodeResult<()> {
+        check_no_conflicting_slot_for_prepare(
+            &self.read_host_positions()?,
+            sandbox,
+            generation,
+            vm,
+            slot,
+        )
+    }
+}
+
+fn check_no_conflicting_slot_for_prepare(
+    rows: &[HostPosition],
+    sandbox: core::SandboxId,
+    generation: core::Generation,
+    vm: core::VmId,
+    slot: core::NetSlotId,
+) -> NodeResult<()> {
+    for row in rows {
+        if row.phase == HostSlotPhase::Free {
+            continue;
+        }
+        let binding = row.context.binding;
+        if binding.vm == vm || binding.network == slot {
+            let matches_this_prepare = row.phase == HostSlotPhase::Occupied
+                && binding.sandbox == sandbox
+                && binding.generation == generation
+                && binding.vm == vm
+                && binding.network == slot;
+            if !matches_this_prepare {
+                return Err("missing slot has a conflicting active host position".into());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn original_routes_drained(routes: &[RuntimeRouteSnapshot]) -> bool {
@@ -2954,6 +2996,61 @@ pub(crate) mod tests {
         });
         assert_eq!(fs::read_dir(&retire_dir).unwrap().count(), 0);
         node_staging::cleanup_staging_pool_for_test(&node_config, owner).unwrap();
+    }
+
+    #[test]
+    fn prepare_slot_conflict_check_ignores_other_vms_and_free_slots_only() {
+        let mut peer = HostPosition::bind(None, &context(2, None), true).unwrap();
+        let target = HostPosition::bind(None, &context(1, None), true).unwrap();
+        let b = target.context.binding;
+        // Another concurrent VM occupied on a different slot never blocks reclaim.
+        assert!(
+            check_no_conflicting_slot_for_prepare(
+                &[peer.clone(), target.clone()],
+                b.sandbox,
+                b.generation,
+                b.vm,
+                b.network,
+            )
+            .is_ok()
+        );
+        // Same VM on a different sandbox conflicts.
+        assert!(
+            check_no_conflicting_slot_for_prepare(
+                &[target.clone()],
+                core::SandboxId(b.sandbox.0 + 1),
+                b.generation,
+                b.vm,
+                b.network,
+            )
+            .is_err()
+        );
+        // Releasing position holding the same VM conflicts.
+        let mut releasing = target.clone();
+        releasing.phase = HostSlotPhase::Releasing;
+        assert!(
+            check_no_conflicting_slot_for_prepare(
+                &[releasing],
+                b.sandbox,
+                b.generation,
+                b.vm,
+                b.network,
+            )
+            .is_err()
+        );
+        // Free position holding the same VM/slot is ignored.
+        peer.phase = HostSlotPhase::Free;
+        peer.context.binding = b;
+        assert!(
+            check_no_conflicting_slot_for_prepare(
+                &[peer],
+                core::SandboxId(b.sandbox.0 + 1),
+                b.generation,
+                b.vm,
+                b.network,
+            )
+            .is_ok()
+        );
     }
 }
 

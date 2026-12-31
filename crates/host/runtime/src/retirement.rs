@@ -1325,10 +1325,18 @@ impl Runtime {
                 (uid_ok, ns_ok)
             }
         };
-        Ok((
-            mode,
-            retirement_physical_clear(paths_ok, uid_unheld, has_namespace, namespace_unheld),
-        ))
+        let clear =
+            retirement_physical_clear(paths_ok, uid_unheld, has_namespace, namespace_unheld);
+        // Once a full LegacyProcScan proves this exclusive slot UID, namespace,
+        // and paths are completely clear, record the absent cgroup witness in
+        // memory so repeated inventory/release probes on this Free slot use
+        // O(1) FastCgroupAndTrackedHelpers instead of re-scanning /proc.
+        // Cleared immediately on slot reuse; decide_retirement_probe_mode stays
+        // untouched.
+        if mode == RetirementProbeMode::LegacyProcScan && clear {
+            self.record_proven_absent_cgroup_for_slot(id);
+        }
+        Ok((mode, clear))
     }
 
     fn verify_retirement_physical(

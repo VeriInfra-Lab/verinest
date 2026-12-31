@@ -228,17 +228,12 @@ impl LinuxWorker {
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let inventory = self.inventory()?;
-                if !inventory.unbound_claims.is_empty()
-                    || !inventory.unbound_networks.is_empty()
-                    || !inventory.unbound_cgroups.is_empty()
-                    || inventory
-                        .slots
-                        .iter()
-                        .any(|known| known.vm == vm || known.slot == slot)
-                {
-                    return Err("missing slot has an ambiguous host resource".into());
-                }
+                // Check only this (sandbox, generation, vm, slot) binding and
+                // its exact runtime paths instead of calling self.inventory(),
+                // which acquires helper gates across all unrelated occupied
+                // slots (causing DataGateBusy) and rejects concurrent in-flight
+                // peers' transient claims/netns/cgroups as HostInvariant.
+                self.require_no_conflicting_slot_for_prepare(sandbox, generation, vm, slot)?;
                 let name = self.vm_name(vm);
                 require_absent(&self.config.chroot_base.join(".claims").join(&name))?;
                 require_absent(
