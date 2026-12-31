@@ -102,10 +102,23 @@ impl<H: ProtectedHttp> ProtectedServer<H> {
             tokio::select! {
                 biased;
                 _ = &mut shutdown => break Ok(()),
-                _ = tasks.join_next(), if !tasks.is_empty() => {},
+                Some(joined) = tasks.join_next(), if !tasks.is_empty() => {
+                    if let Ok(Err(
+                        err @ (TransportError::Deadline
+                        | TransportError::Overloaded
+                        | TransportError::Authentication),
+                    )) = joined
+                    {
+                        eprintln!("[sandproof-internal-rpc] protected_server_conn_err err={err:?}");
+                    }
+                },
                 accepted = listener.accept() => {
                     let Ok((socket, _)) = accepted else { break Err(TransportError::Communication); };
-                    let Ok(permit) = Arc::clone(&self.connections).try_acquire_owned() else { drop(socket); continue; };
+                    let Ok(permit) = Arc::clone(&self.connections).try_acquire_owned() else {
+                        eprintln!("[sandproof-internal-rpc] protected_server_accept_overloaded");
+                        drop(socket);
+                        continue;
+                    };
                     let _ = socket.set_nodelay(true);
                     let tls = self.tls.clone();
                     let limits = self.limits;

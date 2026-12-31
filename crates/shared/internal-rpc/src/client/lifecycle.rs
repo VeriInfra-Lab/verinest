@@ -15,7 +15,7 @@ impl InternalClient {
         response_limit: usize,
         wait_ms: u64,
     ) -> Result<hyper::body::Bytes, TransportError> {
-        use http_body_util::{BodyExt, Full, Limited};
+        use http_body_util::Full;
         use hyper::{Request, body::Bytes};
 
         if wait_ms == 0 {
@@ -36,10 +36,6 @@ impl InternalClient {
                 .exchange_bytes(path, encoded, request_limit, response_limit)
                 .await;
         }
-        let (mut sender, mut connection, probe) = match self.checkout_connection().await {
-            Some(pair) => pair,
-            None => self.connect_http1().await?,
-        };
         let http_request = Request::post(path)
             .header(
                 hyper::header::HOST,
@@ -49,61 +45,8 @@ impl InternalClient {
             .header(WAIT_MS_HEADER, effective_wait_ms.to_string())
             .body(Full::new(Bytes::from(encoded)))
             .map_err(|_| TransportError::Configuration)?;
-        let mut peer_closed = false;
-        let mut conn_done = false;
-        let result = {
-            let exchange = async {
-                let response = sender
-                    .send_request(http_request)
-                    .await
-                    .map_err(|_| TransportError::Communication)?;
-                if response.status() != hyper::StatusCode::OK {
-                    return Err(TransportError::Rejected);
-                }
-                if response
-                    .headers()
-                    .get(hyper::header::CONTENT_TYPE)
-                    .map(hyper::header::HeaderValue::as_bytes)
-                    != Some(b"application/json")
-                    || response
-                        .headers()
-                        .contains_key(hyper::header::CONTENT_ENCODING)
-                {
-                    return Err(TransportError::InvalidResponse);
-                }
-                peer_closed =
-                    super::response_requests_close(response.version(), response.headers());
-                let body = Limited::new(response.into_body(), response_limit)
-                    .collect()
-                    .await
-                    .map_err(|_| TransportError::InvalidResponse)?;
-                Ok(body.to_bytes())
-            };
-            tokio::pin!(exchange);
-            tokio::select! {
-                biased;
-                result = &mut exchange => result,
-                result = &mut connection => {
-                    result.map_err(|_| TransportError::Communication)?;
-                    conn_done = true;
-                    exchange.as_mut().await
-                }
-            }
-        };
-        if matches!(
-            result,
-            Err(TransportError::Communication | TransportError::Deadline)
-        ) {
-            self.evict_all_idle_connections();
-        }
-        if result.is_ok()
-            && !peer_closed
-            && !conn_done
-            && super::is_connection_alive(&mut sender, &mut connection, &probe).await
-        {
-            self.checkin_connection(sender, connection, probe);
-        }
-        result
+        self.exchange_http1_request(http_request, response_limit)
+            .await
     }
 
     /// Observe the named selected SDK listener over the original authenticated connection.

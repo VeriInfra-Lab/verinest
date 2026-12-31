@@ -385,6 +385,18 @@ impl InternalClient {
         Ok((sender, Box::pin(connection), probe))
     }
 
+    pub(super) async fn connect_http1_or_evict(
+        &self,
+    ) -> Result<(Http1Sender, Http1Connection, SocketProbeHandle), TransportError> {
+        match self.connect_http1().await {
+            Ok(conn) => Ok(conn),
+            Err(err) => {
+                self.evict_all_idle_connections();
+                Err(err)
+            }
+        }
+    }
+
     async fn checkout_connection(
         &self,
     ) -> Option<(Http1Sender, Http1Connection, SocketProbeHandle)> {
@@ -402,7 +414,7 @@ impl InternalClient {
             if is_connection_alive(&mut entry.sender, &mut entry.connection, &entry.probe).await {
                 return Some((entry.sender, entry.connection, entry.probe));
             }
-            if entry.probe.probe() == SocketProbe::Dead {
+            if entry.probe.probe() != SocketProbe::IdleAlive {
                 self.evict_all_idle_connections();
                 return None;
             }
@@ -443,10 +455,6 @@ impl InternalClient {
         if encoded.len() > request_limit {
             return Err(TransportError::Rejected);
         }
-        let (mut sender, mut connection, probe) = match self.checkout_connection().await {
-            Some(pair) => pair,
-            None => self.connect_http1().await?,
-        };
         let http_request = Request::post(path)
             .header(
                 hyper::header::HOST,
@@ -455,62 +463,102 @@ impl InternalClient {
             .header(hyper::header::CONTENT_TYPE, "application/json")
             .body(Full::new(Bytes::from(encoded)))
             .map_err(|_| TransportError::Configuration)?;
-        let mut peer_closed = false;
-        let mut conn_done = false;
-        let result = {
-            let exchange = async {
-                let response = sender
-                    .send_request(http_request)
-                    .await
-                    .map_err(|_| TransportError::Communication)?;
-                if response.status() != hyper::StatusCode::OK {
-                    return Err(TransportError::Rejected);
-                }
-                if response
-                    .headers()
-                    .get(hyper::header::CONTENT_TYPE)
-                    .map(hyper::header::HeaderValue::as_bytes)
-                    != Some(b"application/json")
-                    || response
-                        .headers()
-                        .contains_key(hyper::header::CONTENT_ENCODING)
-                {
-                    return Err(TransportError::InvalidResponse);
-                }
-                peer_closed = response_requests_close(response.version(), response.headers());
-                let body = Limited::new(response.into_body(), response_limit)
-                    .collect()
-                    .await
-                    .map_err(|_| TransportError::InvalidResponse)?;
-                Ok(body.to_bytes())
-            };
-            tokio::pin!(exchange);
-            let output = tokio::select! {
-                biased;
-                result = &mut exchange => result,
-                result = &mut connection => {
-                    result.map_err(|_| TransportError::Communication)?;
-                    conn_done = true;
-                    exchange.as_mut().await
-                }
-            };
-            output
-        };
-        if matches!(
-            result,
-            Err(TransportError::Communication | TransportError::Deadline)
-        ) {
-            self.evict_all_idle_connections();
+        self.exchange_http1_request(http_request, response_limit)
+            .await
+    }
+
+    pub(super) async fn exchange_http1_request(
+        &self,
+        mut http_request: Request<Full<Bytes>>,
+        response_limit: usize,
+    ) -> Result<Bytes, TransportError> {
+        enum AttemptError {
+            Unsent(Box<Request<Full<Bytes>>>),
+            Fatal(TransportError),
         }
-        if result.is_ok()
-            && !peer_closed
-            && !conn_done
-            && is_connection_alive(&mut sender, &mut connection, &probe).await
-        {
-            self.checkin_connection(sender, connection, probe);
+
+        let mut allow_pool = true;
+        loop {
+            let (mut sender, connection, probe, from_pool) = if allow_pool
+                && let Some((sender, connection, probe)) = self.checkout_connection().await
+            {
+                (sender, connection, probe, true)
+            } else {
+                let (sender, connection, probe) = self.connect_http1_or_evict().await?;
+                (sender, connection, probe, false)
+            };
+            let mut connection_slot = Some(connection);
+            let mut peer_closed = false;
+            let mut conn_done = false;
+            let mut conn_failed = false;
+            let attempt = {
+                let exchange = async {
+                    let response = match sender.try_send_request(http_request).await {
+                        Ok(response) => response,
+                        Err(mut err) => {
+                            if from_pool && let Some(unsent) = err.take_message() {
+                                return Err(AttemptError::Unsent(Box::new(unsent)));
+                            }
+                            return Err(AttemptError::Fatal(TransportError::Communication));
+                        }
+                    };
+                    read_json_response(response, response_limit, &mut peer_closed)
+                        .await
+                        .map_err(AttemptError::Fatal)
+                };
+                tokio::pin!(exchange);
+                tokio::select! {
+                    biased;
+                    result = &mut exchange => result,
+                    result = async {
+                        if let Some(conn) = connection_slot.as_mut() {
+                            conn.await
+                        } else {
+                            std::future::pending().await
+                        }
+                    } => {
+                        conn_done = true;
+                        conn_failed = result.is_err();
+                        // Drop the finished connection immediately so hyper releases
+                        // any unsent Envelope back to `try_send_request`.
+                        connection_slot.take();
+                        exchange.as_mut().await
+                    }
+                }
+            };
+            match attempt {
+                Err(AttemptError::Unsent(unsent)) => {
+                    self.evict_all_idle_connections();
+                    http_request = *unsent;
+                    allow_pool = false;
+                }
+                Ok(bytes) if !conn_failed => {
+                    if !peer_closed
+                        && !conn_done
+                        && let Some(mut connection) = connection_slot
+                        && is_connection_alive(&mut sender, &mut connection, &probe).await
+                    {
+                        self.checkin_connection(sender, connection, probe);
+                    }
+                    return Ok(bytes);
+                }
+                Ok(_) => {
+                    self.evict_all_idle_connections();
+                    return Err(TransportError::Communication);
+                }
+                Err(AttemptError::Fatal(err)) => {
+                    if matches!(
+                        err,
+                        TransportError::Communication | TransportError::Deadline
+                    ) || conn_failed
+                    {
+                        self.evict_all_idle_connections();
+                    }
+                    return Err(err);
+                }
+            }
+            // Any errored, closed, timed-out, or cancelled TLS stream is dropped before permit return.
         }
-        result
-        // Any errored, closed, timed-out, or cancelled TLS stream is dropped before permit return.
     }
 
     /// Obtain exact original engineering evidence, never a guest success report.
@@ -548,6 +596,33 @@ impl InternalClient {
             .await
             .map_err(|_| TransportError::Deadline)?
     }
+}
+
+async fn read_json_response(
+    response: hyper::Response<hyper::body::Incoming>,
+    response_limit: usize,
+    peer_closed: &mut bool,
+) -> Result<Bytes, TransportError> {
+    if response.status() != hyper::StatusCode::OK {
+        return Err(TransportError::Rejected);
+    }
+    if response
+        .headers()
+        .get(hyper::header::CONTENT_TYPE)
+        .map(hyper::header::HeaderValue::as_bytes)
+        != Some(b"application/json")
+        || response
+            .headers()
+            .contains_key(hyper::header::CONTENT_ENCODING)
+    {
+        return Err(TransportError::InvalidResponse);
+    }
+    *peer_closed = response_requests_close(response.version(), response.headers());
+    let body = Limited::new(response.into_body(), response_limit)
+        .collect()
+        .await
+        .map_err(|_| TransportError::InvalidResponse)?;
+    Ok(body.to_bytes())
 }
 
 async fn is_connection_alive(
