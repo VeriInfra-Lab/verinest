@@ -354,6 +354,10 @@ impl InternalClient {
         max_deadline: Instant,
     ) -> Result<hyper::Response<Body>, TransportError> {
         if max_deadline <= Instant::now() {
+            eprintln!(
+                "[sandproof-internal-rpc] stream_request_err from_pool=false stage=deadline_precheck err={:?}",
+                TransportError::Deadline
+            );
             return Err(TransportError::Deadline);
         }
         request.headers_mut().insert(
@@ -371,118 +375,108 @@ impl InternalClient {
                 .try_acquire_owned()
                 .map_err(|_| TransportError::Overloaded)?,
         );
-        let (mut sender, connection, probe) =
-            if let Some(pair) = self.checkout_stream_connection().await {
-                pair
-            } else {
-                self.trim_stream_pool_for_new_connection().await;
-                let connection_deadline =
-                    max_deadline.min(Instant::now() + self.limits.request_timeout);
-                timeout_at(connection_deadline, self.data_connection())
-                    .await
-                    .map_err(|_| TransportError::Deadline)??
-            };
         let (parts, body) = request.into_parts();
         let req_already_empty = hyper::body::Body::size_hint(&body).exact() == Some(0);
         let (tracked_body, req_clean_eof, req_aborted) = TrackedRequestBody::new(body);
         if req_already_empty {
             req_clean_eof.store(true, Ordering::Release);
         }
-        let request = Request::from_parts(parts, Body::new(tracked_body));
+        let mut request = Request::from_parts(parts, Body::new(tracked_body));
 
-        let (stop, mut shutdown) = oneshot::channel::<()>();
-        let (recycle_tx, mut recycle_rx) = oneshot::channel::<http1::SendRequest<Body>>();
-        let pool_ref = Arc::clone(&self.stream_pool);
-        let permit_for_task = Arc::clone(&permit);
-        let route_for_task = Arc::clone(&route_lease);
-        tokio::spawn(async move {
-            let _permit = permit_for_task;
-            let _route = route_for_task;
-            let mut connection = connection;
-            let mut probe = Some(probe);
-            let mut conn_done = false;
-            loop {
-                tokio::select! {
-                    biased;
-                    recycled = &mut recycle_rx => {
-                        if let Ok(mut sender) = recycled
-                            && !conn_done
-                            && let Some(probe_ref) = probe.as_ref()
-                            && is_stream_connection_alive(&mut sender, &mut connection, probe_ref).await
-                            && pool_ref.max_size > 0
-                            && let Ok(mut guard) = pool_ref.idle.lock()
-                        {
-                            let now = Instant::now();
-                            super::StreamConnectionPool::evict_expired(
-                                &mut guard,
-                                now,
-                                pool_ref.idle_timeout,
-                            );
-                            while guard.len() >= pool_ref.max_size {
-                                guard.pop_front();
-                            }
-                            if let Some(probe) = probe.take() {
-                                guard.push_back(super::PooledStreamConnection {
-                                    sender,
-                                    connection,
-                                    probe,
-                                    last_used: now,
-                                });
-                            }
-                        }
-                        break;
+        let mut allow_pool = true;
+        loop {
+            let (mut sender, connection, probe, from_pool) = if allow_pool
+                && let Some((sender, connection, probe)) = self.checkout_stream_connection().await
+            {
+                (sender, connection, probe, true)
+            } else {
+                self.trim_stream_pool_for_new_connection().await;
+                let connection_deadline =
+                    max_deadline.min(Instant::now() + self.limits.request_timeout);
+                let connected = match timeout_at(connection_deadline, self.data_connection()).await
+                {
+                    Ok(Ok(conn)) => conn,
+                    Ok(Err(err)) => {
+                        self.evict_all_idle_connections();
+                        eprintln!(
+                            "[sandproof-internal-rpc] stream_request_err from_pool=false stage=data_connection err={err:?}"
+                        );
+                        return Err(err);
                     }
-                    _ = &mut shutdown => break,
-                    _ = &mut connection, if !conn_done => {
-                        conn_done = true;
-                        probe.take();
-                        // Keep task alive until response body drops/finishes so
-                        // hyper completes reading any buffered final chunk on
-                        // `Connection: close` responses instead of IncompleteMessage.
+                    Err(_) => {
+                        self.evict_all_idle_connections();
+                        eprintln!(
+                            "[sandproof-internal-rpc] stream_request_err from_pool=false stage=data_connection_timeout err={:?}",
+                            TransportError::Deadline
+                        );
+                        return Err(TransportError::Deadline);
                     }
-                    () = sleep_until(max_deadline) => break,
+                };
+                (connected.0, connected.1, connected.2, false)
+            };
+
+            let (stop, recycle_tx) = spawn_stream_connection_driver(
+                connection,
+                probe,
+                Arc::clone(&self.stream_pool),
+                Arc::clone(&permit),
+                Arc::clone(&route_lease),
+                max_deadline,
+            );
+
+            let response = match timeout_at(max_deadline, sender.try_send_request(request)).await {
+                Ok(Ok(response)) => response,
+                Ok(Err(mut err)) => {
+                    let _ = stop.send(());
+                    self.evict_all_idle_connections();
+                    if from_pool && let Some(unsent_request) = err.take_message() {
+                        // Hyper only returns `Some(unsent_request)` when the pooled
+                        // connection closed BEFORE the dispatcher popped the request
+                        // to write any bytes -> mathematically zero double-execution risk.
+                        request = unsent_request;
+                        allow_pool = false;
+                        continue;
+                    }
+                    eprintln!(
+                        "[sandproof-internal-rpc] stream_request_err from_pool={from_pool} stage=send_request err={:?}",
+                        err.into_error()
+                    );
+                    return Err(TransportError::Communication);
                 }
-            }
-            // Any unrecycled/errored/timed-out/cancelled connection is dropped
-            // before releasing the call permit.
-        });
-
-        let response = match timeout_at(max_deadline, sender.send_request(request)).await {
-            Ok(Ok(response)) => response,
-            Ok(Err(_)) => {
-                let _ = stop.send(());
-                self.evict_all_idle_connections();
-                return Err(TransportError::Communication);
-            }
-            Err(_) => {
-                let _ = stop.send(());
-                self.evict_all_idle_connections();
-                return Err(TransportError::Deadline);
-            }
-        };
-        let status = response.status();
-        let reject_pool = !status.is_success();
-        let poolable =
-            !reject_pool && !super::response_requests_close(response.version(), response.headers());
-        let lease = StreamLease {
-            _permit: permit,
-            _route: route_lease,
-            stop: Some(stop),
-            sender: if poolable { Some(sender) } else { None },
-            // Keep `recycle_tx` alive until response EOF or drop so the
-            // background connection task never exits early on `Connection: close`.
-            recycle_tx: Some(recycle_tx),
-            poolable,
-            req_clean_eof,
-            req_aborted,
-        };
-        Ok(response.map(|body| {
-            Body::new(LeasedBody {
-                inner: Body::new(body),
-                lease: Some(lease),
-                deadline: Box::pin(sleep_until(max_deadline)),
-            })
-        }))
+                Err(_) => {
+                    let _ = stop.send(());
+                    self.evict_all_idle_connections();
+                    eprintln!(
+                        "[sandproof-internal-rpc] stream_request_err from_pool={from_pool} stage=send_request_timeout err={:?}",
+                        TransportError::Deadline
+                    );
+                    return Err(TransportError::Deadline);
+                }
+            };
+            let status = response.status();
+            let reject_pool = !status.is_success();
+            let poolable = !reject_pool
+                && !super::response_requests_close(response.version(), response.headers());
+            let lease = StreamLease {
+                _permit: permit,
+                _route: route_lease,
+                stop: Some(stop),
+                sender: if poolable { Some(sender) } else { None },
+                // Keep `recycle_tx` alive until response EOF or drop so the
+                // background connection task never exits early on `Connection: close`.
+                recycle_tx: Some(recycle_tx),
+                poolable,
+                req_clean_eof,
+                req_aborted,
+            };
+            return Ok(response.map(|body| {
+                Body::new(LeasedBody {
+                    inner: Body::new(body),
+                    lease: Some(lease),
+                    deadline: Box::pin(sleep_until(max_deadline)),
+                })
+            }));
+        }
     }
 
     async fn checkout_stream_connection(
@@ -515,7 +509,7 @@ impl InternalClient {
             {
                 return Some((entry.sender, entry.connection, entry.probe));
             }
-            if entry.probe.probe() == super::SocketProbe::Dead {
+            if entry.probe.probe() != super::SocketProbe::IdleAlive {
                 self.evict_all_idle_connections();
                 return None;
             }
@@ -561,6 +555,72 @@ impl InternalClient {
             .map_err(|_| TransportError::Communication)?;
         Ok((sender, Box::pin(connection), probe))
     }
+}
+
+fn spawn_stream_connection_driver(
+    mut connection: super::StreamHttp1Connection,
+    probe: super::SocketProbeHandle,
+    pool_ref: Arc<super::StreamConnectionPool>,
+    permit: Arc<OwnedSemaphorePermit>,
+    route_lease: Arc<dyn Send + Sync>,
+    max_deadline: Instant,
+) -> (
+    oneshot::Sender<()>,
+    oneshot::Sender<http1::SendRequest<Body>>,
+) {
+    let (stop, mut shutdown) = oneshot::channel::<()>();
+    let (recycle_tx, mut recycle_rx) = oneshot::channel::<http1::SendRequest<Body>>();
+    tokio::spawn(async move {
+        let _permit = permit;
+        let _route = route_lease;
+        let mut probe = Some(probe);
+        let mut conn_done = false;
+        loop {
+            tokio::select! {
+                biased;
+                recycled = &mut recycle_rx => {
+                    if let Ok(mut sender) = recycled
+                        && !conn_done
+                        && let Some(probe_ref) = probe.as_ref()
+                        && is_stream_connection_alive(&mut sender, &mut connection, probe_ref).await
+                        && pool_ref.max_size > 0
+                        && let Ok(mut guard) = pool_ref.idle.lock()
+                    {
+                        let now = Instant::now();
+                        super::StreamConnectionPool::evict_expired(
+                            &mut guard,
+                            now,
+                            pool_ref.idle_timeout,
+                        );
+                        while guard.len() >= pool_ref.max_size {
+                            guard.pop_front();
+                        }
+                        if let Some(probe) = probe.take() {
+                            guard.push_back(super::PooledStreamConnection {
+                                sender,
+                                connection,
+                                probe,
+                                last_used: now,
+                            });
+                        }
+                    }
+                    break;
+                }
+                _ = &mut shutdown => break,
+                _ = &mut connection, if !conn_done => {
+                    conn_done = true;
+                    probe.take();
+                    // Keep task alive until response body drops/finishes so
+                    // hyper completes reading any buffered final chunk on
+                    // `Connection: close` responses instead of IncompleteMessage.
+                }
+                () = sleep_until(max_deadline) => break,
+            }
+        }
+        // Any unrecycled/errored/timed-out/cancelled connection is dropped
+        // before releasing the call permit.
+    });
+    (stop, recycle_tx)
 }
 
 async fn is_stream_connection_alive(

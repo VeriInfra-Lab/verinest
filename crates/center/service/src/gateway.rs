@@ -941,7 +941,10 @@ fn finalize_dispatch_response(
             admission_limit_429("host transport admission limit reached")
         }
         Err(TransportError::Rejected) => response(StatusCode::UNAUTHORIZED),
-        Err(_) => response(StatusCode::BAD_GATEWAY),
+        Err(err) => {
+            eprintln!("[sandproof-gateway] center_gateway_502 err={err:?}");
+            response(StatusCode::BAD_GATEWAY)
+        }
     }
 }
 
