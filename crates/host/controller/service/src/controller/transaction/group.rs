@@ -435,6 +435,29 @@ fn current_inputs_since(
     .map_err(Into::into)
 }
 
+fn current_checkpoint_tail_usage(tx: &WorldTransaction<'_>) -> Result<(u64, u64), JournalError> {
+    let cut: i64 = tx.query_row(
+        "SELECT input_cut FROM controller_checkpoint WHERE id = 1",
+        [],
+        |row| row.get(0),
+    )?;
+    tx.query_row(
+        "SELECT count(*), coalesce(sum(length(input_json)), 0) FROM controller_inputs WHERE sequence > ?1",
+        [cut],
+        |row| {
+            let count: i64 = row.get(0)?;
+            let bytes: i64 = row.get(1)?;
+            Ok((
+                u64::try_from(count)
+                    .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, count))?,
+                u64::try_from(bytes)
+                    .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(1, bytes))?,
+            ))
+        },
+    )
+    .map_err(Into::into)
+}
+
 #[allow(clippy::too_many_lines)]
 fn run_op_in_tx<E>(
     op: &GroupWriteOp<E>,
@@ -677,6 +700,9 @@ pub(crate) struct GroupCommitJournal<
     readers: Arc<WalReadService>,
     on_post_commit: PostCommitCallback,
     physical_commits: AtomicU64,
+    wal_bytes_since_checkpoint: AtomicU64,
+    #[cfg(test)]
+    exclusive_acquires: AtomicU64,
 }
 
 impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCommitJournal<E> {
@@ -685,6 +711,11 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
         readers: Arc<WalReadService>,
         on_post_commit: PostCommitCallback,
     ) -> Self {
+        let initial_wal_bytes = journal
+            .committed_world
+            .wal_checkpoint_state()
+            .get()
+            .bytes_since_checkpoint;
         Self {
             queue: Mutex::new(GroupQueue {
                 writer_active: false,
@@ -702,7 +733,19 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
             readers,
             on_post_commit,
             physical_commits: AtomicU64::new(0),
+            wal_bytes_since_checkpoint: AtomicU64::new(initial_wal_bytes),
+            #[cfg(test)]
+            exclusive_acquires: AtomicU64::new(0),
         }
+    }
+
+    pub(crate) fn wal_bytes_since_checkpoint(&self) -> u64 {
+        self.wal_bytes_since_checkpoint.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn exclusive_acquire_count(&self) -> u64 {
+        self.exclusive_acquires.load(Ordering::Relaxed)
     }
 
     pub(crate) fn set_crash_hook(&self, hook: Option<CrashHook>) {
@@ -1067,6 +1110,8 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
             )
         };
         self.readers.begin_commit(next_gen);
+        #[cfg(test)]
+        self.exclusive_acquires.fetch_add(1, Ordering::Relaxed);
         let journal = leader_guard.journal.take();
         leader_guard.armed = false;
         Ok(ExclusiveJournalGuard {
@@ -1077,6 +1122,50 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
             before_epoch,
             before_wal_hdr_restarts,
         })
+    }
+
+    /// Non-blocking exclusive acquisition used by idle background WAL
+    /// checkpointing so it never inserts a `QueueEntry::Exclusive` barrier
+    /// into an active `GroupCommitJournal` burst.
+    pub(crate) fn try_acquire_exclusive(
+        &self,
+    ) -> Result<Option<ExclusiveJournalGuard<'_, E>>, JournalError> {
+        let (next_gen, journal) = {
+            let mut queue = self
+                .queue
+                .lock()
+                .map_err(|_| JournalError::ControllerBusy)?;
+            if queue.writer_active || !queue.pending.is_empty() {
+                return Ok(None);
+            }
+            let Some(journal) = queue.journal.take() else {
+                return Ok(None);
+            };
+            queue.writer_active = true;
+            let commit_gen = queue.next_commit_gen;
+            queue.next_commit_gen = queue.next_commit_gen.saturating_add(1);
+            (commit_gen, journal)
+        };
+        let (before_changes, before_epoch, before_wal_hdr_restarts) = (
+            journal.journal.connection.total_changes(),
+            journal.active_host_epoch.clone(),
+            journal
+                .committed_world
+                .wal_checkpoint_state()
+                .get()
+                .wal_hdr_restarts,
+        );
+        self.readers.begin_commit(next_gen);
+        #[cfg(test)]
+        self.exclusive_acquires.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(ExclusiveJournalGuard {
+            group: self,
+            journal: Some(journal),
+            next_gen,
+            before_changes,
+            before_epoch,
+            before_wal_hdr_restarts,
+        }))
     }
 
     fn alloc_commit_gen(&self) -> u64 {
@@ -1196,6 +1285,14 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
             } else if matches!(res, Err(JournalError::CorruptStore)) {
                 self.readers.mark_poisoned();
             }
+            self.wal_bytes_since_checkpoint.store(
+                journal
+                    .committed_world
+                    .wal_checkpoint_state()
+                    .get()
+                    .bytes_since_checkpoint,
+                Ordering::Relaxed,
+            );
             res
         })();
         if let Err(err) = prep_result {
@@ -1245,22 +1342,34 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
                 Err(err) => break 'tx_block BatchPhaseResult::BeginErr(err, participants),
             };
 
-            let (part_max_inputs, part_max_bytes, avail_tail_inputs, avail_tail_bytes) =
-                match tx.cached_static_config().cloned() {
-                    Some(cfg) => {
-                        let cap = cfg.maintenance.capacity.as_ref();
-                        let p_in = cap.map_or(u64::MAX, |c| c.max_transaction_inputs);
-                        let p_bytes = cap.map_or(u64::MAX, |c| c.max_transaction_bytes);
-                        let (tail_c, tail_b) = journal
-                            .committed_world
-                            .tail_summary(tx.start_changes)
-                            .map_or((0, 0), |t| (t.count, t.bytes));
-                        let avail_in = cfg.maintenance.max_tail_inputs.saturating_sub(tail_c);
-                        let avail_b = cfg.maintenance.max_tail_bytes.saturating_sub(tail_b);
-                        (p_in, p_bytes, avail_in, avail_b)
-                    }
-                    None => (u64::MAX, u64::MAX, u64::MAX, u64::MAX),
-                };
+            let (
+                has_capacity_policy,
+                part_max_inputs,
+                part_max_bytes,
+                avail_tail_inputs,
+                avail_tail_bytes,
+            ) = match tx.cached_static_config().cloned() {
+                Some(cfg) => {
+                    let cap = cfg.maintenance.capacity.as_ref();
+                    let p_in = cap.map_or(u64::MAX, |c| c.max_transaction_inputs);
+                    let p_bytes = cap.map_or(u64::MAX, |c| c.max_transaction_bytes);
+                    let (tail_c, tail_b) =
+                        match journal.committed_world.tail_summary(tx.start_changes) {
+                            Some(t) => (t.count, t.bytes),
+                            None => match current_checkpoint_tail_usage(&tx) {
+                                Ok(v) => v,
+                                Err(err) => {
+                                    drop(tx);
+                                    break 'tx_block BatchPhaseResult::BeginErr(err, participants);
+                                }
+                            },
+                        };
+                    let avail_in = cfg.maintenance.max_tail_inputs.saturating_sub(tail_c);
+                    let avail_b = cfg.maintenance.max_tail_bytes.saturating_sub(tail_b);
+                    (cap.is_some(), p_in, p_bytes, avail_in, avail_b)
+                }
+                None => (false, u64::MAX, u64::MAX, u64::MAX, u64::MAX),
+            };
 
             if batch_len > 1 {
                 tx.set_batch_tail_headroom(avail_tail_inputs, avail_tail_bytes);
@@ -1310,8 +1419,25 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
                     }
                 }
             } else {
+                let mut batch_in = 0_u64;
+                let mut batch_b = 0_u64;
                 let mut iter = participants.into_iter();
                 while let Some(p) = iter.next() {
+                    // Guarantee every subsequent participant enters its
+                    // savepoint with the same full per-transaction tail
+                    // headroom `(part_max_inputs, part_max_bytes)` that
+                    // `prepare_write_with_hook` reserves for a standalone tx,
+                    // deferring overflow cleanly so `require_input_room` never
+                    // raises spurious `MaintenanceCapacity` mid-batch.
+                    if has_capacity_policy
+                        && !succeeded.is_empty()
+                        && (avail_tail_inputs.saturating_sub(batch_in) < part_max_inputs
+                            || avail_tail_bytes.saturating_sub(batch_b) < part_max_bytes)
+                    {
+                        deferred.push(p);
+                        deferred.extend(iter);
+                        break;
+                    }
                     let part_input_start = match allocators::input_high_water(&tx) {
                         Ok(v) => v,
                         Err(err) => {
@@ -1406,6 +1532,8 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
                             });
                             break;
                         }
+                        batch_in = b_in;
+                        batch_b = b_b;
                         staged.observed_prior_mutation = batch_had_mutation;
                         if staged.mutated {
                             batch_had_mutation = true;
@@ -1598,6 +1726,14 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
                 deferred,
             } => {
                 self.physical_commits.fetch_add(1, Ordering::Relaxed);
+                self.wal_bytes_since_checkpoint.store(
+                    journal
+                        .committed_world
+                        .wal_checkpoint_state()
+                        .get()
+                        .bytes_since_checkpoint,
+                    Ordering::Relaxed,
+                );
                 match journal.build_projection(next_gen) {
                     Ok(proj) => self.readers.publish_projection(proj),
                     Err(_) => self.readers.mark_poisoned(),
@@ -1793,6 +1929,14 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> Drop
             if wrote_sql {
                 self.group.physical_commits.fetch_add(1, Ordering::Relaxed);
             }
+            self.group.wal_bytes_since_checkpoint.store(
+                journal
+                    .committed_world
+                    .wal_checkpoint_state()
+                    .get()
+                    .bytes_since_checkpoint,
+                Ordering::Relaxed,
+            );
             let epoch_changed = journal.active_host_epoch != self.before_epoch;
             let wal_hdr_changed = journal
                 .committed_world

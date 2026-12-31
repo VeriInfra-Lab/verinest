@@ -26,6 +26,38 @@ use sandproof_protocol::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 
+pub(in crate::controller) fn pending_material_sandboxes_in_conn(
+    connection: &rusqlite::Connection,
+    world: &sandbox_controller_core::World,
+) -> Result<Vec<sandbox_controller_core::SandboxId>, JournalError> {
+    let Some(sources) = codec::load(connection)? else {
+        return Ok(Vec::new());
+    };
+    let mut sandboxes = std::collections::BTreeSet::new();
+    for record in &sources.records {
+        let sandbox = record.source_sandbox();
+        let Some(row) = world.sandbox_record(sandbox) else {
+            continue;
+        };
+        if sandboxes.contains(&sandbox) {
+            continue;
+        }
+        let needs_capture_end =
+            record.full_capture().is_some() && (!record.capture_has_end() || row.terminal);
+        if needs_capture_end
+            || retirement::record_needs_retirement_in_conn(
+                connection,
+                world,
+                &sources.records,
+                record,
+            )?
+        {
+            sandboxes.insert(sandbox);
+        }
+    }
+    Ok(sandboxes.into_iter().collect())
+}
+
 pub(in crate::controller) fn retire_unadmitted(
     connection: &rusqlite::Connection,
     world: &sandbox_controller_core::World,

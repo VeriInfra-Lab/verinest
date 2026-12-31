@@ -17,12 +17,13 @@ impl<H: ControllerHost> ControllerApplication<H> {
         &self,
         node: &NodeIdentity,
     ) -> Result<Vec<AcceptedLifecycleIntent>, crate::JournalError> {
-        let inner = self
-            .lock_exclusive()
+        let mut pending = self.readers.lifecycle_pending_resumes(node)?;
+        let runtime = self
+            .runtime
+            .lock()
             .map_err(|_| crate::JournalError::ControllerBusy)?;
-        let mut pending = inner.journal.lifecycle_pending_resumes(node)?;
         pending.retain(|intent| {
-            !inner
+            !runtime
                 .active_sessions
                 .contains(intent.request.binding.session.as_protocol_id().as_str())
         });

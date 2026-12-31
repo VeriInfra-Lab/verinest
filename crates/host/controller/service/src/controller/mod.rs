@@ -40,7 +40,7 @@ mod private_build;
 mod promote_journal;
 pub use promote_journal::{PromoteBindingMetadata, PromoteJournalError};
 mod read_service;
-pub(crate) use read_service::{CommittedProjection, WalReadService};
+pub(crate) use read_service::{CapacityUsageReadError, CommittedProjection, WalReadService};
 mod registry;
 mod storage;
 mod transaction;

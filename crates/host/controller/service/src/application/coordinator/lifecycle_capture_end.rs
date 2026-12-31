@@ -6,26 +6,38 @@ use sandproof_protocol::lifecycle::AuthenticatedCenterContext;
 
 impl<H: ControllerHost> ControllerApplication<H> {
     pub(super) fn maintain_lifecycle_materials(&self) -> Result<(), ApplicationError> {
-        let (sandboxes, host) = {
-            let inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
-            if inner
-                .journal
-                .lifecycle_inbox_configuration()
-                .map_err(map_journal)?
-                .is_none()
-            {
-                return Ok(());
-            }
-            let values = inner
-                .journal
-                .world()
-                .map_err(map_journal)?
-                .sandbox_records()
-                .iter()
-                .map(|(sandbox, _)| *sandbox)
-                .collect::<Vec<_>>();
-            (values, std::sync::Arc::clone(inner.host))
-        };
+        // Fast lock-free + read-pool filter: skip `lock_exclusive()` completely
+        // when there is no `source_work` or no sandbox with pending capture-end
+        // / material-retirement obligations (zero `Exclusive` barriers during
+        // `K=64` Fork bursts). Fall back to the original exclusive path only if
+        // `WalReadService` is unavailable (e.g., legacy non-bounded test store
+        // or poisoned state that must surface through `lock_exclusive()`).
+        let (sandboxes, host) =
+            if let Ok(values) = self.readers.pending_lifecycle_material_sandboxes() {
+                if values.is_empty() {
+                    return Ok(());
+                }
+                (values, std::sync::Arc::clone(&self.host))
+            } else {
+                let inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
+                if inner
+                    .journal
+                    .lifecycle_inbox_configuration()
+                    .map_err(map_journal)?
+                    .is_none()
+                {
+                    return Ok(());
+                }
+                let values = inner
+                    .journal
+                    .world()
+                    .map_err(map_journal)?
+                    .sandbox_records()
+                    .iter()
+                    .map(|(sandbox, _)| *sandbox)
+                    .collect::<Vec<_>>();
+                (values, std::sync::Arc::clone(inner.host))
+            };
         for sandbox in sandboxes {
             {
                 let Ok(_active) = self.acquire_sandbox(sandbox) else {

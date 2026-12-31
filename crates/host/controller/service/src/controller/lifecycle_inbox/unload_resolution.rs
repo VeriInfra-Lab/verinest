@@ -23,7 +23,7 @@ pub(in crate::controller) enum UnloadResolution {
     },
 }
 impl UnloadResolution {
-    pub(super) fn result(&self) -> Option<&CurrentReadyFacts> {
+    pub(in crate::controller) fn result(&self) -> Option<&CurrentReadyFacts> {
         match self {
             Self::BeforeAdmission { result, .. } => result.as_ref(),
             Self::AfterCapture { facts } => Some(facts),

@@ -12,7 +12,7 @@ mod validation;
 mod window;
 pub use audit::{InternalNativeAudit, LifecycleAudit, LifecycleAuditOperation};
 mod model;
-mod pending;
+pub(in crate::controller) mod pending;
 mod readiness;
 mod recording;
 mod refusal;

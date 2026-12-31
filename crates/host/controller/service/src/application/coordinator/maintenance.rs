@@ -163,6 +163,35 @@ pub(super) fn maintain_locked<H: ControllerHost>(
 }
 
 impl<H: ControllerHost> ControllerApplication<H> {
+    pub(super) fn projection_needs_maintenance(
+        proj: &crate::controller::CommittedProjection,
+        now: u64,
+    ) -> bool {
+        let Some(state) = proj.world.maintenance_state() else {
+            return true;
+        };
+        let effective_now = now.max(state.time_floor());
+        if state
+            .retained_results()
+            .iter()
+            .any(|(_, result)| result.expires_at <= effective_now)
+        {
+            return true;
+        }
+        if proj.host_slots.iter().any(|(context, phase)| {
+            *phase != core::maintenance::slots::HostSlotPhase::Free
+                && super::execution::runtime_resources_reclaimed(
+                    &proj.world,
+                    context.binding.sandbox,
+                )
+        }) {
+            return true;
+        }
+        proj.world.sandbox_records().iter().any(|(sandbox, row)| {
+            row.terminal && super::execution::runtime_resources_reclaimed(&proj.world, *sandbox)
+        })
+    }
+
     /// Run one bounded maintenance pass using the trusted service clock and
     /// host evidence. Ordinary SDK create and raw public input are unchanged.
     /// # Errors
@@ -170,6 +199,36 @@ impl<H: ControllerHost> ControllerApplication<H> {
     /// commits abort the pass.
     pub fn maintain(&self) -> Result<MaintenanceReport, ApplicationError> {
         self.maintain_lifecycle_materials()?;
+        let now = u64::try_from(self.clock.now_ms()?).map_err(|_| ApplicationError::Busy)?;
+        if let Ok(proj) = self.readers.projection()
+            && let Some(cap) = proj.static_config.maintenance.capacity.as_ref()
+            && !Self::projection_needs_maintenance(&proj, now)
+        {
+            let tracked_data_sandboxes = {
+                let mut rt = self.runtime.lock().map_err(|_| ApplicationError::Busy)?;
+                super::recovery::prune_drained_data_routes_runtime(&mut rt);
+                rt.data_revocations
+                    .keys()
+                    .chain(rt.data_drains.keys())
+                    .copied()
+                    .collect::<BTreeSet<_>>()
+                    .len()
+            };
+            // Only attempt an idle WAL checkpoint when there are uncheckpointed
+            // writes (or `-wal` exceeds half `max_wal_bytes`) AND the writer is
+            // genuinely idle — never enqueuing a `QueueEntry::Exclusive` barrier
+            // into an active `GroupCommitJournal` burst.
+            let needs_wal_checkpoint = self.writer.wal_bytes_since_checkpoint() > 0
+                || self.readers.wal_file_len() >= cap.max_wal_bytes / 2;
+            if needs_wal_checkpoint && let Ok(Some(mut guard)) = self.writer.try_acquire_exclusive()
+            {
+                let _ = guard.checkpoint_wal_idle();
+            }
+            return Ok(MaintenanceReport {
+                tracked_data_sandboxes,
+                ..MaintenanceReport::default()
+            });
+        }
         let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         let now = u64::try_from(self.clock.now_ms()?).map_err(|_| ApplicationError::Busy)?;
         let report = maintain_locked(&mut inner, now)?;
