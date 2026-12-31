@@ -79,7 +79,7 @@ fn current_claim_requires_actual_launch_cpu_domain_and_rejects_bad_sets() {
         vec![0, 0],
         vec![2, 1],
         vec![8192],
-        (0..257).collect(),
+        (0..2049).collect(),
     ] {
         let invalid = ProcessRecord {
             launch_cpu_domain: domain,
