@@ -1016,6 +1016,9 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
                     }
                     let wait = deadline.saturating_duration_since(now);
                     let Ok((g, timeout)) = self.queue_cv.wait_timeout(queue, wait) else {
+                        for p in &batch {
+                            p.deliver_if_pending(JournalError::ControllerBusy);
+                        }
                         return Err(GroupWriteError::Journal(JournalError::ControllerBusy));
                     };
                     queue = g;
@@ -1069,6 +1072,9 @@ impl<E: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send> GroupCom
                     }
                     let wait = deadline.saturating_duration_since(now);
                     let Ok((g, timeout)) = self.queue_cv.wait_timeout(queue, wait) else {
+                        for p in &batch {
+                            p.deliver_if_pending(JournalError::ControllerBusy);
+                        }
                         return Err(GroupWriteError::Journal(JournalError::ControllerBusy));
                     };
                     queue = g;
