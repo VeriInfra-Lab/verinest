@@ -336,6 +336,22 @@ fn find<'a>(
     Ok(record)
 }
 
+pub(super) fn record_needs_retirement_in_conn(
+    connection: &rusqlite::Connection,
+    world: &core::World,
+    records: &[SourceWorkRecord],
+    record: &SourceWorkRecord,
+) -> Result<bool, JournalError> {
+    if record.capture.is_none() || is_settled(record) {
+        return Ok(false);
+    }
+    validate_source_identity(connection, world, record)?;
+    if record.retirement.is_some() {
+        return Ok(true);
+    }
+    Ok(closure::eligible(connection, world, records, record)?.is_some())
+}
+
 impl ControllerJournal {
     /// Original material questions, from terminal cleanup or a durable successor.
     /// # Errors

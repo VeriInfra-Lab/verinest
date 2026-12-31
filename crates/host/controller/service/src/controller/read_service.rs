@@ -12,31 +12,42 @@
 
 use super::lifecycle_inbox::{
     Inbox, LifecycleCreateObservation, LifecycleWorkState, ReadyCandidate,
+    audit::{LifecycleCapacitySlots, decide_lifecycle_capacity_slots},
+    pending::unload_execution_committed_locally,
 };
 use super::transaction::StaticStoreConfig;
 use super::{
-    ControllerJournal, HostEvidence, HostSlotContext, admission, allocators, bounded,
-    data_credentials, lifecycle_inbox, workflow_tx, workflow_tx::TransactionInputBudget,
+    ControllerJournal, HostEvidence, HostSlotContext, admission, admission_usage, allocators,
+    bounded, data_credentials, identity, lifecycle_inbox, workflow_tx,
+    workflow_tx::TransactionInputBudget,
 };
-use crate::{CreateOptions, JournalError, Lifetime};
+use crate::{AdmissionError, BoundedHostConfig, CreateOptions, JournalError, Lifetime};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction};
 use sandbox_controller_core as core;
 use sandproof_protocol::{
     WorkReceipt,
-    internal::NodeIdentity,
+    internal::{NodeIdentity, lifecycle::Resources},
     lifecycle::{
         AcceptedLifecycleIntent, AuthenticatedCenterContext, LifecycleOperation, SessionId,
     },
 };
 use serde::de::DeserializeOwned;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const INITIAL_READ_POOL_SIZE: usize = 4;
-const MAX_READ_POOL_SIZE: usize = 8;
-const PROJECTION_HISTORY_CAP: usize = 32;
+const MAX_READ_POOL_SIZE: usize = 16;
+const PROJECTION_HISTORY_CAP: usize = 128;
+const MAX_READER_RETRIES: usize = 256;
+const READER_RETRY_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(crate) enum CapacityUsageReadError {
+    Journal(JournalError),
+    Admission(AdmissionError),
+    ConfigChanged,
+}
 
 pub(crate) type PrepareExecutionDetails = (
     CreateOptions,
@@ -55,6 +66,7 @@ pub(crate) struct CommittedProjection {
     pub(crate) active_host_epoch: Option<crate::capture::HostEpochObservation>,
     pub(crate) host_slots: Arc<Vec<(HostSlotContext, core::maintenance::slots::HostSlotPhase)>>,
     pub(crate) lifetimes: Arc<BTreeMap<core::SandboxId, Lifetime>>,
+    pub(crate) has_source_work: bool,
     pub(crate) input_high_water: u64,
     pub(crate) writer_commit_gen: u64,
 }
@@ -113,17 +125,57 @@ pub(super) fn read_inbox_sha256(connection: &Connection) -> Result<Option<[u8; 3
     }
 }
 
+fn read_has_source_work(connection: &Connection) -> Result<bool, JournalError> {
+    let exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='controller_source_work_records')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Ok(false);
+    }
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM controller_source_work_records WHERE work_key IS NOT NULL)",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+type LifetimeSqlRow = (String, i64, i64, Option<i64>, i64, i64);
+
 fn read_all_lifetimes(
     connection: &Connection,
     namespace: &str,
     world: &core::World,
 ) -> Result<BTreeMap<core::SandboxId, Lifetime>, JournalError> {
+    if world.sandbox_records().is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut rows: HashMap<String, LifetimeSqlRow> = HashMap::new();
+    let mut stmt = connection.prepare(
+        "SELECT sandbox_id, owner_id, deadline_ms, disk_bytes, started_at_ms, max_deadline_ms, startup_deadline_ms FROM sandbox_lifetimes",
+    )?;
+    let mut query = stmt.query([])?;
+    while let Some(row) = query.next()? {
+        rows.insert(
+            row.get(0)?,
+            (
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+            ),
+        );
+    }
     let mut map = BTreeMap::new();
     for (sandbox, record) in world.sandbox_records() {
-        if let Some(lifetime) =
-            admission::read_lifetime(connection, namespace, *sandbox, record.owner)
-                .map_err(|_| JournalError::CorruptStore)?
-        {
+        let id = identity::sandbox_id(namespace, *sandbox)?;
+        if let Some(stored) = rows.remove(id.as_str()) {
+            let expected_owner = identity::owner_id(record.owner)?;
+            let lifetime = admission::lifetime_from_row(expected_owner.as_str(), stored)
+                .map_err(|_| JournalError::CorruptStore)?;
             map.insert(*sandbox, lifetime);
         }
     }
@@ -147,12 +199,27 @@ impl ControllerJournal {
         } else {
             None
         };
-        let host_slots = Arc::new(self.host_slot_inventory()?);
+        let contexts =
+            bounded::validate_contexts(&self.journal.connection, &world, &static_config.host)?;
+        let host_slots = Arc::new(
+            contexts
+                .into_iter()
+                .map(|context| {
+                    let phase = world
+                        .maintenance_state()
+                        .and_then(|state| state.host_slot(context.position))
+                        .ok_or(JournalError::CorruptStore)?
+                        .phase;
+                    Ok((context, phase))
+                })
+                .collect::<Result<Vec<_>, JournalError>>()?,
+        );
         let lifetimes = Arc::new(read_all_lifetimes(
             &self.journal.connection,
             &self.namespace,
             &world,
         )?);
+        let has_source_work = read_has_source_work(&self.journal.connection)?;
         let input_high_water = allocators::input_high_water(&self.journal.connection)?;
         self.committed_world
             .check_identity(&self.journal.connection)?;
@@ -164,6 +231,7 @@ impl ControllerJournal {
             active_host_epoch: self.active_host_epoch.clone(),
             host_slots,
             lifetimes,
+            has_source_work,
             input_high_water,
             writer_commit_gen,
         }))
@@ -374,6 +442,14 @@ impl WalReadService {
         }
     }
 
+    /// Current `-wal` file length in bytes (0 if absent), read without writer locks.
+    pub(crate) fn wal_file_len(&self) -> u64 {
+        let Some(path) = self.db_path.to_str().filter(|p| !p.is_empty()) else {
+            return 0;
+        };
+        std::fs::metadata(format!("{path}-wal")).map_or(0, |meta| meta.len())
+    }
+
     /// Return the latest immutable `Arc<CommittedProjection>` with **0 SQL
     /// queries** and **0 writer lock wait**.
     pub(crate) fn projection(&self) -> Result<Arc<CommittedProjection>, JournalError> {
@@ -474,11 +550,31 @@ impl WalReadService {
         reader: &mut PooledReader,
         f: &mut impl FnMut(&Transaction<'_>, &CommittedProjection) -> Result<R, JournalError>,
     ) -> (Result<R, JournalError>, bool) {
-        for attempt in 0..64 {
+        let retry_deadline = Instant::now() + READER_RETRY_TIMEOUT;
+        for attempt in 0..MAX_READER_RETRIES {
             let (start_in_flight, start_pub) = {
-                let Ok(guard) = self.projection_state.lock() else {
+                let Ok(mut guard) = self.projection_state.lock() else {
                     return (Err(JournalError::ControllerBusy), true);
                 };
+                // Avoid opening a WAL read transaction (and pinning WAL frames)
+                // while an in-flight commit that may preserve `(hw, inbox_sha)`
+                // would force a miss anyway.
+                while guard.in_flight_commit_gen > guard.published_commit_gen
+                    && guard.in_flight_may_preserve_hw_sha
+                    && !guard.poisoned
+                {
+                    let now = Instant::now();
+                    if now >= retry_deadline {
+                        return (Err(JournalError::ControllerBusy), true);
+                    }
+                    let Ok((next, _)) = self
+                        .projection_cv
+                        .wait_timeout(guard, retry_deadline.saturating_duration_since(now))
+                    else {
+                        return (Err(JournalError::ControllerBusy), true);
+                    };
+                    guard = next;
+                }
                 if guard.poisoned {
                     return (Err(JournalError::CorruptStore), true);
                 }
@@ -564,9 +660,11 @@ impl WalReadService {
                     //   (b) `start_pub` has not been evicted from `history`, AND
                     //   (c) `(hw, observed_inbox_sha)` uniquely matches a single
                     //       projection in `history` with `writer_commit_gen >= start_pub`
-                    //       (so same-`(hw, sha)` commits like `data_credentials` /
-                    //       `source_work` can NEVER bind `last_writer_gen` ahead of
-                    //       `tx`'s actual SQLite snapshot or mismatch `proj`).
+                    //       (because `tx` began strictly after `start_pub` committed,
+                    //       SQLite WAL snapshot isolation guarantees `tx` cannot
+                    //       observe any snapshot older than `start_pub`, while
+                    //       same-`(hw, sha)` commits at `>= start_pub` still refuse
+                    //       ambiguity cleanly).
                     let can_match_history = (guard.in_flight_commit_gen
                         == guard.published_commit_gen
                         || !guard.in_flight_may_preserve_hw_sha)
@@ -576,12 +674,13 @@ impl WalReadService {
                             .is_some_and(|oldest| oldest.writer_commit_gen <= start_pub);
                     let mut unique_match: Option<Arc<CommittedProjection>> = None;
                     if can_match_history {
-                        let mut matching_all = guard.history.iter().filter(|p| {
-                            p.input_high_water == hw && p.inbox_sha256 == observed_inbox_sha
+                        let mut matching_since_start = guard.history.iter().filter(|p| {
+                            p.writer_commit_gen >= start_pub
+                                && p.input_high_water == hw
+                                && p.inbox_sha256 == observed_inbox_sha
                         });
-                        if let Some(first) = matching_all.next()
-                            && matching_all.next().is_none()
-                            && first.writer_commit_gen >= start_pub
+                        if let Some(first) = matching_since_start.next()
+                            && matching_since_start.next().is_none()
                         {
                             // When `reader.last_writer_gen == Some(first.writer_commit_gen)`
                             // and `dv != reader.last_data_version` during an overlapping
@@ -609,7 +708,14 @@ impl WalReadService {
                         while guard.in_flight_commit_gen > guard.published_commit_gen
                             && !guard.poisoned
                         {
-                            let Ok(next) = self.projection_cv.wait(guard) else {
+                            let now = Instant::now();
+                            if now >= retry_deadline {
+                                return (Err(JournalError::ControllerBusy), true);
+                            }
+                            let Ok((next, _)) = self
+                                .projection_cv
+                                .wait_timeout(guard, retry_deadline.saturating_duration_since(now))
+                            else {
                                 return (Err(JournalError::ControllerBusy), true);
                             };
                             guard = next;
@@ -617,7 +723,7 @@ impl WalReadService {
                         if guard.poisoned {
                             return (Err(JournalError::CorruptStore), true);
                         }
-                        if attempt + 1 < 64 {
+                        if attempt + 1 < MAX_READER_RETRIES && Instant::now() < retry_deadline {
                             continue;
                         }
                         return (Err(JournalError::ControllerBusy), true);
@@ -1009,6 +1115,325 @@ impl WalReadService {
             }
         }
         Ok(false)
+    }
+
+    pub(crate) fn lifecycle_pending_unloads(
+        &self,
+        node: &NodeIdentity,
+    ) -> Result<Vec<AcceptedLifecycleIntent>, JournalError> {
+        let proj = self.projection()?;
+        let inbox = proj.inbox.as_ref().ok_or(JournalError::UnsupportedStore)?;
+        if &inbox.config.node != node {
+            return Err(JournalError::Conflict);
+        }
+        let mut pending = Vec::new();
+        for s in &inbox.sessions {
+            if s.terminal {
+                continue;
+            }
+            let Some(e) = s.entries.iter().find(|e| {
+                e.intent.accepted_version == s.current_version
+                    && matches!(
+                        e.intent.request.operation,
+                        LifecycleOperation::Unload { .. }
+                    )
+                    && e.unload_resolution
+                        .as_ref()
+                        .is_none_or(|r| r.result().is_none())
+            }) else {
+                continue;
+            };
+            if let Some(local) = s.local {
+                let row = proj
+                    .world
+                    .sandbox_record(local.sandbox)
+                    .ok_or(JournalError::CorruptStore)?;
+                if row.owner != local.owner {
+                    return Err(JournalError::CorruptStore);
+                }
+                if unload_execution_committed_locally(
+                    row.terminal,
+                    row.phase,
+                    row.current_vm.is_some(),
+                    row.durable_snapshot.is_some(),
+                ) {
+                    continue;
+                }
+            }
+            pending.push(e.intent.clone());
+        }
+        Ok(pending)
+    }
+
+    pub(crate) fn lifecycle_pending_resumes(
+        &self,
+        node: &NodeIdentity,
+    ) -> Result<Vec<AcceptedLifecycleIntent>, JournalError> {
+        let proj = self.projection()?;
+        let inbox = proj.inbox.as_ref().ok_or(JournalError::UnsupportedStore)?;
+        if &inbox.config.node != node {
+            return Err(JournalError::Conflict);
+        }
+        let mut pending = Vec::new();
+        for session in &inbox.sessions {
+            if session.terminal || session.refusal.is_some() {
+                continue;
+            }
+            let entry = session
+                .entries
+                .iter()
+                .find(|entry| entry.intent.accepted_version == session.current_version)
+                .ok_or(JournalError::CorruptStore)?;
+            if !matches!(
+                entry.intent.request.operation,
+                LifecycleOperation::Resume { .. }
+            ) {
+                continue;
+            }
+            let local = session.local.ok_or(JournalError::CorruptStore)?;
+            let row = proj
+                .world
+                .sandbox_record(local.sandbox)
+                .ok_or(JournalError::CorruptStore)?;
+            if row.owner != local.owner {
+                return Err(JournalError::CorruptStore);
+            }
+            if !row.terminal
+                && (entry.local_operation.is_none()
+                    || (row.phase == core::Phase::Starting
+                        && row.current_operation.is_some_and(|operation| {
+                            operation.kind == core::OperationKind::Resume
+                                && Some(operation.id) == entry.local_operation
+                        })))
+            {
+                pending.push(entry.intent.clone());
+            }
+        }
+        Ok(pending)
+    }
+
+    pub(crate) fn lifecycle_running_idle_policies(
+        &self,
+        node: &NodeIdentity,
+    ) -> Result<Vec<crate::RunningIdlePolicy>, JournalError> {
+        let proj = self.projection()?;
+        let inbox = proj.inbox.as_ref().ok_or(JournalError::UnsupportedStore)?;
+        if inbox.config.node != *node {
+            return Err(JournalError::Conflict);
+        }
+        let mut results = Vec::new();
+        for session in &inbox.sessions {
+            if session.terminal || session.refusal.is_some() {
+                continue;
+            }
+            let Some(local) = session.local else {
+                continue;
+            };
+            let Some(record) = proj.world.sandbox_record(local.sandbox) else {
+                continue;
+            };
+            if record.phase != core::Phase::Running || record.terminal {
+                continue;
+            }
+            let Some(first) = session.entries.first() else {
+                continue;
+            };
+            let LifecycleOperation::Create { create, .. } = &first.intent.request.operation else {
+                continue;
+            };
+            let Ok(options) = serde_json::from_slice::<CreateOptions>(&create.options) else {
+                continue;
+            };
+            let Some(policy) = options.idle_policy else {
+                continue;
+            };
+            if policy.idle_timeout_ms == 0 {
+                continue;
+            }
+            let has_pending_intent = record.current_operation.is_some_and(|op| {
+                matches!(
+                    op.status,
+                    core::OperationStatus::Pending
+                        | core::OperationStatus::OutcomeUnknown
+                        | core::OperationStatus::Compensating(_)
+                )
+            }) || session.entries.iter().any(|entry| {
+                entry.intent.accepted_version == session.current_version
+                    && match entry.intent.request.operation {
+                        LifecycleOperation::Create { .. } | LifecycleOperation::Resume { .. } => {
+                            entry.local_operation.is_none()
+                        }
+                        LifecycleOperation::Unload { .. } => entry
+                            .unload_resolution
+                            .as_ref()
+                            .is_none_or(|r| r.result().is_none()),
+                        LifecycleOperation::Destroy {} => true,
+                        LifecycleOperation::Renew { .. } => entry.applied_deadline.is_none(),
+                    }
+            });
+            results.push(crate::RunningIdlePolicy {
+                session: session.id.clone(),
+                policy,
+                has_pending_intent,
+                generation: record.generation,
+                phase_is_running: record.phase == core::Phase::Running,
+            });
+        }
+        Ok(results)
+    }
+
+    fn capacity_slots_from_projection(
+        proj: &CommittedProjection,
+        node: &NodeIdentity,
+    ) -> Result<LifecycleCapacitySlots, JournalError> {
+        let inbox = proj.inbox.as_ref().ok_or(JournalError::UnsupportedStore)?;
+        if inbox.config.node != *node {
+            return Err(JournalError::Conflict);
+        }
+        let physical = bounded::available_positions(&proj.world, &proj.static_config.host)?;
+        let unused = inbox
+            .lanes
+            .iter()
+            .filter(|lane| {
+                lane.current_window.is_some()
+                    && !inbox
+                        .sessions
+                        .iter()
+                        .any(|session| session.retention.slot == lane.slot)
+            })
+            .count();
+        let pending_unmapped_exec = inbox
+            .sessions
+            .iter()
+            .filter(|session| !session.terminal && session.refusal.is_none())
+            .filter(|session| {
+                session.entries.iter().any(|entry| {
+                    entry.intent.accepted_version == session.current_version
+                        && match entry.intent.request.operation {
+                            LifecycleOperation::Create { .. } => session.local.is_none(),
+                            LifecycleOperation::Resume { .. } => entry.local_operation.is_none(),
+                            _ => false,
+                        }
+                })
+            })
+            .count();
+        let unused_u64 = u64::try_from(unused).map_err(|_| JournalError::CorruptStore)?;
+        let pending_u64 =
+            u64::try_from(pending_unmapped_exec).map_err(|_| JournalError::CorruptStore)?;
+        Ok(decide_lifecycle_capacity_slots(
+            physical,
+            unused_u64,
+            pending_u64,
+        ))
+    }
+
+    pub(crate) fn lifecycle_capacity_slots(
+        &self,
+        node: &NodeIdentity,
+    ) -> Result<(LifecycleCapacitySlots, BoundedHostConfig, String), JournalError> {
+        let proj = self.projection()?;
+        let slots = Self::capacity_slots_from_projection(&proj, node)?;
+        Ok((
+            slots,
+            proj.static_config.host.clone(),
+            proj.static_config.namespace.clone(),
+        ))
+    }
+
+    pub(crate) fn has_due_work(&self, now_ms: i64) -> Result<bool, AdmissionError> {
+        if now_ms < 0 {
+            return Err(AdmissionError::InvalidClock);
+        }
+        let proj = self.projection()?;
+        for (sandbox, record) in proj.world.sandbox_records() {
+            if let Some(operation) = record.current_operation
+                && record.phase == core::Phase::Starting
+                && matches!(
+                    operation.kind,
+                    core::OperationKind::Create | core::OperationKind::Resume
+                )
+                && matches!(
+                    operation.status,
+                    core::OperationStatus::Pending | core::OperationStatus::OutcomeUnknown
+                )
+            {
+                let Some(lifetime) = proj.lifetimes.get(sandbox) else {
+                    return Ok(true);
+                };
+                let deadline = if operation.kind == core::OperationKind::Resume {
+                    lifetime.deadline_ms.min(lifetime.max_deadline_ms)
+                } else {
+                    lifetime.startup_deadline_ms
+                };
+                if deadline <= now_ms {
+                    return Ok(true);
+                }
+            }
+            if record.phase != core::Phase::Destroyed {
+                let Some(lifetime) = proj.lifetimes.get(sandbox) else {
+                    return Ok(true);
+                };
+                if record.phase == core::Phase::Running && lifetime.deadline_ms <= now_ms {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn lifecycle_capacity_and_usage(
+        &self,
+        node: &NodeIdentity,
+        expected_host: &BoundedHostConfig,
+        expected_namespace: &str,
+    ) -> Result<(LifecycleCapacitySlots, Resources), CapacityUsageReadError> {
+        let mut outcome: Option<
+            Result<(LifecycleCapacitySlots, Resources), CapacityUsageReadError>,
+        > = None;
+        let reader_res = self.with_reader(|tx, proj| {
+            let slots = match Self::capacity_slots_from_projection(proj, node) {
+                Ok(v) => v,
+                Err(err) => {
+                    outcome = Some(Err(CapacityUsageReadError::Journal(err)));
+                    return Ok(());
+                }
+            };
+            if &proj.static_config.host != expected_host
+                || proj.static_config.namespace != expected_namespace
+            {
+                outcome = Some(Err(CapacityUsageReadError::ConfigChanged));
+                return Ok(());
+            }
+            match admission_usage::usage(tx, proj.namespace(), &proj.world, core::TenantId(0), true)
+            {
+                Ok((global, _)) => outcome = Some(Ok((slots, global))),
+                Err(err) => outcome = Some(Err(CapacityUsageReadError::Admission(err))),
+            }
+            Ok(())
+        });
+        if let Err(err) = reader_res {
+            return Err(CapacityUsageReadError::Journal(err));
+        }
+        outcome.unwrap_or(Err(CapacityUsageReadError::Journal(
+            JournalError::CorruptStore,
+        )))
+    }
+
+    pub(crate) fn pending_lifecycle_material_sandboxes(
+        &self,
+    ) -> Result<Vec<core::SandboxId>, JournalError> {
+        {
+            let proj = self.projection()?;
+            if proj.inbox.is_none() || !proj.has_source_work {
+                return Ok(Vec::new());
+            }
+        }
+        self.with_reader(|tx, proj| {
+            if proj.inbox.is_none() {
+                return Ok(Vec::new());
+            }
+            lifecycle_inbox::source_work::pending_material_sandboxes_in_conn(tx, &proj.world)
+        })
     }
 
     pub(crate) fn host_slot_release_pinned(

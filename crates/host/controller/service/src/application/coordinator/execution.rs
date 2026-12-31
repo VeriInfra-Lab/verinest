@@ -69,6 +69,10 @@ impl<H: ControllerHost> ControllerApplication<H> {
     /// # Errors
     /// Invalid time and uncertain storage stop the scan without dropping work.
     pub fn accept_due_work(&self) -> Result<(), ApplicationError> {
+        let now = self.clock.now_ms()?;
+        if matches!(self.readers.has_due_work(now), Ok(false)) {
+            return Ok(());
+        }
         let mut inner = self.lock_exclusive().map_err(map_journal)?;
         let now = self.clock.now_ms()?;
         let mut crashes = self.crash_injector();

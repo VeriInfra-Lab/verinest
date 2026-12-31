@@ -764,12 +764,15 @@ fn try_release_reclaimed_slot<H: ControllerHost>(
     let known_exit = lease_sc
         .is_some_and(|sc| crate::application::data_drain::lease_drained(sc, lease_unk))
         && branch_drained;
-    let host_drained =
-        !known_exit && routes_dropped && host_routes_drained(inner.host.as_ref(), &context);
     let release_pinned = inner
         .journal
         .host_slot_release_pinned(sandbox)
         .map_err(map_journal)?;
+    if release_pinned {
+        return Ok(false);
+    }
+    let host_drained =
+        !known_exit && routes_dropped && host_routes_drained(inner.host.as_ref(), &context);
     if !super::execution::permits_slot_release_drain(
         resources_reclaimed,
         watches_dropped,
@@ -825,19 +828,16 @@ fn try_release_reclaimed_slot<H: ControllerHost>(
     }
 }
 
-fn prune_drained_data_routes<H: ControllerHost>(inner: &mut Inner<'_, H>) {
-    let drained: Vec<_> = inner
+pub(super) fn prune_drained_data_routes_runtime(rt: &mut super::CoordinatorRuntime) {
+    let drained: Vec<_> = rt
         .data_revocations
         .iter()
         .filter_map(|(sandbox, signals)| {
             (signals
                 .iter()
                 .all(|sender| *sender.borrow() && sender.receiver_count() == 0)
-                && inner
-                    .data_drains
-                    .get(sandbox)
-                    .is_none_or(DataLease::drained)
-                && inner
+                && rt.data_drains.get(sandbox).is_none_or(DataLease::drained)
+                && rt
                     .restored_data_revocations
                     .get(sandbox)
                     .is_none_or(|routes| {
@@ -849,11 +849,15 @@ fn prune_drained_data_routes<H: ControllerHost>(inner: &mut Inner<'_, H>) {
         })
         .collect();
     for sandbox in drained {
-        inner.data_revocations.remove(&sandbox);
-        inner.restored_data_revocations.remove(&sandbox);
-        inner.data_drains.remove(&sandbox);
-        inner.original_data_drains.remove(&sandbox);
+        rt.data_revocations.remove(&sandbox);
+        rt.restored_data_revocations.remove(&sandbox);
+        rt.data_drains.remove(&sandbox);
+        rt.original_data_drains.remove(&sandbox);
     }
+}
+
+fn prune_drained_data_routes<H: ControllerHost>(inner: &mut Inner<'_, H>) {
+    prune_drained_data_routes_runtime(&mut inner.runtime);
 }
 
 // Recovery is serialized by ControllerApplication's mutex. The optional sandbox filter

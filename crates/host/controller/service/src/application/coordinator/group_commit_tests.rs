@@ -1972,3 +1972,552 @@ fn wal_read_service_idle_truncate_checkpoint_never_false_poisons_and_keeps_tampe
         "external tamper after TRUNCATE must still trigger CorruptStore, got {err:?}"
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn sixty_four_concurrent_fork_launches_under_maintain_and_readers_stress_gate2() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fork_64_gate2.db");
+    let state = Arc::new(Mutex::new(State {
+        epoch: TestEpoch::Matching,
+        source: Some(SourceProcessIdentity {
+            pid: 1234,
+            start_time_ticks: 5678,
+            boot_id: "fixture-boot".into(),
+        }),
+        ..State::default()
+    }));
+    // 65 sessions/slots: 1 paused Fork parent + 64 concurrent Fork children.
+    let app = Arc::new(open_sized_app_with_host(
+        &db,
+        ForkTestHost {
+            base: TestHost(Arc::clone(&state)),
+            executed: Mutex::new(Vec::new()),
+        },
+        65,
+        true,
+    ));
+    let ctx = fixture::context();
+    let node = fixture::config().node;
+    app.establish_lifecycle_host_epoch().unwrap();
+
+    // Launch + pause parent sandbox so `controller_source_work_records` carries
+    // the parent Fork snapshot record (exact Gate 2 `K=64` topology).
+    let parent_create = make_create_intent(1, "gate2-parent", "account-alpha");
+    app.record_lifecycle_intent(&parent_create, &ctx).unwrap();
+    let parent_local = app
+        .advance_lifecycle_create_with_verification(
+            &parent_create,
+            &ctx,
+            Some(fixture::fixture::template()),
+            fixture::fixture::compute(),
+            None,
+        )
+        .unwrap()
+        .local
+        .unwrap();
+    let mut parent_unload = parent_create.clone();
+    parent_unload.accepted_version = 2;
+    parent_unload.request.binding.expected = ExpectedSession::Version(1);
+    parent_unload.request.binding.key.sequence = 2.try_into().unwrap();
+    parent_unload.request.operation = LifecycleOperation::Unload {
+        source_incarnation: IncarnationId::try_from(101).unwrap(),
+        capture: 1.try_into().unwrap(),
+    };
+    app.record_lifecycle_intent(&parent_unload, &ctx).unwrap();
+    let question = app
+        .prepare_lifecycle_source_work(&parent_unload, &ctx)
+        .unwrap();
+    state.lock().unwrap().source_probe = Some(Box::new(|r| {
+        Ok(RawSourceObservation {
+            work_binding: r.work_binding,
+            resource: r.resource.clone(),
+            source: r.source.clone(),
+            configuration: br#"{"vcpu_count":1}"#.to_vec(),
+            executable_sha256: [11; 32],
+            kernel_sha256: [12; 32],
+            kernel_bytes: 100,
+            disk_bytes: 4096,
+        })
+    }));
+    let source = app
+        .observe_lifecycle_source_work(&question.work, &ctx)
+        .unwrap();
+    state.lock().unwrap().full_proposal = Some(FullCaptureWorkRequest {
+        pause: source.work.pause_request().unwrap(),
+        compatibility: VmCompatibility {
+            snapshot_format: 1,
+            tool: ContentDigest::from_sha256([1; 32]),
+            cpu: ContentDigest::from_sha256([2; 32]),
+            devices: ContentDigest::from_sha256([3; 32]),
+            image_configuration: ContentDigest::from_sha256([4; 32]),
+            writable_drives: vec![WritableDrive {
+                drive_id: "rootfs".try_into().unwrap(),
+                jail_relative_path: "rootfs.ext4".into(),
+            }],
+        },
+        state_bytes: 4096,
+        memory_bytes: 4096,
+        disk_bytes: 4096,
+        api_timeout_ms: 1000,
+        worker_timeout_ms: 1000,
+    });
+    assert!(
+        app.advance_recorded_lifecycle_unload(&parent_unload, &node)
+            .unwrap()
+    );
+    app.advance_current_workflow(parent_local.sandbox).unwrap();
+    // Run one initial maintain pass to record parent capture end (steady state before Fork wave).
+    app.maintain().unwrap();
+
+    let fork_source = {
+        let inner = app.lock_exclusive().unwrap();
+        let record = inner
+            .journal
+            .lifecycle_source_work(&node)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.source_sandbox() == parent_local.sandbox)
+            .expect("parent source work record");
+        let manifest_digest = record
+            .captured_manifest()
+            .expect("parent captured manifest");
+        ForkSnapshotSource {
+            parent_session: parent_create.request.binding.session.clone(),
+            parent_incarnation: IncarnationId::try_from(101).unwrap(),
+            capture: 1.try_into().unwrap(),
+            manifest_digest,
+        }
+    };
+
+    let fork_intents: Vec<AcceptedLifecycleIntent> = (0..64_u16)
+        .map(|i| {
+            let slot = i + 2;
+            let mut req = make_create_intent(slot, &format!("g2-fork-{i}"), "account-alpha");
+            let LifecycleOperation::Create { create, .. } = req.request.operation else {
+                panic!("create intent");
+            };
+            req.request.operation = LifecycleOperation::Create {
+                create,
+                target_incarnation: IncarnationId::try_from(300 + u64::from(i)).unwrap(),
+                fork_source: Some(fork_source.clone()),
+            };
+            req
+        })
+        .collect();
+
+    let compute = crate::templates::ComputeLimits {
+        max_vcpus_global: 128,
+        max_vcpus_per_tenant: 128,
+        max_memory_bytes_global: 64 * 1024 * 1024 * 1024,
+        max_memory_bytes_per_tenant: 64 * 1024 * 1024 * 1024,
+    };
+
+    let before_commits = app.physical_sqlite_commits();
+    let done = Arc::new(AtomicBool::new(false));
+    let observed_ok = Arc::new(AtomicUsize::new(0));
+    let busy_errors = Arc::new(AtomicUsize::new(0));
+    let capacity_errors = Arc::new(AtomicUsize::new(0));
+    let corrupt_errors = Arc::new(AtomicUsize::new(0));
+    let reader_polls = Arc::new(AtomicUsize::new(0));
+    let maintain_ticks = Arc::new(AtomicUsize::new(0));
+
+    let wave_barrier = Arc::new(Barrier::new(64));
+    let start_bg = Arc::new(Barrier::new(11));
+
+    // 2 background maintenance + scheduler-scan + health-capacity hammer threads.
+    let mut bg_handles = Vec::new();
+    for _ in 0..2 {
+        let app = Arc::clone(&app);
+        let node = node.clone();
+        let done = Arc::clone(&done);
+        let b = Arc::clone(&start_bg);
+        let ticks = Arc::clone(&maintain_ticks);
+        let busy = Arc::clone(&busy_errors);
+        let cap = Arc::clone(&capacity_errors);
+        let corrupt = Arc::clone(&corrupt_errors);
+        bg_handles.push(std::thread::spawn(move || {
+            b.wait();
+            while !done.load(Ordering::Acquire) {
+                if let Err(err) = app.maintain() {
+                    panic!("concurrent maintain() must never fail during K=64 fork wave: {err:?}");
+                }
+                if let Err(err) = app.check_internal_authority(&node) {
+                    match err {
+                        JournalError::ControllerBusy => {
+                            busy.fetch_add(1, Ordering::Relaxed);
+                        }
+                        JournalError::MaintenanceCapacity => {
+                            cap.fetch_add(1, Ordering::Relaxed);
+                        }
+                        JournalError::CorruptStore => {
+                            corrupt.fetch_add(1, Ordering::Relaxed);
+                        }
+                        other => panic!("unexpected check_internal_authority error: {other:?}"),
+                    }
+                }
+                app.accept_due_work()
+                    .expect("accept_due_work must succeed during K=64 fork wave");
+                let _ = app.lifecycle_pending_creates(&node).unwrap();
+                let _ = app.lifecycle_pending_renewals(&node).unwrap();
+                let _ = app.lifecycle_pending_unloads(&node).unwrap();
+                let _ = app.lifecycle_pending_resumes(&node).unwrap();
+                let _ = app.pending_workflows().unwrap();
+                let _ = app.cleanup_sandboxes().unwrap();
+                let _ = app.lifecycle_running_idle_policies(&node).unwrap();
+                let _ = app.internal_free_capacity(&node, compute).unwrap();
+                ticks.fetch_add(1, Ordering::Relaxed);
+                std::thread::yield_now();
+            }
+        }));
+    }
+
+    // 8 concurrent `observe_lifecycle_create` reader threads polling live intents.
+    let shared_intents = Arc::new(fork_intents.clone());
+    for reader_idx in 0..8_usize {
+        let app = Arc::clone(&app);
+        let ctx = ctx.clone();
+        let intents = Arc::clone(&shared_intents);
+        let done = Arc::clone(&done);
+        let b = Arc::clone(&start_bg);
+        let polls = Arc::clone(&reader_polls);
+        let busy = Arc::clone(&busy_errors);
+        let cap = Arc::clone(&capacity_errors);
+        let corrupt = Arc::clone(&corrupt_errors);
+        bg_handles.push(std::thread::spawn(move || {
+            b.wait();
+            let mut cursor = reader_idx * 8;
+            while !done.load(Ordering::Acquire) {
+                let intent = &intents[cursor % intents.len()];
+                cursor = cursor.wrapping_add(1);
+                match app.observe_lifecycle_create(intent, &ctx) {
+                    Ok(_) | Err(JournalError::Conflict) => {
+                        // `Conflict` is expected before that slot's intent is recorded.
+                    }
+                    Err(JournalError::ControllerBusy) => {
+                        busy.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(JournalError::MaintenanceCapacity) => {
+                        cap.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(JournalError::CorruptStore) => {
+                        corrupt.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(other) => {
+                        panic!("unexpected concurrent observe_lifecycle_create error: {other:?}")
+                    }
+                }
+                polls.fetch_add(1, Ordering::Relaxed);
+                std::thread::yield_now();
+            }
+        }));
+    }
+
+    // Release background hammer threads right as the 64-way Fork wave begins.
+    start_bg.wait();
+
+    let handles: Vec<_> = fork_intents
+        .into_iter()
+        .map(|intent| {
+            let app = Arc::clone(&app);
+            let ctx = ctx.clone();
+            let b = Arc::clone(&wave_barrier);
+            let ok_count = Arc::clone(&observed_ok);
+            let busy = Arc::clone(&busy_errors);
+            let cap = Arc::clone(&capacity_errors);
+            let corrupt = Arc::clone(&corrupt_errors);
+            let tpl = fixture::fixture::template();
+            std::thread::spawn(move || {
+                b.wait();
+                let rec = match app.record_lifecycle_intent(&intent, &ctx) {
+                    Ok(v) => v,
+                    Err(JournalError::ControllerBusy) => {
+                        busy.fetch_add(1, Ordering::Relaxed);
+                        panic!("record_lifecycle_intent hit ControllerBusy");
+                    }
+                    Err(JournalError::MaintenanceCapacity) => {
+                        cap.fetch_add(1, Ordering::Relaxed);
+                        panic!("record_lifecycle_intent hit MaintenanceCapacity");
+                    }
+                    Err(JournalError::CorruptStore) => {
+                        corrupt.fetch_add(1, Ordering::Relaxed);
+                        panic!("record_lifecycle_intent hit CorruptStore");
+                    }
+                    Err(other) => panic!("record_lifecycle_intent failed: {other:?}"),
+                };
+                assert!(rec.current && !rec.terminal);
+                b.wait();
+                let st = app
+                    .advance_lifecycle_create_with_verification(
+                        &intent,
+                        &ctx,
+                        Some(tpl),
+                        compute,
+                        None,
+                    )
+                    .expect("advance_lifecycle_create_with_verification must succeed");
+                assert!(
+                    st.local.is_some()
+                        && !matches!(st.refusal, Some(CreateRefusalReason::Capacity)),
+                    "fork child must be admitted cleanly: {st:?}"
+                );
+                let obs = app
+                    .observe_lifecycle_create(&intent, &ctx)
+                    .expect("observe_lifecycle_create must succeed after advance");
+                assert!(
+                    matches!(obs.readiness, crate::CreateReadiness::Observed(_)),
+                    "fork child must reach Observed Running: {:?}",
+                    obs.readiness
+                );
+                ok_count.fetch_add(1, Ordering::Relaxed);
+            })
+        })
+        .collect();
+
+    for h in handles {
+        h.join().unwrap();
+    }
+    done.store(true, Ordering::Release);
+    for h in bg_handles {
+        h.join().unwrap();
+    }
+
+    let delta_commits = app.physical_sqlite_commits() - before_commits;
+    let total_busy = busy_errors.load(Ordering::Relaxed);
+    let total_cap = capacity_errors.load(Ordering::Relaxed);
+    let total_corrupt = corrupt_errors.load(Ordering::Relaxed);
+    let total_polls = reader_polls.load(Ordering::Relaxed);
+    let total_maint = maintain_ticks.load(Ordering::Relaxed);
+    eprintln!(
+        "[pr16-w2-g2] K=64 Fork + concurrent maintain({total_maint}) + readers({total_polls}): commits={delta_commits}, busy={total_busy}, capacity={total_cap}, corrupt={total_corrupt}"
+    );
+    assert_eq!(observed_ok.load(Ordering::Relaxed), 64);
+    assert_eq!(total_busy, 0, "K=64 stress must produce 0 ControllerBusy");
+    assert_eq!(
+        total_cap, 0,
+        "K=64 stress must produce 0 MaintenanceCapacity"
+    );
+    assert_eq!(total_corrupt, 0, "K=64 stress must produce 0 CorruptStore");
+    assert!(
+        delta_commits <= 30,
+        "K=64 Fork under concurrent maintain + readers must coalesce into <= 30 physical SQLite commits, got {delta_commits}"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn group_commit_defers_mid_batch_tail_overflow_across_checkpoint_rotation_zero_maintenance_capacity()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("tail_defer.db");
+    let state = Arc::new(Mutex::new(State {
+        epoch: TestEpoch::Matching,
+        source: Some(SourceProcessIdentity {
+            pid: 1234,
+            start_time_ticks: 5678,
+            boot_id: "fixture-boot".into(),
+        }),
+        ..State::default()
+    }));
+
+    // Tight tail budget (`max_tail_inputs = 28`, `max_transaction_inputs = 16`,
+    // `prune_batch_rows = 8`) so 16 concurrent Create launches MUST cross the
+    // checkpoint tail limit mid-batch and trigger automatic deferral + rotation
+    // without surfacing a single spurious `MaintenanceCapacity` error.
+    let max_slots = 16_u64;
+    let mut maint = fixture::maintenance();
+    maint.max_operations_per_sandbox = 8;
+    maint.max_records = 131_072;
+    maint.max_references = 4 * 1024 * 1024;
+    maint.max_tail_inputs = 28;
+    maint.max_tail_bytes = 32 * 1024 * 1024;
+    maint.max_checkpoint_bytes = 512 * 1024 * 1024;
+    maint.prune_batch_rows = 8;
+    let cap = maint.capacity.as_mut().unwrap();
+    cap.max_live_sandboxes = max_slots;
+    cap.max_sql_rows = 200_000;
+    cap.max_sql_bytes = 2 * 1024 * 1024 * 1024;
+    cap.max_sql_value_bytes = 16 * 1024 * 1024;
+    cap.max_transaction_inputs = 16;
+    cap.max_transaction_bytes = 131_072;
+    let page_size = 4096_u64;
+    let logical = cap.max_sql_bytes + 2 * maint.max_checkpoint_bytes + 2 * maint.max_tail_bytes;
+    let total_rows = cap.max_sql_rows + 2 * maint.max_tail_inputs + 2;
+    let min_db = 8 * logical + (8 * total_rows + 64) * page_size;
+    let db_bytes = min_db.div_ceil(1024 * 1024) * 1024 * 1024 + 64 * 1024 * 1024;
+    let pages = db_bytes / page_size;
+    let frame = page_size + 24;
+    let min_wal = 32 + pages * frame + 65_536 + frame;
+    let wal_bytes = min_wal.div_ceil(1024 * 1024) * 1024 * 1024 + 64 * 1024 * 1024;
+    let frames = wal_bytes.div_ceil(frame);
+    let shm_bytes = (frames.div_ceil(4062).max(1) * 32_768).max(4 * 1024 * 1024);
+    cap.max_database_bytes = db_bytes;
+    cap.max_wal_bytes = wal_bytes;
+    cap.max_shm_bytes = shm_bytes;
+    cap.checkpoint_scratch_bytes = 2 * maint.max_checkpoint_bytes;
+    cap.max_online_storage_bytes = cap.max_database_bytes
+        + cap.max_wal_bytes
+        + cap.max_shm_bytes
+        + cap.checkpoint_scratch_bytes;
+    let reserve = cap.max_online_storage_bytes + 1000;
+    let mut host_cfg = complete_fixture::host(&db, NS, max_slots, 2 * 1024 * 1024, reserve);
+    host_cfg.maintenance.max_retained_results = max_slots * maint.max_operations_per_sandbox + 64;
+    let mut journal = ControllerJournal::open_complete(&db, NS, host_cfg, maint, 0).unwrap();
+    let mut cfg = fixture::config();
+    cfg.max_sessions = 16;
+    journal
+        .initialize_lifecycle_inbox(cfg, fixture::source_limits(), &mut NeverCrash)
+        .unwrap();
+    let mut limits = fixture::limits();
+    limits.max_active_global = max_slots;
+    limits.max_active_per_tenant = max_slots;
+    limits.cleanup_reserve_bytes = reserve;
+    limits.max_disk_bytes_global = reserve + 2 * 1024 * 1024;
+    limits.max_disk_bytes_per_tenant = 2 * 1024 * 1024;
+    let app = Arc::new(
+        ControllerApplication::new(
+            journal,
+            TestHost(state),
+            ApplicationConfig {
+                public_ipv4_enabled: false,
+                limits,
+                disk_bytes: 4096,
+                file_policy_digest: core::PolicyDigest(1),
+                cpu_count: 1,
+                memory_mb: 128,
+                disk_size_mb: 1,
+                envd_version: "0.1.0".into(),
+                domain: "localhost".into(),
+            },
+        )
+        .with_clock(Arc::new(TestClock(AtomicI64::new(10)))),
+    );
+    app.establish_lifecycle_host_epoch().unwrap();
+
+    let ctx = fixture::context();
+    let compute = crate::templates::ComputeLimits {
+        max_vcpus_global: 64,
+        max_vcpus_per_tenant: 64,
+        max_memory_bytes_global: 32 * 1024 * 1024 * 1024,
+        max_memory_bytes_per_tenant: 32 * 1024 * 1024 * 1024,
+    };
+
+    let barrier = Arc::new(Barrier::new(16));
+    let handles: Vec<_> = (1..=16_u16)
+        .map(|slot| {
+            let app = Arc::clone(&app);
+            let ctx = ctx.clone();
+            let b = Arc::clone(&barrier);
+            let tpl = fixture::fixture::template();
+            let intent = make_create_intent(slot, &format!("tail-defer-{slot}"), "account-alpha");
+            std::thread::spawn(move || {
+                b.wait();
+                app.record_lifecycle_intent(&intent, &ctx).unwrap();
+                b.wait();
+                let st = app
+                    .advance_lifecycle_create_with_verification(
+                        &intent,
+                        &ctx,
+                        Some(tpl),
+                        compute,
+                        None,
+                    )
+                    .expect("mid-batch tail overflow must defer and rotate cleanly, never fail");
+                assert!(st.local.is_some());
+                let obs = app.observe_lifecycle_create(&intent, &ctx).unwrap();
+                assert!(matches!(obs.readiness, crate::CreateReadiness::Observed(_)));
+            })
+        })
+        .collect();
+
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let progress = {
+        let inner = app.lock_exclusive().unwrap();
+        inner.journal.checkpoint_progress().unwrap().unwrap()
+    };
+    assert!(
+        progress.input_cut > 0 && progress.deleted_through > 0,
+        "expected automatic checkpoint rotation and input pruning across mid-batch deferral, got {progress:?}"
+    );
+}
+
+#[test]
+fn idle_maintain_and_scheduler_scans_acquire_zero_exclusive_locks_and_keep_tamper_detection() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("idle_zero_excl.db");
+    let state = Arc::new(Mutex::new(State {
+        epoch: TestEpoch::Matching,
+        source: Some(SourceProcessIdentity {
+            pid: 1234,
+            start_time_ticks: 5678,
+            boot_id: "fixture-boot".into(),
+        }),
+        ..State::default()
+    }));
+    let app = Arc::new(open_sized_app(&db, state, 8, true));
+    app.establish_lifecycle_host_epoch().unwrap();
+
+    let ctx = fixture::context();
+    let node = fixture::config().node;
+    let create = make_create_intent(1, "idle-running-sess", "account-alpha");
+    app.record_lifecycle_intent(&create, &ctx).unwrap();
+    app.advance_lifecycle_create_with_verification(
+        &create,
+        &ctx,
+        Some(fixture::fixture::template()),
+        fixture::fixture::compute(),
+        None,
+    )
+    .unwrap();
+
+    // One initial idle maintain pass drains `wal_bytes_since_checkpoint` to 0.
+    app.maintain().unwrap();
+    let before_excl = app.writer.exclusive_acquire_count();
+
+    for _ in 0..20 {
+        app.maintain().unwrap();
+        app.check_internal_authority(&node).unwrap();
+        app.accept_due_work().unwrap();
+        assert!(app.lifecycle_pending_creates(&node).unwrap().is_empty());
+        assert!(app.lifecycle_pending_renewals(&node).unwrap().is_empty());
+        assert!(app.lifecycle_pending_unloads(&node).unwrap().is_empty());
+        assert!(app.lifecycle_pending_resumes(&node).unwrap().is_empty());
+        assert!(app.pending_workflows().unwrap().is_empty());
+        assert!(app.cleanup_sandboxes().unwrap().is_empty());
+        let _ = app.lifecycle_running_idle_policies(&node).unwrap();
+        let _ = app
+            .internal_free_capacity(&node, fixture::fixture::compute())
+            .unwrap();
+    }
+
+    assert_eq!(
+        app.writer.exclusive_acquire_count(),
+        before_excl,
+        "quiescent maintain + scheduler scans + free_capacity must take 0 exclusive writer locks"
+    );
+
+    // Real external SQLite tamper MUST still be caught immediately via PRAGMA data_version.
+    {
+        let external = rusqlite::Connection::open(&db).unwrap();
+        external
+            .execute(
+                "UPDATE controller_meta SET version = version + 1 WHERE id = 1",
+                [],
+            )
+            .unwrap();
+    }
+    let err = app
+        .internal_free_capacity(&node, fixture::fixture::compute())
+        .unwrap_err();
+    assert!(
+        matches!(err, crate::application::ApplicationError::Busy),
+        "external tamper must fail closed on internal_free_capacity, got {err:?}"
+    );
+    assert!(
+        matches!(app.readers.projection(), Err(JournalError::CorruptStore)),
+        "external tamper must poison WalReadService"
+    );
+}

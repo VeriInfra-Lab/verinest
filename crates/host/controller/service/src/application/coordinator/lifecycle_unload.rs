@@ -928,10 +928,13 @@ impl<H: ControllerHost> ControllerApplication<H> {
         &self,
         node: &NodeIdentity,
     ) -> Result<Vec<AcceptedLifecycleIntent>, JournalError> {
-        let inner = self.lock_exclusive()?;
-        let mut pending = inner.journal.lifecycle_pending_unloads(node)?;
+        let mut pending = self.readers.lifecycle_pending_unloads(node)?;
+        let runtime = self
+            .runtime
+            .lock()
+            .map_err(|_| JournalError::ControllerBusy)?;
         pending.retain(|i| {
-            !inner
+            !runtime
                 .active_sessions
                 .contains(i.request.binding.session.as_protocol_id().as_str())
         });

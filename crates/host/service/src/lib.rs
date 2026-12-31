@@ -89,6 +89,25 @@ fn resume_observation_failure(category: &'static str) {
 const LONG_POLL_RECHECK_SLICE: std::time::Duration = std::time::Duration::from_millis(80);
 const CONTROL_ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// Internal poll outcome for `observe_create_wait` so transient `SQLITE_BUSY` /
+/// `ControllerBusy` / `RevisionConflict` contention parks without ever
+/// fabricating an unauthenticated `CreateObservation`.
+enum ObserveCreatePoll {
+    Observed(Box<sandproof_protocol::lifecycle::CreateObservation>, bool),
+    TransientBusy,
+}
+
+fn resolve_create_wait_deadline(
+    last_observed: Option<sandproof_protocol::lifecycle::CreateObservation>,
+) -> Result<sandproof_protocol::lifecycle::CreateObservation, ReceiveError> {
+    if let Some(observation) = last_observed {
+        Ok(observation)
+    } else {
+        create_observation_failure("WaitDeadlineTransientBusy");
+        Err(ReceiveError::Unavailable)
+    }
+}
+
 /// Internal poll outcome for `observe_resume_wait` so transient `SQLITE_BUSY` /
 /// `RevisionConflict` contention parks without ever fabricating an unauthenticated
 /// `ResumeObservation { readiness: NotRunning }`.
@@ -323,6 +342,24 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
         selected: Option<sandproof_protocol::checkpoint::restore::RestoreRouteIdentity>,
     ) -> Result<(sandproof_protocol::lifecycle::CreateObservation, bool), ReceiveError> {
+        match self
+            .observe_create_using_with_in_progress_inner(intent, context, selected, false)
+            .await?
+        {
+            ObserveCreatePoll::Observed(observation, still_in_progress) => {
+                Ok((*observation, still_in_progress))
+            }
+            ObserveCreatePoll::TransientBusy => Err(ReceiveError::Unavailable),
+        }
+    }
+
+    async fn observe_create_using_with_in_progress_inner(
+        &self,
+        intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+        selected: Option<sandproof_protocol::checkpoint::restore::RestoreRouteIdentity>,
+        park_on_transient_busy: bool,
+    ) -> Result<ObserveCreatePoll, ReceiveError> {
         let permit = status_admission::observe(&self.observations, &self.observation_waiters)
             .await
             .map_err(|_| {
@@ -330,46 +367,71 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
                 ReceiveError::Capacity
             })?;
         let app = Arc::clone(&self.application);
-        let (observation, still_in_progress) = tokio::task::spawn_blocking(move || {
+        let poll = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let view = match &selected {
+            let result = match &selected {
                 Some(route) => app.observe_checkpoint_lifecycle_create(&intent, &context, route),
                 None => app.observe_lifecycle_create(&intent, &context),
-            }
-            .map_err(|error| match error {
-                JournalError::Conflict => {
+            };
+            match result {
+                Ok(view) => {
+                    let transient_not_running = view.current_request == intent
+                        && view.native.as_ref().is_some_and(|n| {
+                            !n.terminal && n.phase == sandbox_controller_core::Phase::Starting
+                        });
+                    let projected = observation::project(view);
+                    let still_in_progress = matches!(
+                        projected.readiness,
+                        sandproof_protocol::lifecycle::CurrentCreateReadiness::Pending
+                    ) || (matches!(
+                        projected.readiness,
+                        sandproof_protocol::lifecycle::CurrentCreateReadiness::NotRunning
+                    ) && transient_not_running);
+                    Ok(ObserveCreatePoll::Observed(
+                        Box::new(projected),
+                        still_in_progress,
+                    ))
+                }
+                Err(ref error)
+                    if park_on_transient_busy
+                        && (error.is_transient_busy()
+                            || matches!(
+                                error,
+                                JournalError::RevisionConflict | JournalError::ControllerBusy
+                            )) =>
+                {
+                    Ok(ObserveCreatePoll::TransientBusy)
+                }
+                Err(JournalError::Conflict) => {
                     create_observation_failure("JournalConflict");
-                    ReceiveError::Conflict
+                    Err(ReceiveError::Conflict)
                 }
-                JournalError::MaintenanceCapacity => {
+                Err(JournalError::MaintenanceCapacity) => {
                     create_observation_failure("JournalCapacity");
-                    ReceiveError::Capacity
+                    Err(ReceiveError::Capacity)
                 }
-                _ => {
+                Err(ref error)
+                    if error.is_transient_busy()
+                        || matches!(error, JournalError::ControllerBusy) =>
+                {
+                    create_observation_failure("JournalBusy");
+                    Err(ReceiveError::Unavailable)
+                }
+                Err(_) => {
                     create_observation_failure("JournalUnavailable");
-                    ReceiveError::Unavailable
+                    Err(ReceiveError::Unavailable)
                 }
-            })?;
-            let transient_not_running = view.current_request == intent
-                && view.native.as_ref().is_some_and(|n| {
-                    !n.terminal && n.phase == sandbox_controller_core::Phase::Starting
-                });
-            let projected = observation::project(view);
-            let still_in_progress = matches!(
-                projected.readiness,
-                sandproof_protocol::lifecycle::CurrentCreateReadiness::Pending
-            ) || (matches!(
-                projected.readiness,
-                sandproof_protocol::lifecycle::CurrentCreateReadiness::NotRunning
-            ) && transient_not_running);
-            Ok((projected, still_in_progress))
+            }
         })
         .await
         .map_err(|_| ReceiveError::Unavailable)??;
-        if still_in_progress {
+        if matches!(
+            poll,
+            ObserveCreatePoll::Observed(_, true) | ObserveCreatePoll::TransientBusy
+        ) {
             self.wake_driver();
         }
-        Ok((observation, still_in_progress))
+        Ok(poll)
     }
 
     async fn observe_create_using(
@@ -428,7 +490,10 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
                 Err(ref error)
                     if park_on_transient_busy
                         && (error.is_transient_busy()
-                            || matches!(error, JournalError::RevisionConflict)) =>
+                            || matches!(
+                                error,
+                                JournalError::RevisionConflict | JournalError::ControllerBusy
+                            )) =>
                 {
                     Ok(ObservePoll::TransientBusy)
                 }
@@ -1053,6 +1118,7 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
         let session_notify =
             self.session_notify(intent.request.binding.session.as_protocol_id().as_str());
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+        let mut last_observed: Option<sandproof_protocol::lifecycle::CreateObservation> = None;
         loop {
             let session_notified = session_notify.notified();
             let global_notified = self.session_notifier.global.notified();
@@ -1060,15 +1126,24 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
             tokio::pin!(global_notified);
             session_notified.as_mut().enable();
             global_notified.as_mut().enable();
-            let (observation, still_in_progress) = self
-                .observe_create_using_with_in_progress(intent.clone(), context.clone(), None)
-                .await?;
-            if !still_in_progress {
-                return Ok(observation);
+            match self
+                .observe_create_using_with_in_progress_inner(
+                    intent.clone(),
+                    context.clone(),
+                    None,
+                    true,
+                )
+                .await?
+            {
+                ObserveCreatePoll::Observed(observation, false) => return Ok(*observation),
+                ObserveCreatePoll::Observed(observation, true) => {
+                    last_observed = Some(*observation);
+                }
+                ObserveCreatePoll::TransientBusy => {}
             }
             let now = tokio::time::Instant::now();
             if now >= deadline {
-                return Ok(observation);
+                return resolve_create_wait_deadline(last_observed);
             }
             let slice = (deadline - now).min(LONG_POLL_RECHECK_SLICE);
             let _ = tokio::time::timeout(slice, async {
@@ -2739,6 +2814,14 @@ mod long_poll_tests {
     fn t4_observe_resume_wait_deadline_without_db_read_never_fabricates_not_running() {
         assert_eq!(
             resolve_resume_wait_deadline(None),
+            Err(ReceiveError::Unavailable)
+        );
+    }
+
+    #[test]
+    fn t4_observe_create_wait_deadline_without_db_read_never_fabricates_observation() {
+        assert_eq!(
+            resolve_create_wait_deadline(None),
             Err(ReceiveError::Unavailable)
         );
     }
