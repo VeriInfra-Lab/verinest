@@ -2521,3 +2521,235 @@ fn idle_maintain_and_scheduler_scans_acquire_zero_exclusive_locks_and_keep_tampe
         "external tamper must poison WalReadService"
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn maintain_handles_non_free_reclaimed_paused_and_pinned_slots_then_takes_zero_exclusive_locks_once_free()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("non_free_slot_maintain.db");
+    let state = Arc::new(Mutex::new(State {
+        epoch: TestEpoch::Matching,
+        source: Some(SourceProcessIdentity {
+            pid: 1234,
+            start_time_ticks: 5678,
+            boot_id: "fixture-boot".into(),
+        }),
+        ..State::default()
+    }));
+    let app = Arc::new(open_sized_app_with_host(
+        &db,
+        ForkTestHost {
+            base: TestHost(Arc::clone(&state)),
+            executed: Mutex::new(Vec::new()),
+        },
+        8,
+        true,
+    ));
+    let ctx = fixture::context();
+    let node = fixture::config().node;
+    app.establish_lifecycle_host_epoch().unwrap();
+
+    // Part A: Paused (!terminal) sandbox with reclaimed VM/net while host slot
+    // is still non-Free (before `advance_current_workflow` releases the slot).
+    let paused_create = make_create_intent(1, "paused-slot-sess", "account-alpha");
+    app.record_lifecycle_intent(&paused_create, &ctx).unwrap();
+    let paused_local = app
+        .advance_lifecycle_create_with_verification(
+            &paused_create,
+            &ctx,
+            Some(fixture::fixture::template()),
+            fixture::fixture::compute(),
+            None,
+        )
+        .unwrap()
+        .local
+        .unwrap();
+    let mut paused_unload = paused_create.clone();
+    paused_unload.accepted_version = 2;
+    paused_unload.request.binding.expected = ExpectedSession::Version(1);
+    paused_unload.request.binding.key.sequence = 2.try_into().unwrap();
+    paused_unload.request.operation = LifecycleOperation::Unload {
+        source_incarnation: IncarnationId::try_from(101).unwrap(),
+        capture: 1.try_into().unwrap(),
+    };
+    app.record_lifecycle_intent(&paused_unload, &ctx).unwrap();
+    let question = app
+        .prepare_lifecycle_source_work(&paused_unload, &ctx)
+        .unwrap();
+    state.lock().unwrap().source_probe = Some(Box::new(|r| {
+        Ok(RawSourceObservation {
+            work_binding: r.work_binding,
+            resource: r.resource.clone(),
+            source: r.source.clone(),
+            configuration: br#"{"vcpu_count":1}"#.to_vec(),
+            executable_sha256: [11; 32],
+            kernel_sha256: [12; 32],
+            kernel_bytes: 100,
+            disk_bytes: 4096,
+        })
+    }));
+    let source = app
+        .observe_lifecycle_source_work(&question.work, &ctx)
+        .unwrap();
+    state.lock().unwrap().full_proposal = Some(FullCaptureWorkRequest {
+        pause: source.work.pause_request().unwrap(),
+        compatibility: VmCompatibility {
+            snapshot_format: 1,
+            tool: ContentDigest::from_sha256([1; 32]),
+            cpu: ContentDigest::from_sha256([2; 32]),
+            devices: ContentDigest::from_sha256([3; 32]),
+            image_configuration: ContentDigest::from_sha256([4; 32]),
+            writable_drives: vec![WritableDrive {
+                drive_id: "rootfs".try_into().unwrap(),
+                jail_relative_path: "rootfs.ext4".into(),
+            }],
+        },
+        state_bytes: 4096,
+        memory_bytes: 4096,
+        disk_bytes: 4096,
+        api_timeout_ms: 1000,
+        worker_timeout_ms: 1000,
+    });
+    assert!(
+        app.advance_recorded_lifecycle_unload(&paused_unload, &node)
+            .unwrap()
+    );
+
+    // Hold a data-gate veto (`data_gate_drained = false`) so the Paused
+    // sandbox's VM/slot cleanup completes (`runtime_resources_reclaimed == true`)
+    // while its physical host slot stays non-Free (`Occupied`).
+    state.lock().unwrap().data_gate_drained_result = Some(false);
+    let _ = app.advance_current_workflow(paused_local.sandbox);
+
+    {
+        let proj = app.readers.projection().unwrap();
+        let row = proj.world.sandbox_record(paused_local.sandbox).unwrap();
+        assert!(!row.terminal && row.phase == core::Phase::Paused);
+        assert!(
+            super::execution::runtime_resources_reclaimed(&proj.world, paused_local.sandbox),
+            "Paused sandbox VM/net resources must be reclaimed"
+        );
+        assert!(
+            proj.host_slots.iter().any(|(c, phase)| {
+                c.binding.sandbox == paused_local.sandbox
+                    && *phase != core::maintenance::slots::HostSlotPhase::Free
+            }),
+            "Paused sandbox host slot must still be non-Free while data pin blocks release"
+        );
+        assert!(
+            ControllerApplication::<ForkTestHost>::projection_needs_maintenance(&proj, 10),
+            "projection_needs_maintenance must return true for a Paused (!terminal) sandbox holding a non-Free reclaimed host slot"
+        );
+    }
+
+    // Clear data pin, finish releasing the Paused sandbox's slot, and drain WAL.
+    state.lock().unwrap().data_gate_drained_result = None;
+    app.advance_current_workflow(paused_local.sandbox).unwrap();
+    app.maintain().unwrap();
+    {
+        let proj = app.readers.projection().unwrap();
+        assert!(
+            proj.host_slots.iter().all(|(c, phase)| {
+                c.binding.sandbox != paused_local.sandbox
+                    || *phase == core::maintenance::slots::HostSlotPhase::Free
+            }),
+            "Paused sandbox host slot must be Free after release"
+        );
+        assert!(
+            !ControllerApplication::<ForkTestHost>::projection_needs_maintenance(&proj, 10),
+            "projection_needs_maintenance must return false once Paused host slot is Free"
+        );
+    }
+    let before_excl = app.writer.exclusive_acquire_count();
+    for _ in 0..5 {
+        app.maintain().unwrap();
+    }
+    assert_eq!(
+        app.writer.exclusive_acquire_count(),
+        before_excl,
+        "settled Paused sandbox with Free host slot must take 0 exclusive locks on idle maintain()"
+    );
+
+    // Part B: Destroyed sandbox whose slot release is blocked by a live data
+    // permit until dropped: `maintain()` must release the slot and retire once
+    // the permit clears, then take 0 exclusive locks afterward.
+    let pinned_create = make_create_intent(2, "pinned-destroy-sess", "account-alpha");
+    app.record_lifecycle_intent(&pinned_create, &ctx).unwrap();
+    let pinned_local = app
+        .advance_lifecycle_create_with_verification(
+            &pinned_create,
+            &ctx,
+            Some(fixture::fixture::template()),
+            fixture::fixture::compute(),
+            None,
+        )
+        .unwrap()
+        .local
+        .unwrap();
+    let token = state
+        .lock()
+        .unwrap()
+        .configurations
+        .get(&(pinned_local.sandbox.0, 1))
+        .unwrap()
+        .0
+        .clone();
+    let permit = app
+        .data_permit(&token, crate::application::DataKind::Exec)
+        .unwrap();
+
+    let mut pinned_destroy = pinned_create.clone();
+    pinned_destroy.accepted_version = 2;
+    pinned_destroy.request.binding.expected = ExpectedSession::Version(1);
+    pinned_destroy.request.binding.key.sequence = 2.try_into().unwrap();
+    pinned_destroy.request.operation = LifecycleOperation::Destroy {};
+    app.record_lifecycle_intent(&pinned_destroy, &ctx).unwrap();
+    app.advance_current_workflow(pinned_local.sandbox).unwrap();
+
+    // While `permit` is held, slot stays non-Free and maintain cannot retire it.
+    assert_eq!(app.maintain().unwrap().retired_sandboxes, 0);
+    assert!(
+        app.readers
+            .projection()
+            .unwrap()
+            .host_slots
+            .iter()
+            .any(|(c, phase)| {
+                c.binding.sandbox == pinned_local.sandbox
+                    && *phase != core::maintenance::slots::HostSlotPhase::Free
+            }),
+        "destroyed sandbox slot must remain non-Free while DataPermit is held"
+    );
+
+    // Dropping the data pin lets `maintain()` release the slot and retire cleanly.
+    drop(permit);
+    let report = app.maintain().unwrap();
+    assert_eq!(
+        report.retired_sandboxes, 1,
+        "maintain() must release the slot and retire once data pin drops"
+    );
+    assert!(
+        app.readers
+            .projection()
+            .unwrap()
+            .host_slots
+            .iter()
+            .all(|(c, phase)| {
+                c.binding.sandbox != pinned_local.sandbox
+                    || *phase == core::maintenance::slots::HostSlotPhase::Free
+            }),
+        "destroyed sandbox slot must be Free after maintain()"
+    );
+    // One idle maintain drains WAL bytes written by retirement; subsequent calls take 0 exclusive locks.
+    app.maintain().unwrap();
+    let after_retire_excl = app.writer.exclusive_acquire_count();
+    for _ in 0..5 {
+        app.maintain().unwrap();
+    }
+    assert_eq!(
+        app.writer.exclusive_acquire_count(),
+        after_retire_excl,
+        "after slot is Free and sandbox retired, idle maintain() must take 0 exclusive locks"
+    );
+}

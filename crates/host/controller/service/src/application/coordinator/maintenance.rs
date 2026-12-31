@@ -163,7 +163,7 @@ pub(super) fn maintain_locked<H: ControllerHost>(
 }
 
 impl<H: ControllerHost> ControllerApplication<H> {
-    fn projection_needs_maintenance(
+    pub(super) fn projection_needs_maintenance(
         proj: &crate::controller::CommittedProjection,
         now: u64,
     ) -> bool {
@@ -176,6 +176,15 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .iter()
             .any(|(_, result)| result.expires_at <= effective_now)
         {
+            return true;
+        }
+        if proj.host_slots.iter().any(|(context, phase)| {
+            *phase != core::maintenance::slots::HostSlotPhase::Free
+                && super::execution::runtime_resources_reclaimed(
+                    &proj.world,
+                    context.binding.sandbox,
+                )
+        }) {
             return true;
         }
         proj.world.sandbox_records().iter().any(|(sandbox, row)| {
