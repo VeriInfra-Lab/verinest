@@ -371,16 +371,17 @@ impl InternalClient {
                 .try_acquire_owned()
                 .map_err(|_| TransportError::Overloaded)?,
         );
-        let (mut sender, connection) = if let Some(pair) = self.checkout_stream_connection().await {
-            pair
-        } else {
-            self.trim_stream_pool_for_new_connection().await;
-            let connection_deadline =
-                max_deadline.min(Instant::now() + self.limits.request_timeout);
-            timeout_at(connection_deadline, self.data_connection())
-                .await
-                .map_err(|_| TransportError::Deadline)??
-        };
+        let (mut sender, connection, probe) =
+            if let Some(pair) = self.checkout_stream_connection().await {
+                pair
+            } else {
+                self.trim_stream_pool_for_new_connection().await;
+                let connection_deadline =
+                    max_deadline.min(Instant::now() + self.limits.request_timeout);
+                timeout_at(connection_deadline, self.data_connection())
+                    .await
+                    .map_err(|_| TransportError::Deadline)??
+            };
         let (parts, body) = request.into_parts();
         let req_already_empty = hyper::body::Body::size_hint(&body).exact() == Some(0);
         let (tracked_body, req_clean_eof, req_aborted) = TrackedRequestBody::new(body);
@@ -398,6 +399,7 @@ impl InternalClient {
             let _permit = permit_for_task;
             let _route = route_for_task;
             let mut connection = connection;
+            let mut probe = Some(probe);
             let mut conn_done = false;
             loop {
                 tokio::select! {
@@ -405,7 +407,8 @@ impl InternalClient {
                     recycled = &mut recycle_rx => {
                         if let Ok(mut sender) = recycled
                             && !conn_done
-                            && is_stream_connection_alive(&mut sender, &mut connection).await
+                            && let Some(probe_ref) = probe.as_ref()
+                            && is_stream_connection_alive(&mut sender, &mut connection, probe_ref).await
                             && pool_ref.max_size > 0
                             && let Ok(mut guard) = pool_ref.idle.lock()
                         {
@@ -418,17 +421,21 @@ impl InternalClient {
                             while guard.len() >= pool_ref.max_size {
                                 guard.pop_front();
                             }
-                            guard.push_back(super::PooledStreamConnection {
-                                sender,
-                                connection,
-                                last_used: now,
-                            });
+                            if let Some(probe) = probe.take() {
+                                guard.push_back(super::PooledStreamConnection {
+                                    sender,
+                                    connection,
+                                    probe,
+                                    last_used: now,
+                                });
+                            }
                         }
                         break;
                     }
                     _ = &mut shutdown => break,
                     _ = &mut connection, if !conn_done => {
                         conn_done = true;
+                        probe.take();
                         // Keep task alive until response body drops/finishes so
                         // hyper completes reading any buffered final chunk on
                         // `Connection: close` responses instead of IncompleteMessage.
@@ -444,10 +451,12 @@ impl InternalClient {
             Ok(Ok(response)) => response,
             Ok(Err(_)) => {
                 let _ = stop.send(());
+                self.evict_all_idle_connections();
                 return Err(TransportError::Communication);
             }
             Err(_) => {
                 let _ = stop.send(());
+                self.evict_all_idle_connections();
                 return Err(TransportError::Deadline);
             }
         };
@@ -478,7 +487,11 @@ impl InternalClient {
 
     async fn checkout_stream_connection(
         &self,
-    ) -> Option<(super::StreamHttp1Sender, super::StreamHttp1Connection)> {
+    ) -> Option<(
+        super::StreamHttp1Sender,
+        super::StreamHttp1Connection,
+        super::SocketProbeHandle,
+    )> {
         loop {
             let entry = {
                 let mut guard = self.stream_pool.idle.lock().ok()?;
@@ -490,19 +503,40 @@ impl InternalClient {
                 guard.pop_back()
             };
             let mut entry = entry?;
-            if is_stream_connection_alive(&mut entry.sender, &mut entry.connection).await {
-                return Some((entry.sender, entry.connection));
+            if entry.probe.probe() == super::SocketProbe::Dead {
+                // Peer abruptly closed or reset a pooled streaming socket
+                // (e.g. host SIGKILL + restart); drop every stale idle socket
+                // before opening a fresh connection with zero double-execution risk.
+                self.evict_all_idle_connections();
+                return None;
+            }
+            if is_stream_connection_alive(&mut entry.sender, &mut entry.connection, &entry.probe)
+                .await
+            {
+                return Some((entry.sender, entry.connection, entry.probe));
+            }
+            if entry.probe.probe() == super::SocketProbe::Dead {
+                self.evict_all_idle_connections();
+                return None;
             }
         }
     }
 
     async fn data_connection(
         &self,
-    ) -> Result<(super::StreamHttp1Sender, super::StreamHttp1Connection), TransportError> {
+    ) -> Result<
+        (
+            super::StreamHttp1Sender,
+            super::StreamHttp1Connection,
+            super::SocketProbeHandle,
+        ),
+        TransportError,
+    > {
         let socket = TcpStream::connect(self.endpoint.address)
             .await
             .map_err(|_| TransportError::Communication)?;
         let _ = socket.set_nodelay(true);
+        let probe = super::SocketProbeHandle::from_tcp(&socket)?;
         let stream = timeout(
             self.limits.handshake_timeout,
             TlsConnector::from(Arc::clone(&self.tls.config))
@@ -525,14 +559,36 @@ impl InternalClient {
             )))
             .await
             .map_err(|_| TransportError::Communication)?;
-        Ok((sender, Box::pin(connection)))
+        Ok((sender, Box::pin(connection), probe))
     }
 }
 
 async fn is_stream_connection_alive(
     sender: &mut super::StreamHttp1Sender,
     connection: &mut super::StreamHttp1Connection,
+    probe: &super::SocketProbeHandle,
 ) -> bool {
+    match probe.probe() {
+        super::SocketProbe::Dead => return false,
+        super::SocketProbe::Readable => {
+            for _ in 0..4 {
+                tokio::select! {
+                    biased;
+                    _ = &mut *connection => return false,
+                    () = tokio::task::yield_now() => {}
+                }
+                match probe.probe() {
+                    super::SocketProbe::IdleAlive => break,
+                    super::SocketProbe::Dead => return false,
+                    super::SocketProbe::Readable => {}
+                }
+            }
+            if probe.probe() != super::SocketProbe::IdleAlive {
+                return false;
+            }
+        }
+        super::SocketProbe::IdleAlive => {}
+    }
     tokio::select! {
         biased;
         _ = connection => false,

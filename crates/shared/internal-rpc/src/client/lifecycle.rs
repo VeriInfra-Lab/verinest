@@ -36,7 +36,7 @@ impl InternalClient {
                 .exchange_bytes(path, encoded, request_limit, response_limit)
                 .await;
         }
-        let (mut sender, mut connection) = match self.checkout_connection().await {
+        let (mut sender, mut connection, probe) = match self.checkout_connection().await {
             Some(pair) => pair,
             None => self.connect_http1().await?,
         };
@@ -90,12 +90,18 @@ impl InternalClient {
                 }
             }
         };
+        if matches!(
+            result,
+            Err(TransportError::Communication | TransportError::Deadline)
+        ) {
+            self.evict_all_idle_connections();
+        }
         if result.is_ok()
             && !peer_closed
             && !conn_done
-            && super::is_connection_alive(&mut sender, &mut connection).await
+            && super::is_connection_alive(&mut sender, &mut connection, &probe).await
         {
-            self.checkin_connection(sender, connection);
+            self.checkin_connection(sender, connection, probe);
         }
         result
     }

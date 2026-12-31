@@ -56,11 +56,12 @@ fn log_timing(op: &str, started: Option<Instant>, ok: bool) {
 
 /// Summary of a background lifecycle round used by `center-server` to avoid
 /// busy-spinning when all pending intents are actively owned by foreground
-/// reconcilers.
+/// reconcilers or when pending background intents make zero progress.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BackgroundRoundStatus {
     pub has_pending: bool,
     pub all_foreground_owned: bool,
+    pub made_progress: bool,
 }
 
 impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority, H, T> {
@@ -82,7 +83,7 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
         &self,
         refresh: impl FnOnce() -> Result<(), PortError>,
     ) -> BackgroundRoundStatus {
-        self.lifecycle_background_round(refresh);
+        let completed = self.lifecycle_background_round_completed(refresh);
         let (lock_ok, batch_ok, total_pending, background_pending) = match self.shared_authority() {
             Ok(mut auth) => match crate::AuthorityPort::lifecycle_dispatch_batch(&mut auth) {
                 Ok(pending) => {
@@ -106,6 +107,7 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
         BackgroundRoundStatus {
             has_pending,
             all_foreground_owned,
+            made_progress: completed > 0,
         }
     }
 

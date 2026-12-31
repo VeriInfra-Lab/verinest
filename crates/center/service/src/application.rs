@@ -502,6 +502,13 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
     /// only after refresh/reconciliation failure; neither branch retries work.
     /// Retiring history retains its original failure handling until next round.
     pub fn lifecycle_background_round(&self, refresh: impl FnOnce() -> Result<(), PortError>) {
+        let _ = self.lifecycle_background_round_completed(refresh);
+    }
+
+    pub(crate) fn lifecycle_background_round_completed(
+        &self,
+        refresh: impl FnOnce() -> Result<(), PortError>,
+    ) -> usize {
         use sandproof_center_store::{DiagnosticFlow, DiagnosticScope, DiagnosticStep};
         let _round = DiagnosticScope::enter(DiagnosticFlow::Background, DiagnosticStep::Refresh);
         if let Err(error) = refresh() {
@@ -510,21 +517,24 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                 diagnostics::Failure::Port(error),
             );
             self.recover_background_round();
-            return;
+            return 0;
         }
         let reconcile = {
             let _step = DiagnosticScope::step(DiagnosticStep::Reconcile);
             self.reconcile_once()
         };
-        if let Err(error) = reconcile {
-            let _step = DiagnosticScope::step(DiagnosticStep::Reconcile);
-            diagnostics::emit(
-                diagnostics::Stage::BackgroundReconcile,
-                diagnostics::Failure::Port(error),
-            );
-            self.recover_background_round();
-            return;
-        }
+        let completed = match reconcile {
+            Ok(completed) => completed,
+            Err(error) => {
+                let _step = DiagnosticScope::step(DiagnosticStep::Reconcile);
+                diagnostics::emit(
+                    diagnostics::Stage::BackgroundReconcile,
+                    diagnostics::Failure::Port(error),
+                );
+                self.recover_background_round();
+                return 0;
+            }
+        };
         let _step = DiagnosticScope::step(DiagnosticStep::Retire);
         if let Err(error) = self.retire_terminal_history_once() {
             diagnostics::emit(
@@ -532,6 +542,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                 diagnostics::Failure::Port(error),
             );
         }
+        completed
     }
     fn recover_background_round(&self) {
         let _step = sandproof_center_store::DiagnosticScope::step(

@@ -50,6 +50,7 @@ pub use contracts::{
     TemplateProvider,
 };
 pub use create_binding::LifecyclePolicy;
+pub use lifecycle::BackgroundRoundStatus;
 pub use private_gate::CenterBuildPort;
 pub use projection::{DataRoute, DataRouteResolution};
 pub use public_snapshot::{PublicSnapshot, RenewalCheckpointView};
