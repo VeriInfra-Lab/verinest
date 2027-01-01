@@ -43,15 +43,6 @@ const MAX_RECORD_BYTES: usize = 96 * 1024;
 const MAX_FANOUT: usize =
     sandproof_controller_service::application::branching::MAX_HOT_FANOUT_BRANCHES as usize;
 
-// These inputs predate the material-version receipt. Their public scope is
-// always read from the original Save, independently of the current default.
-pub(super) fn legacy_workspace_scope(scope: &ResourceId) -> bool {
-    matches!(
-        scope.as_str(),
-        "workspace" | "training-workspace" | "training-workspace-v1"
-    )
-}
-
 fn matches_save_operation(checkpoint: &CheckpointId, operation: &OperationKey) -> bool {
     checkpoint.as_str()
         == format!(
@@ -611,7 +602,7 @@ impl Record {
     pub(crate) fn can_claim(&self) -> bool {
         match &self.plan.allocation {
             Allocation::Save { scope, .. } => {
-                legacy_workspace_scope(scope) || self.expected_whole_root.is_some()
+                scope.as_str() == WHOLE_ROOT_SCOPE && self.expected_whole_root.is_some()
             }
             _ => true,
         }
@@ -619,7 +610,6 @@ impl Record {
 
     pub(crate) fn accepts_save_material(&self, material: Option<WholeRootSaveMaterial>) -> bool {
         match &self.plan.allocation {
-            Allocation::Save { scope, .. } if legacy_workspace_scope(scope) => material.is_none(),
             Allocation::Save { scope, .. } if scope.as_str() == WHOLE_ROOT_SCOPE => {
                 material.is_some() && self.expected_whole_root == material
             }
@@ -1524,8 +1514,8 @@ impl CheckpointLedger {
             return Err(DecisionError::Conflict);
         }
         let expected_whole_root = match &plan.allocation {
-            Allocation::Save { scope, .. } if !legacy_workspace_scope(scope) => {
-                if scope.as_str() != WHOLE_ROOT_SCOPE || !plan.physical_parents.is_empty() {
+            Allocation::Save { scope, .. } => {
+                if scope.as_str() != WHOLE_ROOT_SCOPE {
                     return Err(DecisionError::Conflict);
                 }
                 Some(
@@ -1581,7 +1571,7 @@ impl CheckpointLedger {
                     && self.supports_template(&plan.template_revision)
                     && row.expected_whole_root.is_none_or(|material| {
                         (self.whole_root_material(&plan.template_revision) == Some(material)) && matches!(&plan.allocation, Allocation::Save { scope, .. }
-                            if scope.as_str() == WHOLE_ROOT_SCOPE && plan.physical_parents.is_empty())
+                            if scope.as_str() == WHOLE_ROOT_SCOPE)
                     })
                     && row.adopted_whole_root.is_none_or(|material| {
                         row.expected_whole_root == Some(material)

@@ -6,18 +6,23 @@ import Proofs.Properties.EndToEndTcbEnvelope
 # Closed, Non-Vacuous, Zero-Teleport Full-Lifecycle & Mode 2 Reachability Witness
 
 Instantiates all 12 external TCB boundary contracts with concrete, non-trivial models:
-- `W := CoreWorld` (`decodeSql := id`, `witnessSqliteCommit _ after := after.controller_up`,
-  `witnessSqlitePersisted st := st.controller_up = true`), committing every `CoreWorld`-mutating
-  step and reloading `{ id tw22.durableSqlWorld with controller_up := false }` on `recover`.
+- `W := DurableControllerSnapshot` (all 17 durable fields including `loadPaused`, `decodeSql := id`,
+  `witnessSqliteCommit _ after := after.coreWorld.controller_up`,
+  `witnessSqlitePersisted st := st.coreWorld.controller_up = true`), committing every
+  `DurableControllerSnapshot`-mutating step (flushing PR-7 stutter batches on barriers) and
+  reloading strictly from `decodeSql tw.durableSqlWorld` on `crash` / `recover`.
 - `S := Nat` (`readRedis := id`, revision-checking `witnessCas s expected next s' :=
   decide (s = expected ∧ next = expected + 1 ∧ s' = next)`), advancing `redisState` `1 → 2 → 3`
-  with zero dummy arguments (matching `wInit.core.centerVersion = 1` and
+  with zero dummy arguments (matching `wInit.simCore.centerVersion = 1` and
   `wIntent.request.binding.expected = .Version 2#u64`).
 - `Mode2State (Nat → Nat)` writing `42` to branch `1` while isolating revoked branch `2` at `0`
   and rejecting a symlink `PromoteDiff` entry via `Mode2Step.promoteDiffEntryAttempt`.
-- Cross-layer `Promote` executed in steady state `Phase.Running` (`tw20`, `wRecRun2`) via
-  `promotePinWinner → promoteCommitMode1 → promoteSettle` alongside the separate
-  `mode2_witness_trace` branch/diff witness in `w_trace_part3`.
+- Full lifecycle exercises PR-7 batched stuttering (`accumulateStutterStep` for `InstallFence(false)`
+  and `FreezeVm` → `flushAndCommitBarrier`), PR-6 fast-commit (`publishPausedFastCommit`), all 4
+  real background reclaim steps (`reclaimPausedCleanupVm` → `reclaimPausedCleanupSlot` →
+  `reclaimPausedBeginHostSlotRelease` → `reclaimPausedConfirmHostSlotRelease`), `crash` → `recover`,
+  `Resume`, steady-state `Promote` (`promotePinWinner` → `promoteApplyMode1` → `promoteCommitMode1`
+  → `promoteSettle`), and `Destroy` alongside `mode2_witness_trace` in `V9EndToEndReachabilityWitness`.
 -/
 
 namespace Proofs.Properties.ReachabilityWitness
@@ -64,8 +69,10 @@ private abbrev witnessCas : Nat → Nat → Nat → Nat → Bool :=
 private abbrev witnessRedisCommitted : Nat → Prop := fun ver => ver > 0
 private abbrev witnessRedisDurable : Nat → Prop := fun ver => ver > 0
 private abbrev witnessHoldsLease : Nat → Prop := fun w => w = 7
-private abbrev witnessSqliteCommit : CoreWorld → CoreWorld → Bool := fun _ after => after.controller_up
-private abbrev witnessSqlitePersisted : CoreWorld → Prop := fun st => st.controller_up = true
+private abbrev witnessSqliteCommit : DurableControllerSnapshot → DurableControllerSnapshot → Bool :=
+  fun _ after => after.coreWorld.controller_up
+private abbrev witnessSqlitePersisted : DurableControllerSnapshot → Prop :=
+  fun st => st.coreWorld.controller_up = true
 private abbrev witnessCanAccessFs : Nat → Nat → Bool := fun b1 b2 => decide (b1 = b2)
 private abbrev witnessCanSignalPid : Nat → Nat → Bool := fun b1 b2 => decide (b1 = b2)
 private abbrev witnessWriteBranch : (Nat → Nat) → Nat → Nat → (Nat → Nat) :=
@@ -101,7 +108,8 @@ private instance instWitnessLease : WriterLeaseFlockContract witnessHoldsLease w
   single_writer := fun _ _ h1 h2 => h1.trans h2.symm
 
 private instance instWitnessSqlite :
-    SqliteWorldTransactionContract CoreWorld witnessSqliteCommit witnessSqlitePersisted where
+    SqliteWorldTransactionContract DurableControllerSnapshot
+      witnessSqliteCommit witnessSqlitePersisted where
   atomic_commit := fun _ _ h => h
 
 private instance instWitnessMode2Ns :
@@ -116,7 +124,7 @@ private instance instWitnessMode2Btrfs :
 
 private abbrev WStep :=
   ConcreteTcbStep
-    (S := Nat) (W := CoreWorld)
+    (S := Nat) (W := DurableControllerSnapshot)
     (decodeSql := id) (readRedis := id)
     (captureSnapshot := witnessCaptureSnapshot) (sealedDigestRel := witnessSealedDigest)
     (loadedExecuting := witnessLoadedExec) (stopReceipt := witnessStopReceipt)
@@ -127,7 +135,7 @@ private abbrev WStep :=
 
 private abbrev WStar :=
   ConcreteTcbStar
-    (S := Nat) (W := CoreWorld)
+    (S := Nat) (W := DurableControllerSnapshot)
     (decodeSql := id) (readRedis := id)
     (captureSnapshot := witnessCaptureSnapshot) (sealedDigestRel := witnessSealedDigest)
     (loadedExecuting := witnessLoadedExec) (stopReceipt := witnessStopReceipt)
@@ -137,7 +145,11 @@ private abbrev WStar :=
     (sqlitePersisted := witnessSqlitePersisted)
 
 private abbrev WInv :=
-  ConcreteTcbInv (S := Nat) (W := CoreWorld) id id witnessSealedDigest witnessRedisDurable witnessHoldsLease witnessSqlitePersisted
+  ConcreteTcbInv (S := Nat) (W := DurableControllerSnapshot)
+    id id witnessSealedDigest witnessRedisDurable witnessHoldsLease witnessSqlitePersisted
+
+private abbrev snapOf (w : ConcreteWorld) : DurableControllerSnapshot :=
+  DurableControllerSnapshot.ofConcreteWorld w
 
 /-! ### Non-Trivial Mode 2 Operational Witness Trace -/
 
@@ -538,7 +550,7 @@ private theorem store_put_eq_listPut {K V : Type}
           simp only [core.cmp.impls.PartialEqShared.eq, hEq k0 k, hb, bind_tc_ok, ↓reduceIte,
             hIm, hBack (k0, v)]
         rw [hBody, std_bind_ok]
-        exact ⟨alloc.vec.Vec.set s.entries i (k0, v), rfl, by simp [alloc.vec.Vec.set_val_eq, hP]⟩
+        exact ⟨alloc.vec.Vec.set s.entries i (k0, v), rfl, by simp [alloc.vec.Vec.set_val_eq]⟩
     · have hEqLen : i.val = s.entries.val.length := by scalar_tac
       rw [Extracted.SandboxControllerCore.store.Store.put_loop.body, if_neg hLt]
       rcases wp_spec_exists (alloc.vec.Vec.push_spec s.entries (k, v) hCap) with ⟨vec, hPush, hVal⟩
@@ -582,7 +594,7 @@ private theorem worker_contains_eq {T : Type}
         have hRec := ih i1 (by omega)
         rw [hI1] at hRec
         exact hRec
-      · simp [std_bind_ok]
+      · simp []
     · have hGe : s.val.length ≤ i.val := by scalar_tac
       rw [if_neg hLt, List.drop_eq_nil_of_le hGe, std_bind_ok]; rfl
 
@@ -656,7 +668,7 @@ private theorem trans_insert_unique_eq {T : Type}
       dsimp only
       rw [Extracted.SandboxControllerCore.transition.insert_unique_loop0.body, if_neg hNotLt,
         List.drop_eq_nil_of_le hGe]
-      simp [listContains, std_bind_ok]
+      simp [listContains]
     | succ n ih =>
       intro i found hFuel
       rw [Extracted.SandboxControllerCore.transition.insert_unique_loop0, loop_unfold]
@@ -666,7 +678,7 @@ private theorem trans_insert_unique_eq {T : Type}
       · have hi : i.val < v.val.length := by scalar_tac
         rw [if_pos hLt]
         cases found with
-        | true => simp [std_bind_ok]
+        | true => simp []
         | false =>
           simp only [Bool.false_eq_true, ↓reduceIte, Bool.false_or]
           rw [vec_index_val v i hi, bind_tc_ok, hEq v.val[i.val] x, bind_tc_ok]
@@ -681,7 +693,7 @@ private theorem trans_insert_unique_eq {T : Type}
           cases eqb v.val[i.val] x <;> rfl
       · have hGe : v.val.length ≤ i.val := by scalar_tac
         rw [if_neg hLt, List.drop_eq_nil_of_le hGe]
-        simp [listContains, std_bind_ok]
+        simp [listContains]
   have hF := hLoop0 v.val.length 0#usize false (by simp)
   rw [show (0#usize).val = 0 from rfl, List.drop_zero, Bool.false_or] at hF
   rw [hF, bind_tc_ok]
@@ -783,7 +795,7 @@ private theorem worker_insert_unique_eq {T : Type}
       rw [listContains_drop_eq eqb v.val x i.val hi]
       cases hb : eqb v.val[i.val] x with
       | true =>
-        exact ⟨v, by simp [std_bind_ok], by simp⟩
+        exact ⟨v, by simp [], by simp⟩
       | false =>
         simp only [Bool.false_eq_true, ↓reduceIte]
         rcases usize_succ_eq i v.val.length hi (alloc.vec.Vec.property v) with ⟨i1, hAdd, hI1⟩
@@ -904,10 +916,10 @@ private theorem cmd_eq_eqb (a b : Extracted.SandboxControllerCore.model.Command)
   unfold Extracted.SandboxControllerCore.model.Command.Insts.CoreCmpPartialEqCommand.eq
   dsimp only
   cases a <;> cases b
-  all_goals try (simp [read_discriminant,
+  all_goals try (simp [
     Extracted.SandboxControllerCore.model.Command.read_discriminant, cmdEqb])
   all_goals
-    simp only [cmdEqb, lift,
+    simp only [lift,
       core.cmp.impls.PartialEqBool.eq,
       Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq,
       Extracted.SandboxControllerCore.ids.VmId.Insts.CoreCmpPartialEqVmId.eq,
@@ -918,20 +930,20 @@ private theorem cmd_eq_eqb (a b : Extracted.SandboxControllerCore.model.Command)
       Extracted.SandboxControllerCore.ids.ManifestDigest.Insts.CoreCmpPartialEqManifestDigest.eq,
       Extracted.SandboxControllerCore.model.SnapshotManifestRef.Insts.CoreCmpPartialEqSnapshotManifestRef.eq,
       Extracted.SandboxControllerCore.model.FilePolicyRef.Insts.CoreCmpPartialEqFilePolicyRef.eq,
-      Extracted.SandboxControllerCore.model.RestoreSource.Insts.CoreCmpPartialEqRestoreSource.eq,
+      
       opt_restore_eq_eqb, bind_tc_ok]
     all_goals (
       try (dsimp only [denyAllCmd] at ha hb; subst ha; subst hb)
       try simp only [netPolicyEqb,
         Extracted.SandboxControllerCore.model.NetworkPolicy.Insts.CoreCmpPartialEqNetworkPolicy.eq,
-        read_discriminant, Extracted.SandboxControllerCore.model.NetworkPolicy.read_discriminant,
-        bind_tc_ok]
-      simp only [Bool.false_eq_true, Bool.true_eq_false,
-        Bool.and_false, Bool.false_and, Bool.and_true, Bool.true_and,
-        beq_self_eq_true, beq_iff_eq, decide_eq_true_eq, decide_true, decide_false,
+        Extracted.SandboxControllerCore.model.NetworkPolicy.read_discriminant]
+
+      simp only [
+        Bool.and_true, 
+        decide_eq_true_eq, 
         ↓reduceIte]
       repeat split_ifs
-      all_goals simp_all [Bool.beq_eq_decide_eq, decide_eq_true_eq])
+      all_goals simp_all [])
 
 private def denyAllEff (e : CoreEffectId) : Prop := denyAllCmd e.logical.command
 private def denyAllLogEff (e : Extracted.SandboxControllerCore.model.LogicalEffectId) : Prop :=
@@ -975,7 +987,7 @@ private theorem store_get_cmd_eq {V : Type}
           Extracted.SandboxControllerCore.model.LogicalEffectId.Insts.CoreCmpPartialEqLogicalEffectId.eq
           effEqb
         rw [cmd_eq_eqb c0 c1 (hS _ hMem) hK, bind_tc_ok]
-        cases cmdEqb c0 c1 <;> simp [bind_tc_ok]
+        cases cmdEqb c0 c1 <;> simp []
       cases hb : effEqb k0 k
       · rcases usize_succ_eq i s.entries.val.length hi (alloc.vec.Vec.property s.entries) with
           ⟨i1, hAdd, hI1⟩
@@ -1115,7 +1127,7 @@ private theorem store_put_eff_eq {V : Type}
           Extracted.SandboxControllerCore.model.LogicalEffectId.Insts.CoreCmpPartialEqLogicalEffectId.eq
           effEqb
         rw [cmd_eq_eqb c0 c1 (hS _ hMem) hK, bind_tc_ok]
-        cases cmdEqb c0 c1 <;> simp [bind_tc_ok]
+        cases cmdEqb c0 c1 <;> simp []
       cases hb : effEqb k0 k
       · rcases usize_succ_eq i s.entries.val.length hi (alloc.vec.Vec.property s.entries) with
           ⟨i1, hAdd, hI1⟩
@@ -1144,7 +1156,7 @@ private theorem store_put_eff_eq {V : Type}
           simp only [core.cmp.impls.PartialEqShared.eq, hEq1, hb, bind_tc_ok, ↓reduceIte,
             hIm, hBack (k0, v)]
         rw [hBody, std_bind_ok]
-        exact ⟨alloc.vec.Vec.set s.entries i (k0, v), rfl, by simp [alloc.vec.Vec.set_val_eq, hP]⟩
+        exact ⟨alloc.vec.Vec.set s.entries i (k0, v), rfl, by simp [alloc.vec.Vec.set_val_eq]⟩
     · have hEqLen : i.val = s.entries.val.length := by scalar_tac
       rw [Extracted.SandboxControllerCore.store.Store.put_loop.body, if_neg hLt]
       rcases wp_spec_exists (alloc.vec.Vec.push_spec s.entries (k, v) hCap) with ⟨vec, hPush, hVal⟩
@@ -1224,7 +1236,7 @@ private theorem store_put_log_eff_eq {V : Type}
           simp only [core.cmp.impls.PartialEqShared.eq, hEq1, hb, bind_tc_ok, ↓reduceIte,
             hIm, hBack (k0, v)]
         rw [hBody, std_bind_ok]
-        exact ⟨alloc.vec.Vec.set s.entries i (k0, v), rfl, by simp [alloc.vec.Vec.set_val_eq, hP]⟩
+        exact ⟨alloc.vec.Vec.set s.entries i (k0, v), rfl, by simp [alloc.vec.Vec.set_val_eq]⟩
     · have hEqLen : i.val = s.entries.val.length := by scalar_tac
       rw [Extracted.SandboxControllerCore.store.Store.put_loop.body, if_neg hLt]
       rcases wp_spec_exists (alloc.vec.Vec.push_spec s.entries (k, v) hCap) with ⟨vec, hPush, hVal⟩
@@ -1271,7 +1283,7 @@ private theorem worker_contains_eff_eq (s : Slice CoreEffectId) (x : CoreEffectI
           Extracted.SandboxControllerCore.model.LogicalEffectId.Insts.CoreCmpPartialEqLogicalEffectId.eq
           effEqb
         rw [cmd_eq_eqb c0 c1 hc0 hX, bind_tc_ok]
-        cases cmdEqb c0 c1 <;> simp [lift, bind_tc_ok]
+        cases cmdEqb c0 c1 <;> simp []
       simp only [core.cmp.impls.PartialEqShared.eq, hEq1, bind_tc_ok]
       cases hb : effEqb s.val[i.val] x
       · simp only [Bool.false_eq_true, ↓reduceIte]
@@ -1280,7 +1292,7 @@ private theorem worker_contains_eff_eq (s : Slice CoreEffectId) (x : CoreEffectI
         have hRec := ih i1 (by omega)
         rw [hI1] at hRec
         exact hRec
-      · simp [std_bind_ok]
+      · simp []
     · have hGe : s.val.length ≤ i.val := by scalar_tac
       rw [if_neg hLt, List.drop_eq_nil_of_le hGe, std_bind_ok]; rfl
 
@@ -1307,7 +1319,7 @@ private theorem trans_insert_unique_eff_eq (v : alloc.vec.Vec CoreEffectId) (x :
       dsimp only
       rw [Extracted.SandboxControllerCore.transition.insert_unique_loop0.body, if_neg hNotLt,
         List.drop_eq_nil_of_le hGe]
-      simp [listContains, std_bind_ok]
+      simp [listContains]
     | succ n ih =>
       intro i found hFuel
       rw [Extracted.SandboxControllerCore.transition.insert_unique_loop0, loop_unfold]
@@ -1317,7 +1329,7 @@ private theorem trans_insert_unique_eff_eq (v : alloc.vec.Vec CoreEffectId) (x :
       · have hi : i.val < v.val.length := by scalar_tac
         rw [if_pos hLt]
         cases found with
-        | true => simp [std_bind_ok]
+        | true => simp []
         | false =>
           simp only [Bool.false_eq_true, ↓reduceIte, Bool.false_or]
           have hMem : v.val[i.val] ∈ v.val := List.getElem_mem hi
@@ -1331,7 +1343,7 @@ private theorem trans_insert_unique_eff_eq (v : alloc.vec.Vec CoreEffectId) (x :
               Extracted.SandboxControllerCore.model.LogicalEffectId.Insts.CoreCmpPartialEqLogicalEffectId.eq
               effEqb
             rw [cmd_eq_eqb c0 c1 hc0 hX, bind_tc_ok]
-            cases cmdEqb c0 c1 <;> simp [lift, bind_tc_ok]
+            cases cmdEqb c0 c1 <;> simp []
           rw [vec_index_val v i hi, bind_tc_ok, hEq1, bind_tc_ok]
           rcases usize_succ_eq i v.val.length hi (alloc.vec.Vec.property v) with ⟨i1, hAdd, hI1⟩
           rw [hAdd, bind_tc_ok, std_bind_ok]
@@ -1344,7 +1356,7 @@ private theorem trans_insert_unique_eff_eq (v : alloc.vec.Vec CoreEffectId) (x :
           cases effEqb v.val[i.val] x <;> rfl
       · have hGe : v.val.length ≤ i.val := by scalar_tac
         rw [if_neg hLt, List.drop_eq_nil_of_le hGe]
-        simp [listContains, std_bind_ok]
+        simp [listContains]
   have hF := hLoop0 v.val.length 0#usize false (by simp)
   rw [show (0#usize).val = 0 from rfl, List.drop_zero, Bool.false_or] at hF
   rw [hF, bind_tc_ok]
@@ -1554,32 +1566,49 @@ private def wPromoteIdle : CorePromoteRecord :=
     winner_pinned_mode2 := false
     mode1_durable := false }
 
-private def wInit : ConcreteTcbWorld Nat CoreWorld :=
-  { core :=
-      { coreWorld := wWorld0
-        sandboxId := 1#u64
-        record := wRec0
-        handoff := none
-        promote := wPromoteIdle
-        claim := wClaim0
-        routesDropped := false
-        loadPaused := true
-        openPins := 0
-        materialPhase := .Held
-        successorAdopted := false
-        sessionPhase := .Running
-        centerVersion := 1
-        centerFenced := false
-        durableVersion := 1
-        crashed := false
-        expectedEndAtMs := 1000#u64
-        unloadedEndAtMs := 1000#u64
-        dataDigest := 10
-        sealedDigest := none }
+private def wHostBinding1 :
+    Extracted.SandboxControllerCore.maintenance.slots.HostBinding :=
+  { owner := 1#u64, sandbox := 1#u64, generation := 1#u64, vm := 1#u64, network := 1#u64 }
+
+private def wHostSlotOcc : CoreHostSlotRecord :=
+  { binding := wHostBinding1, phase := .Occupied }
+
+private def wHostSlotRel : CoreHostSlotRecord :=
+  { binding := wHostBinding1, phase := .Releasing }
+
+private def wHostSlotFree : CoreHostSlotRecord :=
+  { binding := wHostBinding1, phase := .Free }
+
+private def wInitSim : ConcreteWorld :=
+  { coreWorld := wWorld0
+    sandboxId := 1#u64
+    record := wRec0
+    handoff := none
+    hostSlot := some wHostSlotOcc
+    promote := wPromoteIdle
+    claim := wClaim0
+    routesDropped := false
+    loadPaused := true
+    openPins := 0
+    materialPhase := .Held
+    successorAdopted := false
+    sessionPhase := .Running
+    centerVersion := 1
+    centerFenced := false
+    durableVersion := 1
+    crashed := false
+    expectedEndAtMs := 1000#u64
+    unloadedEndAtMs := 1000#u64
+    dataDigest := 10
+    sealedDigest := none }
+
+private def wInit : ConcreteTcbWorld Nat DurableControllerSnapshot :=
+  { simCore := wInitSim
     unreapedPhysicalVms := []
     redisState := 1
-    durableSqlWorld := wWorld0
-    authorizedWriter := 7 }
+    durableSqlWorld := snapOf wInitSim
+    authorizedWriter := 7
+    pendingBatchCount := 0 }
 
 /-! ### `WorldView` Abstraction & Extracted Core Evaluators -/
 
@@ -1679,7 +1708,9 @@ private theorem listPut_length_le {K V : Type} (eqb : K → K → Bool)
   | cons hd tl ih =>
     cases hd with | mk k0 v0 =>
     dsimp only [listPut]
-    split <;> simp <;> omega
+    split
+    · simp
+    · simp; omega
 
 private theorem listLookup_listPut_self {K V : Type} (eqb : K → K → Bool)
     (l : List (K × V)) (k : K) (v : V) (hRefl : eqb k k = true) :
@@ -1710,17 +1741,17 @@ private theorem listLookup_listPut_ne {K V : Type} (eqb : K → K → Bool) (P :
     have hP0 : P k0 := hL (k0, v0) (by simp)
     dsimp only [listPut]
     cases hb : eqb k0 k
-    · simp only [listLookup, hb, Bool.false_eq_true, ↓reduceIte]
+    · simp only [listLookup, Bool.false_eq_true, ↓reduceIte]
       by_cases h0 : eqb k0 k' = true
       · simp [h0]
-      · simp only [h0, ↓reduceIte]; exact ih (fun p hp => hL p (by simp [hp]))
+      · simp only [h0]; exact ih (fun p hp => hL p (by simp [hp]))
     · have hk0 : k0 = k := (hIff k0 k hP0).mp hb
       subst hk0
       have hf : eqb k0 k' = false := by
         cases h0 : eqb k0 k' with
         | false => rfl
         | true => exact absurd ((hIff k0 k' hK).mp h0) hNe
-      simp only [listLookup, hb, hf, ↓reduceIte, Bool.false_eq_true]
+      simp only [listLookup, hf, ↓reduceIte, Bool.false_eq_true]
 
 private theorem listInsertUnique_mem {K : Type} (eqb : K → K → Bool) (P : K → Prop)
     (l : List K) (x : K) (hL : ∀ e ∈ l, P e) (hX : P x) :
@@ -1773,7 +1804,7 @@ private theorem vm_status_eq_eqb (a b : WVmStatus) :
       ok (vmStatusEqb a b) := by
   cases a <;> cases b <;>
     simp [Extracted.SandboxControllerCore.model.VmStatus.Insts.CoreCmpPartialEqVmStatus.eq,
-      vmStatusEqb, read_discriminant, Extracted.SandboxControllerCore.model.VmStatus.read_discriminant]
+      vmStatusEqb, Extracted.SandboxControllerCore.model.VmStatus.read_discriminant]
 
 private def wCmdSb : WCmd → CoreSandboxId
   | .InstallFence s _ _ | .PrepareVm s _ _ _ _ _ | .ConfigureNetwork s _ _ _ _ _
@@ -1814,7 +1845,7 @@ private theorem eff_id_eq_eqb (a b : CoreEffectId) (ha : denyAllEff a) (hb : den
     Extracted.SandboxControllerCore.model.LogicalEffectId.Insts.CoreCmpPartialEqLogicalEffectId.eq
     effEqb
   rw [cmd_eq_eqb c0 c1 ha hb, bind_tc_ok]
-  cases cmdEqb c0 c1 <;> simp [bind_tc_ok]
+  cases cmdEqb c0 c1 <;> simp []
 
 private theorem eff_initial_eq (c : WCmd) :
     Extracted.SandboxControllerCore.model.EffectId.initial c =
@@ -1840,12 +1871,12 @@ private theorem op_plan_clone_eq (p : WPlan) :
   rename_i key ep gen vm slot rf ts cap sv cs rl sl
   cases vm <;> cases slot <;> cases rf <;> cases ts <;> cases cap <;>
     simp [Extracted.SandboxControllerCore.model.OperationKey.Insts.CoreCloneClone.clone,
-      Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCloneClone.clone,
+      
       Extracted.SandboxControllerCore.ids.VmId.Insts.CoreCloneClone.clone,
       Extracted.SandboxControllerCore.ids.NetSlotId.Insts.CoreCloneClone.clone,
       Extracted.SandboxControllerCore.model.RestoreSource.Insts.CoreCloneClone.clone,
-      Extracted.SandboxControllerCore.ids.SnapshotId.Insts.CoreCloneClone.clone,
-      Extracted.SandboxControllerCore.model.SnapshotManifestRef.Insts.CoreCloneClone.clone,
+      
+      
       Extracted.SandboxControllerCore.capture.CaptureHandoff.Insts.CoreCloneClone.clone,
       core.option.Option.Insts.CoreCloneClone.clone,
       core.clone.impls.CloneU64.clone,
@@ -2043,7 +2074,7 @@ private theorem outcome_unresolved_eval {w : CoreWorld} {v : WorldView}
   rw [store_get_copy_cmd_eq _ w.effects id (hM.effs ▸ hD.2.2.1) hId, hM.effs, hSt, bind_tc_ok]
   rcases hSafe with rfl | ⟨r, rfl⟩ <;>
     simp [Extracted.SandboxControllerCore.model.EffectStatus.Insts.CoreCmpPartialEqEffectStatus.eq,
-      read_discriminant, Extracted.SandboxControllerCore.model.EffectStatus.read_discriminant,
+      Extracted.SandboxControllerCore.model.EffectStatus.read_discriminant,
       bind_tc_ok]
 
 private theorem worker_indexed_no_exec_ok {w : CoreWorld} {v : WorldView}
@@ -2220,7 +2251,7 @@ private theorem pub_no_unresolved_effects_ok {w : CoreWorld} {v : WorldView}
         std_bind_ok]
 
 private theorem pub_vm_has_stop_receipt_ok {w : CoreWorld} {v : WorldView}
-    (hM : Matches w v) (hD : DenyAllView v) (sb : CoreSandboxId) (gen : Std.U64)
+    (hM : Matches w v) (_hD : DenyAllView v) (sb : CoreSandboxId) (gen : Std.U64)
     (vm : CoreVmId) (i : Nat) (hi : i < v.effKeys.length)
     (hPre : ∀ j (hj : j < i),
       Extracted.SandboxControllerCore.publication.stop_receipt_candidate
@@ -2427,8 +2458,77 @@ private theorem eval_enqueue_fresh {w : CoreWorld} {v : WorldView}
       hEffVal.trans (by rw [hM.effs]), hInfVal.trans (by rw [hM.inflight]),
       hM.nvm, hM.nsl, hM.nsnap, hM.nman, hM.up, hM.fsEmpty⟩
 
+private theorem eval_enqueue_fresh_maint {w : CoreWorld} {v : WorldView}
+    (hM : Matches w v) (hD : DenyAllView v) (hS : SmallView v)
+    (cmd : WCmd) (hCmd : denyAllCmd cmd) (hEpNone : wCmdEp cmd = none)
+    (hFreshE : listLookup effEqb v.effs { logical := { command := cmd }, attempt := 0#u64 } = none)
+    (hFreshL : listLookup logEffEqb v.logs { command := cmd } = none) :
+    ∃ w1 : CoreWorld,
+      Extracted.SandboxControllerCore.transition.enqueue w cmd = ok w1 ∧
+      Matches w1
+        { v with
+          logs := listPut logEffEqb v.logs { command := cmd }
+            { origin := .Maintenance (wCmdSb cmd)
+              current_attempt := 0#u64, remaining_retries := 3#u64, result := none }
+          effKeys := listInsertUnique effEqb v.effKeys { logical := { command := cmd }, attempt := 0#u64 }
+          effs := listPut effEqb v.effs { logical := { command := cmd }, attempt := 0#u64 } .Committed
+          inflight := listInsertUnique effEqb v.inflight { logical := { command := cmd }, attempt := 0#u64 } } := by
+  let id : CoreEffectId := { logical := { command := cmd }, attempt := 0#u64 }
+  have hCapE : w.effects.entries.val.length < Usize.max := by
+    rw [hM.effs]; exact lt_usize_max_of_le_64 (by have := hS.2.2.2.2.2.2.2.2.2.2.2.1; omega)
+  have hCapK : w.effect_keys.val.length < Usize.max := by
+    rw [hM.effKeys]; exact lt_usize_max_of_le_64 (by have := hS.2.2.2.2.2.2.2.2.2.2.1; omega)
+  have hCapL : w.logical_effects.entries.val.length < Usize.max := by
+    rw [hM.logs]; exact lt_usize_max_of_le_64 (by have := hS.2.2.2.2.2.2.2.2.2.1; omega)
+  have hCapI : w.inflight.val.length < Usize.max := by
+    rw [hM.inflight]; exact lt_usize_max_of_le_64 (by have := hS.2.2.2.2.2.2.2.2.2.2.2.2; omega)
+  have hContainsE : Extracted.SandboxControllerCore.store.Store.contains_key
+      Extracted.SandboxControllerCore.model.EffectId.Insts.CoreCmpPartialEqEffectId w.effects id = ok false := by
+    unfold Extracted.SandboxControllerCore.store.Store.contains_key
+    rw [store_get_cmd_eq w.effects id (hM.effs ▸ hD.2.2.1) hCmd, hM.effs, hFreshE, bind_tc_ok]; rfl
+  have hContainsL : Extracted.SandboxControllerCore.store.Store.contains_key
+      Extracted.SandboxControllerCore.model.LogicalEffectId.Insts.CoreCmpPartialEqLogicalEffectId
+      w.logical_effects { command := cmd } = ok false := by
+    unfold Extracted.SandboxControllerCore.store.Store.contains_key
+    rw [store_get_log_eff_eq w.logical_effects { command := cmd } (hM.logs ▸ hD.1) hCmd,
+      hM.logs, hFreshL, bind_tc_ok]; rfl
+  rcases store_put_eff_eq w.effects id .Committed (hM.effs ▸ hD.2.2.1) hCmd hCapE with
+    ⟨sEff, hPutE, hEffVal⟩
+  rcases trans_insert_unique_eff_eq w.effect_keys id (hM.effKeys ▸ hD.2.1) hCmd hCapK with
+    ⟨vKeys, hInsK, hKeysVal⟩
+  rcases store_put_log_eff_eq w.logical_effects { command := cmd }
+      { origin := .Maintenance (wCmdSb cmd)
+        current_attempt := 0#u64, remaining_retries := 3#u64, result := none }
+      (hM.logs ▸ hD.1) hCmd hCapL with ⟨sLog, hPutL, hLogVal⟩
+  rcases trans_insert_unique_eff_eq w.inflight id (hM.inflight ▸ hD.2.2.2) hCmd hCapI with
+    ⟨vInf, hInsI, hInfVal⟩
+  have hOrig : Extracted.SandboxControllerCore.transition.inferred_effect_origin
+      { w with effect_keys := vKeys, effects := sEff } cmd =
+      ok (.Maintenance (wCmdSb cmd)) := by
+    unfold Extracted.SandboxControllerCore.transition.inferred_effect_origin
+    rw [cmd_sandbox_eq, bind_tc_ok, cmd_epoch_eq, bind_tc_ok, hEpNone,
+      store_get_eq_lookup _ u64Eqb u64_id_eq_sb w.sandboxes _, bind_tc_ok]
+  have hCommit : Extracted.SandboxControllerCore.transition.commit_effect w cmd =
+      ok { w with logical_effects := sLog, effect_keys := vKeys, effects := sEff } := by
+    unfold Extracted.SandboxControllerCore.transition.commit_effect
+    rw [cmd_clone_eq cmd hCmd, bind_tc_ok, eff_initial_eq cmd, bind_tc_ok, hContainsE, bind_tc_ok,
+      if_neg Bool.false_ne_true, effect_id_clone_eq id, bind_tc_ok, hPutE, bind_tc_ok,
+      hInsK, bind_tc_ok, hContainsL, bind_tc_ok, if_neg Bool.false_ne_true, hOrig, bind_tc_ok,
+      show Extracted.SandboxControllerCore.transition.DEFAULT_RETRY_LIMIT = 3#u64 from by
+        unfold Extracted.SandboxControllerCore.transition.DEFAULT_RETRY_LIMIT; rfl,
+      hPutL, bind_tc_ok]
+  refine ⟨{ w with logical_effects := sLog, effect_keys := vKeys, effects := sEff, inflight := vInf },
+    ?_, ?_⟩
+  · unfold Extracted.SandboxControllerCore.transition.enqueue
+    rw [cmd_clone_eq cmd hCmd, bind_tc_ok, eff_initial_eq cmd, bind_tc_ok, hCommit, bind_tc_ok,
+      hInsI, bind_tc_ok]
+  · exact ⟨hM.maint, hM.sbs, hM.vms, hM.snaps, hM.slots, hM.fpols, hM.fences, hM.ops,
+      hM.plans, hM.idxs, hLogVal.trans (by rw [hM.logs]), hKeysVal.trans (by rw [hM.effKeys]),
+      hEffVal.trans (by rw [hM.effs]), hInfVal.trans (by rw [hM.inflight]),
+      hM.nvm, hM.nsl, hM.nsnap, hM.nman, hM.up, hM.fsEmpty⟩
+
 private theorem eval_current_capture_none_of_not_pause {w : CoreWorld} {v : WorldView}
-    (hM : Matches w v) (sb : CoreSandboxId) (rec : CoreSandboxRecord)
+    (_hM : Matches w v) (sb : CoreSandboxId) (rec : CoreSandboxRecord)
     (hNotPause : ∀ op, rec.current_operation = some op → op.kind ≠ .Pause ∨ op.epoch ≠ rec.epoch) :
     Extracted.SandboxControllerCore.transition.current_capture w sb rec = ok none := by
   unfold Extracted.SandboxControllerCore.transition.current_capture
@@ -2442,12 +2542,12 @@ private theorem eval_current_capture_none_of_not_pause {w : CoreWorld} {v : Worl
     · simp only [core.option.Option.Insts.CoreOpsTry_traitTry.branch, bind_tc_ok,
         core.cmp.PartialEq.ne.default, core.cmp.PartialEq.ne.trait_default,
         Extracted.SandboxControllerCore.model.OperationKind.Insts.CoreCmpPartialEqOperationKind.eq,
-        read_discriminant, Extracted.SandboxControllerCore.model.OperationKind.read_discriminant]
+        Extracted.SandboxControllerCore.model.OperationKind.read_discriminant]
       cases hKind : op.kind <;> simp_all
     · cases hKind : op.kind <;> simp_all [core.option.Option.Insts.CoreOpsTry_traitTry.branch,
         core.cmp.PartialEq.ne.default, core.cmp.PartialEq.ne.trait_default,
         Extracted.SandboxControllerCore.model.OperationKind.Insts.CoreCmpPartialEqOperationKind.eq,
-        read_discriminant, Extracted.SandboxControllerCore.model.OperationKind.read_discriminant,
+        Extracted.SandboxControllerCore.model.OperationKind.read_discriminant,
         bind_tc_ok]
 
 private theorem eval_current_capture_some {w : CoreWorld} {v : WorldView}
@@ -2465,17 +2565,17 @@ private theorem eval_current_capture_some {w : CoreWorld} {v : WorldView}
     core.cmp.PartialEq.ne.default, core.cmp.PartialEq.ne.trait_default,
     Extracted.SandboxControllerCore.model.OperationKind.Insts.CoreCmpPartialEqOperationKind.eq,
     Extracted.SandboxControllerCore.transition.operation_key,
-    read_discriminant, Extracted.SandboxControllerCore.model.OperationKind.read_discriminant,
-    ↓reduceIte, beq_self_eq_true, decide_true]
+    Extracted.SandboxControllerCore.model.OperationKind.read_discriminant,
+    decide_true]
   rw [store_get_eq_lookup _ opKeyEqb op_key_eq_eqb w.operation_plans _, hM.plans, hPlan,
     bind_tc_ok]
-  simp [core.option.Option.Insts.CoreOpsTry_traitTry.branch, op_key_eq_eqb, opKeyEqb,
+  simp [op_key_eq_eqb, opKeyEqb,
     hKey, hPEp, hPGen, bind_tc_ok]
 
 private theorem eval_store_new_operation {w : CoreWorld} {v : WorldView}
     (hM : Matches w v) (hS : SmallView v) (sb : CoreSandboxId) (op : CoreOperation)
     (inp : Extracted.SandboxControllerCore.model.OperationInput)
-    (idx : WResIdx) (hIdx : listLookup u64Eqb v.idxs sb = some idx)
+    (idx : WResIdx) (_hIdx : listLookup u64Eqb v.idxs sb = some idx)
     (plan : WPlan)
     (hPlanDef : Extracted.SandboxControllerCore.transition.initial_operation_plan w sb op inp =
       ok plan) :
@@ -2615,8 +2715,8 @@ private theorem eval_revoke_capture_exact {w wNext : CoreWorld} {v vNext : World
             sb iter cur = ok (ControlFlow.cont (iter1, { cur with operation_plans := sPl })) := by
           unfold Extracted.SandboxControllerCore.transition.revoke_capture_eligibility_loop.body
           rw [hNext, bind_tc_ok, hPair]
-          simp only [u64_id_eq_sb, u64Eqb, hSb, decide_true, ↓reduceIte, bind_tc_ok,
-            core.option.Option.is_some, op_plan_clone_eq, hTermOpt, hPutP]
+          simp only [u64_id_eq_sb, u64Eqb, bind_tc_ok,
+            core.option.Option.is_some, op_plan_clone_eq]
           cases hc : stored.capture <;> simp_all [newPlan]
         rw [hBody, std_bind_ok]
         have hM' : Matches { cur with operation_plans := sPl }
@@ -2750,7 +2850,7 @@ private theorem eval_dispatch_stop_ok {w : CoreWorld} {v : WorldView}
       ok { w with effects := sEff } := by
     unfold Extracted.SandboxControllerCore.effect.dispatch_effect
     rw [world_clone_eq, bind_tc_ok, eff_cmd_eq, bind_tc_ok, hCmd,
-      cmd_clone_eq _ (by simp [hCmd, denyAllCmd]), bind_tc_ok, hPutE, bind_tc_ok]
+      cmd_clone_eq _ (by simp [denyAllCmd]), bind_tc_ok, hPutE, bind_tc_ok]
   refine ⟨{ event := .DispatchEffect id, next := { w with effects := sEff } }, ?_, ?_⟩
   · unfold Extracted.SandboxControllerCore.effect.handle_effect
       Extracted.SandboxControllerCore.effect.handle_effect_dispatch
@@ -2766,7 +2866,7 @@ private theorem eval_dispatch_stop_ok {w : CoreWorld} {v : WorldView}
       eff_cmd_eq, hCmd, bind_tc_ok, hNoRev, bind_tc_ok, if_neg Bool.false_ne_true,
       hCapOk, bind_tc_ok, if_pos rfl, effect_id_clone_eq id, bind_tc_ok,
       hDisp, bind_tc_ok]
-    simp only [bind_tc_ok, effect_id_clone_eq id]
+    simp only [bind_tc_ok]
   · exact ⟨hM.maint, hM.sbs, hM.vms, hM.snaps, hM.slots, hM.fpols, hM.fences, hM.ops,
       hM.plans, hM.idxs, hM.logs, hM.effKeys, hEffVal.trans (by rw [hM.effs]),
       hM.inflight, hM.nvm, hM.nsl, hM.nsnap, hM.nman, hM.up, hM.fsEmpty⟩
@@ -2845,30 +2945,30 @@ private theorem eval_dispatch_commit_ok {w : CoreWorld} {v : WorldView}
       Extracted.SandboxControllerCore.model.World.logical_effect
       Extracted.SandboxControllerCore.model.World.operation_plan
     rw [eff_cmd_eq, hCmd, bind_tc_ok, cmd_sandbox_eq, bind_tc_ok]
-    simp only [if_pos rfl, bind_tc_ok, wCmdSb]
+    simp only [bind_tc_ok, wCmdSb]
     rw [store_get_eq_lookup Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
         u64Eqb u64_id_eq_sb w.sandboxes sb, hM.sbs, hRec, bind_tc_ok]
     dsimp only [wCmdSb]
     rw [hOp, cmd_epoch_eq]
     rw [store_get_copy_log_eff_eq _ w.logical_effects id.logical (hM.logs ▸ hD.1) hId, hM.logs, hLog]
-    simp only [bind_tc_ok, hEp, hGen, hOp, hKind, hPh, hNonTerm, hOpEp, hOrig,
+    simp only [bind_tc_ok, hEp, hGen, hKind, hPh, hNonTerm, hOrig,
       Extracted.SandboxControllerCore.model.OperationKind.Insts.CoreCmpPartialEqOperationKind.eq,
       Extracted.SandboxControllerCore.model.EffectOrigin.Insts.CoreCmpPartialEqEffectOrigin.eq,
       Extracted.SandboxControllerCore.model.Phase.Insts.CoreCmpPartialEqPhase.eq,
       core.option.Option.Insts.CoreCmpPartialEqOption.eq,
       core.option.Option.is_some_and,
-      Extracted.SandboxControllerCore.capture.continuation.capture_dispatch_allowed.closure.Insts.CoreOpsFunctionFnOnceTupleLogicalEffectRecordBool,
+      
       Extracted.SandboxControllerCore.capture.continuation.capture_dispatch_allowed.closure.Insts.CoreOpsFunctionFnOnceTupleLogicalEffectRecordBool.call_once,
-      read_discriminant, Extracted.SandboxControllerCore.model.OperationKind.read_discriminant,
+      Extracted.SandboxControllerCore.model.OperationKind.read_discriminant,
       Extracted.SandboxControllerCore.model.EffectOrigin.read_discriminant,
       Extracted.SandboxControllerCore.model.Phase.read_discriminant,
-      wCmdEp, op_key_eq_eqb, opKeyEqb, ↓reduceIte, beq_self_eq_true, decide_true,
-      Extracted.SandboxControllerCore.transition.operation_key]
+      wCmdEp, op_key_eq_eqb, opKeyEqb, ↓reduceIte, decide_true]
+
     rw [store_get_eq_lookup Extracted.SandboxControllerCore.model.OperationKey.Insts.CoreCmpPartialEqOperationKey
         opKeyEqb op_key_eq_eqb w.operation_plans _, hM.plans, hPlan]
     simp [hEp, hGen, hPEp, hPGen, hCapRec, wHandoffAcc,
-      core.option.Option.is_some_and,
-      Extracted.SandboxControllerCore.capture.continuation.capture_dispatch_allowed.closure_1.Insts.CoreOpsFunctionFnOnceTupleSharedOperationPlanBool,
+      
+      
       Extracted.SandboxControllerCore.capture.continuation.capture_dispatch_allowed.closure_1.Insts.CoreOpsFunctionFnOnceTupleSharedOperationPlanBool.call_once,
       Extracted.SandboxControllerCore.capture.CaptureHandoff.accepts_registration,
       Extracted.SandboxControllerCore.capture.CaptureHandoff.impl.commit,
@@ -2876,11 +2976,11 @@ private theorem eval_dispatch_commit_ok {w : CoreWorld} {v : WorldView}
       Extracted.SandboxControllerCore.capture.CaptureCommit.Insts.CoreCmpPartialEqCaptureCommit.eq,
       Extracted.SandboxControllerCore.capture.RestoreEligibility.read_discriminant,
       Extracted.SandboxControllerCore.capture.CaptureCommit.read_discriminant,
-      core.cmp.PartialEq.ne.default, core.cmp.PartialEq.ne.trait_default, read_discriminant, bind_tc_ok]
+      core.cmp.PartialEq.ne.default, core.cmp.PartialEq.ne.trait_default, bind_tc_ok]
   have hDisp : Extracted.SandboxControllerCore.effect.dispatch_effect w id =
       ok { w with operation_plans := sPl, effects := sEff } := by
     unfold Extracted.SandboxControllerCore.effect.dispatch_effect
-    rw [world_clone_eq, bind_tc_ok, eff_cmd_eq, bind_tc_ok, hCmd, cmd_clone_eq _ (by simp [hCmd, denyAllCmd]), bind_tc_ok, hPutE, bind_tc_ok]
+    rw [world_clone_eq, bind_tc_ok, eff_cmd_eq, bind_tc_ok, hCmd, cmd_clone_eq _ (by simp [denyAllCmd]), bind_tc_ok, hPutE, bind_tc_ok]
     dsimp only
     rw [store_get_eq_lookup Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
         u64Eqb u64_id_eq_sb w.sandboxes sb, hM.sbs, hRec, bind_tc_ok]
@@ -2902,9 +3002,9 @@ private theorem eval_dispatch_commit_ok {w : CoreWorld} {v : WorldView}
       Extracted.SandboxControllerCore.ids.SnapshotId.Insts.CoreCmpPartialEqSnapshotId.eq,
       Extracted.SandboxControllerCore.model.SnapshotManifestRef.Insts.CoreCmpPartialEqSnapshotManifestRef.eq,
       Extracted.SandboxControllerCore.ids.ManifestDigest.Insts.CoreCmpPartialEqManifestDigest.eq,
-      core.cmp.PartialEq.ne.default, core.cmp.PartialEq.ne.trait_default, read_discriminant,
+      core.cmp.PartialEq.ne.default, core.cmp.PartialEq.ne.trait_default, 
       Extracted.SandboxControllerCore.effect.dispatched_capture,
-      op_plan_clone_eq, opt_restore_eq_eqb, optRestoreSourceEqb, restoreSourceEqb,
+      op_plan_clone_eq, 
       wHandoffAcc, hPutP', core.option.Option.Insts.CoreCmpPartialEqOption.eq]
   have hElig : Extracted.SandboxControllerCore.effect.dispatch_eligible w id =
       ok (core.result.Result.Ok
@@ -2966,7 +3066,7 @@ private theorem effect_insert_unique_eff_mem_eq (v : alloc.vec.Vec CoreEffectId)
             ok (ControlFlow.cont i1) := by
           unfold Extracted.SandboxControllerCore.effect.insert_unique_loop0.body
           rw [if_pos hLt, vec_index_val v i hi, bind_tc_ok]
-          simp only [core.cmp.impls.PartialEqShared.eq, hEq1, hb, bind_tc_ok,
+          simp only [hEq1, hb, bind_tc_ok,
             Bool.false_eq_true, ↓reduceIte, hAdd]
         rw [hBody, std_bind_ok]
         have hRec := ih i1 (by omega) (by rw [hI1]; exact hC)
@@ -2978,7 +3078,7 @@ private theorem effect_insert_unique_eff_mem_eq (v : alloc.vec.Vec CoreEffectId)
             ok (ControlFlow.done v) := by
           unfold Extracted.SandboxControllerCore.effect.insert_unique_loop0.body
           rw [if_pos hLt, vec_index_val v i hi, bind_tc_ok]
-          simp only [core.cmp.impls.PartialEqShared.eq, hEq1, hb, bind_tc_ok, ↓reduceIte]
+          simp only [hEq1, hb, bind_tc_ok, ↓reduceIte]
         rw [hBody, std_bind_ok]
     · have hGe : v.val.length ≤ i.val := by scalar_tac
       rw [List.drop_eq_nil_of_le hGe] at hC; cases hC
@@ -3059,16 +3159,16 @@ private theorem eval_receipt_succeeded_ok {w : CoreWorld} {v : WorldView}
     | ActivateVm s e g vm =>
       rcases hActOk s e g vm hc with ⟨rec, hRec, hNonTerm⟩
       simp only [discharged_false_of_no_rel hM hD hNR id hId, bind_tc_ok, Bool.false_eq_true, ↓reduceIte,
-        hAwait, core.result.Result.Insts.CoreOpsTry.branch, eff_cmd_eq, hc, cmd_sandbox_eq, wCmdSb,
+        hAwait, core.result.Result.Insts.CoreOpsTry.branch, cmd_sandbox_eq, wCmdSb,
         store_get_eq_lookup Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
           u64Eqb u64_id_eq_sb w.sandboxes s, hM.sbs, hRec,
         core.option.Option.is_some_and,
-        Extracted.SandboxControllerCore.effect.handle_effect_receipt.closure.Insts.CoreOpsFunctionFnOnceTupleSharedSandboxRecordBool,
+        
         Extracted.SandboxControllerCore.effect.handle_effect_receipt.closure.Insts.CoreOpsFunctionFnOnceTupleSharedSandboxRecordBool.call_once,
         hNonTerm, hFinish]
     | _ =>
       simp only [discharged_false_of_no_rel hM hD hNR id hId, bind_tc_ok, Bool.false_eq_true, ↓reduceIte,
-        hAwait, core.result.Result.Insts.CoreOpsTry.branch, eff_cmd_eq, hc, hFinish]
+        hAwait, core.result.Result.Insts.CoreOpsTry.branch, hFinish]
   · exact ⟨hM.maint, hM.sbs, hM.vms, hM.snaps, hM.slots, hM.fpols, hM.fences, hM.ops,
       hM.plans, hM.idxs, hLogVal.trans (by rw [hM.logs]), hM.effKeys,
       hEffVal.trans (by rw [hM.effs]), hM.inflight, hM.nvm, hM.nsl, hM.nsnap, hM.nman,
@@ -3105,14 +3205,14 @@ private theorem eval_late_capture_none {w : CoreWorld} {v : WorldView}
   simp only [core.option.Option.Insts.CoreOpsTry_traitTry.branch, bind_tc_ok]
   rcases hSafe with hNT | ⟨s, e, t, hc⟩ | ⟨s, e, g, vm, hc⟩
   · simp [hNT]
-  · cases hT : rec.terminal <;> simp [hT, hc, bind_tc_ok,
+  · cases hT : rec.terminal <;> simp [hc, bind_tc_ok,
       core.cmp.PartialEq.ne.default, core.cmp.PartialEq.ne.trait_default,
       Extracted.SandboxControllerCore.model.Phase.Insts.CoreCmpPartialEqPhase.eq,
-      Extracted.SandboxControllerCore.model.Phase.read_discriminant, read_discriminant]
-  · cases hT : rec.terminal <;> simp [hT, hc, bind_tc_ok,
+      Extracted.SandboxControllerCore.model.Phase.read_discriminant]
+  · cases hT : rec.terminal <;> simp [hc, bind_tc_ok,
       core.cmp.PartialEq.ne.default, core.cmp.PartialEq.ne.trait_default,
       Extracted.SandboxControllerCore.model.Phase.Insts.CoreCmpPartialEqPhase.eq,
-      Extracted.SandboxControllerCore.model.Phase.read_discriminant, read_discriminant]
+      Extracted.SandboxControllerCore.model.Phase.read_discriminant]
 
 private theorem abort_epoch_relation_ok_tot (b3 : Bool) (op : CoreOperation) (ep1 ep2 : Std.U64) :
     ∃ b, Extracted.SandboxControllerCore.terminal.abort_epoch_relation_ok b3 op ep1 ep2 = ok b := by
@@ -3158,9 +3258,9 @@ private theorem resumed_prepare_origin_tot {w : CoreWorld} {v : WorldView} (hM :
             Extracted.SandboxControllerCore.ids.SnapshotId.Insts.CoreCmpPartialEqSnapshotId.eq,
             Extracted.SandboxControllerCore.model.SnapshotManifestRef.Insts.CoreCmpPartialEqSnapshotManifestRef.eq,
             Extracted.SandboxControllerCore.ids.ManifestDigest.Insts.CoreCmpPartialEqManifestDigest.eq,
-            read_discriminant, bind_tc_ok]
-        · exact ⟨false, by simp [bind_tc_ok]⟩
-        · exact ⟨false, by simp [bind_tc_ok]⟩
+            bind_tc_ok]
+        · exact ⟨false, by simp []⟩
+        · exact ⟨false, by simp []⟩
         · cases pl.restore_from with
           | none => exact ⟨false, by simp [bind_tc_ok]⟩
           | some r1 =>
@@ -3183,7 +3283,7 @@ private theorem resumed_prepare_origin_tot {w : CoreWorld} {v : WorldView} (hM :
                           | some sn =>
                             cases sn.stage <;>
                               simp only [core.option.Option.is_some_and,
-                                Extracted.SandboxControllerCore.terminal.resumed_prepare_origin.closure.Insts.CoreOpsFunctionFnOnceTupleSharedSnapshotBool,
+                                
                                 Extracted.SandboxControllerCore.terminal.resumed_prepare_origin.closure.Insts.CoreOpsFunctionFnOnceTupleSharedSnapshotBool.call_once,
                                 Extracted.SandboxControllerCore.ids.TenantId.Insts.CoreCmpPartialEqTenantId.eq,
                                 Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq,
@@ -3192,37 +3292,37 @@ private theorem resumed_prepare_origin_tot {w : CoreWorld} {v : WorldView} (hM :
                                 Extracted.SandboxControllerCore.ids.ManifestDigest.Insts.CoreCmpPartialEqManifestDigest.eq,
                                 Extracted.SandboxControllerCore.model.SnapshotStage.Insts.CoreCmpPartialEqSnapshotStage.eq,
                                 Extracted.SandboxControllerCore.model.SnapshotStage.read_discriminant,
-                                read_discriminant, bind_tc_ok, ↓reduceIte, beq_self_eq_true, decide_true] <;>
+                                bind_tc_ok] <;>
                             (by_cases hOwn : sn.owner = rec.owner
                              · by_cases hSb0 : sn.sandbox = orig.sandbox
                                · by_cases hWs0 : sn.workspace = rec.workspace
-                                 · simp only [hOwn, hSb0, hWs0, decide_true, ↓reduceIte, lift, bind_tc_ok]
+                                 · simp only [hOwn, hSb0, hWs0, lift, bind_tc_ok]
                                    cases sn.source_generation.checked_add 1#u64 with
                                    | none =>
                                      simp only [core.option.Option.Insts.CoreCmpPartialEqOption.eq,
-                                       bind_tc_ok, ↓reduceIte, decide_true, Bool.false_eq_true]
-                                     exact ⟨false, by simp [hOwn, hSb0, hWs0]⟩
+                                       bind_tc_ok, ↓reduceIte, Bool.false_eq_true]
+                                     exact ⟨false, by simp []⟩
                                    | some nxt =>
                                      simp only [core.option.Option.Insts.CoreCmpPartialEqOption.eq,
-                                       bind_tc_ok, ↓reduceIte, decide_true, Bool.false_eq_true]
+                                       bind_tc_ok]
                                      by_cases hG : nxt = pl.generation
                                      · by_cases hM0 : sn.manifest.digest = src0.manifest.digest
-                                       · simp only [hG, hM0, decide_true, ↓reduceIte]
+                                       · simp only [hG, hM0]
                                          cases sn.stage with
-                                         | Durable => exact ⟨sn.immutable, by simp [hOwn, hSb0, hWs0, hG, hM0]⟩
-                                         | LocalSealed => exact ⟨false, by simp [hOwn, hSb0, hWs0, hG, hM0]⟩
-                                       · exact ⟨false, by simp [hG, hM0, bind_tc_ok]⟩
-                                     · exact ⟨false, by simp [hG, bind_tc_ok]⟩
-                                 · exact ⟨false, by simp [hOwn, hSb0, hWs0, bind_tc_ok]⟩
-                               · exact ⟨false, by simp [hOwn, hSb0, bind_tc_ok]⟩
-                             · exact ⟨false, by simp [hOwn, bind_tc_ok]⟩)
+                                         | Durable => exact ⟨sn.immutable, by simp []⟩
+                                         | LocalSealed => exact ⟨false, by simp []⟩
+                                       · exact ⟨false, by simp [hG, hM0]⟩
+                                     · exact ⟨false, by simp [hG]⟩
+                                 · exact ⟨false, by simp [hOwn, hSb0, hWs0]⟩
+                               · exact ⟨false, by simp [hOwn, hSb0]⟩
+                             · exact ⟨false, by simp [hOwn]⟩)
                         · exact ⟨false, by simp [h1s, h1m, h2s, h2m, h3s, h3m, bind_tc_ok]⟩
                       · exact ⟨false, by simp [h1s, h1m, h2s, h2m, h3s, bind_tc_ok]⟩
                   · exact ⟨false, by simp [h1s, h1m, h2s, h2m, bind_tc_ok]⟩
                 · exact ⟨false, by simp [h1s, h1m, h2s, bind_tc_ok]⟩
               · exact ⟨false, by simp [h1s, h1m, bind_tc_ok]⟩
             · exact ⟨false, by simp [h1s, bind_tc_ok]⟩
-        · exact ⟨false, by simp [bind_tc_ok]⟩
+        · exact ⟨false, by simp []⟩
 
 private theorem eval_startup_abort_false {w : CoreWorld} {v : WorldView}
     (hM : Matches w v) (hD : DenyAllView v) (id : CoreEffectId) (hId : denyAllEff id)
@@ -3250,7 +3350,7 @@ private theorem eval_startup_abort_false {w : CoreWorld} {v : WorldView}
         cases hOp : rec.current_operation with
         | none => simp [hOp, bind_tc_ok]
         | some op =>
-          simp only [hOp, bind_tc_ok]
+          simp only [hOp]
           rw [store_get_copy_log_eff_eq _ w.logical_effects id.logical (hM.logs ▸ hD.1) hId,
             hM.logs, bind_tc_ok]
           cases listLookup logEffEqb v.logs id.logical with
@@ -3277,7 +3377,7 @@ private theorem eval_startup_abort_false {w : CoreWorld} {v : WorldView}
     cases b
     · rcases hAllNT with ⟨_, _, hEq⟩ | hNT
       · rw [hc] at hEq; cases hEq
-      simp only [Bool.false_eq_true, ↓reduceIte, bind_tc_ok]
+      simp only [Bool.false_eq_true, ↓reduceIte]
       rw [store_get_eq_lookup Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
         u64Eqb u64_id_eq_sb w.sandboxes s, hM.sbs, bind_tc_ok]
       cases hSb : listLookup u64Eqb v.sbs s with
@@ -3294,35 +3394,35 @@ private theorem eval_startup_abort_false {w : CoreWorld} {v : WorldView}
             u64Eqb u64_id_eq_sb w.sandboxes s, hM.sbs, hSb]
         simp [core.option.Option.Insts.CoreOpsTry_traitTry.branch, bind_tc_ok, hSbGet]
         cases hOp : rec.current_operation with
-        | none => simp [bind_tc_ok]
+        | none => simp []
         | some op =>
           rw [store_get_copy_log_eff_eq _ w.logical_effects id.logical (hM.logs ▸ hD.1) hId,
             hM.logs]
           simp only [bind_tc_ok]
           cases listLookup logEffEqb v.logs id.logical with
-          | none => simp [bind_tc_ok]
+          | none => simp []
           | some lRec =>
             cases lRec with | mk orig _ _ _ =>
             cases orig with
-            | Maintenance _ => simp [bind_tc_ok]
+            | Maintenance _ => simp []
             | Operation key =>
               dsimp only
               rw [store_get_eq_lookup Extracted.SandboxControllerCore.model.OperationKey.Insts.CoreCmpPartialEqOperationKey
                 opKeyEqb op_key_eq_eqb w.operations key, hM.ops, bind_tc_ok]
               cases listLookup opKeyEqb v.ops key with
-              | none => simp [bind_tc_ok]
+              | none => simp []
               | some origRec =>
                 dsimp only
                 rw [store_get_eq_lookup Extracted.SandboxControllerCore.model.OperationKey.Insts.CoreCmpPartialEqOperationKey
                   opKeyEqb op_key_eq_eqb w.operation_plans key, hM.plans, bind_tc_ok]
                 cases listLookup opKeyEqb v.plans key with
-                | none => simp [bind_tc_ok]
+                | none => simp []
                 | some pl =>
                   rcases hAbortEpOk (decide (op.id = key.operation)) op rec.epoch e with ⟨ab, hAb⟩
                   simp only [Extracted.SandboxControllerCore.model.OperationKind.Insts.CoreCmpPartialEqOperationKind.eq,
                     Extracted.SandboxControllerCore.model.OperationKind.read_discriminant,
                     Extracted.SandboxControllerCore.ids.OperationId.Insts.CoreCmpPartialEqOperationId.eq,
-                    read_discriminant, bind_tc_ok, hAb, hF, Bool.false_eq_true, ↓reduceIte]
+                    bind_tc_ok, hAb, hF, Bool.false_eq_true, ↓reduceIte]
     · simp [bind_tc_ok]
   case ConfigureNetwork s e g vm sl pol =>
     rcases hAllNT with ⟨_, _, hEq⟩ | hNT
@@ -3330,42 +3430,41 @@ private theorem eval_startup_abort_false {w : CoreWorld} {v : WorldView}
     rw [store_get_eq_lookup Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
       u64Eqb u64_id_eq_sb w.sandboxes s, hM.sbs, bind_tc_ok]
     cases hSb : listLookup u64Eqb v.sbs s with
-    | none => simp [bind_tc_ok]
+    | none => simp []
     | some rec =>
       have hF : rec.terminal = false := hNT rec (by simpa [hc, wCmdSb] using hSb)
       dsimp only
       cases hOp : rec.current_operation with
-      | none => simp [bind_tc_ok]
+      | none => simp []
       | some op =>
         rw [store_get_copy_log_eff_eq _ w.logical_effects id.logical (hM.logs ▸ hD.1) hId,
           hM.logs]
         simp only [bind_tc_ok]
         cases listLookup logEffEqb v.logs id.logical with
-        | none => simp [bind_tc_ok]
+        | none => simp []
         | some lRec =>
           cases lRec with | mk orig _ _ _ =>
           cases orig with
-          | Maintenance _ => simp [bind_tc_ok]
+          | Maintenance _ => simp []
           | Operation key =>
             dsimp only
             rw [store_get_eq_lookup Extracted.SandboxControllerCore.model.OperationKey.Insts.CoreCmpPartialEqOperationKey
               opKeyEqb op_key_eq_eqb w.operations key, hM.ops, bind_tc_ok]
             cases listLookup opKeyEqb v.ops key with
-            | none => simp [bind_tc_ok]
+            | none => simp []
             | some origRec =>
               dsimp only
               rw [store_get_eq_lookup Extracted.SandboxControllerCore.model.OperationKey.Insts.CoreCmpPartialEqOperationKey
                 opKeyEqb op_key_eq_eqb w.operation_plans key, hM.plans, bind_tc_ok]
               cases listLookup opKeyEqb v.plans key with
-              | none => simp [bind_tc_ok]
+              | none => simp []
               | some pl =>
                 rcases hAbortEpOk (decide (op.id = key.operation)) op rec.epoch e with ⟨ab, hAb⟩
                 simp only [Extracted.SandboxControllerCore.model.OperationKind.Insts.CoreCmpPartialEqOperationKind.eq,
                   Extracted.SandboxControllerCore.model.OperationKind.read_discriminant,
                   Extracted.SandboxControllerCore.ids.OperationId.Insts.CoreCmpPartialEqOperationId.eq,
-                  read_discriminant, bind_tc_ok, hAb, hF, Bool.false_eq_true, ↓reduceIte]
+                  bind_tc_ok, hAb, hF, Bool.false_eq_true, ↓reduceIte]
                 cases origRec.operation.kind <;>
-                  (try simp only [bind_tc_ok, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true, decide_true]) <;>
                   (try split_ifs) <;> rfl
   case ActivateVm s e g vm =>
     rcases hAllNT with ⟨_, _, hEq⟩ | hNT
@@ -3373,42 +3472,41 @@ private theorem eval_startup_abort_false {w : CoreWorld} {v : WorldView}
     rw [store_get_eq_lookup Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
       u64Eqb u64_id_eq_sb w.sandboxes s, hM.sbs, bind_tc_ok]
     cases hSb : listLookup u64Eqb v.sbs s with
-    | none => simp [bind_tc_ok]
+    | none => simp []
     | some rec =>
       have hF : rec.terminal = false := hNT rec (by simpa [hc, wCmdSb] using hSb)
       dsimp only
       cases hOp : rec.current_operation with
-      | none => simp [bind_tc_ok]
+      | none => simp []
       | some op =>
         rw [store_get_copy_log_eff_eq _ w.logical_effects id.logical (hM.logs ▸ hD.1) hId,
           hM.logs]
         simp only [bind_tc_ok]
         cases listLookup logEffEqb v.logs id.logical with
-        | none => simp [bind_tc_ok]
+        | none => simp []
         | some lRec =>
           cases lRec with | mk orig _ _ _ =>
           cases orig with
-          | Maintenance _ => simp [bind_tc_ok]
+          | Maintenance _ => simp []
           | Operation key =>
             dsimp only
             rw [store_get_eq_lookup Extracted.SandboxControllerCore.model.OperationKey.Insts.CoreCmpPartialEqOperationKey
               opKeyEqb op_key_eq_eqb w.operations key, hM.ops, bind_tc_ok]
             cases listLookup opKeyEqb v.ops key with
-            | none => simp [bind_tc_ok]
+            | none => simp []
             | some origRec =>
               dsimp only
               rw [store_get_eq_lookup Extracted.SandboxControllerCore.model.OperationKey.Insts.CoreCmpPartialEqOperationKey
                 opKeyEqb op_key_eq_eqb w.operation_plans key, hM.plans, bind_tc_ok]
               cases listLookup opKeyEqb v.plans key with
-              | none => simp [bind_tc_ok]
+              | none => simp []
               | some pl =>
                 rcases hAbortEpOk (decide (op.id = key.operation)) op rec.epoch e with ⟨ab, hAb⟩
                 simp only [Extracted.SandboxControllerCore.model.OperationKind.Insts.CoreCmpPartialEqOperationKind.eq,
                   Extracted.SandboxControllerCore.model.OperationKind.read_discriminant,
                   Extracted.SandboxControllerCore.ids.OperationId.Insts.CoreCmpPartialEqOperationId.eq,
-                  read_discriminant, bind_tc_ok, hAb, hF, Bool.false_eq_true, ↓reduceIte]
+                  bind_tc_ok, hAb, hF, Bool.false_eq_true, ↓reduceIte]
                 cases origRec.operation.kind <;>
-                  (try simp only [bind_tc_ok, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true, decide_true]) <;>
                   (try split_ifs) <;> rfl
   case ApplyFilePolicy s e g ws pol =>
     rcases hAllNT with ⟨_, _, hEq⟩ | hNT
@@ -3416,42 +3514,41 @@ private theorem eval_startup_abort_false {w : CoreWorld} {v : WorldView}
     rw [store_get_eq_lookup Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
       u64Eqb u64_id_eq_sb w.sandboxes s, hM.sbs, bind_tc_ok]
     cases hSb : listLookup u64Eqb v.sbs s with
-    | none => simp [bind_tc_ok]
+    | none => simp []
     | some rec =>
       have hF : rec.terminal = false := hNT rec (by simpa [hc, wCmdSb] using hSb)
       dsimp only
       cases hOp : rec.current_operation with
-      | none => simp [bind_tc_ok]
+      | none => simp []
       | some op =>
         rw [store_get_copy_log_eff_eq _ w.logical_effects id.logical (hM.logs ▸ hD.1) hId,
           hM.logs]
         simp only [bind_tc_ok]
         cases listLookup logEffEqb v.logs id.logical with
-        | none => simp [bind_tc_ok]
+        | none => simp []
         | some lRec =>
           cases lRec with | mk orig _ _ _ =>
           cases orig with
-          | Maintenance _ => simp [bind_tc_ok]
+          | Maintenance _ => simp []
           | Operation key =>
             dsimp only
             rw [store_get_eq_lookup Extracted.SandboxControllerCore.model.OperationKey.Insts.CoreCmpPartialEqOperationKey
               opKeyEqb op_key_eq_eqb w.operations key, hM.ops, bind_tc_ok]
             cases listLookup opKeyEqb v.ops key with
-            | none => simp [bind_tc_ok]
+            | none => simp []
             | some origRec =>
               dsimp only
               rw [store_get_eq_lookup Extracted.SandboxControllerCore.model.OperationKey.Insts.CoreCmpPartialEqOperationKey
                 opKeyEqb op_key_eq_eqb w.operation_plans key, hM.plans, bind_tc_ok]
               cases listLookup opKeyEqb v.plans key with
-              | none => simp [bind_tc_ok]
+              | none => simp []
               | some pl =>
                 rcases hAbortEpOk (decide (op.id = key.operation)) op rec.epoch e with ⟨ab, hAb⟩
                 simp only [Extracted.SandboxControllerCore.model.OperationKind.Insts.CoreCmpPartialEqOperationKind.eq,
                   Extracted.SandboxControllerCore.model.OperationKind.read_discriminant,
                   Extracted.SandboxControllerCore.ids.OperationId.Insts.CoreCmpPartialEqOperationId.eq,
-                  read_discriminant, bind_tc_ok, hAb, hF, Bool.false_eq_true, ↓reduceIte]
+                  bind_tc_ok, hAb, hF, Bool.false_eq_true, ↓reduceIte]
                 cases origRec.operation.kind <;>
-                  (try simp only [bind_tc_ok, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true, decide_true]) <;>
                   (try split_ifs) <;> rfl
   case PrepareVm s e g vm sl src =>
     rcases hAllNT with ⟨_, _, hEq⟩ | hNT
@@ -3459,43 +3556,43 @@ private theorem eval_startup_abort_false {w : CoreWorld} {v : WorldView}
     rw [store_get_eq_lookup Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
       u64Eqb u64_id_eq_sb w.sandboxes s, hM.sbs, bind_tc_ok]
     cases hSb : listLookup u64Eqb v.sbs s with
-    | none => simp [bind_tc_ok]
+    | none => simp []
     | some rec =>
       have hF : rec.terminal = false := hNT rec (by simpa [hc, wCmdSb] using hSb)
       dsimp only
       cases hOp : rec.current_operation with
-      | none => simp [bind_tc_ok]
+      | none => simp []
       | some op =>
         rw [store_get_copy_log_eff_eq _ w.logical_effects id.logical (hM.logs ▸ hD.1) hId,
           hM.logs]
         simp only [bind_tc_ok]
         cases listLookup logEffEqb v.logs id.logical with
-        | none => simp [bind_tc_ok]
+        | none => simp []
         | some lRec =>
           cases lRec with | mk orig _ _ _ =>
           cases orig with
-          | Maintenance _ => simp [bind_tc_ok]
+          | Maintenance _ => simp []
           | Operation key =>
             dsimp only
             rw [store_get_eq_lookup Extracted.SandboxControllerCore.model.OperationKey.Insts.CoreCmpPartialEqOperationKey
               opKeyEqb op_key_eq_eqb w.operations key, hM.ops, bind_tc_ok]
             cases listLookup opKeyEqb v.ops key with
-            | none => simp [bind_tc_ok]
+            | none => simp []
             | some origRec =>
               dsimp only
               rw [store_get_eq_lookup Extracted.SandboxControllerCore.model.OperationKey.Insts.CoreCmpPartialEqOperationKey
                 opKeyEqb op_key_eq_eqb w.operation_plans key, hM.plans, bind_tc_ok]
               cases listLookup opKeyEqb v.plans key with
-              | none => simp [bind_tc_ok]
+              | none => simp []
               | some pl =>
                 rcases hRpoOk origRec pl (.PrepareVm s e g vm sl src) rec with ⟨rpo, hRpo⟩
                 rcases hAbortEpOk (decide (op.id = key.operation)) op rec.epoch e with ⟨ab, hAb⟩
                 simp only [Extracted.SandboxControllerCore.model.OperationKind.Insts.CoreCmpPartialEqOperationKind.eq,
                   Extracted.SandboxControllerCore.model.OperationKind.read_discriminant,
                   Extracted.SandboxControllerCore.ids.OperationId.Insts.CoreCmpPartialEqOperationId.eq,
-                  read_discriminant, bind_tc_ok, hRpo, hAb, hF, Bool.false_eq_true, ↓reduceIte]
+                  bind_tc_ok, hRpo, hAb, hF, Bool.false_eq_true, ↓reduceIte]
                 cases origRec.operation.kind <;>
-                  simp only [bind_tc_ok, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true, decide_true] <;>
+                  simp only [↓reduceIte, decide_true] <;>
                   (try split_ifs) <;> rfl
 
 private theorem u64_succ_eq (x y : Std.U64) (hNe : x ≠ core.num.U64.MAX) (hVal : y.val = x.val + 1) :
@@ -3531,8 +3628,8 @@ private theorem authority_clone_eq (a : Extracted.SandboxControllerCore.model.Au
       Extracted.SandboxControllerCore.ids.NetSlotId.Insts.CoreCloneClone.clone,
       Extracted.SandboxControllerCore.model.NetworkPolicy.Insts.CoreCloneClone.clone,
       Extracted.SandboxControllerCore.model.RestoreSource.Insts.CoreCloneClone.clone,
-      Extracted.SandboxControllerCore.ids.SnapshotId.Insts.CoreCloneClone.clone,
-      Extracted.SandboxControllerCore.model.SnapshotManifestRef.Insts.CoreCloneClone.clone,
+      
+      
       core.clone.impls.CloneU64.clone, lift, bind_tc_ok]
 
 private theorem sandbox_record_clone_eq (r : CoreSandboxRecord) (hP : r.policy = .DenyAll)
@@ -3550,8 +3647,8 @@ private theorem sandbox_record_clone_eq (r : CoreSandboxRecord) (hP : r.policy =
     Extracted.SandboxControllerCore.model.WorkspaceApiAccess.Insts.CoreCloneClone.clone,
     Extracted.SandboxControllerCore.model.FilePolicyRef.Insts.CoreCloneClone.clone,
     Extracted.SandboxControllerCore.model.RestoreSource.Insts.CoreCloneClone.clone,
-    Extracted.SandboxControllerCore.ids.SnapshotId.Insts.CoreCloneClone.clone,
-    Extracted.SandboxControllerCore.model.SnapshotManifestRef.Insts.CoreCloneClone.clone,
+    
+    
     Extracted.SandboxControllerCore.ids.NetSlotId.Insts.CoreCloneClone.clone,
     Extracted.SandboxControllerCore.model.NetworkPolicy.Insts.CoreCloneClone.clone,
     Extracted.SandboxControllerCore.model.Operation.Insts.CoreCloneClone.clone,
@@ -3573,11 +3670,11 @@ private theorem cmdEqb_iff_eq (a b : WCmd) (hA : denyAllCmd a) : cmdEqb a b = tr
     case InstallFence.InstallFence => exact h
     case PrepareVm.PrepareVm _ _ _ _ _ o1 _ _ _ _ _ o2 =>
       rcases h with ⟨⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩, rfl⟩, hOpt⟩
-      cases o1 <;> cases o2 <;> simp_all [optRestoreSourceEqb, restoreSourceEqb]
+      cases o1 <;> cases o2 <;> simp_all []
       cases ‹CoreRestoreSource›; cases ‹CoreRestoreSource›; simp_all
       cases ‹CoreManifestRef›; cases ‹CoreManifestRef›; simp_all
     case ConfigureNetwork.ConfigureNetwork _ _ _ _ _ p1 _ _ _ _ _ p2 =>
-      subst hA; cases p2 <;> simp_all [netPolicyEqb]
+      subst hA; cases p2 <;> simp_all []
     case ActivateVm.ActivateVm => exact h
     case FreezeVm.FreezeVm => exact h
     case ApplyFilePolicy.ApplyFilePolicy _ _ _ _ p1 _ _ _ _ p2 =>
@@ -3593,7 +3690,7 @@ private theorem cmdEqb_iff_eq (a b : WCmd) (hA : denyAllCmd a) : cmdEqb a b = tr
   · intro h; subst h
     cases a <;> simp [cmdEqb, denyAllCmd, optRestoreSourceEqb, restoreSourceEqb] at hA ⊢
     case PrepareVm _ _ _ _ _ o1 =>
-      cases o1 <;> simp [optRestoreSourceEqb, restoreSourceEqb]
+      cases o1 <;> simp []
     case ConfigureNetwork _ _ _ _ _ p1 =>
       subst hA; simp [netPolicyEqb]
 
@@ -3605,7 +3702,7 @@ private theorem effEqb_iff_eq (a b : CoreEffectId) (hA : denyAllEff a) :
     effEqb a b = true ↔ a = b := by
   cases a with | mk la aa => cases b with | mk lb ab =>
   cases la with | mk ca => cases lb with | mk cb =>
-  simp only [effEqb, Bool.and_eq_true, logEffEqb, cmdEqb_iff_eq ca cb hA, u64Eqb, BEq.beq,
+  simp only [effEqb, Bool.and_eq_true, cmdEqb_iff_eq ca cb hA, 
     decide_eq_true_eq]
   exact ⟨fun ⟨h1, h2⟩ => by subst h1; subst h2; rfl, fun h => by cases h; exact ⟨rfl, rfl⟩⟩
 
@@ -3672,7 +3769,7 @@ private theorem eval_req_pause_ok {w : CoreWorld} {v : WorldView}
       u64Eqb u64_id_eq_sb w.sandboxes sb rec' hCapS with ⟨sSb, hPutS, hSbVal⟩
   have hUpW : w.controller_up = true := hM.up.trans hUp
   have hSlotRel : Extracted.SandboxControllerCore.request.slot_releasing w sb = ok false := by
-    simp [Extracted.SandboxControllerCore.request.slot_releasing, hM.maint, bind_tc_ok]
+    simp [Extracted.SandboxControllerCore.request.slot_releasing, hM.maint]
   have hM0 : Matches { w with sandboxes := sSb } { v with sbs := listPut u64Eqb v.sbs sb rec' } :=
     ⟨hM.maint, hSbVal.trans (by rw [hM.sbs]), hM.vms, hM.snaps, hM.slots, hM.fpols, hM.fences,
       hM.ops, hM.plans, hM.idxs, hM.logs, hM.effKeys, hM.effs, hM.inflight,
@@ -3686,7 +3783,7 @@ private theorem eval_req_pause_ok {w : CoreWorld} {v : WorldView}
       Extracted.SandboxControllerCore.model.OperationKind.read_discriminant,
       Extracted.SandboxControllerCore.capture.CaptureHandoff.accepted,
       Extracted.SandboxControllerCore.transition.DEFAULT_RETRY_LIMIT,
-      read_discriminant, bind_tc_ok, op, key, plan, wHandoffAcc]
+      bind_tc_ok, op, key, plan, wHandoffAcc]
   have hS0 : SmallView { v with sbs := listPut u64Eqb v.sbs sb rec' } :=
     ⟨hCapSb, hS.2⟩
   rcases eval_store_new_operation hM0 hS0 sb op (.Pause rec.generation) idx hIdx plan hPlanDef with
@@ -3750,7 +3847,7 @@ private theorem eval_req_pause_ok {w : CoreWorld} {v : WorldView}
   simp only [hPh, hNT, hVm, hOwn, bind_tc_ok, ↓reduceIte,
     Extracted.SandboxControllerCore.model.Phase.Insts.CoreCmpPartialEqPhase.eq,
     Extracted.SandboxControllerCore.model.Phase.read_discriminant,
-    core.cmp.PartialEq.ne.default, core.cmp.PartialEq.ne.trait_default, read_discriminant,
+    core.cmp.PartialEq.ne.default, core.cmp.PartialEq.ne.trait_default, 
     Extracted.SandboxControllerCore.transition.operation_key,
     Extracted.SandboxControllerCore.transition.authorized,
     Extracted.SandboxControllerCore.model.Actor.Insts.CoreCmpPartialEqActor.eq,
@@ -3761,7 +3858,7 @@ private theorem eval_req_pause_ok {w : CoreWorld} {v : WorldView}
     store_contains_key_eq Extracted.SandboxControllerCore.model.OperationKey.Insts.CoreCmpPartialEqOperationKey
       opKeyEqb op_key_eq_eqb w.operation_plans key, hM.plans, hNoPl,
     hSlotRel, hEpLt, hEpAdd, hBegin, key]
-  simp [core.option.Option.is_some]
+  simp []
 
 private theorem eval_req_resume_ok {w : CoreWorld} {v : WorldView}
     (hM : Matches w v) (hD : DenyAllView v) (hS : SmallView v)
@@ -3787,8 +3884,8 @@ private theorem eval_req_resume_ok {w : CoreWorld} {v : WorldView}
     (hCapSb : (listPut u64Eqb v.sbs sb { rec with phase := .Starting, epoch := nextEp, generation := nextGen, current_vm := none, restore_from := some src, net_slot := none, desired := .Closed, effective := .Closed, current_operation := some { id := opId, epoch := nextEp, kind := .Resume, status := .Pending } }).length ≤ 4)
     (hCapOps : (listPut opKeyEqb v.ops { sandbox := sb, operation := opId } { sandbox := sb, operation := { id := opId, epoch := nextEp, kind := .Resume, status := .Pending }, input := .Resume src, result := none }).length ≤ 8)
     (hCapPlans : (listPut opKeyEqb v.plans { sandbox := sb, operation := opId } { key := { sandbox := sb, operation := opId }, epoch := nextEp, generation := nextGen, vm := none, slot := none, restore_from := some src, target_snapshot := none, capture := none, stop_vms := idx.vms, close_slots := idx.slots, retry_limit := 3#u64, sealed := false }).length ≤ 8)
-    (hCapLogs : v.logs.length ≤ 19) (hCapKeys : v.effKeys.length ≤ 19)
-    (hCapEffs : v.effs.length ≤ 19) (hCapInf : v.inflight.length ≤ 19) :
+    (_hCapLogs : v.logs.length ≤ 19) (_hCapKeys : v.effKeys.length ≤ 19)
+    (_hCapEffs : v.effs.length ≤ 19) (_hCapInf : v.inflight.length ≤ 19) :
     let op : CoreOperation := { id := opId, epoch := nextEp, kind := .Resume, status := .Pending }
     let key : WOpKey := { sandbox := sb, operation := opId }
     let plan : WPlan :=
@@ -3841,7 +3938,7 @@ private theorem eval_req_resume_ok {w : CoreWorld} {v : WorldView}
       Extracted.SandboxControllerCore.model.OperationKind.Insts.CoreCmpPartialEqOperationKind.eq,
       Extracted.SandboxControllerCore.model.OperationKind.read_discriminant,
       Extracted.SandboxControllerCore.transition.DEFAULT_RETRY_LIMIT,
-      read_discriminant, bind_tc_ok, op, key, plan, rec']
+      bind_tc_ok, op, key, plan, rec']
   have hS0 : SmallView { v with sbs := listPut u64Eqb v.sbs sb rec' } := ⟨hCapSb, hS.2⟩
   rcases eval_store_new_operation hM0 hS0 sb op (.Resume src) idx hIdx plan hPlanDef with
     ⟨w1, hStoreOp, hM1⟩
@@ -3875,10 +3972,10 @@ private theorem eval_req_resume_ok {w : CoreWorld} {v : WorldView}
       Extracted.SandboxControllerCore.ids.ManifestDigest.Insts.CoreCmpPartialEqManifestDigest.eq,
       Extracted.SandboxControllerCore.model.SnapshotStage.Insts.CoreCmpPartialEqSnapshotStage.eq,
       Extracted.SandboxControllerCore.model.SnapshotStage.read_discriminant,
-      read_discriminant, bind_tc_ok]
+      bind_tc_ok]
   have hUpW : w.controller_up = true := hM.up.trans hUp
   have hSlotRel : Extracted.SandboxControllerCore.request.slot_releasing w sb = ok false := by
-    simp [Extracted.SandboxControllerCore.request.slot_releasing, hM.maint, bind_tc_ok]
+    simp [Extracted.SandboxControllerCore.request.slot_releasing, hM.maint]
   refine ⟨{ event := .AcceptResume (.Tenant actor) sb opId, next := w2 }, ?_, hM2⟩
   unfold Extracted.SandboxControllerCore.request.handle
     Extracted.SandboxControllerCore.request.handle_resume
@@ -3889,7 +3986,7 @@ private theorem eval_req_resume_ok {w : CoreWorld} {v : WorldView}
   simp only [hPh, hNT, hDur, hSnapCheck, hOwn, bind_tc_ok, ↓reduceIte,
     Extracted.SandboxControllerCore.model.Phase.Insts.CoreCmpPartialEqPhase.eq,
     Extracted.SandboxControllerCore.model.Phase.read_discriminant,
-    core.cmp.PartialEq.ne.default, core.cmp.PartialEq.ne.trait_default, read_discriminant,
+    core.cmp.PartialEq.ne.default, core.cmp.PartialEq.ne.trait_default, 
     Extracted.SandboxControllerCore.transition.operation_key,
     Extracted.SandboxControllerCore.transition.authorized,
     Extracted.SandboxControllerCore.model.Actor.Insts.CoreCmpPartialEqActor.eq,
@@ -3901,7 +3998,7 @@ private theorem eval_req_resume_ok {w : CoreWorld} {v : WorldView}
       opKeyEqb op_key_eq_eqb w.operation_plans key, hM.plans, hNoPl,
     hSlotRel, hEpLt, hGenLt, u64_succ_eq rec.epoch nextEp hEpLt hEp,
     u64_succ_eq rec.generation nextGen hGenLt hGen, hBegin, key]
-  simp [core.option.Option.is_some]
+  simp []
 
 private theorem eval_sched_reserve_pause_ok {w : CoreWorld} {v : WorldView}
     (hM : Matches w v) (hS : SmallView v)
@@ -3955,7 +4052,7 @@ private theorem eval_sched_reserve_pause_ok {w : CoreWorld} {v : WorldView}
     rw [if_pos hUpW,
       store_get_eq_lookup Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
         u64Eqb u64_id_eq_sb w.sandboxes sb, hM.sbs, hRec, bind_tc_ok]
-    simp only [hPh, hNT, hOp, hOpId, hPK, hPE, hPG, hPS, hPV, hPT, hPC, hVm, hM.nsnap, hM.nman,
+    simp only [hPh, hNT, hOp, hOpId, hVm, hM.nsnap, hM.nman,
       Extracted.SandboxControllerCore.model.Phase.Insts.CoreCmpPartialEqPhase.eq,
       Extracted.SandboxControllerCore.model.Phase.read_discriminant,
       Extracted.SandboxControllerCore.ids.OperationId.Insts.CoreCmpPartialEqOperationId.eq,
@@ -3969,25 +4066,25 @@ private theorem eval_sched_reserve_pause_ok {w : CoreWorld} {v : WorldView}
       Extracted.SandboxControllerCore.capture.CaptureCommit.Insts.CoreCmpPartialEqCaptureCommit.eq,
       Extracted.SandboxControllerCore.capture.CaptureCommit.read_discriminant,
       core.cmp.PartialEq.ne.default, core.cmp.PartialEq.ne.trait_default,
-      core.option.Option.is_some, read_discriminant,
+      core.option.Option.is_some, 
       store_get_eq_lookup Extracted.SandboxControllerCore.model.OperationKey.Insts.CoreCmpPartialEqOperationKey
         opKeyEqb op_key_eq_eqb w.operation_plans key, hM.plans,
       store_contains_key_eq Extracted.SandboxControllerCore.ids.SnapshotId.Insts.CoreCmpPartialEqSnapshotId
         u64Eqb (fun a b => by simp [Extracted.SandboxControllerCore.ids.SnapshotId.Insts.CoreCmpPartialEqSnapshotId.eq, u64Eqb])
-        w.snapshots v.nsnap, hM.snaps, hNoSnap, hRes, bind_tc_ok, wHandoffAcc, ↓reduceIte]
+        w.snapshots v.nsnap, hM.snaps, hNoSnap, bind_tc_ok]
     rw [show listLookup opKeyEqb v.plans { sandbox := sb, operation := opId } = some plan from hPlan]
-    simp [bind_tc_ok, key, hPK, hPE, hPG, hPS, hPV, hPT, hPC, hVm, hNoSnap, hRes, wHandoffAcc,
-      Extracted.SandboxControllerCore.model.OperationKey.Insts.CoreCmpPartialEqOperationKey.eq,
-      Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq,
-      Extracted.SandboxControllerCore.ids.OperationId.Insts.CoreCmpPartialEqOperationId.eq,
-      Extracted.SandboxControllerCore.capture.CaptureHandoff.accepts_registration,
-      Extracted.SandboxControllerCore.capture.CaptureHandoff.impl.commit,
-      Extracted.SandboxControllerCore.capture.RestoreEligibility.Insts.CoreCmpPartialEqRestoreEligibility.eq,
-      Extracted.SandboxControllerCore.capture.RestoreEligibility.read_discriminant,
-      Extracted.SandboxControllerCore.capture.CaptureCommit.Insts.CoreCmpPartialEqCaptureCommit.eq,
-      Extracted.SandboxControllerCore.capture.CaptureCommit.read_discriminant,
-      core.cmp.PartialEq.ne.default, core.cmp.PartialEq.ne.trait_default,
-      core.option.Option.is_some, read_discriminant]
+    simp [bind_tc_ok, key, hPK, hPE, hPG, hPS, hPV, hPT, hPC, hRes, wHandoffAcc]
+      
+      
+      
+      
+      
+      
+      
+      
+      
+      
+
   · exact ⟨hM.maint, hM.sbs, hM.vms, hM.snaps, hM.slots, hM.fpols, hM.fences, hM.ops,
       hPlVal.trans (by rw [hM.plans]), hM.idxs, hM.logs, hM.effKeys, hM.effs, hM.inflight,
       hM.nvm, hM.nsl, rfl, rfl, hM.up, hM.fsEmpty⟩
@@ -4055,7 +4152,7 @@ private theorem eval_sched_seal_ok {w : CoreWorld} {v : WorldView}
     Extracted.SandboxControllerCore.ids.ManifestDigest.Insts.CoreCmpPartialEqManifestDigest.eq,
     Extracted.SandboxControllerCore.model.VmStatus.Insts.CoreCmpPartialEqVmStatus.eq,
     Extracted.SandboxControllerCore.model.VmStatus.read_discriminant,
-    Extracted.SandboxControllerCore.model.WorkerFence.Insts.CoreCmpPartialEqWorkerFence.eq,
+    
     Extracted.SandboxControllerCore.scheduler.capture_accepts_registration,
     Extracted.SandboxControllerCore.capture.CaptureHandoff.accepts_registration,
       Extracted.SandboxControllerCore.capture.CaptureHandoff.impl.commit,
@@ -4064,7 +4161,7 @@ private theorem eval_sched_seal_ok {w : CoreWorld} {v : WorldView}
     Extracted.SandboxControllerCore.capture.CaptureCommit.Insts.CoreCmpPartialEqCaptureCommit.eq,
     Extracted.SandboxControllerCore.capture.CaptureCommit.read_discriminant,
     core.option.Option.Insts.CoreCmpPartialEqOption.eq,
-    core.cmp.PartialEq.ne.default, core.cmp.PartialEq.ne.trait_default, read_discriminant,
+    core.cmp.PartialEq.ne.default, core.cmp.PartialEq.ne.trait_default, 
     store_get_eq_lookup Extracted.SandboxControllerCore.model.OperationKey.Insts.CoreCmpPartialEqOperationKey
       opKeyEqb op_key_eq_eqb w.operation_plans _, hM.plans, hPlan,
     store_get_eq_lookup Extracted.SandboxControllerCore.ids.VmId.Insts.CoreCmpPartialEqVmId
@@ -4140,7 +4237,7 @@ private theorem eval_sched_commit_ok {w : CoreWorld} {v : WorldView}
     Extracted.SandboxControllerCore.capture.RestoreEligibility.read_discriminant,
     Extracted.SandboxControllerCore.capture.CaptureCommit.Insts.CoreCmpPartialEqCaptureCommit.eq,
     Extracted.SandboxControllerCore.capture.CaptureCommit.read_discriminant,
-    core.cmp.PartialEq.ne.default, core.cmp.PartialEq.ne.trait_default, read_discriminant,
+    core.cmp.PartialEq.ne.default, core.cmp.PartialEq.ne.trait_default, 
     world_clone_eq, hEnq]
   simp [bind_tc_ok]
 
@@ -4207,27 +4304,27 @@ private theorem eval_sched_reserve_startup_ok {w : CoreWorld} {v : WorldView}
     rw [if_pos hUpW,
       store_get_eq_lookup Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
         u64Eqb u64_id_eq_sb w.sandboxes sb, hM.sbs, hRec, bind_tc_ok]
-    simp only [hPh, hNT, hOp, hOpId, hPK, hPE, hPG, hPS, hPV, hPSl, hPR, hM.nvm, hM.nsl,
+    simp only [hPh, hNT, hOp, hOpId, hM.nvm, hM.nsl,
       Extracted.SandboxControllerCore.model.Phase.Insts.CoreCmpPartialEqPhase.eq,
       Extracted.SandboxControllerCore.model.Phase.read_discriminant,
       Extracted.SandboxControllerCore.ids.OperationId.Insts.CoreCmpPartialEqOperationId.eq,
       Extracted.SandboxControllerCore.model.OperationKey.Insts.CoreCmpPartialEqOperationKey.eq,
       Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq,
       core.option.Option.is_some, core.cmp.PartialEq.ne.default, core.cmp.PartialEq.ne.trait_default,
-      opt_restore_eq_eqb, optRestoreSourceEqb, read_discriminant,
+      opt_restore_eq_eqb, optRestoreSourceEqb, 
       store_get_eq_lookup Extracted.SandboxControllerCore.model.OperationKey.Insts.CoreCmpPartialEqOperationKey
         opKeyEqb op_key_eq_eqb w.operation_plans key, hM.plans,
       store_contains_key_eq Extracted.SandboxControllerCore.ids.VmId.Insts.CoreCmpPartialEqVmId
         u64Eqb u64_id_eq_vm w.vms v.nvm, hM.vms, hNoVm,
       store_contains_key_eq Extracted.SandboxControllerCore.ids.NetSlotId.Insts.CoreCmpPartialEqNetSlotId
-        u64Eqb u64_id_eq_slot w.net_slots v.nsl, hM.slots, hNoSl, hRes, bind_tc_ok]
+        u64Eqb u64_id_eq_slot w.net_slots v.nsl, hM.slots, hNoSl, bind_tc_ok]
     rw [show listLookup opKeyEqb v.plans { sandbox := sb, operation := opId } = some plan from hPlan]
-    simp [bind_tc_ok, key, hPK, hPE, hPG, hPS, hPV, hPSl, hPR, hNoVm, hNoSl, hRes,
-      Extracted.SandboxControllerCore.model.OperationKey.Insts.CoreCmpPartialEqOperationKey.eq,
-      Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq,
-      Extracted.SandboxControllerCore.ids.OperationId.Insts.CoreCmpPartialEqOperationId.eq,
-      core.option.Option.is_some, core.cmp.PartialEq.ne.default, core.cmp.PartialEq.ne.trait_default,
-      opt_restore_eq_eqb, optRestoreSourceEqb, read_discriminant]
+    simp [bind_tc_ok, key, hPK, hPE, hPG, hPS, hPV, hPSl, hPR, hRes]
+      
+      
+      
+      
+
     cases rec.restore_from <;> simp [restoreSourceEqb]
   · exact ⟨hM.maint, hM.sbs, hM.vms, hM.snaps, hM.slots, hM.fpols, hM.fences, hM.ops,
       hPlVal.trans (by rw [hM.plans]), hM.idxs, hM.logs, hM.effKeys, hM.effs, hM.inflight,
@@ -4299,9 +4396,9 @@ private theorem eval_sched_dispatch_prepare_ok {w : CoreWorld} {v : WorldView}
     Extracted.SandboxControllerCore.ids.ManifestDigest.Insts.CoreCmpPartialEqManifestDigest.eq,
     Extracted.SandboxControllerCore.model.SnapshotStage.Insts.CoreCmpPartialEqSnapshotStage.eq,
     Extracted.SandboxControllerCore.model.SnapshotStage.read_discriminant,
-    Extracted.SandboxControllerCore.model.WorkerFence.Insts.CoreCmpPartialEqWorkerFence.eq,
+    
     core.option.Option.Insts.CoreCmpPartialEqOption.eq,
-    core.cmp.PartialEq.ne.default, core.cmp.PartialEq.ne.trait_default, read_discriminant,
+    core.cmp.PartialEq.ne.default, core.cmp.PartialEq.ne.trait_default, 
     store_get_eq_lookup Extracted.SandboxControllerCore.model.OperationKey.Insts.CoreCmpPartialEqOperationKey
       opKeyEqb op_key_eq_eqb w.operation_plans _, hM.plans, hPlan,
     store_get_eq_lookup Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
@@ -4394,10 +4491,10 @@ private theorem eval_sched_stop_vm_ok {w : CoreWorld} {v : WorldView}
     Extracted.SandboxControllerCore.model.OperationKey.Insts.CoreCmpPartialEqOperationKey.eq,
     Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq,
     Extracted.SandboxControllerCore.ids.OperationId.Insts.CoreCmpPartialEqOperationId.eq,
-    Extracted.SandboxControllerCore.model.WorkerFence.Insts.CoreCmpPartialEqWorkerFence.eq,
+    
     Extracted.SandboxControllerCore.scheduler.stoppable_vm_status,
     core.option.Option.Insts.CoreCmpPartialEqOption.eq,
-    core.cmp.PartialEq.ne.default, core.cmp.PartialEq.ne.trait_default, read_discriminant,
+    core.cmp.PartialEq.ne.default, core.cmp.PartialEq.ne.trait_default, 
     store_get_eq_lookup Extracted.SandboxControllerCore.model.OperationKey.Insts.CoreCmpPartialEqOperationKey
       opKeyEqb op_key_eq_eqb w.operation_plans _, hM.plans, hPlan,
     store_get_eq_lookup Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
@@ -4406,6 +4503,168 @@ private theorem eval_sched_stop_vm_ok {w : CoreWorld} {v : WorldView}
       u64Eqb u64_id_eq_vm w.vms vmId, hM.vms, hVm,
     world_clone_eq, hEnq]
   simp [bind_tc_ok, Extracted.SandboxControllerCore.model.WorkerFence.Insts.CoreCmpPartialEqWorkerFence.eq]
+
+private theorem eval_sched_cleanup_vm_ok {w : CoreWorld} {v : WorldView}
+    (hM : Matches w v) (hD : DenyAllView v) (hS : SmallView v)
+    (sb : CoreSandboxId) (gen : Std.U64) (vmId : CoreVmId)
+    (rec : CoreSandboxRecord) (op : CoreOperation) (plan : WPlan)
+    (vm : Extracted.SandboxControllerCore.model.Vm)
+    (hUp : v.up = true) (hRec : listLookup u64Eqb v.sbs sb = some rec)
+    (hOp : rec.current_operation = some op)
+    (hPlan : listLookup opKeyEqb v.plans { sandbox := sb, operation := op.id } = some plan)
+    (hPOk : plan.key = { sandbox := sb, operation := op.id } ∧ plan.epoch = rec.epoch ∧
+      plan.generation = rec.generation)
+    (hMem : vmId ∈ (alloc.vec.Vec.deref plan.stop_vms).val)
+    (hVm : listLookup u64Eqb v.vms vmId = some vm)
+    (hVOk : vm.sandbox = sb ∧ vm.generation = gen ∧ vm.status = .Stopped)
+    (hNotCur : rec.current_vm ≠ some vmId)
+    (hNoC : listLookup logEffEqb v.logs { command := .CleanupVm sb gen vmId } = none)
+    (hNoE : listLookup effEqb v.effs { logical := { command := .CleanupVm sb gen vmId }, attempt := 0#u64 } = none) :
+    let cmd : WCmd := .CleanupVm sb gen vmId
+    let e1 : CoreEffectId := { logical := { command := cmd }, attempt := 0#u64 }
+    let lr1 : WLogRec := { origin := .Maintenance sb, current_attempt := 0#u64, remaining_retries := 3#u64, result := none }
+    ∃ dec : CoreRequestDecision,
+      Extracted.SandboxControllerCore.scheduler.handle_scheduler w (.CleanupVm sb gen vmId) =
+        ok (core.result.Result.Ok dec) ∧
+      Matches dec.next
+        { v with
+          logs := listPut logEffEqb v.logs e1.logical lr1
+          effKeys := listInsertUnique effEqb v.effKeys e1
+          effs := listPut effEqb v.effs e1 .Committed
+          inflight := listInsertUnique effEqb v.inflight e1 } := by
+  intro cmd e1 lr1
+  rcases eval_enqueue_fresh_maint hM hD hS cmd (by simp [cmd, denyAllCmd]) rfl hNoE hNoC with
+    ⟨w1, hEnq, hM1⟩
+  rcases hPOk with ⟨hPK, hPE, hPG⟩
+  rcases hVOk with ⟨hVS, hVG, hVSt⟩
+  have hCont : core.slice.Slice.contains Extracted.SandboxControllerCore.ids.VmId.Insts.CoreCmpPartialEqVmId
+      (alloc.vec.Vec.deref plan.stop_vms) vmId = ok true := by
+    unfold core.slice.Slice.contains
+    have hAny : ∀ (l : List CoreVmId), vmId ∈ l →
+        List.anyM (Extracted.SandboxControllerCore.ids.VmId.Insts.CoreCmpPartialEqVmId.eq vmId) l = ok true := by
+      intro l; induction l with
+      | nil => intro h; cases h
+      | cons hd tl ih =>
+        intro h; simp only [List.anyM, List.mem_cons] at h ⊢
+        rw [u64_id_eq_vm vmId hd, bind_tc_ok]
+        rcases h with rfl | hT
+        · simp [u64Eqb, pure]
+        · cases hb : u64Eqb vmId hd <;> simp [ih hT, pure]
+    exact hAny _ hMem
+  have hUpW : w.controller_up = true := hM.up.trans hUp
+  refine ⟨{ event := .ScheduleCleanupVm sb gen vmId, next := w1 }, ?_, hM1⟩
+  unfold Extracted.SandboxControllerCore.scheduler.handle_scheduler
+    Extracted.SandboxControllerCore.scheduler.handle_schedule_cleanup_vm
+  dsimp only
+  rw [if_pos hUpW,
+    store_get_eq_lookup Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
+      u64Eqb u64_id_eq_sb w.sandboxes sb, hM.sbs, hRec, bind_tc_ok]
+  simp only [hOp, hPK, hPE, hPG, hVS, hVG, hVSt, hCont, cmd, bind_tc_ok, ↓reduceIte,
+    Extracted.SandboxControllerCore.transition.operation_key,
+    Extracted.SandboxControllerCore.scheduler.not_current_vm_check,
+    Extracted.SandboxControllerCore.model.OperationKey.Insts.CoreCmpPartialEqOperationKey.eq,
+    Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq,
+    Extracted.SandboxControllerCore.ids.OperationId.Insts.CoreCmpPartialEqOperationId.eq,
+    Extracted.SandboxControllerCore.ids.VmId.Insts.CoreCmpPartialEqVmId.eq,
+    Extracted.SandboxControllerCore.model.VmStatus.Insts.CoreCmpPartialEqVmStatus.eq,
+    Extracted.SandboxControllerCore.model.VmStatus.read_discriminant,
+    core.option.Option.Insts.CoreCmpPartialEqOption.eq,
+    core.cmp.PartialEq.ne.default, core.cmp.PartialEq.ne.trait_default, 
+    store_get_eq_lookup Extracted.SandboxControllerCore.model.OperationKey.Insts.CoreCmpPartialEqOperationKey
+      opKeyEqb op_key_eq_eqb w.operation_plans _, hM.plans, hPlan,
+    store_get_eq_lookup Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
+      u64Eqb u64_id_eq_sb w.sandboxes sb, hM.sbs, hRec,
+    store_get_eq_lookup Extracted.SandboxControllerCore.ids.VmId.Insts.CoreCmpPartialEqVmId
+      u64Eqb u64_id_eq_vm w.vms vmId, hM.vms, hVm,
+    world_clone_eq, hEnq]
+  cases hC : rec.current_vm with
+  | none => simp [bind_tc_ok]
+  | some cv =>
+    have hNe : cv ≠ vmId := fun he => hNotCur (by rw [hC, he])
+    have hF : (decide (cv.val = vmId.val)) = false :=
+      decide_eq_false (fun hEq => hNe (UScalar.eq_of_val_eq hEq))
+    simp [bind_tc_ok]
+    exact fun hEq => hNe (UScalar.eq_of_val_eq hEq)
+
+private theorem eval_sched_cleanup_slot_ok {w : CoreWorld} {v : WorldView}
+    (hM : Matches w v) (hD : DenyAllView v) (hS : SmallView v)
+    (sb : CoreSandboxId) (gen : Std.U64) (slotId : CoreNetSlotId)
+    (rec : CoreSandboxRecord) (op : CoreOperation) (plan : WPlan)
+    (slot : Extracted.SandboxControllerCore.model.NetSlot)
+    (hUp : v.up = true) (hRec : listLookup u64Eqb v.sbs sb = some rec)
+    (hOp : rec.current_operation = some op)
+    (hPlan : listLookup opKeyEqb v.plans { sandbox := sb, operation := op.id } = some plan)
+    (hPOk : plan.key = { sandbox := sb, operation := op.id } ∧ plan.epoch = rec.epoch ∧
+      plan.generation = rec.generation)
+    (hMem : slotId ∈ (alloc.vec.Vec.deref plan.close_slots).val)
+    (hSl : listLookup u64Eqb v.slots slotId = some slot)
+    (hSOk : slot.sandbox = sb ∧ slot.generation = gen ∧ slot.active = false ∧ slot.reclaimed = false)
+    (hNotCur : rec.net_slot ≠ some slotId)
+    (hNoC : listLookup logEffEqb v.logs { command := .CleanupSlot sb gen slotId } = none)
+    (hNoE : listLookup effEqb v.effs { logical := { command := .CleanupSlot sb gen slotId }, attempt := 0#u64 } = none) :
+    let cmd : WCmd := .CleanupSlot sb gen slotId
+    let e1 : CoreEffectId := { logical := { command := cmd }, attempt := 0#u64 }
+    let lr1 : WLogRec := { origin := .Maintenance sb, current_attempt := 0#u64, remaining_retries := 3#u64, result := none }
+    ∃ dec : CoreRequestDecision,
+      Extracted.SandboxControllerCore.scheduler.handle_scheduler w (.CleanupSlot sb gen slotId) =
+        ok (core.result.Result.Ok dec) ∧
+      Matches dec.next
+        { v with
+          logs := listPut logEffEqb v.logs e1.logical lr1
+          effKeys := listInsertUnique effEqb v.effKeys e1
+          effs := listPut effEqb v.effs e1 .Committed
+          inflight := listInsertUnique effEqb v.inflight e1 } := by
+  intro cmd e1 lr1
+  rcases eval_enqueue_fresh_maint hM hD hS cmd (by simp [cmd, denyAllCmd]) rfl hNoE hNoC with
+    ⟨w1, hEnq, hM1⟩
+  rcases hPOk with ⟨hPK, hPE, hPG⟩
+  rcases hSOk with ⟨hSS, hSG, hSA, hSR⟩
+  have hCont : core.slice.Slice.contains Extracted.SandboxControllerCore.ids.NetSlotId.Insts.CoreCmpPartialEqNetSlotId
+      (alloc.vec.Vec.deref plan.close_slots) slotId = ok true := by
+    unfold core.slice.Slice.contains
+    have hAny : ∀ (l : List CoreNetSlotId), slotId ∈ l →
+        List.anyM (Extracted.SandboxControllerCore.ids.NetSlotId.Insts.CoreCmpPartialEqNetSlotId.eq slotId) l = ok true := by
+      intro l; induction l with
+      | nil => intro h; cases h
+      | cons hd tl ih =>
+        intro h; simp only [List.anyM, List.mem_cons] at h ⊢
+        rw [u64_id_eq_slot slotId hd, bind_tc_ok]
+        rcases h with rfl | hT
+        · simp [u64Eqb, pure]
+        · cases hb : u64Eqb slotId hd <;> simp [ih hT, pure]
+    exact hAny _ hMem
+  have hUpW : w.controller_up = true := hM.up.trans hUp
+  refine ⟨{ event := .ScheduleCleanupSlot sb gen slotId, next := w1 }, ?_, hM1⟩
+  unfold Extracted.SandboxControllerCore.scheduler.handle_scheduler
+    Extracted.SandboxControllerCore.scheduler.handle_schedule_cleanup_slot
+  dsimp only
+  rw [if_pos hUpW,
+    store_get_eq_lookup Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
+      u64Eqb u64_id_eq_sb w.sandboxes sb, hM.sbs, hRec, bind_tc_ok]
+  simp only [hOp, hPK, hPE, hPG, hSS, hSG, hSA, hSR, hCont, cmd, bind_tc_ok, ↓reduceIte,
+    Extracted.SandboxControllerCore.transition.operation_key,
+    Extracted.SandboxControllerCore.scheduler.not_current_slot_check,
+    Extracted.SandboxControllerCore.model.OperationKey.Insts.CoreCmpPartialEqOperationKey.eq,
+    Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq,
+    Extracted.SandboxControllerCore.ids.OperationId.Insts.CoreCmpPartialEqOperationId.eq,
+    Extracted.SandboxControllerCore.ids.NetSlotId.Insts.CoreCmpPartialEqNetSlotId.eq,
+    core.option.Option.Insts.CoreCmpPartialEqOption.eq,
+    core.cmp.PartialEq.ne.default, core.cmp.PartialEq.ne.trait_default, 
+    store_get_eq_lookup Extracted.SandboxControllerCore.model.OperationKey.Insts.CoreCmpPartialEqOperationKey
+      opKeyEqb op_key_eq_eqb w.operation_plans _, hM.plans, hPlan,
+    store_get_eq_lookup Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
+      u64Eqb u64_id_eq_sb w.sandboxes sb, hM.sbs, hRec,
+    store_get_eq_lookup Extracted.SandboxControllerCore.ids.NetSlotId.Insts.CoreCmpPartialEqNetSlotId
+      u64Eqb u64_id_eq_slot w.net_slots slotId, hM.slots, hSl,
+    world_clone_eq, hEnq]
+  cases hC : rec.net_slot with
+  | none => simp [bind_tc_ok]
+  | some cs =>
+    have hNe : cs ≠ slotId := fun he => hNotCur (by rw [hC, he])
+    have hF : (decide (cs.val = slotId.val)) = false :=
+      decide_eq_false (fun hEq => hNe (UScalar.eq_of_val_eq hEq))
+    simp [bind_tc_ok]
+    exact fun hEq => hNe (UScalar.eq_of_val_eq hEq)
 
 /-! ### Step B2 Batch 2: `handle_kill`, `worker.handle_worker`, `publication.handle_publication` -/
 
@@ -4513,12 +4772,12 @@ private theorem eval_req_kill_ok {w : CoreWorld} {v : WorldView}
     | Resume sr =>
       simp [Extracted.SandboxControllerCore.model.OperationInput.Insts.CoreCloneClone.clone,
         Extracted.SandboxControllerCore.model.RestoreSource.Insts.CoreCloneClone.clone,
-        Extracted.SandboxControllerCore.ids.SnapshotId.Insts.CoreCloneClone.clone,
-        Extracted.SandboxControllerCore.model.SnapshotManifestRef.Insts.CoreCloneClone.clone,
+        
+        
         Extracted.SandboxControllerCore.model.Operation.Insts.CoreCloneClone.clone,
         Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCloneClone.clone,
         core.option.Option.Insts.CoreCloneClone.clone,
-        core.clone.impls.CloneU64.clone, lift, bind_tc_ok]
+        bind_tc_ok]
     | Kill g =>
       simp [Extracted.SandboxControllerCore.model.OperationInput.Insts.CoreCloneClone.clone,
         Extracted.SandboxControllerCore.model.Operation.Insts.CoreCloneClone.clone,
@@ -4541,7 +4800,7 @@ private theorem eval_req_kill_ok {w : CoreWorld} {v : WorldView}
           input := prevLed.input,
           result := some (.Failed .Cancelled) } = ok sOpSup := by
       simpa only [supLed, prevKey, hPrevO] using hPutSup
-    simp [hPrevO, hPrevR, hPrevPend, hLedCl, hPutSup', prevKey,
+    simp [hPrevO, hPrevR, hPrevPend, hLedCl, hPutSup', 
       Extracted.SandboxControllerCore.model.Operation.Insts.CoreCmpPartialEqOperation.eq,
       Extracted.SandboxControllerCore.ids.OperationId.Insts.CoreCmpPartialEqOperationId.eq,
       Extracted.SandboxControllerCore.model.OperationKind.Insts.CoreCmpPartialEqOperationKind.eq,
@@ -4549,7 +4808,7 @@ private theorem eval_req_kill_ok {w : CoreWorld} {v : WorldView}
       Extracted.SandboxControllerCore.model.OperationStatus.Insts.CoreCmpPartialEqOperationStatus.eq,
       Extracted.SandboxControllerCore.model.OperationStatus.read_discriminant,
       core.cmp.PartialEq.ne.default, core.cmp.PartialEq.ne.trait_default,
-      core.option.Option.is_some, read_discriminant, bind_tc_ok]
+      core.option.Option.is_some, bind_tc_ok]
   have hCapS : w1.sandboxes.entries.val.length < Usize.max := by
     rw [hM1.sbs]; exact lt_usize_max_of_le_64 (by have h := hS.1; change v.sbs.length ≤ 64; omega)
   let rec' : CoreSandboxRecord :=
@@ -4574,7 +4833,7 @@ private theorem eval_req_kill_ok {w : CoreWorld} {v : WorldView}
       Extracted.SandboxControllerCore.model.OperationKind.Insts.CoreCmpPartialEqOperationKind.eq,
       Extracted.SandboxControllerCore.model.OperationKind.read_discriminant,
       Extracted.SandboxControllerCore.transition.DEFAULT_RETRY_LIMIT,
-      read_discriminant, bind_tc_ok, op, key, plan]
+      bind_tc_ok, op, key, plan]
   have hS2 : SmallView v2 :=
     ⟨hCapSb, hS.2.1, hS.2.2.1, hS.2.2.2.1, hS.2.2.2.2.1, hS.2.2.2.2.2.1,
       Nat.le_trans hCapOps (by decide), Nat.le_trans hPLen (by decide), hS.2.2.2.2.2.2.2.2⟩
@@ -4617,10 +4876,10 @@ private theorem eval_req_kill_ok {w : CoreWorld} {v : WorldView}
       Extracted.SandboxControllerCore.model.OperationKind.read_discriminant,
       Extracted.SandboxControllerCore.model.OperationStatus.Insts.CoreCmpPartialEqOperationStatus.eq,
       Extracted.SandboxControllerCore.model.OperationStatus.read_discriminant,
-      core.option.Option.is_none, read_discriminant, bind_tc_ok]
+      core.option.Option.is_none, bind_tc_ok]
   have hUpW : w.controller_up = true := hM.up.trans hUp
   have hSlotRel : Extracted.SandboxControllerCore.request.slot_releasing w sb = ok false := by
-    simp [Extracted.SandboxControllerCore.request.slot_releasing, hM.maint, bind_tc_ok]
+    simp [Extracted.SandboxControllerCore.request.slot_releasing, hM.maint]
   refine ⟨{ event := .AcceptKill (.Tenant actor) sb opId, next := w4 }, ?_,
     by simpa only [hPOutEq, plansRev, opsSup, supLed, v3, v2, c1, wCmdSb] using hM4⟩
   unfold Extracted.SandboxControllerCore.request.handle
@@ -4632,7 +4891,7 @@ private theorem eval_req_kill_ok {w : CoreWorld} {v : WorldView}
   simp only [hNT, hSupReady, hOwn, bind_tc_ok, ↓reduceIte,
     Extracted.SandboxControllerCore.model.Phase.Insts.CoreCmpPartialEqPhase.eq,
     Extracted.SandboxControllerCore.model.Phase.read_discriminant,
-    read_discriminant,
+    
     Extracted.SandboxControllerCore.transition.operation_key,
     Extracted.SandboxControllerCore.transition.authorized,
     Extracted.SandboxControllerCore.model.Actor.Insts.CoreCmpPartialEqActor.eq,
@@ -4643,8 +4902,8 @@ private theorem eval_req_kill_ok {w : CoreWorld} {v : WorldView}
     store_contains_key_eq Extracted.SandboxControllerCore.model.OperationKey.Insts.CoreCmpPartialEqOperationKey
       opKeyEqb op_key_eq_eqb w.operation_plans key, hM.plans, hNoPl,
     hSlotRel, hEpLt, u64_succ_eq rec.epoch nextEp hEpLt hEp, hBegin, key]
-  cases hPh : rec.phase <;> simp_all [Extracted.SandboxControllerCore.model.Phase.read_discriminant,
-    read_discriminant, core.option.Option.is_some]
+  cases hPh : rec.phase <;> simp_all []
+
 
 private theorem effect_id_eq_self (id : CoreEffectId) (hId : denyAllEff id) :
     Extracted.SandboxControllerCore.model.EffectId.Insts.CoreCmpPartialEqEffectId.eq id id = ok true := by
@@ -4746,7 +5005,7 @@ private theorem eval_worker_install_fence_start_ok {w : CoreWorld} {v : WorldVie
       u64Eqb u64_id_eq_sb w.worker_fences sb, hM.fences, hFence]
     simp [hPh, hNT, hEp, hFLe, hFNT, world_clone_eq, hPutF,
       Extracted.SandboxControllerCore.model.Phase.Insts.CoreCmpPartialEqPhase.eq,
-      Extracted.SandboxControllerCore.model.Phase.read_discriminant, read_discriminant, bind_tc_ok]
+      Extracted.SandboxControllerCore.model.Phase.read_discriminant, bind_tc_ok]
   · exact ⟨hM.maint, hM.sbs, hM.vms, hM.snaps, hM.slots, hM.fpols, hFVal.trans (by rw [hM.fences]),
       hM.ops, hM.plans, hM.idxs, hM.logs, hM.effKeys, hM.effs, hM.inflight,
       hM.nvm, hM.nsl, hM.nsnap, hM.nman, hM.up, hM.fsEmpty⟩
@@ -4861,7 +5120,7 @@ private theorem eval_worker_install_fence_rev_ok {w : CoreWorld} {v : WorldView}
                 idx.slots slotId i = ok (ControlFlow.cont i1) := by
               unfold Extracted.SandboxControllerCore.worker.insert_unique_loop0.body
               rw [if_pos hLt, vec_index_val idx.slots i hi, bind_tc_ok]
-              simp only [core.cmp.impls.PartialEqShared.eq, u64_id_eq_slot, hb, bind_tc_ok,
+              simp only [u64_id_eq_slot, hb, bind_tc_ok,
                 Bool.false_eq_true, ↓reduceIte, hAdd]
             rw [hBody, std_bind_ok]
             have hRec := ih i1 (by omega) (by rw [hI1]; exact hC)
@@ -4873,7 +5132,7 @@ private theorem eval_worker_install_fence_rev_ok {w : CoreWorld} {v : WorldView}
                 idx.slots slotId i = ok (ControlFlow.done idx.slots) := by
               unfold Extracted.SandboxControllerCore.worker.insert_unique_loop0.body
               rw [if_pos hLt, vec_index_val idx.slots i hi, bind_tc_ok]
-              simp only [core.cmp.impls.PartialEqShared.eq, u64_id_eq_slot, hb, bind_tc_ok, ↓reduceIte]
+              simp only [u64_id_eq_slot, hb, bind_tc_ok, ↓reduceIte]
             rw [hBody, std_bind_ok]
         · rw [List.drop_eq_nil_of_le (by scalar_tac)] at hC; cases hC
     rw [hWIns, bind_tc_ok, hPutIdx, bind_tc_ok]
@@ -4922,20 +5181,20 @@ private theorem eval_worker_install_fence_rev_ok {w : CoreWorld} {v : WorldView}
     · simp only [hP, hTerm, hEp, hFLe', hFNT, bind_tc_ok, ↓reduceIte,
         Extracted.SandboxControllerCore.model.Phase.Insts.CoreCmpPartialEqPhase.eq,
         Extracted.SandboxControllerCore.model.Phase.read_discriminant,
-        read_discriminant, hSlotPtr]
+        hSlotPtr]
       rw [store_get_eq_lookup Extracted.SandboxControllerCore.ids.NetSlotId.Insts.CoreCmpPartialEqNetSlotId
         u64Eqb u64_id_eq_slot w.net_slots slotId, hM.slots, hSlot]
       simp [hSlotSb, world_clone_eq, sandbox_record_clone_eq rec hPol hDes hEff, hSlotCl,
-        hPutS, hPutF, hRegSl, hPutSl', hFLe',
+        hPutS, hPutF, hRegSl, hPutSl', 
         Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq, bind_tc_ok]
     · simp only [hP, hTerm, hEp, hFLe', hFNT, bind_tc_ok, ↓reduceIte,
         Extracted.SandboxControllerCore.model.Phase.Insts.CoreCmpPartialEqPhase.eq,
         Extracted.SandboxControllerCore.model.Phase.read_discriminant,
-        read_discriminant, hSlotPtr]
+        hSlotPtr]
       rw [store_get_eq_lookup Extracted.SandboxControllerCore.ids.NetSlotId.Insts.CoreCmpPartialEqNetSlotId
         u64Eqb u64_id_eq_slot w.net_slots slotId, hM.slots, hSlot]
       simp [hSlotSb, world_clone_eq, sandbox_record_clone_eq rec hPol hDes hEff, hSlotCl,
-        hPutS, hPutF, hRegSl, hPutSl', hFLe',
+        hPutS, hPutF, hRegSl, hPutSl', 
         Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq, bind_tc_ok]
   · exact ⟨hM.maint, hSbVal.trans (by rw [hM.sbs]), hM.vms, hM.snaps, hSlVal.trans (by rw [hM.slots]),
       hM.fpols, hFVal.trans (by rw [hM.fences]), hM.ops, hM.plans,
@@ -4969,7 +5228,7 @@ private theorem worker_insert_unique_u64_mem_eq {T : Type}
             instCl instEq v x i = ok (ControlFlow.cont i1) := by
           unfold Extracted.SandboxControllerCore.worker.insert_unique_loop0.body
           rw [if_pos hLt, vec_index_val v i hi, bind_tc_ok]
-          simp only [core.cmp.impls.PartialEqShared.eq, hEq, hb, bind_tc_ok,
+          simp only [hEq, hb, bind_tc_ok,
             Bool.false_eq_true, ↓reduceIte, hAdd]
         rw [hBody, std_bind_ok]
         have hRec := ih i1 (by omega) (by rw [hI1]; exact hC)
@@ -4979,7 +5238,7 @@ private theorem worker_insert_unique_u64_mem_eq {T : Type}
             instCl instEq v x i = ok (ControlFlow.done v) := by
           unfold Extracted.SandboxControllerCore.worker.insert_unique_loop0.body
           rw [if_pos hLt, vec_index_val v i hi, bind_tc_ok]
-          simp only [core.cmp.impls.PartialEqShared.eq, hEq, hb, bind_tc_ok, ↓reduceIte]
+          simp only [hEq, hb, bind_tc_ok, ↓reduceIte]
         rw [hBody, std_bind_ok]
     · rw [List.drop_eq_nil_of_le (by scalar_tac)] at hC; cases hC
 
@@ -5110,20 +5369,20 @@ private theorem eval_worker_freeze_ok {w : CoreWorld} {v : WorldView}
     Extracted.SandboxControllerCore.model.Phase.read_discriminant,
     Extracted.SandboxControllerCore.capture.CaptureHandoff.has_capture_work,
     core.option.Option.Insts.CoreCmpPartialEqOption.eq,
-    Extracted.SandboxControllerCore.ids.VmId.Insts.CoreCmpPartialEqVmId.eq,
-    read_discriminant]
+    Extracted.SandboxControllerCore.ids.VmId.Insts.CoreCmpPartialEqVmId.eq]
+
   rw [store_get_eq_lookup Extracted.SandboxControllerCore.ids.VmId.Insts.CoreCmpPartialEqVmId
     u64Eqb u64_id_eq_vm w.vms vmId, hM.vms, hVm, bind_tc_ok]
-  simp only [hVO, hVS, hVG, hVSt, bind_tc_ok, ↓reduceIte,
+  simp only [hVO, hVS, hVG, hVSt, bind_tc_ok, 
     Extracted.SandboxControllerCore.ids.TenantId.Insts.CoreCmpPartialEqTenantId.eq,
     Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq,
     Extracted.SandboxControllerCore.model.VmStatus.Insts.CoreCmpPartialEqVmStatus.eq,
-    Extracted.SandboxControllerCore.model.VmStatus.read_discriminant, read_discriminant]
+    Extracted.SandboxControllerCore.model.VmStatus.read_discriminant]
   rw [store_get_eq_lookup Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
     u64Eqb u64_id_eq_sb w.worker_fences sb, hM.fences, hFence]
   simp [world_clone_eq, hPutVm',
     Extracted.SandboxControllerCore.model.WorkerFence.Insts.CoreCmpPartialEqWorkerFence.eq,
-    core.option.Option.Insts.CoreCmpPartialEqOption.eq, bind_tc_ok]
+    bind_tc_ok]
 
 private theorem eval_worker_seal_ok {w : CoreWorld} {v : WorldView}
     (hM : Matches w v) (hD : DenyAllView v) (hS : SmallView v) (hNR : NoReleasedExec v)
@@ -5207,15 +5466,15 @@ private theorem eval_worker_seal_ok {w : CoreWorld} {v : WorldView}
       hCont, hGetE, hAb, hLC, bind_tc_ok, ↓reduceIte, Bool.false_eq_true, not_true_eq_false]
     rw [store_get_eq_lookup Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
       u64Eqb u64_id_eq_sb w.sandboxes sb, hM.sbs, hRec, bind_tc_ok]
-    simp only [hPh, hEp, hGen, hWs, hOp, bind_tc_ok, ↓reduceIte,
+    simp only [hPh, hEp, hGen, hWs, hOp, bind_tc_ok, 
       core.result.Result.Insts.CoreOpsTry.branch,
       Extracted.SandboxControllerCore.ids.FsId.Insts.CoreCmpPartialEqFsId.eq,
       Extracted.SandboxControllerCore.transition.operation_key,
       Extracted.SandboxControllerCore.model.Phase.Insts.CoreCmpPartialEqPhase.eq,
-      Extracted.SandboxControllerCore.model.Phase.read_discriminant, read_discriminant]
+      Extracted.SandboxControllerCore.model.Phase.read_discriminant]
     rw [store_get_eq_lookup Extracted.SandboxControllerCore.model.OperationKey.Insts.CoreCmpPartialEqOperationKey
       opKeyEqb op_key_eq_eqb w.operation_plans _, hM.plans, hPlan, bind_tc_ok]
-    simp only [hPK, hPE, hPG, hPS, hPV, hPT, hPC, hCurVm, bind_tc_ok, ↓reduceIte, wHandoffAcc,
+    simp only [hCurVm, bind_tc_ok, 
       Extracted.SandboxControllerCore.model.OperationKey.Insts.CoreCmpPartialEqOperationKey.eq,
       Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq,
       Extracted.SandboxControllerCore.ids.OperationId.Insts.CoreCmpPartialEqOperationId.eq,
@@ -5225,31 +5484,31 @@ private theorem eval_worker_seal_ok {w : CoreWorld} {v : WorldView}
       Extracted.SandboxControllerCore.model.SnapshotManifestRef.Insts.CoreCmpPartialEqSnapshotManifestRef.eq,
       Extracted.SandboxControllerCore.ids.ManifestDigest.Insts.CoreCmpPartialEqManifestDigest.eq,
       Extracted.SandboxControllerCore.capture.CaptureHandoff.has_capture_work,
-      core.option.Option.Insts.CoreCmpPartialEqOption.eq, beq_self_eq_true, decide_true]
+      core.option.Option.Insts.CoreCmpPartialEqOption.eq, decide_true]
     rw [store_get_eq_lookup Extracted.SandboxControllerCore.ids.VmId.Insts.CoreCmpPartialEqVmId
       u64Eqb u64_id_eq_vm w.vms vmId, hM.vms, hVm, bind_tc_ok]
-    simp only [hVO, hVS, hVG, hVSt, bind_tc_ok, ↓reduceIte,
+    simp only [hVO, hVS, hVG, hVSt, bind_tc_ok, 
       Extracted.SandboxControllerCore.ids.TenantId.Insts.CoreCmpPartialEqTenantId.eq,
-      Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq,
+      
       Extracted.SandboxControllerCore.model.VmStatus.Insts.CoreCmpPartialEqVmStatus.eq,
-      Extracted.SandboxControllerCore.model.VmStatus.read_discriminant, read_discriminant]
+      Extracted.SandboxControllerCore.model.VmStatus.read_discriminant]
     rw [store_get_eq_lookup Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
       u64Eqb u64_id_eq_sb w.worker_fences sb, hM.fences, hFence, bind_tc_ok,
       store_contains_key_eq Extracted.SandboxControllerCore.ids.SnapshotId.Insts.CoreCmpPartialEqSnapshotId
         u64Eqb (fun a b => by simp [Extracted.SandboxControllerCore.ids.SnapshotId.Insts.CoreCmpPartialEqSnapshotId.eq, u64Eqb])
         w.snapshots snapId, hM.snaps, hNoSnap]
-    simp [world_clone_eq, hPutSnap, hGen, hWs, hPK, hPE, hPG, hPS, hPV, hPT, hPC, hCurVm, wHandoffAcc,
+    simp [world_clone_eq, hPutSnap, hPK, hPE, hPG, hPS, hPV, hPT, hPC, wHandoffAcc,
       Extracted.SandboxControllerCore.model.WorkerFence.Insts.CoreCmpPartialEqWorkerFence.eq,
-      Extracted.SandboxControllerCore.model.OperationKey.Insts.CoreCmpPartialEqOperationKey.eq,
-      Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq,
-      Extracted.SandboxControllerCore.ids.OperationId.Insts.CoreCmpPartialEqOperationId.eq,
-      Extracted.SandboxControllerCore.ids.VmId.Insts.CoreCmpPartialEqVmId.eq,
-      Extracted.SandboxControllerCore.ids.SnapshotId.Insts.CoreCmpPartialEqSnapshotId.eq,
-      Extracted.SandboxControllerCore.model.RestoreSource.Insts.CoreCmpPartialEqRestoreSource.eq,
-      Extracted.SandboxControllerCore.model.SnapshotManifestRef.Insts.CoreCmpPartialEqSnapshotManifestRef.eq,
-      Extracted.SandboxControllerCore.ids.ManifestDigest.Insts.CoreCmpPartialEqManifestDigest.eq,
-      Extracted.SandboxControllerCore.capture.CaptureHandoff.has_capture_work,
-      core.option.Option.Insts.CoreCmpPartialEqOption.eq, bind_tc_ok, snap]
+      
+      
+      
+      
+      
+      
+      
+      
+      
+      bind_tc_ok, snap]
   · exact ⟨hM.maint, hM.sbs, hM.vms, hSnVal.trans (by rw [hM.snaps]), hM.slots, hM.fpols, hM.fences,
       hM.ops, hM.plans, hIdxVal.trans (by rw [hM.idxs]), hM.logs, hM.effKeys, hM.effs,
       hM.inflight, hM.nvm, hM.nsl, hM.nsnap, hM.nman, hM.up, hM.fsEmpty⟩
@@ -5393,13 +5652,13 @@ private theorem eval_worker_commit_ok {w : CoreWorld} {v : WorldView}
     bind_tc_ok, cmd_clone_eq _ (by simp [denyAllCmd]), bind_tc_ok, hCurId, bind_tc_ok]
   simp only [core.cmp.PartialEq.ne.default, core.cmp.PartialEq.ne.trait_default,
     effect_id_eq_self id (by simp [id, denyAllEff, denyAllCmd]),
-    hCont, hGetE, hLC, bind_tc_ok, ↓reduceIte, Bool.false_eq_true, not_true_eq_false,
+    hCont, hGetE, hLC, bind_tc_ok, ↓reduceIte, not_true_eq_false,
     store_get_eq_lookup Extracted.SandboxControllerCore.ids.SnapshotId.Insts.CoreCmpPartialEqSnapshotId
       u64Eqb (fun a b => by simp [Extracted.SandboxControllerCore.ids.SnapshotId.Insts.CoreCmpPartialEqSnapshotId.eq, u64Eqb])
       w.snapshots snapId, hM.snaps, hSnap,
     store_get_eq_lookup Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
       u64Eqb u64_id_eq_sb w.sandboxes sb, hM.sbs, hRec]
-  simp only [hSS, hSM, hSG, hSW, hSSt, hEp, hGen, hPh, hCurVm, hOp, bind_tc_ok, ↓reduceIte,
+  simp only [hSS, hSM, hSG, hSW, hSSt, hEp, hGen, hPh, hCurVm, hOp, bind_tc_ok, 
     Extracted.SandboxControllerCore.transition.operation_key,
     Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq,
     Extracted.SandboxControllerCore.ids.FsId.Insts.CoreCmpPartialEqFsId.eq,
@@ -5408,7 +5667,7 @@ private theorem eval_worker_commit_ok {w : CoreWorld} {v : WorldView}
     Extracted.SandboxControllerCore.model.SnapshotStage.Insts.CoreCmpPartialEqSnapshotStage.eq,
     Extracted.SandboxControllerCore.model.SnapshotStage.read_discriminant,
     Extracted.SandboxControllerCore.model.Phase.Insts.CoreCmpPartialEqPhase.eq,
-    Extracted.SandboxControllerCore.model.Phase.read_discriminant, read_discriminant]
+    Extracted.SandboxControllerCore.model.Phase.read_discriminant]
   rw [store_get_eq_lookup Extracted.SandboxControllerCore.model.OperationKey.Insts.CoreCmpPartialEqOperationKey
     opKeyEqb op_key_eq_eqb w.operation_plans _, hM.plans, hPlan, bind_tc_ok]
   have hObs : Extracted.SandboxControllerCore.capture.CaptureHandoff.observe_bundle
@@ -5419,7 +5678,7 @@ private theorem eval_worker_commit_ok {w : CoreWorld} {v : WorldView}
       Extracted.SandboxControllerCore.capture.CaptureCommit.read_discriminant,
       Extracted.SandboxControllerCore.capture.RestoreEligibility.Insts.CoreCmpPartialEqRestoreEligibility.eq,
       Extracted.SandboxControllerCore.capture.RestoreEligibility.read_discriminant,
-      read_discriminant, bind_tc_ok]
+      bind_tc_ok]
   have hAndObs : core.option.Option.and_then
       Extracted.SandboxControllerCore.P.Insts.CoreOpsFunctionFnOnceTupleCaptureHandoffOptionCaptureHandoff
       (some { wHandoffAcc with commit := .Unknown })
@@ -5459,7 +5718,7 @@ private theorem eval_worker_commit_ok {w : CoreWorld} {v : WorldView}
     Extracted.SandboxControllerCore.capture.CaptureCommit.read_discriminant,
     Extracted.SandboxControllerCore.capture.RestoreEligibility.Insts.CoreCmpPartialEqRestoreEligibility.eq,
     Extracted.SandboxControllerCore.capture.RestoreEligibility.read_discriminant,
-    read_discriminant, bind_tc_ok, hEnq']
+    bind_tc_ok, hEnq']
 
 private theorem eval_worker_stop_pausing_ok {w : CoreWorld} {v : WorldView}
     (hM : Matches w v) (hD : DenyAllView v) (hS : SmallView v)
@@ -5531,7 +5790,7 @@ private theorem eval_worker_stop_pausing_ok {w : CoreWorld} {v : WorldView}
     bind_tc_ok, cmd_clone_eq _ (by simp [denyAllCmd]), bind_tc_ok, hCurId, bind_tc_ok]
   simp only [core.cmp.PartialEq.ne.default, core.cmp.PartialEq.ne.trait_default,
     effect_id_eq_self id (by simp [id, denyAllEff, denyAllCmd]),
-    hCont, hGetE, hLC, bind_tc_ok, ↓reduceIte, Bool.false_eq_true, not_true_eq_false]
+    hCont, hGetE, hLC, bind_tc_ok, ↓reduceIte, not_true_eq_false]
   rw [store_get_eq_lookup Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
     u64Eqb u64_id_eq_sb w.sandboxes sb, hM.sbs, hRec, bind_tc_ok]
   dsimp only
@@ -5546,32 +5805,29 @@ private theorem eval_worker_stop_pausing_ok {w : CoreWorld} {v : WorldView}
     Extracted.SandboxControllerCore.model.VmStatus.Insts.CoreCmpPartialEqVmStatus.eq,
     Extracted.SandboxControllerCore.model.VmStatus.read_discriminant,
     core.option.Option.Insts.CoreCmpPartialEqOption.eq,
-    Extracted.SandboxControllerCore.ids.VmId.Insts.CoreCmpPartialEqVmId.eq, read_discriminant]
+    Extracted.SandboxControllerCore.ids.VmId.Insts.CoreCmpPartialEqVmId.eq]
   rw [store_get_eq_lookup Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
     u64Eqb u64_id_eq_sb w.worker_fences sb, hM.fences, hFence, bind_tc_ok,
     store_get_eq_lookup Extracted.SandboxControllerCore.model.OperationKey.Insts.CoreCmpPartialEqOperationKey
     opKeyEqb op_key_eq_eqb w.operation_plans _, hM.plans, hPlan, bind_tc_ok]
-  simp only [hPV, hCurCap, hPC, hPT, hEp, bind_tc_ok, ↓reduceIte,
-    decide_true, decide_false, not_true_eq_false, bne_self_eq_false, Bool.false_eq_true,
-    Extracted.SandboxControllerCore.model.WorkerFence.Insts.CoreCmpPartialEqWorkerFence.eq,
-    Extracted.SandboxControllerCore.capture.CaptureHandoff.may_stop_original,
-    Extracted.SandboxControllerCore.capture.CaptureCommit.Insts.CoreCmpPartialEqCaptureCommit.eq,
-    Extracted.SandboxControllerCore.capture.CaptureCommit.read_discriminant,
-    core.option.Option.Insts.CoreCmpPartialEqOption.eq, read_discriminant, wHandoffReg,
-    store_get_eq_lookup Extracted.SandboxControllerCore.ids.SnapshotId.Insts.CoreCmpPartialEqSnapshotId
-      u64Eqb (fun a b => by simp [Extracted.SandboxControllerCore.ids.SnapshotId.Insts.CoreCmpPartialEqSnapshotId.eq, u64Eqb])
-      w.snapshots snapId, hM.snaps, hSnap]
+  simp only [hCurCap, hPC, bind_tc_ok, 
+    
+    
+    
+    
+    
+    wHandoffReg]
   have hSnapGet : Extracted.SandboxControllerCore.store.Store.get
       Extracted.SandboxControllerCore.ids.SnapshotId.Insts.CoreCmpPartialEqSnapshotId
       w.snapshots snapId = ok (some snap) := by
     rw [store_get_eq_lookup Extracted.SandboxControllerCore.ids.SnapshotId.Insts.CoreCmpPartialEqSnapshotId
       u64Eqb (fun a b => by simp [Extracted.SandboxControllerCore.ids.SnapshotId.Insts.CoreCmpPartialEqSnapshotId.eq, u64Eqb])
       w.snapshots snapId, hM.snaps, hSnap]
-  simp [hPV, hPT, hPC, hS1, hS2, hS3, hS4, hS5, hS6, hS7, hEp, hGen, world_clone_eq, hPutVm', hSnapGet,
-    wHandoffReg,
+  simp [hPV, hPT, hS1, hS2, hS3, hS4, hS5, hS6, hS7, hGen, world_clone_eq, hPutVm', hSnapGet,
+    
     core.result.Result.Insts.CoreOpsTry.branch,
     core.option.Option.is_some_and,
-    Extracted.SandboxControllerCore.P.Insts.CoreOpsFunctionFnOnceTupleCaptureHandoffBool,
+    
     Extracted.SandboxControllerCore.P.Insts.CoreOpsFunctionFnOnceTupleCaptureHandoffBool.call_once,
     Extracted.SandboxControllerCore.capture.CaptureHandoff.may_stop_original,
     Extracted.SandboxControllerCore.capture.CaptureCommit.Insts.CoreCmpPartialEqCaptureCommit.eq,
@@ -5579,15 +5835,15 @@ private theorem eval_worker_stop_pausing_ok {w : CoreWorld} {v : WorldView}
     Extracted.SandboxControllerCore.capture.RestoreEligibility.Insts.CoreCmpPartialEqRestoreEligibility.eq,
     Extracted.SandboxControllerCore.capture.RestoreEligibility.read_discriminant,
     Extracted.SandboxControllerCore.model.WorkerFence.Insts.CoreCmpPartialEqWorkerFence.eq,
-    Extracted.SandboxControllerCore.ids.VmId.Insts.CoreCmpPartialEqVmId.eq,
+    
     Extracted.SandboxControllerCore.ids.TenantId.Insts.CoreCmpPartialEqTenantId.eq,
-    Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq,
+    
     Extracted.SandboxControllerCore.ids.FsId.Insts.CoreCmpPartialEqFsId.eq,
     Extracted.SandboxControllerCore.model.SnapshotManifestRef.Insts.CoreCmpPartialEqSnapshotManifestRef.eq,
     Extracted.SandboxControllerCore.ids.ManifestDigest.Insts.CoreCmpPartialEqManifestDigest.eq,
     Extracted.SandboxControllerCore.model.SnapshotStage.Insts.CoreCmpPartialEqSnapshotStage.eq,
     Extracted.SandboxControllerCore.model.SnapshotStage.read_discriminant,
-    read_discriminant, bind_tc_ok]
+    bind_tc_ok]
 
 private theorem eval_worker_stop_revoking_ok {w : CoreWorld} {v : WorldView}
     (hM : Matches w v) (hD : DenyAllView v) (hS : SmallView v)
@@ -5644,7 +5900,7 @@ private theorem eval_worker_stop_revoking_ok {w : CoreWorld} {v : WorldView}
     bind_tc_ok, cmd_clone_eq _ (by simp [denyAllCmd]), bind_tc_ok, hCurId, bind_tc_ok]
   simp only [core.cmp.PartialEq.ne.default, core.cmp.PartialEq.ne.trait_default,
     effect_id_eq_self id (by simp [id, denyAllEff, denyAllCmd]),
-    hCont, hGetE, hLC, bind_tc_ok, ↓reduceIte, Bool.false_eq_true, not_true_eq_false]
+    hCont, hGetE, hLC, bind_tc_ok, ↓reduceIte, not_true_eq_false]
   rw [store_get_eq_lookup Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
     u64Eqb u64_id_eq_sb w.sandboxes sb, hM.sbs, hRec, bind_tc_ok]
   dsimp only
@@ -5653,10 +5909,10 @@ private theorem eval_worker_stop_revoking_ok {w : CoreWorld} {v : WorldView}
   simp only [hEp, hVG, hVS, hVSt, hPh, hTerm, bind_tc_ok, ↓reduceIte,
     Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq,
     Extracted.SandboxControllerCore.model.Phase.Insts.CoreCmpPartialEqPhase.eq,
-    Extracted.SandboxControllerCore.model.Phase.read_discriminant, read_discriminant]
+    Extracted.SandboxControllerCore.model.Phase.read_discriminant]
   rw [store_get_eq_lookup Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
     u64Eqb u64_id_eq_sb w.worker_fences sb, hM.fences, hFence]
-  simp [hEp, world_clone_eq, hPutVm',
+  simp [world_clone_eq, hPutVm',
     Extracted.SandboxControllerCore.model.WorkerFence.Insts.CoreCmpPartialEqWorkerFence.eq,
     core.option.Option.Insts.CoreCmpPartialEqOption.eq, bind_tc_ok]
 
@@ -5800,7 +6056,7 @@ private theorem eval_worker_prepare_ok {w : CoreWorld} {v : WorldView}
       | cons hd tl ih =>
         cases hd with | mk k0 v0 =>
         simp only [listPut]
-        cases hb : u64Eqb k0 sb <;> simp [hb, ih]
+        cases hb : u64Eqb k0 sb <;> simp [ih]
     rw [hEqLen v.idxs]; exact hCapIdxs
   let v0 : WorldView :=
     { v with
@@ -5938,8 +6194,8 @@ private theorem eval_worker_prepare_ok {w : CoreWorld} {v : WorldView}
       Extracted.SandboxControllerCore.model.SnapshotManifestRef.Insts.CoreCmpPartialEqSnapshotManifestRef.eq,
       Extracted.SandboxControllerCore.ids.ManifestDigest.Insts.CoreCmpPartialEqManifestDigest.eq,
       Extracted.SandboxControllerCore.model.SnapshotStage.Insts.CoreCmpPartialEqSnapshotStage.eq,
-      Extracted.SandboxControllerCore.model.SnapshotStage.read_discriminant, read_discriminant,
-      decide_true, beq_self_eq_true, bind_tc_ok]
+      Extracted.SandboxControllerCore.model.SnapshotStage.read_discriminant, 
+      bind_tc_ok]
   have hNotPS1 : ∀ s e g sn m, id.logical.command ≠ .CommitSnapshot s e g sn m := by
     intro s e g sn m h; cases h
   have hNotPS2 : ∀ s e g vm', id.logical.command ≠ .StopVm s e g vm' := by
@@ -5964,7 +6220,7 @@ private theorem eval_worker_prepare_ok {w : CoreWorld} {v : WorldView}
     hPh, hNT, hEp, hGen, hOp, ↓reduceIte,
     Extracted.SandboxControllerCore.transition.operation_key,
     Extracted.SandboxControllerCore.model.Phase.Insts.CoreCmpPartialEqPhase.eq,
-    Extracted.SandboxControllerCore.model.Phase.read_discriminant, read_discriminant,
+    Extracted.SandboxControllerCore.model.Phase.read_discriminant, 
     store_get_eq_lookup Extracted.SandboxControllerCore.model.OperationKey.Insts.CoreCmpPartialEqOperationKey
       opKeyEqb op_key_eq_eqb w.operation_plans _, hM.plans, hPlan,
     core.result.Result.Insts.CoreOpsTry.branch,
@@ -5986,7 +6242,7 @@ private theorem eval_worker_prepare_ok {w : CoreWorld} {v : WorldView}
     Extracted.SandboxControllerCore.ids.ManifestDigest.Insts.CoreCmpPartialEqManifestDigest.eq,
     Extracted.SandboxControllerCore.model.WorkerFence.Insts.CoreCmpPartialEqWorkerFence.eq,
     core.option.Option.Insts.CoreCmpPartialEqOption.eq, decide_true, decide_false,
-    not_true_eq_false, bne_self_eq_false, Bool.false_eq_true, beq_self_eq_true]
+    Bool.false_eq_true]
 
 private theorem eval_worker_net_ok {w : CoreWorld} {v : WorldView}
     (hM : Matches w v) (hD : DenyAllView v) (hS : SmallView v) (hNR : NoReleasedExec v)
@@ -6057,15 +6313,15 @@ private theorem eval_worker_net_ok {w : CoreWorld} {v : WorldView}
     Extracted.SandboxControllerCore.model.Phase.read_discriminant,
     Extracted.SandboxControllerCore.model.NetworkPolicy.Insts.CoreCmpPartialEqNetworkPolicy.eq,
     Extracted.SandboxControllerCore.model.NetworkPolicy.read_discriminant,
-    Extracted.SandboxControllerCore.model.NetworkPolicy.Insts.CoreCloneClone.clone,
+    
     Extracted.SandboxControllerCore.ids.TenantId.Insts.CoreCmpPartialEqTenantId.eq,
     Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq,
     Extracted.SandboxControllerCore.ids.VmId.Insts.CoreCmpPartialEqVmId.eq,
     Extracted.SandboxControllerCore.ids.NetSlotId.Insts.CoreCmpPartialEqNetSlotId.eq,
     Extracted.SandboxControllerCore.model.WorkerFence.Insts.CoreCmpPartialEqWorkerFence.eq,
-    core.option.Option.Insts.CoreCmpPartialEqOption.eq, read_discriminant,
-    decide_true, decide_false, not_true_eq_false, bne_self_eq_false, Bool.false_eq_true,
-    beq_self_eq_true, bind_tc_ok]
+    core.option.Option.Insts.CoreCmpPartialEqOption.eq, 
+    decide_true, decide_false, bne_self_eq_false, Bool.false_eq_true,
+    bind_tc_ok]
 
 private theorem eval_worker_fpol_ok {w : CoreWorld} {v : WorldView}
     (hM : Matches w v) (hD : DenyAllView v) (hS : SmallView v) (hNR : NoReleasedExec v)
@@ -6123,9 +6379,9 @@ private theorem eval_worker_fpol_ok {w : CoreWorld} {v : WorldView}
     Extracted.SandboxControllerCore.model.FilePolicyRef.Insts.CoreCmpPartialEqFilePolicyRef.eq,
     Extracted.SandboxControllerCore.ids.PolicyDigest.Insts.CoreCmpPartialEqPolicyDigest.eq,
     Extracted.SandboxControllerCore.model.WorkerFence.Insts.CoreCmpPartialEqWorkerFence.eq,
-    core.option.Option.Insts.CoreCmpPartialEqOption.eq, read_discriminant,
-    decide_true, decide_false, not_true_eq_false, bne_self_eq_false, Bool.false_eq_true,
-    beq_self_eq_true, bind_tc_ok]
+    core.option.Option.Insts.CoreCmpPartialEqOption.eq, 
+    decide_true, decide_false, bne_self_eq_false, Bool.false_eq_true,
+    bind_tc_ok]
 
 private theorem eval_worker_activate_ok {w : CoreWorld} {v : WorldView}
     (hM : Matches w v) (hD : DenyAllView v) (hS : SmallView v) (hNR : NoReleasedExec v)
@@ -6169,7 +6425,7 @@ private theorem eval_worker_activate_ok {w : CoreWorld} {v : WorldView}
       u64Eqb u64_id_eq_sb w.sandboxes sb, hM.sbs, hRec, bind_tc_ok]
     cases hOp : rec.current_operation <;>
       simp [hOp, hPh, hNT, Extracted.SandboxControllerCore.model.Phase.Insts.CoreCmpPartialEqPhase.eq,
-        Extracted.SandboxControllerCore.model.Phase.read_discriminant, read_discriminant, bind_tc_ok]
+        Extracted.SandboxControllerCore.model.Phase.read_discriminant, bind_tc_ok]
   have hIdxNoExec := worker_indexed_no_exec_ok hM sb idx hIdx hNoExec
   have hNotPS1 : ∀ s e g sn m, id.logical.command ≠ .CommitSnapshot s e g sn m := by
     intro s e g sn m h; cases h
@@ -6219,12 +6475,133 @@ private theorem eval_worker_activate_ok {w : CoreWorld} {v : WorldView}
     Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq,
     Extracted.SandboxControllerCore.ids.VmId.Insts.CoreCmpPartialEqVmId.eq,
     Extracted.SandboxControllerCore.model.WorkerFence.Insts.CoreCmpPartialEqWorkerFence.eq,
-    core.option.Option.Insts.CoreCmpPartialEqOption.eq, read_discriminant,
+    core.option.Option.Insts.CoreCmpPartialEqOption.eq, 
+    decide_true, Bool.false_eq_true,
+    bind_tc_ok]
+
+private theorem eval_worker_cleanup_vm_ok {w : CoreWorld} {v : WorldView}
+    (hM : Matches w v) (hD : DenyAllView v) (hS : SmallView v) (hNR : NoReleasedExec v)
+    (sb : CoreSandboxId) (gen : Std.U64) (vmId : CoreVmId) (att : Std.U64)
+    (rec : CoreSandboxRecord) (vm : Extracted.SandboxControllerCore.model.Vm)
+    (idx : WResIdx) (lRec : WLogRec)
+    (hRec : listLookup u64Eqb v.sbs sb = some rec) (hNT : rec.terminal = false)
+    (hCurVmNone : rec.current_vm = none)
+    (hVm : listLookup u64Eqb v.vms vmId = some vm)
+    (hVOk : vm.sandbox = sb ∧ vm.generation = gen ∧ vm.status = .Stopped)
+    (hIdx : listLookup u64Eqb v.idxs sb = some idx)
+    (hVmMem : listContains u64Eqb idx.vms.val vmId = true)
+    (hLog : listLookup logEffEqb v.logs { command := .CleanupVm sb gen vmId } = some lRec)
+    (hAtt : lRec.current_attempt = att)
+    (hInf : listContains effEqb v.inflight { logical := { command := .CleanupVm sb gen vmId }, attempt := att } = true)
+    (hSt : listLookup effEqb v.effs { logical := { command := .CleanupVm sb gen vmId }, attempt := att } = some .Dispatched) :
+    let id : CoreEffectId := { logical := { command := .CleanupVm sb gen vmId }, attempt := att }
+    ∃ dec : CoreWorkerDecision,
+      Extracted.SandboxControllerCore.worker.handle_worker w id =
+        ok (core.result.Result.Ok dec) ∧
+      Matches dec.next { v with vms := listPut u64Eqb v.vms vmId { vm with status := .Reclaimed } } := by
+  intro id
+  rcases hVOk with ⟨hVS, hVG, hVSt⟩
+  rcases eval_worker_pre hM hD hNR id (by simp [id, denyAllEff, denyAllCmd])
+      ⟨(fun _ _ _ _ _ h => by cases h), (fun _ _ _ _ h => by cases h)⟩
+      lRec hLog hAtt hInf hSt
+      (Or.inr (fun r hr => by
+        simp [id, wCmdSb] at hr; rw [hRec] at hr; cases hr; exact hNT))
+      ⟨rec, hRec, Or.inl hNT⟩ with
+    ⟨hPS, hDis, hCur, hCont, hGetE, hAb, hLC⟩
+  rcases eval_worker_put_vm_existing hM hS vmId { vm with status := .Reclaimed } idx (by rwa [hVS]) hVmMem with
+    ⟨w1, hPutVm, hM1⟩
+  refine ⟨{ event := .CleanupVm sb gen vmId, next := w1 }, ?_, hM1⟩
+  unfold Extracted.SandboxControllerCore.worker.handle_worker
+  rw [hPS, bind_tc_ok]; dsimp only
+  rw [hDis, bind_tc_ok, if_neg Bool.false_ne_true, cmd_clone_eq _ (by simp [id, denyAllCmd]),
+    bind_tc_ok, hCur, bind_tc_ok]
+  have hSbGet : Extracted.SandboxControllerCore.store.Store.get
+      Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
+      w.sandboxes sb = ok (some rec) := by
+    rw [store_get_eq_lookup _ u64Eqb u64_id_eq_sb w.sandboxes sb, hM.sbs, hRec]
+  have hVmGet : Extracted.SandboxControllerCore.store.Store.get
+      Extracted.SandboxControllerCore.ids.VmId.Insts.CoreCmpPartialEqVmId
+      w.vms vmId = ok (some vm) := by
+    rw [store_get_eq_lookup _ u64Eqb u64_id_eq_vm w.vms vmId, hM.vms, hVm]
+  have hPutVm' : Extracted.SandboxControllerCore.worker.put_vm w vmId
+      { owner := vm.owner, sandbox := sb, generation := gen, status := .Reclaimed } = ok w1 := by
+    rwa [← hVS, ← hVG]
+  simp only [core.cmp.PartialEq.ne.default, core.cmp.PartialEq.ne.trait_default,
+    effect_id_eq_self id (by simp [id, denyAllEff, denyAllCmd]),
+    hCont, hGetE, hAb, hLC, id, hSbGet, hVmGet, hCurVmNone, hVS, hVG, hVSt,
+    world_clone_eq, hPutVm',
+    Extracted.SandboxControllerCore.worker.effect_awaiting,
+    Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq,
+    Extracted.SandboxControllerCore.model.VmStatus.Insts.CoreCmpPartialEqVmStatus.eq,
+    Extracted.SandboxControllerCore.model.VmStatus.read_discriminant,
+    core.option.Option.Insts.CoreCmpPartialEqOption.eq, 
     decide_true, decide_false, not_true_eq_false, bne_self_eq_false, Bool.false_eq_true,
-    beq_self_eq_true, bind_tc_ok]
+    bind_tc_ok, ↓reduceIte]
+  try simp [bne_iff_ne, ne_eq, decide_true, Bool.false_eq_true]
+  try rfl
+
+private theorem eval_worker_cleanup_slot_ok {w : CoreWorld} {v : WorldView}
+    (hM : Matches w v) (hD : DenyAllView v) (hS : SmallView v) (hNR : NoReleasedExec v)
+    (sb : CoreSandboxId) (gen : Std.U64) (slotId : CoreNetSlotId) (att : Std.U64)
+    (rec : CoreSandboxRecord) (slot : Extracted.SandboxControllerCore.model.NetSlot)
+    (idx : WResIdx) (lRec : WLogRec)
+    (hRec : listLookup u64Eqb v.sbs sb = some rec) (hNT : rec.terminal = false)
+    (hCurSlNone : rec.net_slot = none)
+    (hSl : listLookup u64Eqb v.slots slotId = some slot)
+    (hSOk : slot.sandbox = sb ∧ slot.generation = gen ∧ slot.active = false ∧ slot.reclaimed = false)
+    (hIdx : listLookup u64Eqb v.idxs sb = some idx)
+    (hSlMem : listContains u64Eqb idx.slots.val slotId = true)
+    (hLog : listLookup logEffEqb v.logs { command := .CleanupSlot sb gen slotId } = some lRec)
+    (hAtt : lRec.current_attempt = att)
+    (hInf : listContains effEqb v.inflight { logical := { command := .CleanupSlot sb gen slotId }, attempt := att } = true)
+    (hSt : listLookup effEqb v.effs { logical := { command := .CleanupSlot sb gen slotId }, attempt := att } = some .Dispatched) :
+    let id : CoreEffectId := { logical := { command := .CleanupSlot sb gen slotId }, attempt := att }
+    ∃ dec : CoreWorkerDecision,
+      Extracted.SandboxControllerCore.worker.handle_worker w id =
+        ok (core.result.Result.Ok dec) ∧
+      Matches dec.next { v with slots := listPut u64Eqb v.slots slotId { slot with active := false, reclaimed := true } } := by
+  intro id
+  rcases hSOk with ⟨hSS, hSG, hSA, hSR⟩
+  rcases eval_worker_pre hM hD hNR id (by simp [id, denyAllEff, denyAllCmd])
+      ⟨(fun _ _ _ _ _ h => by cases h), (fun _ _ _ _ h => by cases h)⟩
+      lRec hLog hAtt hInf hSt
+      (Or.inr (fun r hr => by
+        simp [id, wCmdSb] at hr; rw [hRec] at hr; cases hr; exact hNT))
+      ⟨rec, hRec, Or.inl hNT⟩ with
+    ⟨hPS, hDis, hCur, hCont, hGetE, hAb, hLC⟩
+  rcases eval_worker_put_slot_existing hM hS slotId { slot with active := false, reclaimed := true } idx (by rwa [hSS]) hSlMem with
+    ⟨w1, hPutSl, hM1⟩
+  refine ⟨{ event := .CleanupSlot sb gen slotId, next := w1 }, ?_, hM1⟩
+  unfold Extracted.SandboxControllerCore.worker.handle_worker
+  rw [hPS, bind_tc_ok]; dsimp only
+  rw [hDis, bind_tc_ok, if_neg Bool.false_ne_true, cmd_clone_eq _ (by simp [id, denyAllCmd]),
+    bind_tc_ok, hCur, bind_tc_ok]
+  have hSbGet : Extracted.SandboxControllerCore.store.Store.get
+      Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
+      w.sandboxes sb = ok (some rec) := by
+    rw [store_get_eq_lookup _ u64Eqb u64_id_eq_sb w.sandboxes sb, hM.sbs, hRec]
+  have hSlGet : Extracted.SandboxControllerCore.store.Store.get
+      Extracted.SandboxControllerCore.ids.NetSlotId.Insts.CoreCmpPartialEqNetSlotId
+      w.net_slots slotId = ok (some slot) := by
+    rw [store_get_eq_lookup _ u64Eqb u64_id_eq_slot w.net_slots slotId, hM.slots, hSl]
+  have hPutSl' : Extracted.SandboxControllerCore.worker.put_slot w slotId
+      { owner := slot.owner, sandbox := sb, generation := gen, vm := slot.vm,
+        policy := slot.policy, configured := slot.configured, active := false, reclaimed := true } = ok w1 := by
+    rwa [← hSS, ← hSG]
+  simp only [core.cmp.PartialEq.ne.default, core.cmp.PartialEq.ne.trait_default,
+    effect_id_eq_self id (by simp [id, denyAllEff, denyAllCmd]),
+    hCont, hGetE, hAb, hLC, id, hSbGet, hSlGet, hCurSlNone, hSS, hSG, hSA, hSR,
+    world_clone_eq, net_slot_clone_eq, hPutSl',
+    Extracted.SandboxControllerCore.worker.effect_awaiting,
+    Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq,
+    core.option.Option.Insts.CoreCmpPartialEqOption.eq, 
+    decide_true, decide_false, not_true_eq_false, bne_self_eq_false, Bool.false_eq_true,
+    bind_tc_ok, ↓reduceIte]
+  try simp [bne_iff_ne, ne_eq, decide_true, Bool.false_eq_true]
+  try rfl
 
 private theorem eval_pub_paused_ok {w : CoreWorld} {v : WorldView}
-    (hM : Matches w v) (hD : DenyAllView v) (hS : SmallView v)
+    (hM : Matches w v) (_hD : DenyAllView v) (hS : SmallView v)
     (sb : CoreSandboxId) (src : CoreRestoreSource) (rec : CoreSandboxRecord)
     (op : CoreOperation) (led : WOpRec) (plan : WPlan)
     (vmId : CoreVmId) (snap : Extracted.SandboxControllerCore.model.Snapshot) (idx : WResIdx)
@@ -6289,7 +6666,7 @@ private theorem eval_pub_paused_ok {w : CoreWorld} {v : WorldView}
         Extracted.SandboxControllerCore.model.Operation.Insts.CoreCloneClone.clone,
         Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCloneClone.clone,
         Extracted.SandboxControllerCore.model.RestoreSource.Insts.CoreCloneClone.clone,
-        Extracted.SandboxControllerCore.model.SnapshotManifestRef.Insts.CoreCloneClone.clone,
+        
         core.option.Option.Insts.CoreCloneClone.clone,
         core.clone.impls.CloneU64.clone, lift, bind_tc_ok]
   have hUpd : Extracted.SandboxControllerCore.publication.update_operation_result
@@ -6340,7 +6717,7 @@ private theorem eval_pub_paused_ok {w : CoreWorld} {v : WorldView}
         Extracted.SandboxControllerCore.model.OperationStatus.read_discriminant,
         Extracted.SandboxControllerCore.model.FailureKind.Insts.CoreCmpPartialEqFailureKind.eq,
         Extracted.SandboxControllerCore.model.FailureKind.read_discriminant,
-        read_discriminant, bind_tc_ok]
+        bind_tc_ok]
   simp only [hPh, hNT, hCurVm, hOp, bind_tc_ok, ↓reduceIte,
     store_get_eq_lookup Extracted.SandboxControllerCore.ids.SnapshotId.Insts.CoreCmpPartialEqSnapshotId
       u64Eqb (fun a b => by simp [Extracted.SandboxControllerCore.ids.SnapshotId.Insts.CoreCmpPartialEqSnapshotId.eq, u64Eqb])
@@ -6368,7 +6745,7 @@ private theorem eval_pub_paused_ok {w : CoreWorld} {v : WorldView}
     Extracted.SandboxControllerCore.model.SnapshotStage.read_discriminant,
     Extracted.SandboxControllerCore.model.WorkerFence.Insts.CoreCmpPartialEqWorkerFence.eq,
     core.option.Option.is_some, Option.isSome, core.option.Option.is_some_and,
-    Extracted.SandboxControllerCore.P.Insts.CoreOpsFunctionFnOnceTupleCaptureHandoffBool,
+    
     Extracted.SandboxControllerCore.P.Insts.CoreOpsFunctionFnOnceTupleCaptureHandoffBool.call_once,
     Extracted.SandboxControllerCore.capture.CaptureHandoff.may_stop_original,
     Extracted.SandboxControllerCore.capture.CaptureCommit.Insts.CoreCmpPartialEqCaptureCommit.eq,
@@ -6378,11 +6755,11 @@ private theorem eval_pub_paused_ok {w : CoreWorld} {v : WorldView}
     core.option.Option.Insts.CoreCmpPartialEqOption.eq,
     core.cmp.PartialEq.ne.default, core.cmp.PartialEq.ne.trait_default,
     core.cmp.impls.PartialEqShared.eq,
-    read_discriminant, decide_true, decide_false, not_true_eq_false, bne_self_eq_false,
-    Bool.false_eq_true, beq_self_eq_true]
+    decide_true, decide_false, not_true_eq_false, bne_self_eq_false,
+    Bool.false_eq_true]
 
 private theorem eval_pub_running_ok {w : CoreWorld} {v : WorldView}
-    (hM : Matches w v) (hD : DenyAllView v) (hS : SmallView v)
+    (hM : Matches w v) (_hD : DenyAllView v) (hS : SmallView v)
     (sb : CoreSandboxId) (rec : CoreSandboxRecord) (op : CoreOperation) (led : WOpRec)
     (vmId : CoreVmId) (slotId : CoreNetSlotId)
     (vm : Extracted.SandboxControllerCore.model.Vm)
@@ -6461,7 +6838,7 @@ private theorem eval_pub_running_ok {w : CoreWorld} {v : WorldView}
         Extracted.SandboxControllerCore.model.Operation.Insts.CoreCloneClone.clone,
         Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCloneClone.clone,
         Extracted.SandboxControllerCore.model.RestoreSource.Insts.CoreCloneClone.clone,
-        Extracted.SandboxControllerCore.model.SnapshotManifestRef.Insts.CoreCloneClone.clone,
+        
         core.option.Option.Insts.CoreCloneClone.clone,
         core.clone.impls.CloneU64.clone, lift, bind_tc_ok]
   have hUpd : Extracted.SandboxControllerCore.publication.update_operation_result
@@ -6528,7 +6905,7 @@ private theorem eval_pub_running_ok {w : CoreWorld} {v : WorldView}
         Extracted.SandboxControllerCore.model.OperationStatus.read_discriminant,
         Extracted.SandboxControllerCore.model.FailureKind.Insts.CoreCmpPartialEqFailureKind.eq,
         Extracted.SandboxControllerCore.model.FailureKind.read_discriminant,
-        read_discriminant, bind_tc_ok]
+        bind_tc_ok]
   simp only [hPh, hNT, hCurVm, hCurSl, hPol, hOp, bind_tc_ok, ↓reduceIte,
     store_get_eq_lookup Extracted.SandboxControllerCore.ids.VmId.Insts.CoreCmpPartialEqVmId
       u64Eqb u64_id_eq_vm w.vms vmId, hM.vms, hVm,
@@ -6562,8 +6939,8 @@ private theorem eval_pub_running_ok {w : CoreWorld} {v : WorldView}
     core.option.Option.is_some, Option.isSome, core.option.Option.Insts.CoreCmpPartialEqOption.eq,
     core.cmp.PartialEq.ne.default, core.cmp.PartialEq.ne.trait_default,
     core.cmp.impls.PartialEqShared.eq,
-    read_discriminant, decide_true, decide_false, not_true_eq_false, bne_self_eq_false,
-    Bool.false_eq_true, beq_self_eq_true]
+    decide_true, decide_false, not_true_eq_false, bne_self_eq_false,
+    Bool.false_eq_true]
 
 private theorem eval_pub_destroyed_ok {w : CoreWorld} {v : WorldView}
     (hM : Matches w v) (hD : DenyAllView v) (hS : SmallView v) (hNR : NoReleasedExec v)
@@ -6618,7 +6995,7 @@ private theorem eval_pub_destroyed_ok {w : CoreWorld} {v : WorldView}
         Extracted.SandboxControllerCore.model.Operation.Insts.CoreCloneClone.clone,
         Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCloneClone.clone,
         Extracted.SandboxControllerCore.model.RestoreSource.Insts.CoreCloneClone.clone,
-        Extracted.SandboxControllerCore.model.SnapshotManifestRef.Insts.CoreCloneClone.clone,
+        
         core.option.Option.Insts.CoreCloneClone.clone,
         core.clone.impls.CloneU64.clone, lift, bind_tc_ok]
   have hUpd : Extracted.SandboxControllerCore.publication.update_operation_result
@@ -6665,8 +7042,8 @@ private theorem eval_pub_destroyed_ok {w : CoreWorld} {v : WorldView}
       Extracted.SandboxControllerCore.model.OperationStatus.read_discriminant,
       core.option.Option.is_some, Option.isSome,
       core.cmp.PartialEq.ne.default, core.cmp.PartialEq.ne.trait_default,
-      read_discriminant, decide_true, decide_false, not_true_eq_false, bne_self_eq_false,
-      Bool.false_eq_true, beq_self_eq_true]
+      decide_true, decide_false, not_true_eq_false, 
+      Bool.false_eq_true]
   have hUpW : w.controller_up = true := hM.up.trans hUp
   refine ⟨{ event := .PublishDestroyed sb, next := { w with sandboxes := sSb, operations := sOp } }, ?_,
     ⟨hM.maint, hSbVal.trans (by rw [hM.sbs]), hM.vms, hM.snaps, hM.slots, hM.fpols, hM.fences,
@@ -6689,8 +7066,8 @@ private theorem eval_pub_destroyed_ok {w : CoreWorld} {v : WorldView}
     core.result.Result.Insts.CoreOpsTry.branch,
     core.cmp.PartialEq.ne.default, core.cmp.PartialEq.ne.trait_default,
     core.cmp.impls.PartialEqShared.eq,
-    read_discriminant, bind_tc_ok, ↓reduceIte, Bool.false_eq_true, not_true_eq_false,
-    decide_true, decide_false, bne_self_eq_false, beq_self_eq_true]
+    bind_tc_ok, ↓reduceIte, Bool.false_eq_true, not_true_eq_false,
+    decide_true, decide_false]
 
 private theorem eval_cmd_res_present_fence {w : CoreWorld} {v : WorldView} (hM : Matches w v)
     (sb : CoreSandboxId) (ep : Std.U64) (term : Bool)
@@ -6756,7 +7133,7 @@ private theorem eval_cmd_res_present_commit {w : CoreWorld} {v : WorldView} (hM 
     Extracted.SandboxControllerCore.model.SnapshotManifestRef.Insts.CoreCmpPartialEqSnapshotManifestRef.eq,
     Extracted.SandboxControllerCore.ids.ManifestDigest.Insts.CoreCmpPartialEqManifestDigest.eq,
     Extracted.SandboxControllerCore.model.SnapshotStage.Insts.CoreCmpPartialEqSnapshotStage.eq,
-    Extracted.SandboxControllerCore.model.SnapshotStage.read_discriminant, read_discriminant, bind_tc_ok]
+    Extracted.SandboxControllerCore.model.SnapshotStage.read_discriminant, bind_tc_ok]
 
 private theorem eval_cmd_res_present_stop {w : CoreWorld} {v : WorldView} (hM : Matches w v)
     (sb : CoreSandboxId) (ep gen : Std.U64) (vmId : CoreVmId)
@@ -6792,7 +7169,7 @@ private theorem eval_cmd_res_present_prepare {w : CoreWorld} {v : WorldView} (hM
       Extracted.SandboxControllerCore.ids.VmId.Insts.CoreCmpPartialEqVmId.eq,
       Extracted.SandboxControllerCore.model.VmStatus.Insts.CoreCmpPartialEqVmStatus.eq,
       Extracted.SandboxControllerCore.model.VmStatus.read_discriminant,
-      core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default, read_discriminant, bind_tc_ok]
+      core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default, bind_tc_ok]
 
 private theorem eval_cmd_res_present_net {w : CoreWorld} {v : WorldView} (hM : Matches w v)
     (sb : CoreSandboxId) (ep gen : Std.U64) (vmId : CoreVmId) (slotId : CoreNetSlotId)
@@ -6811,7 +7188,7 @@ private theorem eval_cmd_res_present_net {w : CoreWorld} {v : WorldView} (hM : M
     Extracted.SandboxControllerCore.ids.VmId.Insts.CoreCmpPartialEqVmId.eq,
     Extracted.SandboxControllerCore.model.NetworkPolicy.Insts.CoreCmpPartialEqNetworkPolicy.eq,
     Extracted.SandboxControllerCore.model.NetworkPolicy.read_discriminant,
-    Extracted.SandboxControllerCore.model.NetworkPolicy.Insts.CoreCloneClone.clone, read_discriminant, bind_tc_ok]
+    bind_tc_ok]
 
 private theorem eval_cmd_res_present_fpol {w : CoreWorld} {v : WorldView} (hM : Matches w v)
     (sb : CoreSandboxId) (ep gen : Std.U64) (ws : CoreFsId) (pol : CoreFilePolicyRef)
@@ -6856,7 +7233,7 @@ private theorem eval_cmd_res_present_activate {w : CoreWorld} {v : WorldView} (h
     rw [store_get_eq_lookup Extracted.SandboxControllerCore.model.OperationKey.Insts.CoreCmpPartialEqOperationKey
       opKeyEqb op_key_eq_eqb w.operation_plans key, hM.plans, hPlan, bind_tc_ok]
     simp [core.option.Option.is_some_and,
-      Extracted.SandboxControllerCore.effect.continuation_activation.closure.Insts.CoreOpsFunctionFnOnceTupleSharedOperationPlanBool,
+      
       Extracted.SandboxControllerCore.effect.continuation_activation.closure.Insts.CoreOpsFunctionFnOnceTupleSharedOperationPlanBool.call_once,
       Extracted.SandboxControllerCore.capture.continuation.activation_belongs_to_continuation,
       Extracted.SandboxControllerCore.capture.continuation.prepared,
@@ -6870,6 +7247,34 @@ private theorem eval_cmd_res_present_activate {w : CoreWorld} {v : WorldView} (h
     store_get_eq_lookup Extracted.SandboxControllerCore.ids.VmId.Insts.CoreCmpPartialEqVmId
       u64Eqb u64_id_eq_vm w.vms vmId, hM.vms, hVm, bind_tc_ok]
   simp [hS, hG, hSt, Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq, bind_tc_ok]
+
+private theorem eval_cmd_res_present_cleanup_vm {w : CoreWorld} {v : WorldView} (hM : Matches w v)
+    (sb : CoreSandboxId) (gen : Std.U64) (vmId : CoreVmId)
+    (vm : Extracted.SandboxControllerCore.model.Vm)
+    (hVm : listLookup u64Eqb v.vms vmId = some vm)
+    (hS : vm.sandbox = sb) (hG : vm.generation = gen) (hSt : vm.status = .Reclaimed) :
+    Extracted.SandboxControllerCore.effect.command_result_present w
+      (.CleanupVm sb gen vmId) = ok true := by
+  unfold Extracted.SandboxControllerCore.effect.command_result_present
+  dsimp only
+  rw [store_get_eq_lookup Extracted.SandboxControllerCore.ids.VmId.Insts.CoreCmpPartialEqVmId
+    u64Eqb u64_id_eq_vm w.vms vmId, hM.vms, hVm, bind_tc_ok]
+  simp [hS, hG, hSt, Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq,
+    Extracted.SandboxControllerCore.model.VmStatus.Insts.CoreCmpPartialEqVmStatus.eq,
+    Extracted.SandboxControllerCore.model.VmStatus.read_discriminant, bind_tc_ok]
+
+private theorem eval_cmd_res_present_cleanup_slot {w : CoreWorld} {v : WorldView} (hM : Matches w v)
+    (sb : CoreSandboxId) (gen : Std.U64) (slotId : CoreNetSlotId)
+    (slot : Extracted.SandboxControllerCore.model.NetSlot)
+    (hSl : listLookup u64Eqb v.slots slotId = some slot)
+    (hS : slot.sandbox = sb) (hG : slot.generation = gen) (hR : slot.reclaimed = true) :
+    Extracted.SandboxControllerCore.effect.command_result_present w
+      (.CleanupSlot sb gen slotId) = ok true := by
+  unfold Extracted.SandboxControllerCore.effect.command_result_present
+  dsimp only
+  rw [store_get_eq_lookup Extracted.SandboxControllerCore.ids.NetSlotId.Insts.CoreCmpPartialEqNetSlotId
+    u64Eqb u64_id_eq_slot w.net_slots slotId, hM.slots, hSl, bind_tc_ok]
+  simp [hS, hG, hR, Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq, bind_tc_ok]
 
 /-! ### Step B2 Batch 4b: Full 30-Milestone Zero-Teleport Witness Trace -/
 
@@ -6896,7 +7301,7 @@ private theorem eval_startup_revoked_false {w : CoreWorld} {v : WorldView} (hM :
   case PrepareVm s _ _ _ _ _ | ConfigureNetwork s _ _ _ _ _ | ActivateVm s _ _ _ | ApplyFilePolicy s _ _ _ _ =>
     rcases hSafe with ⟨_, _, h⟩ | hNT
     · cases h
-    simp only [↓reduceIte, bind_tc_ok, cmd_sandbox_eq, wCmdSb]
+    simp only [bind_tc_ok, cmd_sandbox_eq, wCmdSb]
     unfold Extracted.SandboxControllerCore.model.World.sandbox_record
     rw [store_get_eq_lookup Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
       u64Eqb u64_id_eq_sb w.sandboxes s, hM.sbs, bind_tc_ok]
@@ -6928,7 +7333,7 @@ private theorem eval_capture_allowed_freeze_or_seal {w : CoreWorld} {v : WorldVi
     (hRec : listLookup u64Eqb v.sbs sb = some rec)
     (hPh : rec.phase = .Pausing) (hNT : rec.terminal = false)
     (hEp : rec.epoch = ep) (hGen : rec.generation = gen) (hCurVm : rec.current_vm = some vmId)
-    (hOp : rec.current_operation = some op) (hKind : op.kind = .Pause) (hOpEp : op.epoch = ep)
+    (hOp : rec.current_operation = some op) (hKind : op.kind = .Pause) (_hOpEp : op.epoch = ep)
     (hLog : listLookup logEffEqb v.logs id.logical = some lRec)
     (hOrig : lRec.origin = .Operation { sandbox := sb, operation := op.id })
     (hPlan : listLookup opKeyEqb v.plans { sandbox := sb, operation := op.id } = some plan)
@@ -6972,26 +7377,26 @@ private theorem eval_capture_allowed_freeze_or_seal {w : CoreWorld} {v : WorldVi
       Extracted.SandboxControllerCore.capture.RestoreEligibility.read_discriminant,
       Extracted.SandboxControllerCore.capture.CaptureCommit.Insts.CoreCmpPartialEqCaptureCommit.eq,
       Extracted.SandboxControllerCore.capture.CaptureCommit.read_discriminant,
-      core.cmp.PartialEq.ne.default, core.cmp.PartialEq.ne.trait_default, read_discriminant, bind_tc_ok]
+      core.cmp.PartialEq.ne.default, core.cmp.PartialEq.ne.trait_default, bind_tc_ok]
   rcases hCmd with hc | ⟨ws, sn, m, hc⟩ <;>
     simp [eff_cmd_eq, hc, cmd_sandbox_eq, cmd_epoch_eq, wCmdSb, wCmdEp,
-      hSbGet, hLogGet, hPlGet, hPh, hNT, hEp, hGen, hCurVm, hOp, hKind, hOpEp,
+      hSbGet, hLogGet, hPlGet, hPh, hNT, hEp, hGen, hCurVm, hOp, hKind, 
       core.option.Option.is_some_and,
-      Extracted.SandboxControllerCore.capture.continuation.capture_dispatch_allowed.closure.Insts.CoreOpsFunctionFnOnceTupleLogicalEffectRecordBool,
-      Extracted.SandboxControllerCore.capture.continuation.capture_dispatch_allowed.closure_1.Insts.CoreOpsFunctionFnOnceTupleSharedOperationPlanBool,
+      
+      
       hCl1, hCl2,
       Extracted.SandboxControllerCore.model.OperationKind.Insts.CoreCmpPartialEqOperationKind.eq,
       Extracted.SandboxControllerCore.model.OperationKind.read_discriminant,
       Extracted.SandboxControllerCore.model.Phase.Insts.CoreCmpPartialEqPhase.eq,
       Extracted.SandboxControllerCore.model.Phase.read_discriminant,
       Extracted.SandboxControllerCore.ids.VmId.Insts.CoreCmpPartialEqVmId.eq,
-      core.option.Option.Insts.CoreCmpPartialEqOption.eq, read_discriminant,
-      decide_true, beq_self_eq_true, bind_tc_ok]
+      core.option.Option.Insts.CoreCmpPartialEqOption.eq, 
+      decide_true, bind_tc_ok]
 
-private theorem w_step_trans {tw1 tw2 : ConcreteTcbWorld Nat CoreWorld} (h : WStep tw1 tw2) : WStar tw1 tw2 :=
+private theorem w_step_trans {tw1 tw2 : ConcreteTcbWorld Nat DurableControllerSnapshot} (h : WStep tw1 tw2) : WStar tw1 tw2 :=
   ConcreteTcbStar.step h (ConcreteTcbStar.refl tw2)
 
-private theorem w_star_trans {tw1 tw2 tw3 : ConcreteTcbWorld Nat CoreWorld}
+private theorem w_star_trans {tw1 tw2 tw3 : ConcreteTcbWorld Nat DurableControllerSnapshot}
     (h1 : WStar tw1 tw2) (h2 : WStar tw2 tw3) : WStar tw1 tw3 :=
   concreteTcbStar_trans h1 h2
 
@@ -7043,10 +7448,11 @@ private theorem wInit_inv : WInv wInit := by
       u64Eqb u64_id_eq_sb wWorld0.resource_indexes 1#u64, wInit_matches.idxs]; rfl
   have hExec : executingVmsFor wWorld0 1#u64 = [1] := by
     rw [w_exec_vms_of_view wInit_matches]; rfl
-  refine ⟨?_, rfl, ?_, ?_, rfl, ?_, rfl, rfl, (fun _ => rfl), (fun h => by cases h)⟩
-  · refine ⟨hSbGet, ?_, ?_, ?_, ?_, ?_, rfl, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  have hCore : ConcreteInv wInitSim := by
+    refine ⟨hSbGet, ?_, ?_, ?_, ?_, ?_, ?_, rfl, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
     · change ([1#u64] : List CoreSandboxId).Nodup; decide
     · change ([1#u64] : List CoreVmId).Nodup; decide
+    · change ([1#u64] : List CoreNetSlotId).Nodup; decide
     · intro vi vm hMem _
       change (vi, vm) ∈ [(1#u64, wVm1Exec)] at hMem
       simp only [List.mem_singleton, Prod.mk.injEq] at hMem
@@ -7054,7 +7460,7 @@ private theorem wInit_inv : WInv wInit := by
       exact ⟨{ vms := singleVec 1#u64, slots := singleVec 1#u64, snapshots := emptyVec },
         hIdxGet, by change 1#u64 ∈ [1#u64]; simp⟩
     · intro vmId vm hCur hVm
-      simp [wInit, wRec0] at hCur; subst hCur
+      simp [wInitSim, wRec0] at hCur; subst hCur
       change Extracted.SandboxControllerCore.store.Store.get
         Extracted.SandboxControllerCore.ids.VmId.Insts.CoreCmpPartialEqVmId
         wWorld0.vms 1#u64 = ok (some vm) at hVm
@@ -7076,16 +7482,21 @@ private theorem wInit_inv : WInv wInit := by
     · intro _; exact ⟨rfl, rfl⟩
     · rfl
     · intro h; rcases h with h | h <;> cases h
-  · intro rs h; cases h
-  · intro rs _ h; cases h
-  · intro _; exact Nat.zero_lt_one
+  exact ⟨hCore, hCore, Relation.ReflTransGen.refl,
+    (fun _ _ => rfl), (fun h => by cases h),
+    (fun _ hv => hv),
+    rfl, rfl, rfl, rfl, rfl, rfl, rfl,
+    (fun rs h => by cases h), (fun rs _ h => by cases h),
+    rfl, (fun _ => Nat.zero_lt_one), rfl, rfl⟩
 
--- Canonical effect commands and IDs for the 14-effect full-lifecycle witness trace
+-- Canonical effect commands and IDs for the 16-effect full-lifecycle witness trace
 private abbrev wcF1 : WCmd := .InstallFence 1#u64 2#u64 false
 private abbrev wcFr1 : WCmd := .FreezeVm 1#u64 2#u64 1#u64 1#u64
 private abbrev wcSeal1 : WCmd := .SealSnapshot 1#u64 2#u64 1#u64 1#u64 1#u64 101#u64 { digest := 101#u64 }
 private abbrev wcCom1 : WCmd := .CommitSnapshot 1#u64 2#u64 1#u64 101#u64 { digest := 101#u64 }
 private abbrev wcSt1 : WCmd := .StopVm 1#u64 2#u64 1#u64 1#u64
+private abbrev wcClVm1 : WCmd := .CleanupVm 1#u64 1#u64 1#u64
+private abbrev wcClSl1 : WCmd := .CleanupSlot 1#u64 1#u64 1#u64
 private abbrev wcF2 : WCmd := .InstallFence 1#u64 3#u64 false
 private abbrev wcPr1 : WCmd := .PrepareVm 1#u64 3#u64 2#u64 2#u64 2#u64 (some wCapSrc)
 private abbrev wcNet1 : WCmd := .ConfigureNetwork 1#u64 3#u64 2#u64 2#u64 2#u64 .DenyAll
@@ -7102,6 +7513,12 @@ private abbrev wl (op : Std.U64) : WLogRec :=
     current_attempt := 0#u64, remaining_retries := 3#u64, result := none }
 private abbrev wlOk (op : Std.U64) (d : Std.U64) : WLogRec :=
   { origin := .Operation { sandbox := 1#u64, operation := op },
+    current_attempt := 0#u64, remaining_retries := 3#u64, result := some (.Succeeded 0#u64 d) }
+private abbrev wlMaint : WLogRec :=
+  { origin := .Maintenance 1#u64,
+    current_attempt := 0#u64, remaining_retries := 3#u64, result := none }
+private abbrev wlMaintOk (d : Std.U64) : WLogRec :=
+  { origin := .Maintenance 1#u64,
     current_attempt := 0#u64, remaining_retries := 3#u64, result := some (.Succeeded 0#u64 d) }
 
 -- Canonical records, VMs, slots, snapshots, policies, indexes, plans, and ledgers
@@ -7151,12 +7568,14 @@ private abbrev wRecDest : CoreSandboxRecord :=
 
 private abbrev wVm1Fr : Extracted.SandboxControllerCore.model.Vm := { wVm1Exec with status := .Frozen }
 private abbrev wVm1St : Extracted.SandboxControllerCore.model.Vm := { wVm1Exec with status := .Stopped }
+private abbrev wVm1Recl : Extracted.SandboxControllerCore.model.Vm := { wVm1Exec with status := .Reclaimed }
 private abbrev wVm2Prep : Extracted.SandboxControllerCore.model.Vm :=
   { owner := 1#u64, sandbox := 1#u64, generation := 2#u64, status := .Prepared }
 private abbrev wVm2Exec : Extracted.SandboxControllerCore.model.Vm := { wVm2Prep with status := .Executing }
 private abbrev wVm2St : Extracted.SandboxControllerCore.model.Vm := { wVm2Prep with status := .Stopped }
 
 private abbrev wSl1Off : Extracted.SandboxControllerCore.model.NetSlot := { wSlot1Active with active := false }
+private abbrev wSl1Recl : Extracted.SandboxControllerCore.model.NetSlot := { wSl1Off with active := false, reclaimed := true }
 private abbrev wSl2Raw : Extracted.SandboxControllerCore.model.NetSlot :=
   { owner := 1#u64, sandbox := 1#u64, generation := 2#u64, vm := 2#u64, policy := .DenyAll,
     configured := false, active := false, reclaimed := false }
@@ -7216,7 +7635,7 @@ private abbrev wOpLedKill : WOpRec :=
 private abbrev wOpLedKillOk : WOpRec :=
   { wOpLedKill with operation := { wOpKill with status := .Succeeded }, result := some .Destroyed }
 
-private theorem w_stop_cand_false {w : CoreWorld} {v : WorldView} (hM : Matches w v)
+private theorem w_stop_cand_false {w : CoreWorld} {v : WorldView} (_hM : Matches w v)
     (sb : CoreSandboxId) (gen : Std.U64) (vm : CoreVmId) (id : CoreEffectId)
     (hF : match id.logical.command with
       | .StopVm s _ g v0 => ¬ (s = sb ∧ g = gen ∧ v0 = vm)
@@ -7643,521 +8062,658 @@ private def wv11 (vSn1 : alloc.vec.Vec CoreSnapshotId) : WorldView :=
     inflight := [we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
     nvm := 2#u64, nsl := 2#u64, nsnap := 102#u64, nman := 102#u64, up := true }
 
-private def wv12 (vSn1 : alloc.vec.Vec CoreSnapshotId) : WorldView :=
-  { sbs := [(1#u64, wRecSt)]
+private def wv11v1 (vSn1 : alloc.vec.Vec CoreSnapshotId) : WorldView :=
+  { sbs := [(1#u64, wRecPd)]
     vms := [(1#u64, wVm1St)]
     snaps := [(101#u64, wSnap1Dur)]
     slots := [(1#u64, wSl1Off)]
     fpols := [(1#u64, wFp1)]
     fences := [(1#u64, { epoch := 2#u64, terminal := false })]
+    ops := [({ sandbox := 1#u64, operation := 10#u64 }, wOpLedP1Ok)]
+    plans := [({ sandbox := 1#u64, operation := 10#u64 }, wPlP1Reg)]
+    idxs := [(1#u64, wIdx1 vSn1)]
+    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcClVm1 }, wlMaint)]
+    effKeys := [we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcClVm1, .Committed)]
+    inflight := [we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    nvm := 2#u64, nsl := 2#u64, nsnap := 102#u64, nman := 102#u64, up := true }
+
+private def wv11v2 (vSn1 : alloc.vec.Vec CoreSnapshotId) : WorldView :=
+  { sbs := [(1#u64, wRecPd)]
+    vms := [(1#u64, wVm1St)]
+    snaps := [(101#u64, wSnap1Dur)]
+    slots := [(1#u64, wSl1Off)]
+    fpols := [(1#u64, wFp1)]
+    fences := [(1#u64, { epoch := 2#u64, terminal := false })]
+    ops := [({ sandbox := 1#u64, operation := 10#u64 }, wOpLedP1Ok)]
+    plans := [({ sandbox := 1#u64, operation := 10#u64 }, wPlP1Reg)]
+    idxs := [(1#u64, wIdx1 vSn1)]
+    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcClVm1 }, wlMaint)]
+    effKeys := [we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcClVm1, .Dispatched)]
+    inflight := [we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    nvm := 2#u64, nsl := 2#u64, nsnap := 102#u64, nman := 102#u64, up := true }
+
+private def wv11v3 (vSn1 : alloc.vec.Vec CoreSnapshotId) : WorldView :=
+  { sbs := [(1#u64, wRecPd)]
+    vms := [(1#u64, wVm1Recl)]
+    snaps := [(101#u64, wSnap1Dur)]
+    slots := [(1#u64, wSl1Off)]
+    fpols := [(1#u64, wFp1)]
+    fences := [(1#u64, { epoch := 2#u64, terminal := false })]
+    ops := [({ sandbox := 1#u64, operation := 10#u64 }, wOpLedP1Ok)]
+    plans := [({ sandbox := 1#u64, operation := 10#u64 }, wPlP1Reg)]
+    idxs := [(1#u64, wIdx1 vSn1)]
+    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcClVm1 }, wlMaint)]
+    effKeys := [we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcClVm1, .Dispatched)]
+    inflight := [we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    nvm := 2#u64, nsl := 2#u64, nsnap := 102#u64, nman := 102#u64, up := true }
+
+private def wv11v4 (vSn1 : alloc.vec.Vec CoreSnapshotId) : WorldView :=
+  { sbs := [(1#u64, wRecPd)]
+    vms := [(1#u64, wVm1Recl)]
+    snaps := [(101#u64, wSnap1Dur)]
+    slots := [(1#u64, wSl1Off)]
+    fpols := [(1#u64, wFp1)]
+    fences := [(1#u64, { epoch := 2#u64, terminal := false })]
+    ops := [({ sandbox := 1#u64, operation := 10#u64 }, wOpLedP1Ok)]
+    plans := [({ sandbox := 1#u64, operation := 10#u64 }, wPlP1Reg)]
+    idxs := [(1#u64, wIdx1 vSn1)]
+    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcClVm1 }, wlMaintOk 13#u64)]
+    effKeys := [we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcClVm1, .Acknowledged (.Succeeded 13#u64))]
+    inflight := [we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    nvm := 2#u64, nsl := 2#u64, nsnap := 102#u64, nman := 102#u64, up := true }
+
+private def wv11s1 (vSn1 : alloc.vec.Vec CoreSnapshotId) : WorldView :=
+  { sbs := [(1#u64, wRecPd)]
+    vms := [(1#u64, wVm1Recl)]
+    snaps := [(101#u64, wSnap1Dur)]
+    slots := [(1#u64, wSl1Off)]
+    fpols := [(1#u64, wFp1)]
+    fences := [(1#u64, { epoch := 2#u64, terminal := false })]
+    ops := [({ sandbox := 1#u64, operation := 10#u64 }, wOpLedP1Ok)]
+    plans := [({ sandbox := 1#u64, operation := 10#u64 }, wPlP1Reg)]
+    idxs := [(1#u64, wIdx1 vSn1)]
+    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcClVm1 }, wlMaintOk 13#u64), ({ command := wcClSl1 }, wlMaint)]
+    effKeys := [we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcClVm1, .Acknowledged (.Succeeded 13#u64)), (we wcClSl1, .Committed)]
+    inflight := [we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    nvm := 2#u64, nsl := 2#u64, nsnap := 102#u64, nman := 102#u64, up := true }
+
+private def wv11s2 (vSn1 : alloc.vec.Vec CoreSnapshotId) : WorldView :=
+  { sbs := [(1#u64, wRecPd)]
+    vms := [(1#u64, wVm1Recl)]
+    snaps := [(101#u64, wSnap1Dur)]
+    slots := [(1#u64, wSl1Off)]
+    fpols := [(1#u64, wFp1)]
+    fences := [(1#u64, { epoch := 2#u64, terminal := false })]
+    ops := [({ sandbox := 1#u64, operation := 10#u64 }, wOpLedP1Ok)]
+    plans := [({ sandbox := 1#u64, operation := 10#u64 }, wPlP1Reg)]
+    idxs := [(1#u64, wIdx1 vSn1)]
+    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcClVm1 }, wlMaintOk 13#u64), ({ command := wcClSl1 }, wlMaint)]
+    effKeys := [we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcClVm1, .Acknowledged (.Succeeded 13#u64)), (we wcClSl1, .Dispatched)]
+    inflight := [we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    nvm := 2#u64, nsl := 2#u64, nsnap := 102#u64, nman := 102#u64, up := true }
+
+private def wv11s3 (vSn1 : alloc.vec.Vec CoreSnapshotId) : WorldView :=
+  { sbs := [(1#u64, wRecPd)]
+    vms := [(1#u64, wVm1Recl)]
+    snaps := [(101#u64, wSnap1Dur)]
+    slots := [(1#u64, wSl1Recl)]
+    fpols := [(1#u64, wFp1)]
+    fences := [(1#u64, { epoch := 2#u64, terminal := false })]
+    ops := [({ sandbox := 1#u64, operation := 10#u64 }, wOpLedP1Ok)]
+    plans := [({ sandbox := 1#u64, operation := 10#u64 }, wPlP1Reg)]
+    idxs := [(1#u64, wIdx1 vSn1)]
+    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcClVm1 }, wlMaintOk 13#u64), ({ command := wcClSl1 }, wlMaint)]
+    effKeys := [we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcClVm1, .Acknowledged (.Succeeded 13#u64)), (we wcClSl1, .Dispatched)]
+    inflight := [we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    nvm := 2#u64, nsl := 2#u64, nsnap := 102#u64, nman := 102#u64, up := true }
+
+private def wv11r (vSn1 : alloc.vec.Vec CoreSnapshotId) : WorldView :=
+  { sbs := [(1#u64, wRecPd)]
+    vms := [(1#u64, wVm1Recl)]
+    snaps := [(101#u64, wSnap1Dur)]
+    slots := [(1#u64, wSl1Recl)]
+    fpols := [(1#u64, wFp1)]
+    fences := [(1#u64, { epoch := 2#u64, terminal := false })]
+    ops := [({ sandbox := 1#u64, operation := 10#u64 }, wOpLedP1Ok)]
+    plans := [({ sandbox := 1#u64, operation := 10#u64 }, wPlP1Reg)]
+    idxs := [(1#u64, wIdx1 vSn1)]
+    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcClVm1 }, wlMaintOk 13#u64), ({ command := wcClSl1 }, wlMaintOk 14#u64)]
+    effKeys := [we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcClVm1, .Acknowledged (.Succeeded 13#u64)), (we wcClSl1, .Acknowledged (.Succeeded 14#u64))]
+    inflight := [we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    nvm := 2#u64, nsl := 2#u64, nsnap := 102#u64, nman := 102#u64, up := true }
+
+private def wv12 (vSn1 : alloc.vec.Vec CoreSnapshotId) : WorldView :=
+  { sbs := [(1#u64, wRecSt)]
+    vms := [(1#u64, wVm1Recl)]
+    snaps := [(101#u64, wSnap1Dur)]
+    slots := [(1#u64, wSl1Recl)]
+    fpols := [(1#u64, wFp1)]
+    fences := [(1#u64, { epoch := 2#u64, terminal := false })]
     ops := [({ sandbox := 1#u64, operation := 10#u64 }, wOpLedP1Ok), ({ sandbox := 1#u64, operation := 20#u64 }, wOpLedRes)]
     plans := [({ sandbox := 1#u64, operation := 10#u64 }, wPlP1Reg), ({ sandbox := 1#u64, operation := 20#u64 }, wPlRes)]
     idxs := [(1#u64, wIdx1 vSn1)]
-    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcF2 }, wl 20#u64)]
-    effKeys := [we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
-    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcF2, .Committed)]
-    inflight := [we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcClVm1 }, wlMaintOk 13#u64), ({ command := wcClSl1 }, wlMaintOk 14#u64), ({ command := wcF2 }, wl 20#u64)]
+    effKeys := [we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcClVm1, .Acknowledged (.Succeeded 13#u64)), (we wcClSl1, .Acknowledged (.Succeeded 14#u64)), (we wcF2, .Committed)]
+    inflight := [we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
     nvm := 2#u64, nsl := 2#u64, nsnap := 102#u64, nman := 102#u64, up := true }
 
 private def wv13a (vSn1 : alloc.vec.Vec CoreSnapshotId) : WorldView :=
   { sbs := [(1#u64, wRecSt)]
-    vms := [(1#u64, wVm1St)]
+    vms := [(1#u64, wVm1Recl)]
     snaps := [(101#u64, wSnap1Dur)]
-    slots := [(1#u64, wSl1Off)]
+    slots := [(1#u64, wSl1Recl)]
     fpols := [(1#u64, wFp1)]
     fences := [(1#u64, { epoch := 2#u64, terminal := false })]
     ops := [({ sandbox := 1#u64, operation := 10#u64 }, wOpLedP1Ok), ({ sandbox := 1#u64, operation := 20#u64 }, wOpLedRes)]
     plans := [({ sandbox := 1#u64, operation := 10#u64 }, wPlP1Reg), ({ sandbox := 1#u64, operation := 20#u64 }, wPlRes)]
     idxs := [(1#u64, wIdx1 vSn1)]
-    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcF2 }, wl 20#u64)]
-    effKeys := [we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
-    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcF2, .Dispatched)]
-    inflight := [we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcClVm1 }, wlMaintOk 13#u64), ({ command := wcClSl1 }, wlMaintOk 14#u64), ({ command := wcF2 }, wl 20#u64)]
+    effKeys := [we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcClVm1, .Acknowledged (.Succeeded 13#u64)), (we wcClSl1, .Acknowledged (.Succeeded 14#u64)), (we wcF2, .Dispatched)]
+    inflight := [we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
     nvm := 2#u64, nsl := 2#u64, nsnap := 102#u64, nman := 102#u64, up := true }
 
 private def wv13b (vSn1 : alloc.vec.Vec CoreSnapshotId) : WorldView :=
   { sbs := [(1#u64, wRecSt)]
-    vms := [(1#u64, wVm1St)]
+    vms := [(1#u64, wVm1Recl)]
     snaps := [(101#u64, wSnap1Dur)]
-    slots := [(1#u64, wSl1Off)]
+    slots := [(1#u64, wSl1Recl)]
     fpols := [(1#u64, wFp1)]
     fences := [(1#u64, { epoch := 3#u64, terminal := false })]
     ops := [({ sandbox := 1#u64, operation := 10#u64 }, wOpLedP1Ok), ({ sandbox := 1#u64, operation := 20#u64 }, wOpLedRes)]
     plans := [({ sandbox := 1#u64, operation := 10#u64 }, wPlP1Reg), ({ sandbox := 1#u64, operation := 20#u64 }, wPlRes)]
     idxs := [(1#u64, wIdx1 vSn1)]
-    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcF2 }, wl 20#u64)]
-    effKeys := [we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
-    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcF2, .Dispatched)]
-    inflight := [we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcClVm1 }, wlMaintOk 13#u64), ({ command := wcClSl1 }, wlMaintOk 14#u64), ({ command := wcF2 }, wl 20#u64)]
+    effKeys := [we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcClVm1, .Acknowledged (.Succeeded 13#u64)), (we wcClSl1, .Acknowledged (.Succeeded 14#u64)), (we wcF2, .Dispatched)]
+    inflight := [we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
     nvm := 2#u64, nsl := 2#u64, nsnap := 102#u64, nman := 102#u64, up := true }
 
 private def wv13 (vSn1 : alloc.vec.Vec CoreSnapshotId) : WorldView :=
   { sbs := [(1#u64, wRecSt)]
-    vms := [(1#u64, wVm1St)]
+    vms := [(1#u64, wVm1Recl)]
     snaps := [(101#u64, wSnap1Dur)]
-    slots := [(1#u64, wSl1Off)]
+    slots := [(1#u64, wSl1Recl)]
     fpols := [(1#u64, wFp1)]
     fences := [(1#u64, { epoch := 3#u64, terminal := false })]
     ops := [({ sandbox := 1#u64, operation := 10#u64 }, wOpLedP1Ok), ({ sandbox := 1#u64, operation := 20#u64 }, wOpLedRes)]
     plans := [({ sandbox := 1#u64, operation := 10#u64 }, wPlP1Reg), ({ sandbox := 1#u64, operation := 20#u64 }, wPlRes)]
     idxs := [(1#u64, wIdx1 vSn1)]
-    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64)]
-    effKeys := [we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
-    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64))]
-    inflight := [we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcClVm1 }, wlMaintOk 13#u64), ({ command := wcClSl1 }, wlMaintOk 14#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64)]
+    effKeys := [we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcClVm1, .Acknowledged (.Succeeded 13#u64)), (we wcClSl1, .Acknowledged (.Succeeded 14#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64))]
+    inflight := [we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
     nvm := 2#u64, nsl := 2#u64, nsnap := 102#u64, nman := 102#u64, up := true }
 
 private def wv14 (vSn1 : alloc.vec.Vec CoreSnapshotId) (vStop2 : alloc.vec.Vec CoreVmId) (vClose2 : alloc.vec.Vec CoreNetSlotId) : WorldView :=
   { sbs := [(1#u64, wRecSt)]
-    vms := [(1#u64, wVm1St)]
+    vms := [(1#u64, wVm1Recl)]
     snaps := [(101#u64, wSnap1Dur)]
-    slots := [(1#u64, wSl1Off)]
+    slots := [(1#u64, wSl1Recl)]
     fpols := [(1#u64, wFp1)]
     fences := [(1#u64, { epoch := 3#u64, terminal := false })]
     ops := [({ sandbox := 1#u64, operation := 10#u64 }, wOpLedP1Ok), ({ sandbox := 1#u64, operation := 20#u64 }, wOpLedRes)]
     plans := [({ sandbox := 1#u64, operation := 10#u64 }, wPlP1Reg), ({ sandbox := 1#u64, operation := 20#u64 }, wPlResS vStop2 vClose2)]
     idxs := [(1#u64, wIdx1 vSn1)]
-    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64)]
-    effKeys := [we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
-    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64))]
-    inflight := [we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcClVm1 }, wlMaintOk 13#u64), ({ command := wcClSl1 }, wlMaintOk 14#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64)]
+    effKeys := [we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcClVm1, .Acknowledged (.Succeeded 13#u64)), (we wcClSl1, .Acknowledged (.Succeeded 14#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64))]
+    inflight := [we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
     nvm := 3#u64, nsl := 3#u64, nsnap := 102#u64, nman := 102#u64, up := true }
 
 private def wv15 (vSn1 : alloc.vec.Vec CoreSnapshotId) (vStop2 : alloc.vec.Vec CoreVmId) (vClose2 : alloc.vec.Vec CoreNetSlotId) : WorldView :=
   { sbs := [(1#u64, wRecSt)]
-    vms := [(1#u64, wVm1St)]
+    vms := [(1#u64, wVm1Recl)]
     snaps := [(101#u64, wSnap1Dur)]
-    slots := [(1#u64, wSl1Off)]
+    slots := [(1#u64, wSl1Recl)]
     fpols := [(1#u64, wFp1)]
     fences := [(1#u64, { epoch := 3#u64, terminal := false })]
     ops := [({ sandbox := 1#u64, operation := 10#u64 }, wOpLedP1Ok), ({ sandbox := 1#u64, operation := 20#u64 }, wOpLedRes)]
     plans := [({ sandbox := 1#u64, operation := 10#u64 }, wPlP1Reg), ({ sandbox := 1#u64, operation := 20#u64 }, wPlResS vStop2 vClose2)]
     idxs := [(1#u64, wIdx1 vSn1)]
-    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wl 20#u64)]
-    effKeys := [we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
-    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Committed)]
-    inflight := [we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcClVm1 }, wlMaintOk 13#u64), ({ command := wcClSl1 }, wlMaintOk 14#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wl 20#u64)]
+    effKeys := [we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcClVm1, .Acknowledged (.Succeeded 13#u64)), (we wcClSl1, .Acknowledged (.Succeeded 14#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Committed)]
+    inflight := [we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
     nvm := 3#u64, nsl := 3#u64, nsnap := 102#u64, nman := 102#u64, up := true }
 
 private def wv16a (vSn1 : alloc.vec.Vec CoreSnapshotId) (vStop2 : alloc.vec.Vec CoreVmId) (vClose2 : alloc.vec.Vec CoreNetSlotId) : WorldView :=
   { sbs := [(1#u64, wRecSt)]
-    vms := [(1#u64, wVm1St)]
+    vms := [(1#u64, wVm1Recl)]
     snaps := [(101#u64, wSnap1Dur)]
-    slots := [(1#u64, wSl1Off)]
+    slots := [(1#u64, wSl1Recl)]
     fpols := [(1#u64, wFp1)]
     fences := [(1#u64, { epoch := 3#u64, terminal := false })]
     ops := [({ sandbox := 1#u64, operation := 10#u64 }, wOpLedP1Ok), ({ sandbox := 1#u64, operation := 20#u64 }, wOpLedRes)]
     plans := [({ sandbox := 1#u64, operation := 10#u64 }, wPlP1Reg), ({ sandbox := 1#u64, operation := 20#u64 }, wPlResS vStop2 vClose2)]
     idxs := [(1#u64, wIdx1 vSn1)]
-    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wl 20#u64)]
-    effKeys := [we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
-    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Dispatched)]
-    inflight := [we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcClVm1 }, wlMaintOk 13#u64), ({ command := wcClSl1 }, wlMaintOk 14#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wl 20#u64)]
+    effKeys := [we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcClVm1, .Acknowledged (.Succeeded 13#u64)), (we wcClSl1, .Acknowledged (.Succeeded 14#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Dispatched)]
+    inflight := [we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
     nvm := 3#u64, nsl := 3#u64, nsnap := 102#u64, nman := 102#u64, up := true }
 
 private def wv16b (vSn1 : alloc.vec.Vec CoreSnapshotId) (vVm2 : alloc.vec.Vec CoreVmId) (vSl2 : alloc.vec.Vec CoreNetSlotId) (vStop2 : alloc.vec.Vec CoreVmId) (vClose2 : alloc.vec.Vec CoreNetSlotId) : WorldView :=
   { sbs := [(1#u64, wRecPr)]
-    vms := [(1#u64, wVm1St), (2#u64, wVm2Prep)]
+    vms := [(1#u64, wVm1Recl), (2#u64, wVm2Prep)]
     snaps := [(101#u64, wSnap1Dur)]
-    slots := [(1#u64, wSl1Off), (2#u64, wSl2Raw)]
+    slots := [(1#u64, wSl1Recl), (2#u64, wSl2Raw)]
     fpols := [(1#u64, wFp1)]
     fences := [(1#u64, { epoch := 3#u64, terminal := false })]
     ops := [({ sandbox := 1#u64, operation := 10#u64 }, wOpLedP1Ok), ({ sandbox := 1#u64, operation := 20#u64 }, wOpLedRes)]
     plans := [({ sandbox := 1#u64, operation := 10#u64 }, wPlP1Reg), ({ sandbox := 1#u64, operation := 20#u64 }, wPlResS vStop2 vClose2)]
     idxs := [(1#u64, wIdx2 vSn1 vVm2 vSl2)]
-    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wl 20#u64), ({ command := wcNet1 }, wl 20#u64), ({ command := wcAct1 }, wl 20#u64), ({ command := wcFp1 }, wl 20#u64)]
-    effKeys := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
-    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Dispatched), (we wcNet1, .Committed), (we wcAct1, .Committed), (we wcFp1, .Committed)]
-    inflight := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcClVm1 }, wlMaintOk 13#u64), ({ command := wcClSl1 }, wlMaintOk 14#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wl 20#u64), ({ command := wcNet1 }, wl 20#u64), ({ command := wcAct1 }, wl 20#u64), ({ command := wcFp1 }, wl 20#u64)]
+    effKeys := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcClVm1, .Acknowledged (.Succeeded 13#u64)), (we wcClSl1, .Acknowledged (.Succeeded 14#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Dispatched), (we wcNet1, .Committed), (we wcAct1, .Committed), (we wcFp1, .Committed)]
+    inflight := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
     nvm := 3#u64, nsl := 3#u64, nsnap := 102#u64, nman := 102#u64, up := true }
 
 private def wv16 (vSn1 : alloc.vec.Vec CoreSnapshotId) (vVm2 : alloc.vec.Vec CoreVmId) (vSl2 : alloc.vec.Vec CoreNetSlotId) (vStop2 : alloc.vec.Vec CoreVmId) (vClose2 : alloc.vec.Vec CoreNetSlotId) : WorldView :=
   { sbs := [(1#u64, wRecPr)]
-    vms := [(1#u64, wVm1St), (2#u64, wVm2Prep)]
+    vms := [(1#u64, wVm1Recl), (2#u64, wVm2Prep)]
     snaps := [(101#u64, wSnap1Dur)]
-    slots := [(1#u64, wSl1Off), (2#u64, wSl2Raw)]
+    slots := [(1#u64, wSl1Recl), (2#u64, wSl2Raw)]
     fpols := [(1#u64, wFp1)]
     fences := [(1#u64, { epoch := 3#u64, terminal := false })]
     ops := [({ sandbox := 1#u64, operation := 10#u64 }, wOpLedP1Ok), ({ sandbox := 1#u64, operation := 20#u64 }, wOpLedRes)]
     plans := [({ sandbox := 1#u64, operation := 10#u64 }, wPlP1Reg), ({ sandbox := 1#u64, operation := 20#u64 }, wPlResS vStop2 vClose2)]
     idxs := [(1#u64, wIdx2 vSn1 vVm2 vSl2)]
-    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wlOk 20#u64 7#u64), ({ command := wcNet1 }, wl 20#u64), ({ command := wcAct1 }, wl 20#u64), ({ command := wcFp1 }, wl 20#u64)]
-    effKeys := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
-    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Acknowledged (.Succeeded 7#u64)), (we wcNet1, .Committed), (we wcAct1, .Committed), (we wcFp1, .Committed)]
-    inflight := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcClVm1 }, wlMaintOk 13#u64), ({ command := wcClSl1 }, wlMaintOk 14#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wlOk 20#u64 7#u64), ({ command := wcNet1 }, wl 20#u64), ({ command := wcAct1 }, wl 20#u64), ({ command := wcFp1 }, wl 20#u64)]
+    effKeys := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcClVm1, .Acknowledged (.Succeeded 13#u64)), (we wcClSl1, .Acknowledged (.Succeeded 14#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Acknowledged (.Succeeded 7#u64)), (we wcNet1, .Committed), (we wcAct1, .Committed), (we wcFp1, .Committed)]
+    inflight := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
     nvm := 3#u64, nsl := 3#u64, nsnap := 102#u64, nman := 102#u64, up := true }
 
 private def wv17a (vSn1 : alloc.vec.Vec CoreSnapshotId) (vVm2 : alloc.vec.Vec CoreVmId) (vSl2 : alloc.vec.Vec CoreNetSlotId) (vStop2 : alloc.vec.Vec CoreVmId) (vClose2 : alloc.vec.Vec CoreNetSlotId) : WorldView :=
   { sbs := [(1#u64, wRecPr)]
-    vms := [(1#u64, wVm1St), (2#u64, wVm2Prep)]
+    vms := [(1#u64, wVm1Recl), (2#u64, wVm2Prep)]
     snaps := [(101#u64, wSnap1Dur)]
-    slots := [(1#u64, wSl1Off), (2#u64, wSl2Raw)]
+    slots := [(1#u64, wSl1Recl), (2#u64, wSl2Raw)]
     fpols := [(1#u64, wFp1)]
     fences := [(1#u64, { epoch := 3#u64, terminal := false })]
     ops := [({ sandbox := 1#u64, operation := 10#u64 }, wOpLedP1Ok), ({ sandbox := 1#u64, operation := 20#u64 }, wOpLedRes)]
     plans := [({ sandbox := 1#u64, operation := 10#u64 }, wPlP1Reg), ({ sandbox := 1#u64, operation := 20#u64 }, wPlResS vStop2 vClose2)]
     idxs := [(1#u64, wIdx2 vSn1 vVm2 vSl2)]
-    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wlOk 20#u64 7#u64), ({ command := wcNet1 }, wl 20#u64), ({ command := wcAct1 }, wl 20#u64), ({ command := wcFp1 }, wl 20#u64)]
-    effKeys := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
-    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Acknowledged (.Succeeded 7#u64)), (we wcNet1, .Dispatched), (we wcAct1, .Committed), (we wcFp1, .Committed)]
-    inflight := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcClVm1 }, wlMaintOk 13#u64), ({ command := wcClSl1 }, wlMaintOk 14#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wlOk 20#u64 7#u64), ({ command := wcNet1 }, wl 20#u64), ({ command := wcAct1 }, wl 20#u64), ({ command := wcFp1 }, wl 20#u64)]
+    effKeys := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcClVm1, .Acknowledged (.Succeeded 13#u64)), (we wcClSl1, .Acknowledged (.Succeeded 14#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Acknowledged (.Succeeded 7#u64)), (we wcNet1, .Dispatched), (we wcAct1, .Committed), (we wcFp1, .Committed)]
+    inflight := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
     nvm := 3#u64, nsl := 3#u64, nsnap := 102#u64, nman := 102#u64, up := true }
 
 private def wv17b (vSn1 : alloc.vec.Vec CoreSnapshotId) (vVm2 : alloc.vec.Vec CoreVmId) (vSl2 : alloc.vec.Vec CoreNetSlotId) (vStop2 : alloc.vec.Vec CoreVmId) (vClose2 : alloc.vec.Vec CoreNetSlotId) : WorldView :=
   { sbs := [(1#u64, wRecPr)]
-    vms := [(1#u64, wVm1St), (2#u64, wVm2Prep)]
+    vms := [(1#u64, wVm1Recl), (2#u64, wVm2Prep)]
     snaps := [(101#u64, wSnap1Dur)]
-    slots := [(1#u64, wSl1Off), (2#u64, wSl2Cfg)]
+    slots := [(1#u64, wSl1Recl), (2#u64, wSl2Cfg)]
     fpols := [(1#u64, wFp1)]
     fences := [(1#u64, { epoch := 3#u64, terminal := false })]
     ops := [({ sandbox := 1#u64, operation := 10#u64 }, wOpLedP1Ok), ({ sandbox := 1#u64, operation := 20#u64 }, wOpLedRes)]
     plans := [({ sandbox := 1#u64, operation := 10#u64 }, wPlP1Reg), ({ sandbox := 1#u64, operation := 20#u64 }, wPlResS vStop2 vClose2)]
     idxs := [(1#u64, wIdx2 vSn1 vVm2 vSl2)]
-    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wlOk 20#u64 7#u64), ({ command := wcNet1 }, wl 20#u64), ({ command := wcAct1 }, wl 20#u64), ({ command := wcFp1 }, wl 20#u64)]
-    effKeys := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
-    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Acknowledged (.Succeeded 7#u64)), (we wcNet1, .Dispatched), (we wcAct1, .Committed), (we wcFp1, .Committed)]
-    inflight := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcClVm1 }, wlMaintOk 13#u64), ({ command := wcClSl1 }, wlMaintOk 14#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wlOk 20#u64 7#u64), ({ command := wcNet1 }, wl 20#u64), ({ command := wcAct1 }, wl 20#u64), ({ command := wcFp1 }, wl 20#u64)]
+    effKeys := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcClVm1, .Acknowledged (.Succeeded 13#u64)), (we wcClSl1, .Acknowledged (.Succeeded 14#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Acknowledged (.Succeeded 7#u64)), (we wcNet1, .Dispatched), (we wcAct1, .Committed), (we wcFp1, .Committed)]
+    inflight := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
     nvm := 3#u64, nsl := 3#u64, nsnap := 102#u64, nman := 102#u64, up := true }
 
 private def wv17 (vSn1 : alloc.vec.Vec CoreSnapshotId) (vVm2 : alloc.vec.Vec CoreVmId) (vSl2 : alloc.vec.Vec CoreNetSlotId) (vStop2 : alloc.vec.Vec CoreVmId) (vClose2 : alloc.vec.Vec CoreNetSlotId) : WorldView :=
   { sbs := [(1#u64, wRecPr)]
-    vms := [(1#u64, wVm1St), (2#u64, wVm2Prep)]
+    vms := [(1#u64, wVm1Recl), (2#u64, wVm2Prep)]
     snaps := [(101#u64, wSnap1Dur)]
-    slots := [(1#u64, wSl1Off), (2#u64, wSl2Cfg)]
+    slots := [(1#u64, wSl1Recl), (2#u64, wSl2Cfg)]
     fpols := [(1#u64, wFp1)]
     fences := [(1#u64, { epoch := 3#u64, terminal := false })]
     ops := [({ sandbox := 1#u64, operation := 10#u64 }, wOpLedP1Ok), ({ sandbox := 1#u64, operation := 20#u64 }, wOpLedRes)]
     plans := [({ sandbox := 1#u64, operation := 10#u64 }, wPlP1Reg), ({ sandbox := 1#u64, operation := 20#u64 }, wPlResS vStop2 vClose2)]
     idxs := [(1#u64, wIdx2 vSn1 vVm2 vSl2)]
-    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wlOk 20#u64 7#u64), ({ command := wcNet1 }, wlOk 20#u64 8#u64), ({ command := wcAct1 }, wl 20#u64), ({ command := wcFp1 }, wl 20#u64)]
-    effKeys := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
-    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Acknowledged (.Succeeded 7#u64)), (we wcNet1, .Acknowledged (.Succeeded 8#u64)), (we wcAct1, .Committed), (we wcFp1, .Committed)]
-    inflight := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcClVm1 }, wlMaintOk 13#u64), ({ command := wcClSl1 }, wlMaintOk 14#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wlOk 20#u64 7#u64), ({ command := wcNet1 }, wlOk 20#u64 8#u64), ({ command := wcAct1 }, wl 20#u64), ({ command := wcFp1 }, wl 20#u64)]
+    effKeys := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcClVm1, .Acknowledged (.Succeeded 13#u64)), (we wcClSl1, .Acknowledged (.Succeeded 14#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Acknowledged (.Succeeded 7#u64)), (we wcNet1, .Acknowledged (.Succeeded 8#u64)), (we wcAct1, .Committed), (we wcFp1, .Committed)]
+    inflight := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
     nvm := 3#u64, nsl := 3#u64, nsnap := 102#u64, nman := 102#u64, up := true }
 
 private def wv18a (vSn1 : alloc.vec.Vec CoreSnapshotId) (vVm2 : alloc.vec.Vec CoreVmId) (vSl2 : alloc.vec.Vec CoreNetSlotId) (vStop2 : alloc.vec.Vec CoreVmId) (vClose2 : alloc.vec.Vec CoreNetSlotId) : WorldView :=
   { sbs := [(1#u64, wRecPr)]
-    vms := [(1#u64, wVm1St), (2#u64, wVm2Prep)]
+    vms := [(1#u64, wVm1Recl), (2#u64, wVm2Prep)]
     snaps := [(101#u64, wSnap1Dur)]
-    slots := [(1#u64, wSl1Off), (2#u64, wSl2Cfg)]
+    slots := [(1#u64, wSl1Recl), (2#u64, wSl2Cfg)]
     fpols := [(1#u64, wFp1)]
     fences := [(1#u64, { epoch := 3#u64, terminal := false })]
     ops := [({ sandbox := 1#u64, operation := 10#u64 }, wOpLedP1Ok), ({ sandbox := 1#u64, operation := 20#u64 }, wOpLedRes)]
     plans := [({ sandbox := 1#u64, operation := 10#u64 }, wPlP1Reg), ({ sandbox := 1#u64, operation := 20#u64 }, wPlResS vStop2 vClose2)]
     idxs := [(1#u64, wIdx2 vSn1 vVm2 vSl2)]
-    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wlOk 20#u64 7#u64), ({ command := wcNet1 }, wlOk 20#u64 8#u64), ({ command := wcAct1 }, wl 20#u64), ({ command := wcFp1 }, wl 20#u64)]
-    effKeys := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
-    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Acknowledged (.Succeeded 7#u64)), (we wcNet1, .Acknowledged (.Succeeded 8#u64)), (we wcAct1, .Committed), (we wcFp1, .Dispatched)]
-    inflight := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcClVm1 }, wlMaintOk 13#u64), ({ command := wcClSl1 }, wlMaintOk 14#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wlOk 20#u64 7#u64), ({ command := wcNet1 }, wlOk 20#u64 8#u64), ({ command := wcAct1 }, wl 20#u64), ({ command := wcFp1 }, wl 20#u64)]
+    effKeys := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcClVm1, .Acknowledged (.Succeeded 13#u64)), (we wcClSl1, .Acknowledged (.Succeeded 14#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Acknowledged (.Succeeded 7#u64)), (we wcNet1, .Acknowledged (.Succeeded 8#u64)), (we wcAct1, .Committed), (we wcFp1, .Dispatched)]
+    inflight := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
     nvm := 3#u64, nsl := 3#u64, nsnap := 102#u64, nman := 102#u64, up := true }
 
 private def wv18b (vSn1 : alloc.vec.Vec CoreSnapshotId) (vVm2 : alloc.vec.Vec CoreVmId) (vSl2 : alloc.vec.Vec CoreNetSlotId) (vStop2 : alloc.vec.Vec CoreVmId) (vClose2 : alloc.vec.Vec CoreNetSlotId) : WorldView :=
   { sbs := [(1#u64, wRecPr)]
-    vms := [(1#u64, wVm1St), (2#u64, wVm2Prep)]
+    vms := [(1#u64, wVm1Recl), (2#u64, wVm2Prep)]
     snaps := [(101#u64, wSnap1Dur)]
-    slots := [(1#u64, wSl1Off), (2#u64, wSl2Cfg)]
+    slots := [(1#u64, wSl1Recl), (2#u64, wSl2Cfg)]
     fpols := [(1#u64, wFp2)]
     fences := [(1#u64, { epoch := 3#u64, terminal := false })]
     ops := [({ sandbox := 1#u64, operation := 10#u64 }, wOpLedP1Ok), ({ sandbox := 1#u64, operation := 20#u64 }, wOpLedRes)]
     plans := [({ sandbox := 1#u64, operation := 10#u64 }, wPlP1Reg), ({ sandbox := 1#u64, operation := 20#u64 }, wPlResS vStop2 vClose2)]
     idxs := [(1#u64, wIdx2 vSn1 vVm2 vSl2)]
-    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wlOk 20#u64 7#u64), ({ command := wcNet1 }, wlOk 20#u64 8#u64), ({ command := wcAct1 }, wl 20#u64), ({ command := wcFp1 }, wl 20#u64)]
-    effKeys := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
-    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Acknowledged (.Succeeded 7#u64)), (we wcNet1, .Acknowledged (.Succeeded 8#u64)), (we wcAct1, .Committed), (we wcFp1, .Dispatched)]
-    inflight := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcClVm1 }, wlMaintOk 13#u64), ({ command := wcClSl1 }, wlMaintOk 14#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wlOk 20#u64 7#u64), ({ command := wcNet1 }, wlOk 20#u64 8#u64), ({ command := wcAct1 }, wl 20#u64), ({ command := wcFp1 }, wl 20#u64)]
+    effKeys := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcClVm1, .Acknowledged (.Succeeded 13#u64)), (we wcClSl1, .Acknowledged (.Succeeded 14#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Acknowledged (.Succeeded 7#u64)), (we wcNet1, .Acknowledged (.Succeeded 8#u64)), (we wcAct1, .Committed), (we wcFp1, .Dispatched)]
+    inflight := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
     nvm := 3#u64, nsl := 3#u64, nsnap := 102#u64, nman := 102#u64, up := true }
 
 private def wv18 (vSn1 : alloc.vec.Vec CoreSnapshotId) (vVm2 : alloc.vec.Vec CoreVmId) (vSl2 : alloc.vec.Vec CoreNetSlotId) (vStop2 : alloc.vec.Vec CoreVmId) (vClose2 : alloc.vec.Vec CoreNetSlotId) : WorldView :=
   { sbs := [(1#u64, wRecPr)]
-    vms := [(1#u64, wVm1St), (2#u64, wVm2Prep)]
+    vms := [(1#u64, wVm1Recl), (2#u64, wVm2Prep)]
     snaps := [(101#u64, wSnap1Dur)]
-    slots := [(1#u64, wSl1Off), (2#u64, wSl2Cfg)]
+    slots := [(1#u64, wSl1Recl), (2#u64, wSl2Cfg)]
     fpols := [(1#u64, wFp2)]
     fences := [(1#u64, { epoch := 3#u64, terminal := false })]
     ops := [({ sandbox := 1#u64, operation := 10#u64 }, wOpLedP1Ok), ({ sandbox := 1#u64, operation := 20#u64 }, wOpLedRes)]
     plans := [({ sandbox := 1#u64, operation := 10#u64 }, wPlP1Reg), ({ sandbox := 1#u64, operation := 20#u64 }, wPlResS vStop2 vClose2)]
     idxs := [(1#u64, wIdx2 vSn1 vVm2 vSl2)]
-    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wlOk 20#u64 7#u64), ({ command := wcNet1 }, wlOk 20#u64 8#u64), ({ command := wcAct1 }, wl 20#u64), ({ command := wcFp1 }, wlOk 20#u64 9#u64)]
-    effKeys := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
-    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Acknowledged (.Succeeded 7#u64)), (we wcNet1, .Acknowledged (.Succeeded 8#u64)), (we wcAct1, .Committed), (we wcFp1, .Acknowledged (.Succeeded 9#u64))]
-    inflight := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcClVm1 }, wlMaintOk 13#u64), ({ command := wcClSl1 }, wlMaintOk 14#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wlOk 20#u64 7#u64), ({ command := wcNet1 }, wlOk 20#u64 8#u64), ({ command := wcAct1 }, wl 20#u64), ({ command := wcFp1 }, wlOk 20#u64 9#u64)]
+    effKeys := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcClVm1, .Acknowledged (.Succeeded 13#u64)), (we wcClSl1, .Acknowledged (.Succeeded 14#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Acknowledged (.Succeeded 7#u64)), (we wcNet1, .Acknowledged (.Succeeded 8#u64)), (we wcAct1, .Committed), (we wcFp1, .Acknowledged (.Succeeded 9#u64))]
+    inflight := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
     nvm := 3#u64, nsl := 3#u64, nsnap := 102#u64, nman := 102#u64, up := true }
 
 private def wv19a (vSn1 : alloc.vec.Vec CoreSnapshotId) (vVm2 : alloc.vec.Vec CoreVmId) (vSl2 : alloc.vec.Vec CoreNetSlotId) (vStop2 : alloc.vec.Vec CoreVmId) (vClose2 : alloc.vec.Vec CoreNetSlotId) : WorldView :=
   { sbs := [(1#u64, wRecPr)]
-    vms := [(1#u64, wVm1St), (2#u64, wVm2Prep)]
+    vms := [(1#u64, wVm1Recl), (2#u64, wVm2Prep)]
     snaps := [(101#u64, wSnap1Dur)]
-    slots := [(1#u64, wSl1Off), (2#u64, wSl2Cfg)]
+    slots := [(1#u64, wSl1Recl), (2#u64, wSl2Cfg)]
     fpols := [(1#u64, wFp2)]
     fences := [(1#u64, { epoch := 3#u64, terminal := false })]
     ops := [({ sandbox := 1#u64, operation := 10#u64 }, wOpLedP1Ok), ({ sandbox := 1#u64, operation := 20#u64 }, wOpLedRes)]
     plans := [({ sandbox := 1#u64, operation := 10#u64 }, wPlP1Reg), ({ sandbox := 1#u64, operation := 20#u64 }, wPlResS vStop2 vClose2)]
     idxs := [(1#u64, wIdx2 vSn1 vVm2 vSl2)]
-    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wlOk 20#u64 7#u64), ({ command := wcNet1 }, wlOk 20#u64 8#u64), ({ command := wcAct1 }, wl 20#u64), ({ command := wcFp1 }, wlOk 20#u64 9#u64)]
-    effKeys := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
-    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Acknowledged (.Succeeded 7#u64)), (we wcNet1, .Acknowledged (.Succeeded 8#u64)), (we wcAct1, .Dispatched), (we wcFp1, .Acknowledged (.Succeeded 9#u64))]
-    inflight := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcClVm1 }, wlMaintOk 13#u64), ({ command := wcClSl1 }, wlMaintOk 14#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wlOk 20#u64 7#u64), ({ command := wcNet1 }, wlOk 20#u64 8#u64), ({ command := wcAct1 }, wl 20#u64), ({ command := wcFp1 }, wlOk 20#u64 9#u64)]
+    effKeys := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcClVm1, .Acknowledged (.Succeeded 13#u64)), (we wcClSl1, .Acknowledged (.Succeeded 14#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Acknowledged (.Succeeded 7#u64)), (we wcNet1, .Acknowledged (.Succeeded 8#u64)), (we wcAct1, .Dispatched), (we wcFp1, .Acknowledged (.Succeeded 9#u64))]
+    inflight := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
     nvm := 3#u64, nsl := 3#u64, nsnap := 102#u64, nman := 102#u64, up := true }
 
 private def wv19b (vSn1 : alloc.vec.Vec CoreSnapshotId) (vVm2 : alloc.vec.Vec CoreVmId) (vSl2 : alloc.vec.Vec CoreNetSlotId) (vStop2 : alloc.vec.Vec CoreVmId) (vClose2 : alloc.vec.Vec CoreNetSlotId) : WorldView :=
   { sbs := [(1#u64, wRecPr)]
-    vms := [(1#u64, wVm1St), (2#u64, wVm2Exec)]
+    vms := [(1#u64, wVm1Recl), (2#u64, wVm2Exec)]
     snaps := [(101#u64, wSnap1Dur)]
-    slots := [(1#u64, wSl1Off), (2#u64, wSl2Cfg)]
+    slots := [(1#u64, wSl1Recl), (2#u64, wSl2Cfg)]
     fpols := [(1#u64, wFp2)]
     fences := [(1#u64, { epoch := 3#u64, terminal := false })]
     ops := [({ sandbox := 1#u64, operation := 10#u64 }, wOpLedP1Ok), ({ sandbox := 1#u64, operation := 20#u64 }, wOpLedRes)]
     plans := [({ sandbox := 1#u64, operation := 10#u64 }, wPlP1Reg), ({ sandbox := 1#u64, operation := 20#u64 }, wPlResS vStop2 vClose2)]
     idxs := [(1#u64, wIdx2 vSn1 vVm2 vSl2)]
-    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wlOk 20#u64 7#u64), ({ command := wcNet1 }, wlOk 20#u64 8#u64), ({ command := wcAct1 }, wl 20#u64), ({ command := wcFp1 }, wlOk 20#u64 9#u64)]
-    effKeys := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
-    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Acknowledged (.Succeeded 7#u64)), (we wcNet1, .Acknowledged (.Succeeded 8#u64)), (we wcAct1, .Dispatched), (we wcFp1, .Acknowledged (.Succeeded 9#u64))]
-    inflight := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcClVm1 }, wlMaintOk 13#u64), ({ command := wcClSl1 }, wlMaintOk 14#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wlOk 20#u64 7#u64), ({ command := wcNet1 }, wlOk 20#u64 8#u64), ({ command := wcAct1 }, wl 20#u64), ({ command := wcFp1 }, wlOk 20#u64 9#u64)]
+    effKeys := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcClVm1, .Acknowledged (.Succeeded 13#u64)), (we wcClSl1, .Acknowledged (.Succeeded 14#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Acknowledged (.Succeeded 7#u64)), (we wcNet1, .Acknowledged (.Succeeded 8#u64)), (we wcAct1, .Dispatched), (we wcFp1, .Acknowledged (.Succeeded 9#u64))]
+    inflight := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
     nvm := 3#u64, nsl := 3#u64, nsnap := 102#u64, nman := 102#u64, up := true }
 
 private def wv19 (vSn1 : alloc.vec.Vec CoreSnapshotId) (vVm2 : alloc.vec.Vec CoreVmId) (vSl2 : alloc.vec.Vec CoreNetSlotId) (vStop2 : alloc.vec.Vec CoreVmId) (vClose2 : alloc.vec.Vec CoreNetSlotId) : WorldView :=
   { sbs := [(1#u64, wRecPr)]
-    vms := [(1#u64, wVm1St), (2#u64, wVm2Exec)]
+    vms := [(1#u64, wVm1Recl), (2#u64, wVm2Exec)]
     snaps := [(101#u64, wSnap1Dur)]
-    slots := [(1#u64, wSl1Off), (2#u64, wSl2Cfg)]
+    slots := [(1#u64, wSl1Recl), (2#u64, wSl2Cfg)]
     fpols := [(1#u64, wFp2)]
     fences := [(1#u64, { epoch := 3#u64, terminal := false })]
     ops := [({ sandbox := 1#u64, operation := 10#u64 }, wOpLedP1Ok), ({ sandbox := 1#u64, operation := 20#u64 }, wOpLedRes)]
     plans := [({ sandbox := 1#u64, operation := 10#u64 }, wPlP1Reg), ({ sandbox := 1#u64, operation := 20#u64 }, wPlResS vStop2 vClose2)]
     idxs := [(1#u64, wIdx2 vSn1 vVm2 vSl2)]
-    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wlOk 20#u64 7#u64), ({ command := wcNet1 }, wlOk 20#u64 8#u64), ({ command := wcAct1 }, wlOk 20#u64 10#u64), ({ command := wcFp1 }, wlOk 20#u64 9#u64)]
-    effKeys := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
-    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Acknowledged (.Succeeded 7#u64)), (we wcNet1, .Acknowledged (.Succeeded 8#u64)), (we wcAct1, .Acknowledged (.Succeeded 10#u64)), (we wcFp1, .Acknowledged (.Succeeded 9#u64))]
-    inflight := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcClVm1 }, wlMaintOk 13#u64), ({ command := wcClSl1 }, wlMaintOk 14#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wlOk 20#u64 7#u64), ({ command := wcNet1 }, wlOk 20#u64 8#u64), ({ command := wcAct1 }, wlOk 20#u64 10#u64), ({ command := wcFp1 }, wlOk 20#u64 9#u64)]
+    effKeys := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcClVm1, .Acknowledged (.Succeeded 13#u64)), (we wcClSl1, .Acknowledged (.Succeeded 14#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Acknowledged (.Succeeded 7#u64)), (we wcNet1, .Acknowledged (.Succeeded 8#u64)), (we wcAct1, .Acknowledged (.Succeeded 10#u64)), (we wcFp1, .Acknowledged (.Succeeded 9#u64))]
+    inflight := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
     nvm := 3#u64, nsl := 3#u64, nsnap := 102#u64, nman := 102#u64, up := true }
 
 private def wv20 (vSn1 : alloc.vec.Vec CoreSnapshotId) (vVm2 : alloc.vec.Vec CoreVmId) (vSl2 : alloc.vec.Vec CoreNetSlotId) (vStop2 : alloc.vec.Vec CoreVmId) (vClose2 : alloc.vec.Vec CoreNetSlotId) : WorldView :=
   { sbs := [(1#u64, wRecRun2)]
-    vms := [(1#u64, wVm1St), (2#u64, wVm2Exec)]
+    vms := [(1#u64, wVm1Recl), (2#u64, wVm2Exec)]
     snaps := [(101#u64, wSnap1Dur)]
-    slots := [(1#u64, wSl1Off), (2#u64, wSl2Act)]
+    slots := [(1#u64, wSl1Recl), (2#u64, wSl2Act)]
     fpols := [(1#u64, wFp2)]
     fences := [(1#u64, { epoch := 3#u64, terminal := false })]
     ops := [({ sandbox := 1#u64, operation := 10#u64 }, wOpLedP1Ok), ({ sandbox := 1#u64, operation := 20#u64 }, wOpLedResOk)]
     plans := [({ sandbox := 1#u64, operation := 10#u64 }, wPlP1Reg), ({ sandbox := 1#u64, operation := 20#u64 }, wPlResS vStop2 vClose2)]
     idxs := [(1#u64, wIdx2 vSn1 vVm2 vSl2)]
-    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wlOk 20#u64 7#u64), ({ command := wcNet1 }, wlOk 20#u64 8#u64), ({ command := wcAct1 }, wlOk 20#u64 10#u64), ({ command := wcFp1 }, wlOk 20#u64 9#u64)]
-    effKeys := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
-    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Acknowledged (.Succeeded 7#u64)), (we wcNet1, .Acknowledged (.Succeeded 8#u64)), (we wcAct1, .Acknowledged (.Succeeded 10#u64)), (we wcFp1, .Acknowledged (.Succeeded 9#u64))]
-    inflight := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcClVm1 }, wlMaintOk 13#u64), ({ command := wcClSl1 }, wlMaintOk 14#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wlOk 20#u64 7#u64), ({ command := wcNet1 }, wlOk 20#u64 8#u64), ({ command := wcAct1 }, wlOk 20#u64 10#u64), ({ command := wcFp1 }, wlOk 20#u64 9#u64)]
+    effKeys := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcClVm1, .Acknowledged (.Succeeded 13#u64)), (we wcClSl1, .Acknowledged (.Succeeded 14#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Acknowledged (.Succeeded 7#u64)), (we wcNet1, .Acknowledged (.Succeeded 8#u64)), (we wcAct1, .Acknowledged (.Succeeded 10#u64)), (we wcFp1, .Acknowledged (.Succeeded 9#u64))]
+    inflight := [we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
     nvm := 3#u64, nsl := 3#u64, nsnap := 102#u64, nman := 102#u64, up := true }
 
 private def wv21 (vSn1 : alloc.vec.Vec CoreSnapshotId) (vVm2 : alloc.vec.Vec CoreVmId) (vSl2 : alloc.vec.Vec CoreNetSlotId) (vStop2 : alloc.vec.Vec CoreVmId) (vClose2 : alloc.vec.Vec CoreNetSlotId) : WorldView :=
   { sbs := [(1#u64, wRecP2)]
-    vms := [(1#u64, wVm1St), (2#u64, wVm2Exec)]
+    vms := [(1#u64, wVm1Recl), (2#u64, wVm2Exec)]
     snaps := [(101#u64, wSnap1Dur)]
-    slots := [(1#u64, wSl1Off), (2#u64, wSl2Act)]
+    slots := [(1#u64, wSl1Recl), (2#u64, wSl2Act)]
     fpols := [(1#u64, wFp2)]
     fences := [(1#u64, { epoch := 3#u64, terminal := false })]
     ops := [({ sandbox := 1#u64, operation := 10#u64 }, wOpLedP1Ok), ({ sandbox := 1#u64, operation := 20#u64 }, wOpLedResOk), ({ sandbox := 1#u64, operation := 30#u64 }, wOpLedP2)]
     plans := [({ sandbox := 1#u64, operation := 10#u64 }, wPlP1Reg), ({ sandbox := 1#u64, operation := 20#u64 }, wPlResS vStop2 vClose2), ({ sandbox := 1#u64, operation := 30#u64 }, wPlP2 vVm2 vSl2)]
     idxs := [(1#u64, wIdx2 vSn1 vVm2 vSl2)]
-    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wlOk 20#u64 7#u64), ({ command := wcNet1 }, wlOk 20#u64 8#u64), ({ command := wcAct1 }, wlOk 20#u64 10#u64), ({ command := wcFp1 }, wlOk 20#u64 9#u64), ({ command := wcF3 }, wl 30#u64), ({ command := wcFr2 }, wl 30#u64)]
-    effKeys := [we wcFr2, we wcF3, we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
-    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Acknowledged (.Succeeded 7#u64)), (we wcNet1, .Acknowledged (.Succeeded 8#u64)), (we wcAct1, .Acknowledged (.Succeeded 10#u64)), (we wcFp1, .Acknowledged (.Succeeded 9#u64)), (we wcF3, .Committed), (we wcFr2, .Committed)]
-    inflight := [we wcFr2, we wcF3, we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcClVm1 }, wlMaintOk 13#u64), ({ command := wcClSl1 }, wlMaintOk 14#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wlOk 20#u64 7#u64), ({ command := wcNet1 }, wlOk 20#u64 8#u64), ({ command := wcAct1 }, wlOk 20#u64 10#u64), ({ command := wcFp1 }, wlOk 20#u64 9#u64), ({ command := wcF3 }, wl 30#u64), ({ command := wcFr2 }, wl 30#u64)]
+    effKeys := [we wcFr2, we wcF3, we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcClVm1, .Acknowledged (.Succeeded 13#u64)), (we wcClSl1, .Acknowledged (.Succeeded 14#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Acknowledged (.Succeeded 7#u64)), (we wcNet1, .Acknowledged (.Succeeded 8#u64)), (we wcAct1, .Acknowledged (.Succeeded 10#u64)), (we wcFp1, .Acknowledged (.Succeeded 9#u64)), (we wcF3, .Committed), (we wcFr2, .Committed)]
+    inflight := [we wcFr2, we wcF3, we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
     nvm := 3#u64, nsl := 3#u64, nsnap := 102#u64, nman := 102#u64, up := true }
 
 private def wv25 (vSn1 : alloc.vec.Vec CoreSnapshotId) (vVm2 : alloc.vec.Vec CoreVmId) (vSl2 : alloc.vec.Vec CoreNetSlotId) (vStop2 : alloc.vec.Vec CoreVmId) (vClose2 : alloc.vec.Vec CoreNetSlotId) : WorldView :=
   { sbs := [(1#u64, wRecKill)]
-    vms := [(1#u64, wVm1St), (2#u64, wVm2Exec)]
+    vms := [(1#u64, wVm1Recl), (2#u64, wVm2Exec)]
     snaps := [(101#u64, wSnap1Dur)]
-    slots := [(1#u64, wSl1Off), (2#u64, wSl2Act)]
+    slots := [(1#u64, wSl1Recl), (2#u64, wSl2Act)]
     fpols := [(1#u64, wFp2)]
     fences := [(1#u64, { epoch := 3#u64, terminal := false })]
     ops := [({ sandbox := 1#u64, operation := 10#u64 }, wOpLedP1Ok), ({ sandbox := 1#u64, operation := 20#u64 }, wOpLedResOk), ({ sandbox := 1#u64, operation := 30#u64 }, wOpLedP2Can), ({ sandbox := 1#u64, operation := 40#u64 }, wOpLedKill)]
     plans := [({ sandbox := 1#u64, operation := 10#u64 }, wPlP1Rev), ({ sandbox := 1#u64, operation := 20#u64 }, wPlResS vStop2 vClose2), ({ sandbox := 1#u64, operation := 30#u64 }, wPlP2Rev vVm2 vSl2), ({ sandbox := 1#u64, operation := 40#u64 }, wPlKill vVm2 vSl2)]
     idxs := [(1#u64, wIdx2 vSn1 vVm2 vSl2)]
-    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wlOk 20#u64 7#u64), ({ command := wcNet1 }, wlOk 20#u64 8#u64), ({ command := wcAct1 }, wlOk 20#u64 10#u64), ({ command := wcFp1 }, wlOk 20#u64 9#u64), ({ command := wcF3 }, wl 30#u64), ({ command := wcFr2 }, wl 30#u64), ({ command := wcF4 }, wl 40#u64)]
-    effKeys := [we wcF4, we wcFr2, we wcF3, we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
-    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Acknowledged (.Succeeded 7#u64)), (we wcNet1, .Acknowledged (.Succeeded 8#u64)), (we wcAct1, .Acknowledged (.Succeeded 10#u64)), (we wcFp1, .Acknowledged (.Succeeded 9#u64)), (we wcF3, .Committed), (we wcFr2, .Committed), (we wcF4, .Committed)]
-    inflight := [we wcF4, we wcFr2, we wcF3, we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcClVm1 }, wlMaintOk 13#u64), ({ command := wcClSl1 }, wlMaintOk 14#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wlOk 20#u64 7#u64), ({ command := wcNet1 }, wlOk 20#u64 8#u64), ({ command := wcAct1 }, wlOk 20#u64 10#u64), ({ command := wcFp1 }, wlOk 20#u64 9#u64), ({ command := wcF3 }, wl 30#u64), ({ command := wcFr2 }, wl 30#u64), ({ command := wcF4 }, wl 40#u64)]
+    effKeys := [we wcF4, we wcFr2, we wcF3, we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcClVm1, .Acknowledged (.Succeeded 13#u64)), (we wcClSl1, .Acknowledged (.Succeeded 14#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Acknowledged (.Succeeded 7#u64)), (we wcNet1, .Acknowledged (.Succeeded 8#u64)), (we wcAct1, .Acknowledged (.Succeeded 10#u64)), (we wcFp1, .Acknowledged (.Succeeded 9#u64)), (we wcF3, .Committed), (we wcFr2, .Committed), (we wcF4, .Committed)]
+    inflight := [we wcF4, we wcFr2, we wcF3, we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
     nvm := 3#u64, nsl := 3#u64, nsnap := 102#u64, nman := 102#u64, up := true }
 
 private def wv26a (vSn1 : alloc.vec.Vec CoreSnapshotId) (vVm2 : alloc.vec.Vec CoreVmId) (vSl2 : alloc.vec.Vec CoreNetSlotId) (vStop2 : alloc.vec.Vec CoreVmId) (vClose2 : alloc.vec.Vec CoreNetSlotId) : WorldView :=
   { sbs := [(1#u64, wRecKill)]
-    vms := [(1#u64, wVm1St), (2#u64, wVm2Exec)]
+    vms := [(1#u64, wVm1Recl), (2#u64, wVm2Exec)]
     snaps := [(101#u64, wSnap1Dur)]
-    slots := [(1#u64, wSl1Off), (2#u64, wSl2Act)]
+    slots := [(1#u64, wSl1Recl), (2#u64, wSl2Act)]
     fpols := [(1#u64, wFp2)]
     fences := [(1#u64, { epoch := 3#u64, terminal := false })]
     ops := [({ sandbox := 1#u64, operation := 10#u64 }, wOpLedP1Ok), ({ sandbox := 1#u64, operation := 20#u64 }, wOpLedResOk), ({ sandbox := 1#u64, operation := 30#u64 }, wOpLedP2Can), ({ sandbox := 1#u64, operation := 40#u64 }, wOpLedKill)]
     plans := [({ sandbox := 1#u64, operation := 10#u64 }, wPlP1Rev), ({ sandbox := 1#u64, operation := 20#u64 }, wPlResS vStop2 vClose2), ({ sandbox := 1#u64, operation := 30#u64 }, wPlP2Rev vVm2 vSl2), ({ sandbox := 1#u64, operation := 40#u64 }, wPlKill vVm2 vSl2)]
     idxs := [(1#u64, wIdx2 vSn1 vVm2 vSl2)]
-    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wlOk 20#u64 7#u64), ({ command := wcNet1 }, wlOk 20#u64 8#u64), ({ command := wcAct1 }, wlOk 20#u64 10#u64), ({ command := wcFp1 }, wlOk 20#u64 9#u64), ({ command := wcF3 }, wl 30#u64), ({ command := wcFr2 }, wl 30#u64), ({ command := wcF4 }, wl 40#u64)]
-    effKeys := [we wcF4, we wcFr2, we wcF3, we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
-    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Acknowledged (.Succeeded 7#u64)), (we wcNet1, .Acknowledged (.Succeeded 8#u64)), (we wcAct1, .Acknowledged (.Succeeded 10#u64)), (we wcFp1, .Acknowledged (.Succeeded 9#u64)), (we wcF3, .Committed), (we wcFr2, .Committed), (we wcF4, .Dispatched)]
-    inflight := [we wcF4, we wcFr2, we wcF3, we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcClVm1 }, wlMaintOk 13#u64), ({ command := wcClSl1 }, wlMaintOk 14#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wlOk 20#u64 7#u64), ({ command := wcNet1 }, wlOk 20#u64 8#u64), ({ command := wcAct1 }, wlOk 20#u64 10#u64), ({ command := wcFp1 }, wlOk 20#u64 9#u64), ({ command := wcF3 }, wl 30#u64), ({ command := wcFr2 }, wl 30#u64), ({ command := wcF4 }, wl 40#u64)]
+    effKeys := [we wcF4, we wcFr2, we wcF3, we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcClVm1, .Acknowledged (.Succeeded 13#u64)), (we wcClSl1, .Acknowledged (.Succeeded 14#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Acknowledged (.Succeeded 7#u64)), (we wcNet1, .Acknowledged (.Succeeded 8#u64)), (we wcAct1, .Acknowledged (.Succeeded 10#u64)), (we wcFp1, .Acknowledged (.Succeeded 9#u64)), (we wcF3, .Committed), (we wcFr2, .Committed), (we wcF4, .Dispatched)]
+    inflight := [we wcF4, we wcFr2, we wcF3, we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
     nvm := 3#u64, nsl := 3#u64, nsnap := 102#u64, nman := 102#u64, up := true }
 
 private def wv26b (vSn1 : alloc.vec.Vec CoreSnapshotId) (vVm2 : alloc.vec.Vec CoreVmId) (vSl2 : alloc.vec.Vec CoreNetSlotId) (vStop2 : alloc.vec.Vec CoreVmId) (vClose2 : alloc.vec.Vec CoreNetSlotId) : WorldView :=
   { sbs := [(1#u64, wRecKillCl)]
-    vms := [(1#u64, wVm1St), (2#u64, wVm2Exec)]
+    vms := [(1#u64, wVm1Recl), (2#u64, wVm2Exec)]
     snaps := [(101#u64, wSnap1Dur)]
-    slots := [(1#u64, wSl1Off), (2#u64, wSl2Cfg)]
+    slots := [(1#u64, wSl1Recl), (2#u64, wSl2Cfg)]
     fpols := [(1#u64, wFp2)]
     fences := [(1#u64, { epoch := 5#u64, terminal := true })]
     ops := [({ sandbox := 1#u64, operation := 10#u64 }, wOpLedP1Ok), ({ sandbox := 1#u64, operation := 20#u64 }, wOpLedResOk), ({ sandbox := 1#u64, operation := 30#u64 }, wOpLedP2Can), ({ sandbox := 1#u64, operation := 40#u64 }, wOpLedKill)]
     plans := [({ sandbox := 1#u64, operation := 10#u64 }, wPlP1Rev), ({ sandbox := 1#u64, operation := 20#u64 }, wPlResS vStop2 vClose2), ({ sandbox := 1#u64, operation := 30#u64 }, wPlP2Rev vVm2 vSl2), ({ sandbox := 1#u64, operation := 40#u64 }, wPlKill vVm2 vSl2)]
     idxs := [(1#u64, wIdx2 vSn1 vVm2 vSl2)]
-    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wlOk 20#u64 7#u64), ({ command := wcNet1 }, wlOk 20#u64 8#u64), ({ command := wcAct1 }, wlOk 20#u64 10#u64), ({ command := wcFp1 }, wlOk 20#u64 9#u64), ({ command := wcF3 }, wl 30#u64), ({ command := wcFr2 }, wl 30#u64), ({ command := wcF4 }, wl 40#u64)]
-    effKeys := [we wcF4, we wcFr2, we wcF3, we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
-    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Acknowledged (.Succeeded 7#u64)), (we wcNet1, .Acknowledged (.Succeeded 8#u64)), (we wcAct1, .Acknowledged (.Succeeded 10#u64)), (we wcFp1, .Acknowledged (.Succeeded 9#u64)), (we wcF3, .Committed), (we wcFr2, .Committed), (we wcF4, .Dispatched)]
-    inflight := [we wcF4, we wcFr2, we wcF3, we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcClVm1 }, wlMaintOk 13#u64), ({ command := wcClSl1 }, wlMaintOk 14#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wlOk 20#u64 7#u64), ({ command := wcNet1 }, wlOk 20#u64 8#u64), ({ command := wcAct1 }, wlOk 20#u64 10#u64), ({ command := wcFp1 }, wlOk 20#u64 9#u64), ({ command := wcF3 }, wl 30#u64), ({ command := wcFr2 }, wl 30#u64), ({ command := wcF4 }, wl 40#u64)]
+    effKeys := [we wcF4, we wcFr2, we wcF3, we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcClVm1, .Acknowledged (.Succeeded 13#u64)), (we wcClSl1, .Acknowledged (.Succeeded 14#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Acknowledged (.Succeeded 7#u64)), (we wcNet1, .Acknowledged (.Succeeded 8#u64)), (we wcAct1, .Acknowledged (.Succeeded 10#u64)), (we wcFp1, .Acknowledged (.Succeeded 9#u64)), (we wcF3, .Committed), (we wcFr2, .Committed), (we wcF4, .Dispatched)]
+    inflight := [we wcF4, we wcFr2, we wcF3, we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
     nvm := 3#u64, nsl := 3#u64, nsnap := 102#u64, nman := 102#u64, up := true }
 
 private def wv26 (vSn1 : alloc.vec.Vec CoreSnapshotId) (vVm2 : alloc.vec.Vec CoreVmId) (vSl2 : alloc.vec.Vec CoreNetSlotId) (vStop2 : alloc.vec.Vec CoreVmId) (vClose2 : alloc.vec.Vec CoreNetSlotId) : WorldView :=
   { sbs := [(1#u64, wRecKillCl)]
-    vms := [(1#u64, wVm1St), (2#u64, wVm2Exec)]
+    vms := [(1#u64, wVm1Recl), (2#u64, wVm2Exec)]
     snaps := [(101#u64, wSnap1Dur)]
-    slots := [(1#u64, wSl1Off), (2#u64, wSl2Cfg)]
+    slots := [(1#u64, wSl1Recl), (2#u64, wSl2Cfg)]
     fpols := [(1#u64, wFp2)]
     fences := [(1#u64, { epoch := 5#u64, terminal := true })]
     ops := [({ sandbox := 1#u64, operation := 10#u64 }, wOpLedP1Ok), ({ sandbox := 1#u64, operation := 20#u64 }, wOpLedResOk), ({ sandbox := 1#u64, operation := 30#u64 }, wOpLedP2Can), ({ sandbox := 1#u64, operation := 40#u64 }, wOpLedKill)]
     plans := [({ sandbox := 1#u64, operation := 10#u64 }, wPlP1Rev), ({ sandbox := 1#u64, operation := 20#u64 }, wPlResS vStop2 vClose2), ({ sandbox := 1#u64, operation := 30#u64 }, wPlP2Rev vVm2 vSl2), ({ sandbox := 1#u64, operation := 40#u64 }, wPlKill vVm2 vSl2)]
     idxs := [(1#u64, wIdx2 vSn1 vVm2 vSl2)]
-    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wlOk 20#u64 7#u64), ({ command := wcNet1 }, wlOk 20#u64 8#u64), ({ command := wcAct1 }, wlOk 20#u64 10#u64), ({ command := wcFp1 }, wlOk 20#u64 9#u64), ({ command := wcF3 }, wl 30#u64), ({ command := wcFr2 }, wl 30#u64), ({ command := wcF4 }, wlOk 40#u64 11#u64)]
-    effKeys := [we wcF4, we wcFr2, we wcF3, we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
-    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Acknowledged (.Succeeded 7#u64)), (we wcNet1, .Acknowledged (.Succeeded 8#u64)), (we wcAct1, .Acknowledged (.Succeeded 10#u64)), (we wcFp1, .Acknowledged (.Succeeded 9#u64)), (we wcF3, .Committed), (we wcFr2, .Committed), (we wcF4, .Acknowledged (.Succeeded 11#u64))]
-    inflight := [we wcF4, we wcFr2, we wcF3, we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcClVm1 }, wlMaintOk 13#u64), ({ command := wcClSl1 }, wlMaintOk 14#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wlOk 20#u64 7#u64), ({ command := wcNet1 }, wlOk 20#u64 8#u64), ({ command := wcAct1 }, wlOk 20#u64 10#u64), ({ command := wcFp1 }, wlOk 20#u64 9#u64), ({ command := wcF3 }, wl 30#u64), ({ command := wcFr2 }, wl 30#u64), ({ command := wcF4 }, wlOk 40#u64 11#u64)]
+    effKeys := [we wcF4, we wcFr2, we wcF3, we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcClVm1, .Acknowledged (.Succeeded 13#u64)), (we wcClSl1, .Acknowledged (.Succeeded 14#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Acknowledged (.Succeeded 7#u64)), (we wcNet1, .Acknowledged (.Succeeded 8#u64)), (we wcAct1, .Acknowledged (.Succeeded 10#u64)), (we wcFp1, .Acknowledged (.Succeeded 9#u64)), (we wcF3, .Committed), (we wcFr2, .Committed), (we wcF4, .Acknowledged (.Succeeded 11#u64))]
+    inflight := [we wcF4, we wcFr2, we wcF3, we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
     nvm := 3#u64, nsl := 3#u64, nsnap := 102#u64, nman := 102#u64, up := true }
 
 private def wv27 (vSn1 : alloc.vec.Vec CoreSnapshotId) (vVm2 : alloc.vec.Vec CoreVmId) (vSl2 : alloc.vec.Vec CoreNetSlotId) (vStop2 : alloc.vec.Vec CoreVmId) (vClose2 : alloc.vec.Vec CoreNetSlotId) : WorldView :=
   { sbs := [(1#u64, wRecKillCl)]
-    vms := [(1#u64, wVm1St), (2#u64, wVm2Exec)]
+    vms := [(1#u64, wVm1Recl), (2#u64, wVm2Exec)]
     snaps := [(101#u64, wSnap1Dur)]
-    slots := [(1#u64, wSl1Off), (2#u64, wSl2Cfg)]
+    slots := [(1#u64, wSl1Recl), (2#u64, wSl2Cfg)]
     fpols := [(1#u64, wFp2)]
     fences := [(1#u64, { epoch := 5#u64, terminal := true })]
     ops := [({ sandbox := 1#u64, operation := 10#u64 }, wOpLedP1Ok), ({ sandbox := 1#u64, operation := 20#u64 }, wOpLedResOk), ({ sandbox := 1#u64, operation := 30#u64 }, wOpLedP2Can), ({ sandbox := 1#u64, operation := 40#u64 }, wOpLedKill)]
     plans := [({ sandbox := 1#u64, operation := 10#u64 }, wPlP1Rev), ({ sandbox := 1#u64, operation := 20#u64 }, wPlResS vStop2 vClose2), ({ sandbox := 1#u64, operation := 30#u64 }, wPlP2Rev vVm2 vSl2), ({ sandbox := 1#u64, operation := 40#u64 }, wPlKill vVm2 vSl2)]
     idxs := [(1#u64, wIdx2 vSn1 vVm2 vSl2)]
-    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wlOk 20#u64 7#u64), ({ command := wcNet1 }, wlOk 20#u64 8#u64), ({ command := wcAct1 }, wlOk 20#u64 10#u64), ({ command := wcFp1 }, wlOk 20#u64 9#u64), ({ command := wcF3 }, wl 30#u64), ({ command := wcFr2 }, wl 30#u64), ({ command := wcF4 }, wlOk 40#u64 11#u64), ({ command := wcSt2 }, wl 40#u64)]
-    effKeys := [we wcSt2, we wcF4, we wcFr2, we wcF3, we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
-    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Acknowledged (.Succeeded 7#u64)), (we wcNet1, .Acknowledged (.Succeeded 8#u64)), (we wcAct1, .Acknowledged (.Succeeded 10#u64)), (we wcFp1, .Acknowledged (.Succeeded 9#u64)), (we wcF3, .Committed), (we wcFr2, .Committed), (we wcF4, .Acknowledged (.Succeeded 11#u64)), (we wcSt2, .Committed)]
-    inflight := [we wcSt2, we wcF4, we wcFr2, we wcF3, we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcClVm1 }, wlMaintOk 13#u64), ({ command := wcClSl1 }, wlMaintOk 14#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wlOk 20#u64 7#u64), ({ command := wcNet1 }, wlOk 20#u64 8#u64), ({ command := wcAct1 }, wlOk 20#u64 10#u64), ({ command := wcFp1 }, wlOk 20#u64 9#u64), ({ command := wcF3 }, wl 30#u64), ({ command := wcFr2 }, wl 30#u64), ({ command := wcF4 }, wlOk 40#u64 11#u64), ({ command := wcSt2 }, wl 40#u64)]
+    effKeys := [we wcSt2, we wcF4, we wcFr2, we wcF3, we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcClVm1, .Acknowledged (.Succeeded 13#u64)), (we wcClSl1, .Acknowledged (.Succeeded 14#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Acknowledged (.Succeeded 7#u64)), (we wcNet1, .Acknowledged (.Succeeded 8#u64)), (we wcAct1, .Acknowledged (.Succeeded 10#u64)), (we wcFp1, .Acknowledged (.Succeeded 9#u64)), (we wcF3, .Committed), (we wcFr2, .Committed), (we wcF4, .Acknowledged (.Succeeded 11#u64)), (we wcSt2, .Committed)]
+    inflight := [we wcSt2, we wcF4, we wcFr2, we wcF3, we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
     nvm := 3#u64, nsl := 3#u64, nsnap := 102#u64, nman := 102#u64, up := true }
 
 private def wv28a (vSn1 : alloc.vec.Vec CoreSnapshotId) (vVm2 : alloc.vec.Vec CoreVmId) (vSl2 : alloc.vec.Vec CoreNetSlotId) (vStop2 : alloc.vec.Vec CoreVmId) (vClose2 : alloc.vec.Vec CoreNetSlotId) : WorldView :=
   { sbs := [(1#u64, wRecKillCl)]
-    vms := [(1#u64, wVm1St), (2#u64, wVm2Exec)]
+    vms := [(1#u64, wVm1Recl), (2#u64, wVm2Exec)]
     snaps := [(101#u64, wSnap1Dur)]
-    slots := [(1#u64, wSl1Off), (2#u64, wSl2Cfg)]
+    slots := [(1#u64, wSl1Recl), (2#u64, wSl2Cfg)]
     fpols := [(1#u64, wFp2)]
     fences := [(1#u64, { epoch := 5#u64, terminal := true })]
     ops := [({ sandbox := 1#u64, operation := 10#u64 }, wOpLedP1Ok), ({ sandbox := 1#u64, operation := 20#u64 }, wOpLedResOk), ({ sandbox := 1#u64, operation := 30#u64 }, wOpLedP2Can), ({ sandbox := 1#u64, operation := 40#u64 }, wOpLedKill)]
     plans := [({ sandbox := 1#u64, operation := 10#u64 }, wPlP1Rev), ({ sandbox := 1#u64, operation := 20#u64 }, wPlResS vStop2 vClose2), ({ sandbox := 1#u64, operation := 30#u64 }, wPlP2Rev vVm2 vSl2), ({ sandbox := 1#u64, operation := 40#u64 }, wPlKill vVm2 vSl2)]
     idxs := [(1#u64, wIdx2 vSn1 vVm2 vSl2)]
-    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wlOk 20#u64 7#u64), ({ command := wcNet1 }, wlOk 20#u64 8#u64), ({ command := wcAct1 }, wlOk 20#u64 10#u64), ({ command := wcFp1 }, wlOk 20#u64 9#u64), ({ command := wcF3 }, wl 30#u64), ({ command := wcFr2 }, wl 30#u64), ({ command := wcF4 }, wlOk 40#u64 11#u64), ({ command := wcSt2 }, wl 40#u64)]
-    effKeys := [we wcSt2, we wcF4, we wcFr2, we wcF3, we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
-    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Acknowledged (.Succeeded 7#u64)), (we wcNet1, .Acknowledged (.Succeeded 8#u64)), (we wcAct1, .Acknowledged (.Succeeded 10#u64)), (we wcFp1, .Acknowledged (.Succeeded 9#u64)), (we wcF3, .Committed), (we wcFr2, .Committed), (we wcF4, .Acknowledged (.Succeeded 11#u64)), (we wcSt2, .Dispatched)]
-    inflight := [we wcSt2, we wcF4, we wcFr2, we wcF3, we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcClVm1 }, wlMaintOk 13#u64), ({ command := wcClSl1 }, wlMaintOk 14#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wlOk 20#u64 7#u64), ({ command := wcNet1 }, wlOk 20#u64 8#u64), ({ command := wcAct1 }, wlOk 20#u64 10#u64), ({ command := wcFp1 }, wlOk 20#u64 9#u64), ({ command := wcF3 }, wl 30#u64), ({ command := wcFr2 }, wl 30#u64), ({ command := wcF4 }, wlOk 40#u64 11#u64), ({ command := wcSt2 }, wl 40#u64)]
+    effKeys := [we wcSt2, we wcF4, we wcFr2, we wcF3, we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcClVm1, .Acknowledged (.Succeeded 13#u64)), (we wcClSl1, .Acknowledged (.Succeeded 14#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Acknowledged (.Succeeded 7#u64)), (we wcNet1, .Acknowledged (.Succeeded 8#u64)), (we wcAct1, .Acknowledged (.Succeeded 10#u64)), (we wcFp1, .Acknowledged (.Succeeded 9#u64)), (we wcF3, .Committed), (we wcFr2, .Committed), (we wcF4, .Acknowledged (.Succeeded 11#u64)), (we wcSt2, .Dispatched)]
+    inflight := [we wcSt2, we wcF4, we wcFr2, we wcF3, we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
     nvm := 3#u64, nsl := 3#u64, nsnap := 102#u64, nman := 102#u64, up := true }
 
 private def wv28b (vSn1 : alloc.vec.Vec CoreSnapshotId) (vVm2 : alloc.vec.Vec CoreVmId) (vSl2 : alloc.vec.Vec CoreNetSlotId) (vStop2 : alloc.vec.Vec CoreVmId) (vClose2 : alloc.vec.Vec CoreNetSlotId) : WorldView :=
   { sbs := [(1#u64, wRecKillCl)]
-    vms := [(1#u64, wVm1St), (2#u64, wVm2St)]
+    vms := [(1#u64, wVm1Recl), (2#u64, wVm2St)]
     snaps := [(101#u64, wSnap1Dur)]
-    slots := [(1#u64, wSl1Off), (2#u64, wSl2Cfg)]
+    slots := [(1#u64, wSl1Recl), (2#u64, wSl2Cfg)]
     fpols := [(1#u64, wFp2)]
     fences := [(1#u64, { epoch := 5#u64, terminal := true })]
     ops := [({ sandbox := 1#u64, operation := 10#u64 }, wOpLedP1Ok), ({ sandbox := 1#u64, operation := 20#u64 }, wOpLedResOk), ({ sandbox := 1#u64, operation := 30#u64 }, wOpLedP2Can), ({ sandbox := 1#u64, operation := 40#u64 }, wOpLedKill)]
     plans := [({ sandbox := 1#u64, operation := 10#u64 }, wPlP1Rev), ({ sandbox := 1#u64, operation := 20#u64 }, wPlResS vStop2 vClose2), ({ sandbox := 1#u64, operation := 30#u64 }, wPlP2Rev vVm2 vSl2), ({ sandbox := 1#u64, operation := 40#u64 }, wPlKill vVm2 vSl2)]
     idxs := [(1#u64, wIdx2 vSn1 vVm2 vSl2)]
-    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wlOk 20#u64 7#u64), ({ command := wcNet1 }, wlOk 20#u64 8#u64), ({ command := wcAct1 }, wlOk 20#u64 10#u64), ({ command := wcFp1 }, wlOk 20#u64 9#u64), ({ command := wcF3 }, wl 30#u64), ({ command := wcFr2 }, wl 30#u64), ({ command := wcF4 }, wlOk 40#u64 11#u64), ({ command := wcSt2 }, wl 40#u64)]
-    effKeys := [we wcSt2, we wcF4, we wcFr2, we wcF3, we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
-    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Acknowledged (.Succeeded 7#u64)), (we wcNet1, .Acknowledged (.Succeeded 8#u64)), (we wcAct1, .Acknowledged (.Succeeded 10#u64)), (we wcFp1, .Acknowledged (.Succeeded 9#u64)), (we wcF3, .Committed), (we wcFr2, .Committed), (we wcF4, .Acknowledged (.Succeeded 11#u64)), (we wcSt2, .Dispatched)]
-    inflight := [we wcSt2, we wcF4, we wcFr2, we wcF3, we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcClVm1 }, wlMaintOk 13#u64), ({ command := wcClSl1 }, wlMaintOk 14#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wlOk 20#u64 7#u64), ({ command := wcNet1 }, wlOk 20#u64 8#u64), ({ command := wcAct1 }, wlOk 20#u64 10#u64), ({ command := wcFp1 }, wlOk 20#u64 9#u64), ({ command := wcF3 }, wl 30#u64), ({ command := wcFr2 }, wl 30#u64), ({ command := wcF4 }, wlOk 40#u64 11#u64), ({ command := wcSt2 }, wl 40#u64)]
+    effKeys := [we wcSt2, we wcF4, we wcFr2, we wcF3, we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcClVm1, .Acknowledged (.Succeeded 13#u64)), (we wcClSl1, .Acknowledged (.Succeeded 14#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Acknowledged (.Succeeded 7#u64)), (we wcNet1, .Acknowledged (.Succeeded 8#u64)), (we wcAct1, .Acknowledged (.Succeeded 10#u64)), (we wcFp1, .Acknowledged (.Succeeded 9#u64)), (we wcF3, .Committed), (we wcFr2, .Committed), (we wcF4, .Acknowledged (.Succeeded 11#u64)), (we wcSt2, .Dispatched)]
+    inflight := [we wcSt2, we wcF4, we wcFr2, we wcF3, we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
     nvm := 3#u64, nsl := 3#u64, nsnap := 102#u64, nman := 102#u64, up := true }
 
 private def wv28 (vSn1 : alloc.vec.Vec CoreSnapshotId) (vVm2 : alloc.vec.Vec CoreVmId) (vSl2 : alloc.vec.Vec CoreNetSlotId) (vStop2 : alloc.vec.Vec CoreVmId) (vClose2 : alloc.vec.Vec CoreNetSlotId) : WorldView :=
   { sbs := [(1#u64, wRecKillCl)]
-    vms := [(1#u64, wVm1St), (2#u64, wVm2St)]
+    vms := [(1#u64, wVm1Recl), (2#u64, wVm2St)]
     snaps := [(101#u64, wSnap1Dur)]
-    slots := [(1#u64, wSl1Off), (2#u64, wSl2Cfg)]
+    slots := [(1#u64, wSl1Recl), (2#u64, wSl2Cfg)]
     fpols := [(1#u64, wFp2)]
     fences := [(1#u64, { epoch := 5#u64, terminal := true })]
     ops := [({ sandbox := 1#u64, operation := 10#u64 }, wOpLedP1Ok), ({ sandbox := 1#u64, operation := 20#u64 }, wOpLedResOk), ({ sandbox := 1#u64, operation := 30#u64 }, wOpLedP2Can), ({ sandbox := 1#u64, operation := 40#u64 }, wOpLedKill)]
     plans := [({ sandbox := 1#u64, operation := 10#u64 }, wPlP1Rev), ({ sandbox := 1#u64, operation := 20#u64 }, wPlResS vStop2 vClose2), ({ sandbox := 1#u64, operation := 30#u64 }, wPlP2Rev vVm2 vSl2), ({ sandbox := 1#u64, operation := 40#u64 }, wPlKill vVm2 vSl2)]
     idxs := [(1#u64, wIdx2 vSn1 vVm2 vSl2)]
-    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wlOk 20#u64 7#u64), ({ command := wcNet1 }, wlOk 20#u64 8#u64), ({ command := wcAct1 }, wlOk 20#u64 10#u64), ({ command := wcFp1 }, wlOk 20#u64 9#u64), ({ command := wcF3 }, wl 30#u64), ({ command := wcFr2 }, wl 30#u64), ({ command := wcF4 }, wlOk 40#u64 11#u64), ({ command := wcSt2 }, wlOk 40#u64 12#u64)]
-    effKeys := [we wcSt2, we wcF4, we wcFr2, we wcF3, we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
-    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Acknowledged (.Succeeded 7#u64)), (we wcNet1, .Acknowledged (.Succeeded 8#u64)), (we wcAct1, .Acknowledged (.Succeeded 10#u64)), (we wcFp1, .Acknowledged (.Succeeded 9#u64)), (we wcF3, .Committed), (we wcFr2, .Committed), (we wcF4, .Acknowledged (.Succeeded 11#u64)), (we wcSt2, .Acknowledged (.Succeeded 12#u64))]
-    inflight := [we wcSt2, we wcF4, we wcFr2, we wcF3, we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcClVm1 }, wlMaintOk 13#u64), ({ command := wcClSl1 }, wlMaintOk 14#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wlOk 20#u64 7#u64), ({ command := wcNet1 }, wlOk 20#u64 8#u64), ({ command := wcAct1 }, wlOk 20#u64 10#u64), ({ command := wcFp1 }, wlOk 20#u64 9#u64), ({ command := wcF3 }, wl 30#u64), ({ command := wcFr2 }, wl 30#u64), ({ command := wcF4 }, wlOk 40#u64 11#u64), ({ command := wcSt2 }, wlOk 40#u64 12#u64)]
+    effKeys := [we wcSt2, we wcF4, we wcFr2, we wcF3, we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcClVm1, .Acknowledged (.Succeeded 13#u64)), (we wcClSl1, .Acknowledged (.Succeeded 14#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Acknowledged (.Succeeded 7#u64)), (we wcNet1, .Acknowledged (.Succeeded 8#u64)), (we wcAct1, .Acknowledged (.Succeeded 10#u64)), (we wcFp1, .Acknowledged (.Succeeded 9#u64)), (we wcF3, .Committed), (we wcFr2, .Committed), (we wcF4, .Acknowledged (.Succeeded 11#u64)), (we wcSt2, .Acknowledged (.Succeeded 12#u64))]
+    inflight := [we wcSt2, we wcF4, we wcFr2, we wcF3, we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
     nvm := 3#u64, nsl := 3#u64, nsnap := 102#u64, nman := 102#u64, up := true }
 
 private def wv29 (vSn1 : alloc.vec.Vec CoreSnapshotId) (vVm2 : alloc.vec.Vec CoreVmId) (vSl2 : alloc.vec.Vec CoreNetSlotId) (vStop2 : alloc.vec.Vec CoreVmId) (vClose2 : alloc.vec.Vec CoreNetSlotId) : WorldView :=
   { sbs := [(1#u64, wRecDest)]
-    vms := [(1#u64, wVm1St), (2#u64, wVm2St)]
+    vms := [(1#u64, wVm1Recl), (2#u64, wVm2St)]
     snaps := [(101#u64, wSnap1Dur)]
-    slots := [(1#u64, wSl1Off), (2#u64, wSl2Cfg)]
+    slots := [(1#u64, wSl1Recl), (2#u64, wSl2Cfg)]
     fpols := [(1#u64, wFp2)]
     fences := [(1#u64, { epoch := 5#u64, terminal := true })]
     ops := [({ sandbox := 1#u64, operation := 10#u64 }, wOpLedP1Ok), ({ sandbox := 1#u64, operation := 20#u64 }, wOpLedResOk), ({ sandbox := 1#u64, operation := 30#u64 }, wOpLedP2Can), ({ sandbox := 1#u64, operation := 40#u64 }, wOpLedKillOk)]
     plans := [({ sandbox := 1#u64, operation := 10#u64 }, wPlP1Rev), ({ sandbox := 1#u64, operation := 20#u64 }, wPlResS vStop2 vClose2), ({ sandbox := 1#u64, operation := 30#u64 }, wPlP2Rev vVm2 vSl2), ({ sandbox := 1#u64, operation := 40#u64 }, wPlKill vVm2 vSl2)]
     idxs := [(1#u64, wIdx2 vSn1 vVm2 vSl2)]
-    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wlOk 20#u64 7#u64), ({ command := wcNet1 }, wlOk 20#u64 8#u64), ({ command := wcAct1 }, wlOk 20#u64 10#u64), ({ command := wcFp1 }, wlOk 20#u64 9#u64), ({ command := wcF3 }, wl 30#u64), ({ command := wcFr2 }, wl 30#u64), ({ command := wcF4 }, wlOk 40#u64 11#u64), ({ command := wcSt2 }, wlOk 40#u64 12#u64)]
-    effKeys := [we wcSt2, we wcF4, we wcFr2, we wcF3, we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
-    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Acknowledged (.Succeeded 7#u64)), (we wcNet1, .Acknowledged (.Succeeded 8#u64)), (we wcAct1, .Acknowledged (.Succeeded 10#u64)), (we wcFp1, .Acknowledged (.Succeeded 9#u64)), (we wcF3, .Committed), (we wcFr2, .Committed), (we wcF4, .Acknowledged (.Succeeded 11#u64)), (we wcSt2, .Acknowledged (.Succeeded 12#u64))]
-    inflight := [we wcSt2, we wcF4, we wcFr2, we wcF3, we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    logs := [({ command := wcF1 }, wlOk 10#u64 1#u64), ({ command := wcFr1 }, wlOk 10#u64 2#u64), ({ command := wcSeal1 }, wlOk 10#u64 3#u64), ({ command := wcCom1 }, wlOk 10#u64 4#u64), ({ command := wcSt1 }, wlOk 10#u64 5#u64), ({ command := wcClVm1 }, wlMaintOk 13#u64), ({ command := wcClSl1 }, wlMaintOk 14#u64), ({ command := wcF2 }, wlOk 20#u64 6#u64), ({ command := wcPr1 }, wlOk 20#u64 7#u64), ({ command := wcNet1 }, wlOk 20#u64 8#u64), ({ command := wcAct1 }, wlOk 20#u64 10#u64), ({ command := wcFp1 }, wlOk 20#u64 9#u64), ({ command := wcF3 }, wl 30#u64), ({ command := wcFr2 }, wl 30#u64), ({ command := wcF4 }, wlOk 40#u64 11#u64), ({ command := wcSt2 }, wlOk 40#u64 12#u64)]
+    effKeys := [we wcSt2, we wcF4, we wcFr2, we wcF3, we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
+    effs := [(we wcF1, .Acknowledged (.Succeeded 1#u64)), (we wcFr1, .Acknowledged (.Succeeded 2#u64)), (we wcSeal1, .Acknowledged (.Succeeded 3#u64)), (we wcCom1, .Acknowledged (.Succeeded 4#u64)), (we wcSt1, .Acknowledged (.Succeeded 5#u64)), (we wcClVm1, .Acknowledged (.Succeeded 13#u64)), (we wcClSl1, .Acknowledged (.Succeeded 14#u64)), (we wcF2, .Acknowledged (.Succeeded 6#u64)), (we wcPr1, .Acknowledged (.Succeeded 7#u64)), (we wcNet1, .Acknowledged (.Succeeded 8#u64)), (we wcAct1, .Acknowledged (.Succeeded 10#u64)), (we wcFp1, .Acknowledged (.Succeeded 9#u64)), (we wcF3, .Committed), (we wcFr2, .Committed), (we wcF4, .Acknowledged (.Succeeded 11#u64)), (we wcSt2, .Acknowledged (.Succeeded 12#u64))]
+    inflight := [we wcSt2, we wcF4, we wcFr2, we wcF3, we wcFp1, we wcAct1, we wcNet1, we wcPr1, we wcF2, we wcClSl1, we wcClVm1, we wcSt1, we wcCom1, we wcSeal1, we wcFr1, we wcF1]
     nvm := 3#u64, nsl := 3#u64, nsnap := 102#u64, nman := 102#u64, up := true }
 
 private theorem w_trace_part1 :
-    ∃ (vSn1 : alloc.vec.Vec CoreSnapshotId) (tw11 : ConcreteTcbWorld Nat CoreWorld),
+    ∃ (vSn1 : alloc.vec.Vec CoreSnapshotId) (tw11 : ConcreteTcbWorld Nat DurableControllerSnapshot),
       vSn1.val = [101#u64] ∧
-      Matches tw11.core.coreWorld (wv11 vSn1) ∧
+      Matches tw11.simCore.coreWorld (wv11 vSn1) ∧
       WStar wInit tw11 ∧
-      tw11.core.sandboxId = 1#u64 ∧
-      tw11.core.record = wRecPd ∧
-      tw11.core.handoff = some wHandoffReg ∧
-      tw11.core.promote = wPromoteIdle ∧
-      tw11.core.claim = { wClaim0 with activation := none, material_use := true } ∧
-      tw11.core.routesDropped = true ∧
-      tw11.core.loadPaused = true ∧
-      tw11.core.openPins = 1 ∧
-      tw11.core.materialPhase = .Held ∧
-      tw11.core.successorAdopted = false ∧
-      tw11.core.sessionPhase = .Unloaded ∧
-      tw11.core.centerVersion = 2 ∧
-      tw11.core.centerFenced = false ∧
-      tw11.core.durableVersion = 2 ∧
-      tw11.core.crashed = false ∧
-      tw11.core.expectedEndAtMs = 1000#u64 ∧
-      tw11.core.unloadedEndAtMs = 1000#u64 ∧
-      tw11.core.dataDigest = 42 ∧
-      tw11.core.sealedDigest = some 42 ∧
+      tw11.simCore.sandboxId = 1#u64 ∧
+      tw11.simCore.record = wRecPd ∧
+      tw11.simCore.handoff = some wHandoffReg ∧
+      tw11.simCore.hostSlot = some wHostSlotOcc ∧
+      tw11.simCore.promote = wPromoteIdle ∧
+      tw11.simCore.claim = { wClaim0 with activation := none, material_use := true } ∧
+      tw11.simCore.routesDropped = true ∧
+      tw11.simCore.loadPaused = true ∧
+      tw11.simCore.openPins = 1 ∧
+      tw11.simCore.materialPhase = .Held ∧
+      tw11.simCore.successorAdopted = false ∧
+      tw11.simCore.sessionPhase = .Unloaded ∧
+      tw11.simCore.centerVersion = 2 ∧
+      tw11.simCore.centerFenced = false ∧
+      tw11.simCore.durableVersion = 2 ∧
+      tw11.simCore.crashed = false ∧
+      tw11.simCore.expectedEndAtMs = 1000#u64 ∧
+      tw11.simCore.unloadedEndAtMs = 1000#u64 ∧
+      tw11.simCore.dataDigest = 42 ∧
+      tw11.simCore.sealedDigest = some 42 ∧
       tw11.unreapedPhysicalVms = [] ∧
       tw11.redisState = 2 ∧
-      tw11.durableSqlWorld = tw11.core.coreWorld ∧
-      tw11.authorizedWriter = 7 := by
+      tw11.durableSqlWorld = snapOf tw11.simCore ∧
+      tw11.authorizedWriter = 7 ∧
+      tw11.pendingBatchCount = 0 := by
   have hM0 : Matches wWorld0 wv0 := w_mcast wInit_matches
   -- M1: writeData 10 → 42
-  have hExec0 : executingVmsFor wInit.core.coreWorld wInit.core.sandboxId = [1] := by
+  have hExec0 : executingVmsFor wInit.simCore.coreWorld wInit.simCore.sandboxId = [1] := by
     change executingVmsFor wWorld0 1#u64 = [1]
     rw [w_exec_vms_of_view hM0]; rfl
-  let tw1 : ConcreteTcbWorld Nat CoreWorld := { wInit with core := { wInit.core with dataDigest := 42 } }
-  have hs1 : WStep wInit tw1 := ConcreteTcbStep.writeData wInit 1#u64 42 rfl rfl hExec0
+  let tw1 : ConcreteTcbWorld Nat DurableControllerSnapshot :=
+    let sc := { wInit.simCore with dataDigest := 42 }
+    { wInit with simCore := sc, durableSqlWorld := snapOf sc }
+  have hs1 : WStep wInit tw1 :=
+    ConcreteTcbStep.writeData wInit 1#u64 42 (snapOf { wInit.simCore with dataDigest := 42 })
+      rfl rfl rfl hExec0 hM0.up rfl
   -- M2: requestPause (op 10, ep 2)
-  rcases eval_req_pause_ok hM0 (by simp [wv0, DenyAllView]) (by simp [wv0, SmallView, singleVec, alloc.vec.Vec.from])
+  rcases eval_req_pause_ok hM0 (by simp [wv0, DenyAllView]) (by simp [wv0, SmallView])
       1#u64 10#u64 1#u64 wRec0 1#u64 wIdx0 2#u64
       rfl rfl rfl rfl rfl rfl rfl (by simp [denyAllAuth, wRec0]) (by simp [denyAllAuth, wRec0])
       rfl rfl rfl (by decide) rfl rfl rfl rfl rfl
       (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) with
     ⟨dP1, hP1, hMP1'⟩
   have hM2 : Matches dP1.next wv2 := w_mcast hMP1'
-  let tw2 : ConcreteTcbWorld Nat CoreWorld :=
-    { tw1 with core := { tw1.core with coreWorld := dP1.next, record := wRecP1, handoff := some wHandoffAcc,
-                                       routesDropped := false, sessionPhase := .Unloading }, durableSqlWorld := dP1.next }
+  let sc2 : ConcreteWorld :=
+    { tw1.simCore with coreWorld := dP1.next, record := wRecP1, handoff := some wHandoffAcc,
+                       routesDropped := false, sessionPhase := .Unloading }
+  let tw2 : ConcreteTcbWorld Nat DurableControllerSnapshot :=
+    { tw1 with simCore := sc2, durableSqlWorld := snapOf sc2 }
   have hs2 : WStep tw1 tw2 := ConcreteTcbStep.requestPause tw1
-    { actor := .Tenant 1#u64, sandbox := 1#u64, operation := 10#u64 } dP1 wRecP1 (some wHandoffAcc) dP1.next
-    rfl rfl hP1 (sb_get_of_matches hM2 1#u64 wRecP1 rfl)
-    (by exact eval_current_capture_some hM2 1#u64 wRecP1 wOpPause1 rfl rfl rfl wPlP1 rfl rfl rfl rfl) hM2.up rfl
-  -- M3: Fence1
+    { actor := .Tenant 1#u64, sandbox := 1#u64, operation := 10#u64 } dP1 wRecP1 (some wHandoffAcc) (snapOf sc2)
+    rfl rfl rfl hP1 (sb_get_of_matches hM2 1#u64 wRecP1 rfl)
+    (by exact eval_current_capture_some hM2 1#u64 wRecP1 wOpPause1 rfl rfl rfl wPlP1 rfl rfl rfl rfl)
+    hM2.up rfl
+  -- M3: Fence1 (PR-7 batched stuttering: accumulateStutterStep → flushAndCommitBarrier)
   rcases eval_dispatch_non_commit_ok hM2
       (w_deny_of_all (by simp [wv2]) (by simp [wv2]) (by simp [wv2]) (by simp [wv2]))
       (by simp [wv2, SmallView]) (we wcF1) (by simp [denyAllEff, denyAllCmd]) rfl
@@ -8166,21 +8722,46 @@ private theorem w_trace_part1 :
       (eval_capture_allowed_non_cap (we wcF1) ⟨(fun _ _ _ _ h => by cases h), (fun _ _ _ _ _ _ _ h => by cases h), (fun _ _ _ _ _ h => by cases h)⟩)
       (w_nre_of_check (by simp [wv2])) with ⟨dDF1, hDF1, hMDF1'⟩
   have hM3a : Matches dDF1.next wv3a := w_mcast hMDF1'
-  let tw3a : ConcreteTcbWorld Nat CoreWorld := { tw2 with core := { tw2.core with coreWorld := dDF1.next, handoff := some wHandoffAcc }, durableSqlWorld := dDF1.next }
-  have hs3a : WStep tw2 tw3a := ConcreteTcbStep.effectStep tw2 (.Dispatch (we wcF1)) dDF1 (some wHandoffAcc) dDF1.next
-    rfl hDF1 (by exact eval_current_capture_some hM3a 1#u64 wRecP1 wOpPause1 rfl rfl rfl wPlP1 rfl rfl rfl rfl) hM3a.up rfl
+  let sc3a : ConcreteWorld := { tw2.simCore with coreWorld := dDF1.next, handoff := some wHandoffAcc }
+  let tw3a : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw2 with simCore := sc3a, durableSqlWorld := snapOf sc3a }
+  have hs3a : WStep tw2 tw3a := ConcreteTcbStep.effectStep tw2 (.Dispatch (we wcF1)) dDF1 (some wHandoffAcc) (snapOf sc3a)
+    rfl rfl hDF1 (by exact eval_current_capture_some hM3a 1#u64 wRecP1 wOpPause1 rfl rfl rfl wPlP1 rfl rfl rfl rfl) hM3a.up rfl
   rcases eval_worker_install_fence_rev_ok hM3a
       (w_deny_of_all (by simp [wv3a]) (by simp [wv3a]) (by simp [wv3a]) (by simp [wv3a]))
       (by simp [wv3a, SmallView]) (w_nre_of_check (by simp [wv3a]))
       1#u64 2#u64 false 0#u64 wRecP1 1#u64 wSlot1Active { epoch := 1#u64, terminal := false } (wl 10#u64)
-      rfl (Or.inl rfl) rfl rfl rfl (by simp [denyAllAuth, wRecP1, wRec0]) (by simp [denyAllAuth, wRecP1, wRec0])
+      rfl (Or.inl rfl) rfl rfl rfl (by simp [denyAllAuth]) (by simp [denyAllAuth, wRec0])
       rfl rfl rfl rfl rfl (by decide) rfl
       ⟨wIdx0, rfl, by change listContains u64Eqb [1#u64] 1#u64 = true; rfl⟩
       rfl rfl rfl rfl (Or.inr rfl) with ⟨dWF1, hWF1, hMWF1'⟩
   have hM3b : Matches dWF1.next wv3b := w_mcast hMWF1'
-  let tw3b : ConcreteTcbWorld Nat CoreWorld := { tw3a with core := { tw3a.core with coreWorld := dWF1.next, record := wRecF1 }, durableSqlWorld := dWF1.next }
-  have hs3b : WStep tw3a tw3b := ConcreteTcbStep.workerInstallFence tw3a (we wcF1) 2#u64 false dWF1 wRecF1 dWF1.next rfl rfl hWF1
-    (sb_get_of_matches hM3b 1#u64 wRecF1 rfl) hM3b.up rfl
+  let sc3b : ConcreteWorld := { tw3a.simCore with coreWorld := dWF1.next, record := wRecF1 }
+  let tw3b : ConcreteTcbWorld Nat DurableControllerSnapshot :=
+    { tw3a with simCore := sc3b, pendingBatchCount := 1 }
+  have hAdd01 : core.num.checked_add_UScalar 0#u64 1#u64 = some 1#u64 := by
+    have hS := core.num.checked_add_UScalar_bv_spec 0#u64 1#u64
+    cases hc : core.num.checked_add_UScalar 0#u64 1#u64 with
+    | none => rw [hc] at hS; dsimp only at hS; scalar_tac
+    | some z => rw [hc] at hS; exact congrArg some (by apply UScalar.eq_of_val_eq; exact hS.2.1)
+  have hs3b : WStep tw3a tw3b :=
+    ConcreteTcbStep.accumulateStutterStep tw3a sc3b (.InstallFence 1#u64 2#u64 false)
+      false (some .NotRegistered) false false 0#u64 1#u64 4#u64
+      rfl rfl rfl rfl
+      (ConcreteStutterBatchStep.installFence tw3a.simCore (we wcF1) 2#u64 dWF1 wRecF1
+        rfl rfl hWF1 (sb_get_of_matches hM3b 1#u64 wRecF1 rfl))
+      (by change Extracted.SandproofControllerService.application.coordinator.stuttering.classify_command_barrier
+            (.InstallFence 1#u64 2#u64 false) .Pausing false (some .NotRegistered) =
+            ok .CoalesceStutteringStep
+          simp [Extracted.SandproofControllerService.application.coordinator.stuttering.classify_command_barrier, bind_tc_ok])
+      (by simp [Extracted.SandproofControllerService.application.coordinator.stuttering.decide_stutter_batch_flush,
+            U64.checked_add, lift, hAdd01, bind_tc_ok])
+  let tw3bf : ConcreteTcbWorld Nat DurableControllerSnapshot :=
+    { tw3b with durableSqlWorld := snapOf sc3b, pendingBatchCount := 0 }
+  have hs3bf : WStep tw3b tw3bf :=
+    ConcreteTcbStep.flushAndCommitBarrier tw3b .MustCommitBeforeExecute false false 1#u64 1#u64 4#u64 (snapOf sc3b)
+      rfl rfl
+      (by simp [Extracted.SandproofControllerService.application.coordinator.stuttering.decide_stutter_batch_flush])
+      hM3b.up rfl
   rcases eval_receipt_succeeded_ok hM3b
       (w_deny_of_all (by simp [wv3b]) (by simp [wv3b]) (by simp [wv3b]) (by simp [wv3b]))
       (by simp [wv3b, SmallView]) (we wcF1) (by simp [denyAllEff, denyAllCmd]) 1#u64
@@ -8188,10 +8769,11 @@ private theorem w_trace_part1 :
       (eval_cmd_res_present_fence hM3b 1#u64 2#u64 false { epoch := 2#u64, terminal := false } rfl (by decide) (Or.inl rfl))
       (fun _ _ _ _ h => by cases h) (w_nre_of_check (by simp [wv3b])) with ⟨dRF1, hRF1, hMRF1'⟩
   have hM3 : Matches dRF1.next wv3 := w_mcast hMRF1'
-  let tw3 : ConcreteTcbWorld Nat CoreWorld := { tw3b with core := { tw3b.core with coreWorld := dRF1.next, handoff := some wHandoffAcc }, durableSqlWorld := dRF1.next }
-  have hs3c : WStep tw3b tw3 := ConcreteTcbStep.effectStep tw3b (.Receipt (we wcF1) (.Succeeded 1#u64)) dRF1 (some wHandoffAcc) dRF1.next
-    rfl hRF1 (by exact eval_current_capture_some hM3 1#u64 wRecF1 wOpPause1 rfl rfl rfl wPlP1 rfl rfl rfl rfl) hM3.up rfl
-  -- M4: Freeze1
+  let sc3 : ConcreteWorld := { tw3bf.simCore with coreWorld := dRF1.next, handoff := some wHandoffAcc }
+  let tw3 : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw3bf with simCore := sc3, durableSqlWorld := snapOf sc3 }
+  have hs3c : WStep tw3bf tw3 := ConcreteTcbStep.effectStep tw3bf (.Receipt (we wcF1) (.Succeeded 1#u64)) dRF1 (some wHandoffAcc) (snapOf sc3)
+    rfl rfl hRF1 (by exact eval_current_capture_some hM3 1#u64 wRecF1 wOpPause1 rfl rfl rfl wPlP1 rfl rfl rfl rfl) hM3.up rfl
+  -- M4: Freeze1 (PR-7 batched stuttering: accumulateStutterStep → flushAndCommitBarrier)
   rcases eval_dispatch_non_commit_ok hM3
       (w_deny_of_all (by simp [wv3]) (by simp [wv3]) (by simp [wv3]) (by simp [wv3]))
       (by simp [wv3, SmallView]) (we wcFr1) (by simp [denyAllEff, denyAllCmd]) rfl
@@ -8203,9 +8785,10 @@ private theorem w_trace_part1 :
         (Or.inl rfl) rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl)
       (w_nre_of_check (by simp [wv3])) with ⟨dDFr1, hDFr1, hMDFr1'⟩
   have hM4a : Matches dDFr1.next wv4a := w_mcast hMDFr1'
-  let tw4a : ConcreteTcbWorld Nat CoreWorld := { tw3 with core := { tw3.core with coreWorld := dDFr1.next, handoff := some wHandoffAcc }, durableSqlWorld := dDFr1.next }
-  have hs4a : WStep tw3 tw4a := ConcreteTcbStep.effectStep tw3 (.Dispatch (we wcFr1)) dDFr1 (some wHandoffAcc) dDFr1.next
-    rfl hDFr1 (by exact eval_current_capture_some hM4a 1#u64 wRecF1 wOpPause1 rfl rfl rfl wPlP1 rfl rfl rfl rfl) hM4a.up rfl
+  let sc4a : ConcreteWorld := { tw3.simCore with coreWorld := dDFr1.next, handoff := some wHandoffAcc }
+  let tw4a : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw3 with simCore := sc4a, durableSqlWorld := snapOf sc4a }
+  have hs4a : WStep tw3 tw4a := ConcreteTcbStep.effectStep tw3 (.Dispatch (we wcFr1)) dDFr1 (some wHandoffAcc) (snapOf sc4a)
+    rfl rfl hDFr1 (by exact eval_current_capture_some hM4a 1#u64 wRecF1 wOpPause1 rfl rfl rfl wPlP1 rfl rfl rfl rfl) hM4a.up rfl
   rcases eval_worker_freeze_ok hM4a
       (w_deny_of_all (by simp [wv4a]) (by simp [wv4a]) (by simp [wv4a]) (by simp [wv4a]))
       (by simp [wv4a, SmallView]) (w_nre_of_check (by simp [wv4a]))
@@ -8214,8 +8797,28 @@ private theorem w_trace_part1 :
       rfl rfl (by change listContains u64Eqb [1#u64] 1#u64 = true; rfl) rfl rfl rfl rfl with
     ⟨dWFr1, hWFr1, hMWFr1'⟩
   have hM4b : Matches dWFr1.next wv4b := w_mcast hMWFr1'
-  let tw4b : ConcreteTcbWorld Nat CoreWorld := { tw4a with core := { tw4a.core with coreWorld := dWFr1.next }, durableSqlWorld := dWFr1.next }
-  have hs4b : WStep tw4a tw4b := ConcreteTcbStep.workerFreezeVm tw4a (we wcFr1) 2#u64 1#u64 1#u64 dWFr1 dWFr1.next rfl rfl (fun _ => rfl) hWFr1 hM4b.up rfl
+  let sc4b : ConcreteWorld := { tw4a.simCore with coreWorld := dWFr1.next }
+  let tw4b : ConcreteTcbWorld Nat DurableControllerSnapshot :=
+    { tw4a with simCore := sc4b, pendingBatchCount := 1 }
+  have hs4b : WStep tw4a tw4b :=
+    ConcreteTcbStep.accumulateStutterStep tw4a sc4b (.FreezeVm 1#u64 2#u64 1#u64 1#u64)
+      false (some .NotRegistered) false false 0#u64 1#u64 4#u64
+      rfl rfl rfl rfl
+      (ConcreteStutterBatchStep.freezeVm tw4a.simCore (we wcFr1) 2#u64 1#u64 1#u64 dWFr1
+        rfl rfl (fun _ => rfl) hWFr1)
+      (by change Extracted.SandproofControllerService.application.coordinator.stuttering.classify_command_barrier
+            (.FreezeVm 1#u64 2#u64 1#u64 1#u64) .Pausing false (some .NotRegistered) =
+            ok .CoalesceStutteringStep
+          simp [Extracted.SandproofControllerService.application.coordinator.stuttering.classify_command_barrier, bind_tc_ok])
+      (by simp [Extracted.SandproofControllerService.application.coordinator.stuttering.decide_stutter_batch_flush,
+            U64.checked_add, lift, hAdd01, bind_tc_ok])
+  let tw4bf : ConcreteTcbWorld Nat DurableControllerSnapshot :=
+    { tw4b with durableSqlWorld := snapOf sc4b, pendingBatchCount := 0 }
+  have hs4bf : WStep tw4b tw4bf :=
+    ConcreteTcbStep.flushAndCommitBarrier tw4b .MustCommitBeforeExecute false false 1#u64 1#u64 4#u64 (snapOf sc4b)
+      rfl rfl
+      (by simp [Extracted.SandproofControllerService.application.coordinator.stuttering.decide_stutter_batch_flush])
+      hM4b.up rfl
   rcases eval_receipt_succeeded_ok hM4b
       (w_deny_of_all (by simp [wv4b]) (by simp [wv4b]) (by simp [wv4b]) (by simp [wv4b]))
       (by simp [wv4b, SmallView]) (we wcFr1) (by simp [denyAllEff, denyAllCmd]) 2#u64
@@ -8223,19 +8826,21 @@ private theorem w_trace_part1 :
       (eval_cmd_res_present_freeze hM4b 1#u64 2#u64 1#u64 1#u64 wVm1Fr rfl rfl rfl rfl)
       (fun _ _ _ _ h => by cases h) (w_nre_of_check (by simp [wv4b])) with ⟨dRFr1, hRFr1, hMRFr1'⟩
   have hM4 : Matches dRFr1.next wv4 := w_mcast hMRFr1'
-  let tw4 : ConcreteTcbWorld Nat CoreWorld := { tw4b with core := { tw4b.core with coreWorld := dRFr1.next, handoff := some wHandoffAcc }, durableSqlWorld := dRFr1.next }
-  have hs4c : WStep tw4b tw4 := ConcreteTcbStep.effectStep tw4b (.Receipt (we wcFr1) (.Succeeded 2#u64)) dRFr1 (some wHandoffAcc) dRFr1.next
-    rfl hRFr1 (by exact eval_current_capture_some hM4 1#u64 wRecF1 wOpPause1 rfl rfl rfl wPlP1 rfl rfl rfl rfl) hM4.up rfl
+  let sc4 : ConcreteWorld := { tw4bf.simCore with coreWorld := dRFr1.next, handoff := some wHandoffAcc }
+  let tw4 : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw4bf with simCore := sc4, durableSqlWorld := snapOf sc4 }
+  have hs4c : WStep tw4bf tw4 := ConcreteTcbStep.effectStep tw4bf (.Receipt (we wcFr1) (.Succeeded 2#u64)) dRFr1 (some wHandoffAcc) (snapOf sc4)
+    rfl rfl hRFr1 (by exact eval_current_capture_some hM4 1#u64 wRecF1 wOpPause1 rfl rfl rfl wPlP1 rfl rfl rfl rfl) hM4.up rfl
   -- M5: ReservePauseSnapshot
   rcases eval_sched_reserve_pause_ok hM4 (by simp [wv4, SmallView])
       1#u64 10#u64 wRecF1 wOpPause1 wPlP1 1#u64 102#u64 102#u64
       rfl rfl rfl rfl rfl rfl rfl ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩ rfl rfl
       (by decide) rfl (by decide) rfl with ⟨dRP, hRP, hMRP'⟩
   have hM5 : Matches dRP.next wv5 := w_mcast hMRP'
-  let tw5 : ConcreteTcbWorld Nat CoreWorld := { tw4 with core := { tw4.core with coreWorld := dRP.next }, durableSqlWorld := dRP.next }
-  have hs5 : WStep tw4 tw5 := ConcreteTcbStep.schedulerStep tw4 (.ReservePauseSnapshot { sandbox := 1#u64, operation := 10#u64 }) dRP dRP.next rfl hRP hM5.up rfl
+  let sc5 : ConcreteWorld := { tw4.simCore with coreWorld := dRP.next }
+  let tw5 : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw4 with simCore := sc5, durableSqlWorld := snapOf sc5 }
+  have hs5 : WStep tw4 tw5 := ConcreteTcbStep.schedulerStep tw4 (.ReservePauseSnapshot { sandbox := 1#u64, operation := 10#u64 }) dRP (snapOf sc5) rfl rfl hRP hM5.up rfl
   -- M6: Schedule SealSnapshot
-  have hFrOk : Extracted.SandboxControllerCore.effect.effect_succeeded_check tw5.core.coreWorld wcFr1 = ok true :=
+  have hFrOk : Extracted.SandboxControllerCore.effect.effect_succeeded_check tw5.simCore.coreWorld wcFr1 = ok true :=
     effect_succeeded_eval hM5 (w_deny_of_all (by simp [wv5]) (by simp [wv5]) (by simp [wv5]) (by simp [wv5]))
       wcFr1 (by simp [denyAllCmd]) (wlOk 10#u64 2#u64) rfl 2#u64 rfl
   rcases eval_sched_seal_ok hM5
@@ -8245,8 +8850,9 @@ private theorem w_trace_part1 :
       rfl rfl rfl rfl rfl ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩ rfl rfl ⟨rfl, rfl, rfl, rfl⟩ rfl hFrOk rfl rfl rfl rfl with
     ⟨dSSeal, hSSeal, hMSSeal'⟩
   have hM6 : Matches dSSeal.next wv6 := w_mcast hMSSeal'
-  let tw6 : ConcreteTcbWorld Nat CoreWorld := { tw5 with core := { tw5.core with coreWorld := dSSeal.next }, durableSqlWorld := dSSeal.next }
-  have hs6 : WStep tw5 tw6 := ConcreteTcbStep.schedulerStep tw5 (.SealSnapshot 1#u64 101#u64 { digest := 101#u64 }) dSSeal dSSeal.next rfl hSSeal hM6.up rfl
+  let sc6 : ConcreteWorld := { tw5.simCore with coreWorld := dSSeal.next }
+  let tw6 : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw5 with simCore := sc6, durableSqlWorld := snapOf sc6 }
+  have hs6 : WStep tw5 tw6 := ConcreteTcbStep.schedulerStep tw5 (.SealSnapshot 1#u64 101#u64 { digest := 101#u64 }) dSSeal (snapOf sc6) rfl rfl hSSeal hM6.up rfl
   -- M7: Seal1
   rcases eval_dispatch_non_commit_ok hM6
       (w_deny_of_all (by simp [wv6]) (by simp [wv6]) (by simp [wv6]) (by simp [wv6]))
@@ -8259,9 +8865,10 @@ private theorem w_trace_part1 :
         (Or.inr ⟨1#u64, 101#u64, { digest := 101#u64 }, rfl⟩) rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl)
       (w_nre_of_check (by simp [wv6])) with ⟨dDSe, hDSe, hMDSe'⟩
   have hM7a : Matches dDSe.next wv7a := w_mcast hMDSe'
-  let tw7a : ConcreteTcbWorld Nat CoreWorld := { tw6 with core := { tw6.core with coreWorld := dDSe.next, handoff := some wHandoffAcc }, durableSqlWorld := dDSe.next }
-  have hs7a : WStep tw6 tw7a := ConcreteTcbStep.effectStep tw6 (.Dispatch (we wcSeal1)) dDSe (some wHandoffAcc) dDSe.next
-    rfl hDSe (by exact eval_current_capture_some hM7a 1#u64 wRecF1 wOpPause1 rfl rfl rfl wPlP1S rfl rfl rfl rfl) hM7a.up rfl
+  let sc7a : ConcreteWorld := { tw6.simCore with coreWorld := dDSe.next, handoff := some wHandoffAcc }
+  let tw7a : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw6 with simCore := sc7a, durableSqlWorld := snapOf sc7a }
+  have hs7a : WStep tw6 tw7a := ConcreteTcbStep.effectStep tw6 (.Dispatch (we wcSeal1)) dDSe (some wHandoffAcc) (snapOf sc7a)
+    rfl rfl hDSe (by exact eval_current_capture_some hM7a 1#u64 wRecF1 wOpPause1 rfl rfl rfl wPlP1S rfl rfl rfl rfl) hM7a.up rfl
   rcases eval_worker_seal_ok hM7a
       (w_deny_of_all (by simp [wv7a]) (by simp [wv7a]) (by simp [wv7a]) (by simp [wv7a]))
       (by simp [wv7a, SmallView]) (w_nre_of_check (by simp [wv7a]))
@@ -8272,8 +8879,9 @@ private theorem w_trace_part1 :
     ⟨vSn1, dWSe, hVSn1', hWSe, hMWSe'⟩
   have hVSn1 : vSn1.val = [101#u64] := by rw [hVSn1']; change listInsertUnique u64Eqb [] 101#u64 = [101#u64]; rfl
   have hM7b : Matches dWSe.next (wv7b vSn1) := w_mcast hMWSe'
-  let tw7b : ConcreteTcbWorld Nat CoreWorld := { tw7a with core := { tw7a.core with coreWorld := dWSe.next }, durableSqlWorld := dWSe.next }
-  have hs7b : WStep tw7a tw7b := ConcreteTcbStep.workerSealSnapshot tw7a (we wcSeal1) 2#u64 1#u64 1#u64 1#u64 101#u64 { digest := 101#u64 } dWSe dWSe.next rfl rfl hWSe hM7b.up rfl
+  let sc7b : ConcreteWorld := { tw7a.simCore with coreWorld := dWSe.next }
+  let tw7b : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw7a with simCore := sc7b, durableSqlWorld := snapOf sc7b }
+  have hs7b : WStep tw7a tw7b := ConcreteTcbStep.workerSealSnapshot tw7a (we wcSeal1) 2#u64 1#u64 1#u64 1#u64 101#u64 { digest := 101#u64 } dWSe (snapOf sc7b) rfl rfl rfl hWSe hM7b.up rfl
   rcases eval_receipt_succeeded_ok hM7b
       (w_deny_of_all (by simp [wv7b]) (by simp [wv7b]) (by simp [wv7b]) (by simp [wv7b]))
       (by simp [wv7b, SmallView]) (we wcSeal1) (by simp [denyAllEff, denyAllCmd]) 3#u64
@@ -8281,11 +8889,12 @@ private theorem w_trace_part1 :
       (eval_cmd_res_present_seal hM7b 1#u64 2#u64 1#u64 1#u64 1#u64 101#u64 { digest := 101#u64 } wSnap1Loc rfl rfl rfl rfl rfl)
       (fun _ _ _ _ h => by cases h) (w_nre_of_check (by simp [wv7b])) with ⟨dRSe, hRSe, hMRSe'⟩
   have hM7 : Matches dRSe.next (wv7 vSn1) := w_mcast hMRSe'
-  let tw7 : ConcreteTcbWorld Nat CoreWorld := { tw7b with core := { tw7b.core with coreWorld := dRSe.next, handoff := some wHandoffAcc }, durableSqlWorld := dRSe.next }
-  have hs7c : WStep tw7b tw7 := ConcreteTcbStep.effectStep tw7b (.Receipt (we wcSeal1) (.Succeeded 3#u64)) dRSe (some wHandoffAcc) dRSe.next
-    rfl hRSe (by exact eval_current_capture_some hM7 1#u64 wRecF1 wOpPause1 rfl rfl rfl wPlP1S rfl rfl rfl rfl) hM7.up rfl
+  let sc7 : ConcreteWorld := { tw7b.simCore with coreWorld := dRSe.next, handoff := some wHandoffAcc }
+  let tw7 : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw7b with simCore := sc7, durableSqlWorld := snapOf sc7 }
+  have hs7c : WStep tw7b tw7 := ConcreteTcbStep.effectStep tw7b (.Receipt (we wcSeal1) (.Succeeded 3#u64)) dRSe (some wHandoffAcc) (snapOf sc7)
+    rfl rfl hRSe (by exact eval_current_capture_some hM7 1#u64 wRecF1 wOpPause1 rfl rfl rfl wPlP1S rfl rfl rfl rfl) hM7.up rfl
   -- M8: Schedule CommitSnapshot
-  have hSeOk : Extracted.SandboxControllerCore.effect.effect_succeeded_check tw7.core.coreWorld wcSeal1 = ok true :=
+  have hSeOk : Extracted.SandboxControllerCore.effect.effect_succeeded_check tw7.simCore.coreWorld wcSeal1 = ok true :=
     effect_succeeded_eval hM7 (w_deny_of_all (by simp [wv7]) (by simp [wv7]) (by simp [wv7]) (by simp [wv7]))
       wcSeal1 (by simp [denyAllCmd]) (wlOk 10#u64 3#u64) rfl 3#u64 rfl
   rcases eval_sched_commit_ok hM7
@@ -8295,8 +8904,9 @@ private theorem w_trace_part1 :
       rfl rfl rfl ⟨rfl, rfl, rfl, rfl⟩ rfl rfl rfl rfl rfl ⟨rfl, rfl, rfl, rfl⟩ rfl hSeOk rfl rfl with
     ⟨dSCom, hSCom, hMSCom'⟩
   have hM8 : Matches dSCom.next (wv8 vSn1) := w_mcast hMSCom'
-  let tw8 : ConcreteTcbWorld Nat CoreWorld := { tw7 with core := { tw7.core with coreWorld := dSCom.next }, durableSqlWorld := dSCom.next }
-  have hs8 : WStep tw7 tw8 := ConcreteTcbStep.schedulerStep tw7 (.CommitSnapshot 1#u64 101#u64) dSCom dSCom.next rfl hSCom hM8.up rfl
+  let sc8 : ConcreteWorld := { tw7.simCore with coreWorld := dSCom.next }
+  let tw8 : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw7 with simCore := sc8, durableSqlWorld := snapOf sc8 }
+  have hs8 : WStep tw7 tw8 := ConcreteTcbStep.schedulerStep tw7 (.CommitSnapshot 1#u64 101#u64) dSCom (snapOf sc8) rfl rfl hSCom hM8.up rfl
   -- M9: Commit1 (auto-enqueues Stop1)
   rcases eval_dispatch_commit_ok hM8
       (w_deny_of_all (by simp [wv8]) (by simp [wv8]) (by simp [wv8]) (by simp [wv8]))
@@ -8305,23 +8915,25 @@ private theorem w_trace_part1 :
       rfl rfl rfl rfl rfl rfl rfl rfl (wl 10#u64) rfl rfl (w_nre_of_check (by simp [wv8])) with
     ⟨dDCo, hDCo, hMDCo'⟩
   have hM9a : Matches dDCo.next (wv9a vSn1) := w_mcast hMDCo'
-  let tw9a : ConcreteTcbWorld Nat CoreWorld := { tw8 with core := { tw8.core with coreWorld := dDCo.next, handoff := some { wHandoffAcc with commit := .Unknown } }, durableSqlWorld := dDCo.next }
-  have hs9a : WStep tw8 tw9a := ConcreteTcbStep.effectStep tw8 (.Dispatch (we wcCom1)) dDCo (some { wHandoffAcc with commit := .Unknown }) dDCo.next
-    rfl hDCo (by exact eval_current_capture_some hM9a 1#u64 wRecF1 wOpPause1 rfl rfl rfl wPlP1Unk rfl rfl rfl rfl) hM9a.up rfl
+  let sc9a : ConcreteWorld := { tw8.simCore with coreWorld := dDCo.next, handoff := some { wHandoffAcc with commit := .Unknown } }
+  let tw9a : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw8 with simCore := sc9a, durableSqlWorld := snapOf sc9a }
+  have hs9a : WStep tw8 tw9a := ConcreteTcbStep.effectStep tw8 (.Dispatch (we wcCom1)) dDCo (some { wHandoffAcc with commit := .Unknown }) (snapOf sc9a)
+    rfl rfl hDCo (by exact eval_current_capture_some hM9a 1#u64 wRecF1 wOpPause1 rfl rfl rfl wPlP1Unk rfl rfl rfl rfl) hM9a.up rfl
   rcases eval_worker_commit_ok hM9a
       (w_deny_of_all (by simp [wv9a]) (by simp [wv9a]) (by simp [wv9a]) (by simp [wv9a]))
       (by simp [wv9a, SmallView])
       1#u64 2#u64 1#u64 101#u64 { digest := 101#u64 } 0#u64 wRecF1 wOpPause1 wPlP1Unk 1#u64 wSnap1Loc
       (wIdx1 vSn1) (wl 10#u64)
       rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl ⟨rfl, rfl, rfl, rfl, rfl⟩ rfl ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
-      rfl (by simp [wIdx1, hVSn1, listContains, u64Eqb])
+      rfl (by simp [hVSn1, listContains, u64Eqb])
       rfl rfl rfl rfl rfl rfl (by simp [wv9a]) (by simp [wv9a])
       (by simp [wv9a]) (by simp [wv9a])
-      (by simp [wv9a, listPut, u64Eqb]) (by simp [wv9a, listPut, opKeyEqb, u64Eqb, wOpPause1]) with ⟨dWCo, hWCo, hMWCo'⟩
+      (by simp [wv9a, listPut, u64Eqb]) (by simp [wv9a, listPut, opKeyEqb, wOpPause1]) with ⟨dWCo, hWCo, hMWCo'⟩
   have hM9b : Matches dWCo.next (wv9b vSn1) := w_mcast hMWCo'
-  let tw9b : ConcreteTcbWorld Nat CoreWorld := { tw9a with core := { tw9a.core with coreWorld := dWCo.next, handoff := some wHandoffReg }, durableSqlWorld := dWCo.next }
-  have hs9b : WStep tw9a tw9b := ConcreteTcbStep.workerCommitSnapshot tw9a (we wcCom1) 2#u64 1#u64 101#u64 { digest := 101#u64 } dWCo (some wHandoffReg) dWCo.next
-    rfl rfl hWCo (by exact eval_current_capture_some hM9b 1#u64 wRecF1 wOpPause1 rfl rfl rfl wPlP1Reg rfl rfl rfl rfl) hM9b.up rfl
+  let sc9b : ConcreteWorld := { tw9a.simCore with coreWorld := dWCo.next, handoff := some wHandoffReg }
+  let tw9b : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw9a with simCore := sc9b, durableSqlWorld := snapOf sc9b }
+  have hs9b : WStep tw9a tw9b := ConcreteTcbStep.workerCommitSnapshot tw9a (we wcCom1) 2#u64 1#u64 101#u64 { digest := 101#u64 } dWCo (some wHandoffReg) (snapOf sc9b)
+    rfl rfl rfl hWCo (by exact eval_current_capture_some hM9b 1#u64 wRecF1 wOpPause1 rfl rfl rfl wPlP1Reg rfl rfl rfl rfl) hM9b.up rfl
   rcases eval_receipt_succeeded_ok hM9b
       (w_deny_of_all (by simp [wv9b]) (by simp [wv9b]) (by simp [wv9b]) (by simp [wv9b]))
       (by simp [wv9b, SmallView]) (we wcCom1) (by simp [denyAllEff, denyAllCmd]) 4#u64
@@ -8329,18 +8941,20 @@ private theorem w_trace_part1 :
       (eval_cmd_res_present_commit hM9b 1#u64 2#u64 1#u64 101#u64 { digest := 101#u64 } wSnap1Dur rfl rfl rfl rfl rfl rfl)
       (fun _ _ _ _ h => by cases h) (by intro p hp; simp only [wv9b, List.mem_cons, List.not_mem_nil, or_false] at hp; rcases hp with rfl | rfl | rfl | rfl | rfl <;> trivial) with ⟨dRCo, hRCo, hMRCo'⟩
   have hM9 : Matches dRCo.next (wv9 vSn1) := w_mcast hMRCo'
-  let tw9 : ConcreteTcbWorld Nat CoreWorld := { tw9b with core := { tw9b.core with coreWorld := dRCo.next, handoff := some wHandoffReg }, durableSqlWorld := dRCo.next }
-  have hs9c : WStep tw9b tw9 := ConcreteTcbStep.effectStep tw9b (.Receipt (we wcCom1) (.Succeeded 4#u64)) dRCo (some wHandoffReg) dRCo.next
-    rfl hRCo (by exact eval_current_capture_some hM9 1#u64 wRecF1 wOpPause1 rfl rfl rfl wPlP1Reg rfl rfl rfl rfl) hM9.up rfl
+  let sc9 : ConcreteWorld := { tw9b.simCore with coreWorld := dRCo.next, handoff := some wHandoffReg }
+  let tw9 : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw9b with simCore := sc9, durableSqlWorld := snapOf sc9 }
+  have hs9c : WStep tw9b tw9 := ConcreteTcbStep.effectStep tw9b (.Receipt (we wcCom1) (.Succeeded 4#u64)) dRCo (some wHandoffReg) (snapOf sc9)
+    rfl rfl hRCo (by exact eval_current_capture_some hM9 1#u64 wRecF1 wOpPause1 rfl rfl rfl wPlP1Reg rfl rfl rfl rfl) hM9.up rfl
   -- M10: Stop1 (exited = true)
   rcases eval_dispatch_stop_ok hM9
       (w_deny_of_all (by simp [wv9]) (by simp [wv9]) (by simp [wv9]) (by simp [wv9]))
       (by simp [wv9, SmallView]) (we wcSt1) (by simp [denyAllEff, denyAllCmd]) rfl
       1#u64 2#u64 1#u64 1#u64 rfl rfl with ⟨dDSt1, hDSt1, hMDSt1'⟩
   have hM10a : Matches dDSt1.next (wv10a vSn1) := w_mcast hMDSt1'
-  let tw10a : ConcreteTcbWorld Nat CoreWorld := { tw9 with core := { tw9.core with coreWorld := dDSt1.next, handoff := some wHandoffReg }, durableSqlWorld := dDSt1.next }
-  have hs10a : WStep tw9 tw10a := ConcreteTcbStep.effectStep tw9 (.Dispatch (we wcSt1)) dDSt1 (some wHandoffReg) dDSt1.next
-    rfl hDSt1 (by exact eval_current_capture_some hM10a 1#u64 wRecF1 wOpPause1 rfl rfl rfl wPlP1Reg rfl rfl rfl rfl) hM10a.up rfl
+  let sc10a : ConcreteWorld := { tw9.simCore with coreWorld := dDSt1.next, handoff := some wHandoffReg }
+  let tw10a : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw9 with simCore := sc10a, durableSqlWorld := snapOf sc10a }
+  have hs10a : WStep tw9 tw10a := ConcreteTcbStep.effectStep tw9 (.Dispatch (we wcSt1)) dDSt1 (some wHandoffReg) (snapOf sc10a)
+    rfl rfl hDSt1 (by exact eval_current_capture_some hM10a 1#u64 wRecF1 wOpPause1 rfl rfl rfl wPlP1Reg rfl rfl rfl rfl) hM10a.up rfl
   rcases eval_worker_stop_pausing_ok hM10a
       (w_deny_of_all (by simp [wv10a]) (by simp [wv10a]) (by simp [wv10a]) (by simp [wv10a]))
       (by simp [wv10a, SmallView])
@@ -8350,8 +8964,9 @@ private theorem w_trace_part1 :
       rfl ⟨rfl, rfl, rfl⟩ rfl rfl (by change listContains u64Eqb [1#u64] 1#u64 = true; rfl)
       rfl rfl rfl rfl with ⟨dWSt1, hWSt1, hMWSt1'⟩
   have hM10b : Matches dWSt1.next (wv10b vSn1) := w_mcast hMWSt1'
-  let tw10b : ConcreteTcbWorld Nat CoreWorld := { tw10a with core := { tw10a.core with coreWorld := dWSt1.next }, durableSqlWorld := dWSt1.next }
-  have hs10b : WStep tw10a tw10b := ConcreteTcbStep.workerStopVm tw10a (we wcSt1) 2#u64 1#u64 1#u64 dWSt1 true dWSt1.next rfl rfl hWSt1 rfl hM10b.up rfl
+  let sc10b : ConcreteWorld := { tw10a.simCore with coreWorld := dWSt1.next }
+  let tw10b : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw10a with simCore := sc10b, durableSqlWorld := snapOf sc10b }
+  have hs10b : WStep tw10a tw10b := ConcreteTcbStep.workerStopVm tw10a (we wcSt1) 2#u64 1#u64 1#u64 dWSt1 true (snapOf sc10b) rfl rfl rfl hWSt1 rfl hM10b.up rfl
   rcases eval_receipt_succeeded_ok hM10b
       (w_deny_of_all (by simp [wv10b]) (by simp [wv10b]) (by simp [wv10b]) (by simp [wv10b]))
       (by simp [wv10b, SmallView]) (we wcSt1) (by simp [denyAllEff, denyAllCmd]) 5#u64
@@ -8359,14 +8974,15 @@ private theorem w_trace_part1 :
       (eval_cmd_res_present_stop hM10b 1#u64 2#u64 1#u64 1#u64 wVm1St rfl rfl rfl rfl)
       (fun _ _ _ _ h => by cases h) (w_nre_of_check (by simp [wv10b])) with ⟨dRSt1, hRSt1, hMRSt1'⟩
   have hM10 : Matches dRSt1.next (wv10 vSn1) := w_mcast hMRSt1'
-  let tw10 : ConcreteTcbWorld Nat CoreWorld := { tw10b with core := { tw10b.core with coreWorld := dRSt1.next, handoff := some wHandoffReg }, durableSqlWorld := dRSt1.next }
-  have hs10c : WStep tw10b tw10 := ConcreteTcbStep.effectStep tw10b (.Receipt (we wcSt1) (.Succeeded 5#u64)) dRSt1 (some wHandoffReg) dRSt1.next
-    rfl hRSt1 (by exact eval_current_capture_some hM10 1#u64 wRecF1 wOpPause1 rfl rfl rfl wPlP1Reg rfl rfl rfl rfl) hM10.up rfl
-  -- M11: publishPaused (openPins 0 → 1, ver 1 → 2, sql 1 → 2, sealedDigest := some 42)
+  let sc10 : ConcreteWorld := { tw10b.simCore with coreWorld := dRSt1.next, handoff := some wHandoffReg }
+  let tw10 : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw10b with simCore := sc10, durableSqlWorld := snapOf sc10 }
+  have hs10c : WStep tw10b tw10 := ConcreteTcbStep.effectStep tw10b (.Receipt (we wcSt1) (.Succeeded 5#u64)) dRSt1 (some wHandoffReg) (snapOf sc10)
+    rfl rfl hRSt1 (by exact eval_current_capture_some hM10 1#u64 wRecF1 wOpPause1 rfl rfl rfl wPlP1Reg rfl rfl rfl rfl) hM10.up rfl
+  -- M11: PR-6 publishPausedFastCommit (openPins 0 → 1, ver 1 → 2, sealedDigest := some 42)
   have hD10 : DenyAllView (wv10 vSn1) := w_deny_of_all (by simp [wv10]) (by simp [wv10]) (by simp [wv10]) (by simp [wv10])
   rcases eval_pub_paused_ok hM10 hD10 (by simp [wv10, SmallView])
       1#u64 wCapSrc wRecF1 wOpPause1 wOpLedP1 wPlP1Reg 1#u64 wSnap1Dur (wIdx1 vSn1)
-      rfl rfl rfl rfl rfl (by simp [denyAllAuth, wRecF1, wRecP1, wRec0]) (by simp [denyAllAuth, wRecF1, wRecP1, wRec0])
+      rfl rfl rfl rfl rfl (by simp [denyAllAuth]) (by simp [denyAllAuth])
       rfl rfl rfl rfl rfl ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩ rfl
       (effect_succeeded_eval hM10 hD10 wcF1 (by simp [denyAllCmd]) (wlOk 10#u64 1#u64) rfl 1#u64 rfl)
       (effect_succeeded_eval hM10 hD10 wcFr1 (by simp [denyAllCmd]) (wlOk 10#u64 2#u64) rfl 2#u64 rfl)
@@ -8378,36 +8994,40 @@ private theorem w_trace_part1 :
       rfl ⟨rfl, rfl, rfl⟩ (fun _ _ _ h => by cases h) rfl ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩ with
     ⟨dPubP, hPubP, hMPubP'⟩
   have hM11 : Matches dPubP.next (wv11 vSn1) := w_mcast hMPubP'
-  let tw11 : ConcreteTcbWorld Nat CoreWorld :=
-    { tw10 with
-      core := { tw10.core with
-        coreWorld := dPubP.next, record := wRecPd, handoff := some wHandoffReg,
-        claim := { tw10.core.claim with activation := none, material_use := true },
-        routesDropped := true, materialPhase := .Held, openPins := 1,
-        successorAdopted := false, sessionPhase := .Unloaded, centerVersion := 2, durableVersion := 2,
-        unloadedEndAtMs := 1000#u64, sealedDigest := some 42 }
-      redisState := 2, durableSqlWorld := dPubP.next }
+  let sc11 : ConcreteWorld :=
+    { tw10.simCore with
+      coreWorld := dPubP.next, record := wRecPd, handoff := some wHandoffReg,
+      claim := { tw10.simCore.claim with activation := none, material_use := true },
+      routesDropped := true, materialPhase := .Held, openPins := 1,
+      successorAdopted := false, sessionPhase := .Unloaded, centerVersion := 2, durableVersion := 2,
+      unloadedEndAtMs := 1000#u64, sealedDigest := some 42 }
+  let tw11 : ConcreteTcbWorld Nat DurableControllerSnapshot :=
+    { tw10 with simCore := sc11, redisState := 2, durableSqlWorld := snapOf sc11 }
   have hRowReady : Extracted.SandproofControllerService.controller.lifecycle_inbox.source_work.full.unloaded.row_ready_for_unloaded
       (toSvcRecord wRecPd) 10#u64 wSvcPlan = ok true := by
     unfold Extracted.SandproofControllerService.controller.lifecycle_inbox.source_work.full.unloaded.row_ready_for_unloaded
-    simp [toSvcRecord, wRecPd, wRecF1, wRecP1, wRec0, wOpPause1, wSvcPlan, wSvcCapSrc, wCapSrc, wSvcHandoffReg,
+    simp [toSvcRecord, wRec0, wOpPause1, wSvcPlan, wSvcCapSrc, wCapSrc, wSvcHandoffReg,
       sandbox_controller_core.model.Phase.Insts.CoreCmpPartialEqPhase.eq,
-      sandbox_controller_core.capture.CaptureHandoff.may_stop_original,
-      sandbox_controller_core.capture.CaptureCommit.Insts.CoreCmpPartialEqCaptureCommit.eq,
+      
+      
       sandbox_controller_core.model.RestoreSource.Insts.CoreCmpPartialEqRestoreSource.eq,
       core.option.Option.is_none, core.option.Option.is_some, core.option.Option.is_some_and,
       core.option.Option.Insts.CoreCmpPartialEqOption.eq,
-      Extracted.SandproofControllerService.controller.lifecycle_inbox.source_work.full.unloaded.row_ready_for_unloaded.closure.Insts.CoreOpsFunctionFnOnceTupleOperationBool,
+      
       Extracted.SandproofControllerService.controller.lifecycle_inbox.source_work.full.unloaded.row_ready_for_unloaded.closure.Insts.CoreOpsFunctionFnOnceTupleOperationBool.call_once,
       toSvcOperation, sandbox_controller_core.ids.OperationId.Insts.CoreCmpPartialEqOperationId.eq,
-      toSvcPhase, toSvcRestoreSource, read_discriminant, bind_tc_ok]
+      toSvcPhase, toSvcRestoreSource, bind_tc_ok]
     simp [P.Insts.CoreOpsFunctionFnOnceTupleCaptureHandoffBool.call_once,
-      sandbox_controller_core.capture.CaptureHandoff.may_stop_original,
-      sandbox_controller_core.capture.CaptureCommit.Insts.CoreCmpPartialEqCaptureCommit.eq,
-      read_discriminant, bind_tc_ok]
-  have hs11 : WStep tw10 tw11 := by
-    have hStep := ConcreteTcbStep.publishPaused
-      (S := Nat) (W := CoreWorld)
+      sandbox_controller_core.capture.CaptureHandoff.may_stop_original]
+      
+
+  have hFastReady : Extracted.SandproofControllerService.controller.lifecycle_inbox.source_work.full.unloaded.unloaded_fast_commit_ready
+      (toSvcRecord wRecPd) 10#u64 wSvcPlan true true true true true = ok true := by
+    unfold Extracted.SandproofControllerService.controller.lifecycle_inbox.source_work.full.unloaded.unloaded_fast_commit_ready
+    rw [hRowReady, bind_tc_ok]; rfl
+  have hs11 : WStep tw10 tw11 :=
+    ConcreteTcbStep.publishPausedFastCommit
+      (S := Nat) (W := DurableControllerSnapshot)
       (decodeSql := id) (readRedis := id)
       (captureSnapshot := witnessCaptureSnapshot) (sealedDigestRel := witnessSealedDigest)
       (loadedExecuting := witnessLoadedExec) (stopReceipt := witnessStopReceipt)
@@ -8416,23 +9036,24 @@ private theorem w_trace_part1 :
       (holdsLease := witnessHoldsLease) (sqliteCommit := witnessSqliteCommit)
       (sqlitePersisted := witnessSqlitePersisted)
       tw10 1#u64 wCapSrc dPubP wRecPd (some wHandoffReg)
-      true true true true true none 10#u64 wSvcPlan wUnloadedFacts 100#u64 2000#u64 500#u64 150#u64 200#u64 2 2 7 dPubP.next
-      rfl rfl rfl (by simp [Extracted.SandproofControllerService.application.coordinator.lifecycle_unload.decide_pre_freeze_drain,
+      true true true true true none 10#u64 wSvcPlan true true true true true
+      wUnloadedFacts 100#u64 2000#u64 500#u64 150#u64 200#u64 2 2 7 (snapOf sc11)
+      rfl rfl rfl rfl
+      (by simp [Extracted.SandproofControllerService.application.coordinator.lifecycle_unload.decide_pre_freeze_drain,
         sandbox_controller_core.model.Phase.Insts.CoreCmpPartialEqPhase.eq,
-        core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default, read_discriminant, bind_tc_ok])
+        core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default, bind_tc_ok])
       hPubP (sb_get_of_matches hM11 1#u64 wRecPd rfl)
       (by exact eval_current_capture_some hM11 1#u64 wRecPd { wOpPause1 with status := .Succeeded } rfl rfl rfl wPlP1Reg rfl rfl rfl rfl)
-      hRowReady
+      hFastReady
       (by simp [Extracted.SandproofCenterCore.lifecycle.unloaded.unload_outcome_lifetime_valid, wUnloadedFacts]; rfl)
       (by change (101 : Nat) > 0; decide) ⟨rfl, rfl⟩
       (by change decide (1 = 1 ∧ 2 = 1 + 1 ∧ 2 = 2) = true; rfl) rfl (by change 2 > 0; decide)
-      (by change witnessHoldsLease 7; rfl) hM11.up rfl
-    exact hStep
-  have hStar : WStar wInit tw11 :=
+      (by rfl) hM11.up rfl
+  have hStar1 : WStar wInit tw11 :=
     w_star_trans (w_step_trans hs1) <|
     w_star_trans (w_step_trans hs2) <|
-    w_star_trans (w_step_trans hs3a) <| w_star_trans (w_step_trans hs3b) <| w_star_trans (w_step_trans hs3c) <|
-    w_star_trans (w_step_trans hs4a) <| w_star_trans (w_step_trans hs4b) <| w_star_trans (w_step_trans hs4c) <|
+    w_star_trans (w_step_trans hs3a) <| w_star_trans (w_step_trans hs3b) <| w_star_trans (w_step_trans hs3bf) <| w_star_trans (w_step_trans hs3c) <|
+    w_star_trans (w_step_trans hs4a) <| w_star_trans (w_step_trans hs4b) <| w_star_trans (w_step_trans hs4bf) <| w_star_trans (w_step_trans hs4c) <|
     w_star_trans (w_step_trans hs5) <|
     w_star_trans (w_step_trans hs6) <|
     w_star_trans (w_step_trans hs7a) <| w_star_trans (w_step_trans hs7b) <| w_star_trans (w_step_trans hs7c) <|
@@ -8440,82 +9061,282 @@ private theorem w_trace_part1 :
     w_star_trans (w_step_trans hs9a) <| w_star_trans (w_step_trans hs9b) <| w_star_trans (w_step_trans hs9c) <|
     w_star_trans (w_step_trans hs10a) <| w_star_trans (w_step_trans hs10b) <| w_star_trans (w_step_trans hs10c) <|
     w_step_trans hs11
-  exact ⟨vSn1, tw11, hVSn1, hM11, hStar, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  exact ⟨vSn1, tw11, hVSn1, hM11, hStar1, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+private theorem w_trace_part1b
+    (vSn1 : alloc.vec.Vec CoreSnapshotId) (_hVSn1 : vSn1.val = [101#u64])
+    (tw11 : ConcreteTcbWorld Nat DurableControllerSnapshot) (hM11 : Matches tw11.simCore.coreWorld (wv11 vSn1))
+    (hSb : tw11.simCore.sandboxId = 1#u64) (hRec : tw11.simCore.record = wRecPd)
+    (_hHo : tw11.simCore.handoff = some wHandoffReg) (hHs : tw11.simCore.hostSlot = some wHostSlotOcc)
+    (hPr : tw11.simCore.promote = wPromoteIdle)
+    (hCl : tw11.simCore.claim = { wClaim0 with activation := none, material_use := true })
+    (hRd : tw11.simCore.routesDropped = true)
+    (hLp : tw11.simCore.loadPaused = true) (hOp : tw11.simCore.openPins = 1)
+    (hMp : tw11.simCore.materialPhase = .Held) (hSa : tw11.simCore.successorAdopted = false)
+    (hSp : tw11.simCore.sessionPhase = .Unloaded) (hCv : tw11.simCore.centerVersion = 2)
+    (hCf : tw11.simCore.centerFenced = false) (hDv : tw11.simCore.durableVersion = 2)
+    (hCr : tw11.simCore.crashed = false) (hEe : tw11.simCore.expectedEndAtMs = 1000#u64)
+    (hUe : tw11.simCore.unloadedEndAtMs = 1000#u64) (hDd : tw11.simCore.dataDigest = 42)
+    (hSd : tw11.simCore.sealedDigest = some 42) (hUn : tw11.unreapedPhysicalVms = [])
+    (hRs : tw11.redisState = 2) (_hSq : tw11.durableSqlWorld = snapOf tw11.simCore)
+    (hAw : tw11.authorizedWriter = 7) (hPb : tw11.pendingBatchCount = 0) :
+    ∃ (tw11r : ConcreteTcbWorld Nat DurableControllerSnapshot),
+      Matches tw11r.simCore.coreWorld (wv11r vSn1) ∧
+      WStar tw11 tw11r ∧
+      tw11r.simCore.sandboxId = 1#u64 ∧
+      tw11r.simCore.record = wRecPd ∧
+      tw11r.simCore.handoff = some wHandoffReg ∧
+      tw11r.simCore.hostSlot = some wHostSlotFree ∧
+      tw11r.simCore.promote = wPromoteIdle ∧
+      tw11r.simCore.claim = { wClaim0 with activation := none, material_use := true } ∧
+      tw11r.simCore.routesDropped = true ∧
+      tw11r.simCore.loadPaused = true ∧
+      tw11r.simCore.openPins = 1 ∧
+      tw11r.simCore.materialPhase = .Held ∧
+      tw11r.simCore.successorAdopted = false ∧
+      tw11r.simCore.sessionPhase = .Unloaded ∧
+      tw11r.simCore.centerVersion = 2 ∧
+      tw11r.simCore.centerFenced = false ∧
+      tw11r.simCore.durableVersion = 2 ∧
+      tw11r.simCore.crashed = false ∧
+      tw11r.simCore.expectedEndAtMs = 1000#u64 ∧
+      tw11r.simCore.unloadedEndAtMs = 1000#u64 ∧
+      tw11r.simCore.dataDigest = 42 ∧
+      tw11r.simCore.sealedDigest = some 42 ∧
+      tw11r.unreapedPhysicalVms = [] ∧
+      tw11r.redisState = 2 ∧
+      tw11r.durableSqlWorld = snapOf tw11r.simCore ∧
+      tw11r.authorizedWriter = 7 ∧
+      tw11r.pendingBatchCount = 0 := by
+  -- M11b: PR-6 Background Reclaim Step 1 — reclaimPausedCleanupVm (VM 1 Stopped → Reclaimed)
+  have hD11 : DenyAllView (wv11 vSn1) := w_deny_of_all (by simp [wv11]) (by simp [wv11]) (by simp [wv11]) (by simp [wv11])
+  rcases eval_sched_cleanup_vm_ok hM11 hD11 (by simp [wv11, SmallView])
+      1#u64 1#u64 1#u64 wRecPd { wOpPause1 with status := .Succeeded } wPlP1Reg wVm1St
+      rfl rfl rfl rfl ⟨rfl, rfl, rfl⟩ (by change 1#u64 ∈ [1#u64]; simp)
+      rfl ⟨rfl, rfl, rfl⟩ (by simp []) rfl rfl with ⟨dSClVm, hSClVm, hMSClVm'⟩
+  have hM11v1 : Matches dSClVm.next (wv11v1 vSn1) := w_mcast hMSClVm'
+  let sc11v1 : ConcreteWorld := { tw11.simCore with coreWorld := dSClVm.next }
+  let tw11v1 : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw11 with simCore := sc11v1, durableSqlWorld := snapOf sc11v1 }
+  have hs11v1 : WStep tw11 tw11v1 :=
+    ConcreteTcbStep.schedulerStep tw11 (.CleanupVm 1#u64 1#u64 1#u64) dSClVm (snapOf sc11v1) hCr hPb hSClVm hM11v1.up rfl
+  rcases eval_dispatch_non_commit_ok hM11v1
+      (w_deny_of_all (by simp [wv11v1]) (by simp [wv11v1]) (by simp [wv11v1]) (by simp [wv11v1]))
+      (by simp [wv11v1, SmallView]) (we wcClVm1) (by simp [denyAllEff, denyAllCmd]) rfl
+      (fun _ _ _ _ h => by cases h) (fun _ _ _ _ _ h => by cases h) rfl
+      (eval_startup_revoked_false hM11v1 wcClVm1 (Or.inr (fun r hr => by simp [wv11v1, listLookup, u64Eqb, wcClVm1, wCmdSb] at hr; subst hr; rfl)))
+      (eval_capture_allowed_non_cap (we wcClVm1) ⟨(fun _ _ _ _ h => by cases h), (fun _ _ _ _ _ _ _ h => by cases h), (fun _ _ _ _ _ h => by cases h)⟩)
+      (w_nre_of_check (by simp [wv11v1])) with ⟨dDClVm, hDClVm, hMDClVm'⟩
+  have hM11v2 : Matches dDClVm.next (wv11v2 vSn1) := w_mcast hMDClVm'
+  let sc11v2 : ConcreteWorld := { tw11v1.simCore with coreWorld := dDClVm.next, handoff := some wHandoffReg }
+  let tw11v2 : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw11v1 with simCore := sc11v2, durableSqlWorld := snapOf sc11v2 }
+  have hs11v2 : WStep tw11v1 tw11v2 :=
+    ConcreteTcbStep.effectStep tw11v1 (.Dispatch (we wcClVm1)) dDClVm (some wHandoffReg) (snapOf sc11v2)
+      hCr hPb hDClVm
+      (by rw [hSb, hRec]; exact eval_current_capture_some hM11v2 1#u64 wRecPd { wOpPause1 with status := .Succeeded } rfl rfl rfl wPlP1Reg rfl rfl rfl rfl)
+      hM11v2.up rfl
+  rcases eval_worker_cleanup_vm_ok hM11v2
+      (w_deny_of_all (by simp [wv11v2]) (by simp [wv11v2]) (by simp [wv11v2]) (by simp [wv11v2]))
+      (by simp [wv11v2, SmallView]) (w_nre_of_check (by simp [wv11v2]))
+      1#u64 1#u64 1#u64 0#u64 wRecPd wVm1St (wIdx1 vSn1) wlMaint
+      rfl rfl rfl rfl ⟨rfl, rfl, rfl⟩ rfl (by change listContains u64Eqb [1#u64] 1#u64 = true; rfl)
+      rfl rfl rfl rfl with ⟨dWClVm, hWClVm, hMWClVm'⟩
+  have hM11v3 : Matches dWClVm.next (wv11v3 vSn1) := w_mcast hMWClVm'
+  let sc11v3 : ConcreteWorld := { tw11v2.simCore with coreWorld := dWClVm.next }
+  let tw11v3 : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw11v2 with simCore := sc11v3, durableSqlWorld := snapOf sc11v3 }
+  have hs11v3 : WStep tw11v2 tw11v3 :=
+    ConcreteTcbStep.reclaimPausedCleanupVm tw11v2 (we wcClVm1) 1#u64 1#u64 wVm1St dWClVm (snapOf sc11v3)
+      hCr hPb (by rw [hRec]) (by rw [hSb])
+      (by rw [store_get_eq_lookup _ u64Eqb u64_id_eq_vm _ 1#u64, hM11v2.vms]; rfl)
+      (by rw [show tw11v2.simCore.sandboxId = 1#u64 from hSb]; rfl)
+      (by intro h; cases h) hWClVm hM11v3.up rfl
+  rcases eval_receipt_succeeded_ok hM11v3
+      (w_deny_of_all (by simp [wv11v3]) (by simp [wv11v3]) (by simp [wv11v3]) (by simp [wv11v3]))
+      (by simp [wv11v3, SmallView]) (we wcClVm1) (by simp [denyAllEff, denyAllCmd]) 13#u64
+      rfl rfl wlMaint rfl rfl
+      (eval_cmd_res_present_cleanup_vm hM11v3 1#u64 1#u64 1#u64 wVm1Recl rfl rfl rfl rfl)
+      (fun _ _ _ _ h => by cases h) (w_nre_of_check (by simp [wv11v3])) with ⟨dRClVm, hRClVm, hMRClVm'⟩
+  have hM11v4 : Matches dRClVm.next (wv11v4 vSn1) := w_mcast hMRClVm'
+  let sc11v4 : ConcreteWorld := { tw11v3.simCore with coreWorld := dRClVm.next, handoff := some wHandoffReg }
+  let tw11v4 : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw11v3 with simCore := sc11v4, durableSqlWorld := snapOf sc11v4 }
+  have hs11v4 : WStep tw11v3 tw11v4 :=
+    ConcreteTcbStep.effectStep tw11v3 (.Receipt (we wcClVm1) (.Succeeded 13#u64)) dRClVm (some wHandoffReg) (snapOf sc11v4)
+      hCr hPb hRClVm
+      (by rw [hSb, hRec]; exact eval_current_capture_some hM11v4 1#u64 wRecPd { wOpPause1 with status := .Succeeded } rfl rfl rfl wPlP1Reg rfl rfl rfl rfl)
+      hM11v4.up rfl
+  -- M11c: PR-6 Background Reclaim Step 2 — reclaimPausedCleanupSlot (Slot 1 reclaimed := true)
+  have hD11v4 : DenyAllView (wv11v4 vSn1) :=
+    w_deny_of_all (by simp [wv11v4]) (by simp [wv11v4]) (by simp [wv11v4]) (by simp [wv11v4])
+  rcases eval_sched_cleanup_slot_ok hM11v4 hD11v4 (by simp [wv11v4, SmallView])
+      1#u64 1#u64 1#u64 wRecPd { wOpPause1 with status := .Succeeded } wPlP1Reg wSl1Off
+      rfl rfl rfl rfl ⟨rfl, rfl, rfl⟩ (by change 1#u64 ∈ [1#u64]; simp)
+      rfl ⟨rfl, rfl, rfl, rfl⟩ (by simp []) rfl rfl with ⟨dSClSl, hSClSl, hMSClSl'⟩
+  have hM11s1 : Matches dSClSl.next (wv11s1 vSn1) := w_mcast hMSClSl'
+  let sc11s1 : ConcreteWorld := { tw11v4.simCore with coreWorld := dSClSl.next }
+  let tw11s1 : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw11v4 with simCore := sc11s1, durableSqlWorld := snapOf sc11s1 }
+  have hs11s1 : WStep tw11v4 tw11s1 :=
+    ConcreteTcbStep.schedulerStep tw11v4 (.CleanupSlot 1#u64 1#u64 1#u64) dSClSl (snapOf sc11s1) hCr hPb hSClSl hM11s1.up rfl
+  rcases eval_dispatch_non_commit_ok hM11s1
+      (w_deny_of_all (by simp [wv11s1]) (by simp [wv11s1]) (by simp [wv11s1]) (by simp [wv11s1]))
+      (by simp [wv11s1, SmallView]) (we wcClSl1) (by simp [denyAllEff, denyAllCmd]) rfl
+      (fun _ _ _ _ h => by cases h) (fun _ _ _ _ _ h => by cases h) rfl
+      (eval_startup_revoked_false hM11s1 wcClSl1 (Or.inr (fun r hr => by simp [wv11s1, listLookup, u64Eqb, wcClSl1, wCmdSb] at hr; subst hr; rfl)))
+      (eval_capture_allowed_non_cap (we wcClSl1) ⟨(fun _ _ _ _ h => by cases h), (fun _ _ _ _ _ _ _ h => by cases h), (fun _ _ _ _ _ h => by cases h)⟩)
+      (w_nre_of_check (by simp [wv11s1])) with ⟨dDClSl, hDClSl, hMDClSl'⟩
+  have hM11s2 : Matches dDClSl.next (wv11s2 vSn1) := w_mcast hMDClSl'
+  let sc11s2 : ConcreteWorld := { tw11s1.simCore with coreWorld := dDClSl.next, handoff := some wHandoffReg }
+  let tw11s2 : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw11s1 with simCore := sc11s2, durableSqlWorld := snapOf sc11s2 }
+  have hs11s2 : WStep tw11s1 tw11s2 :=
+    ConcreteTcbStep.effectStep tw11s1 (.Dispatch (we wcClSl1)) dDClSl (some wHandoffReg) (snapOf sc11s2)
+      hCr hPb hDClSl
+      (by rw [hSb, hRec]; exact eval_current_capture_some hM11s2 1#u64 wRecPd { wOpPause1 with status := .Succeeded } rfl rfl rfl wPlP1Reg rfl rfl rfl rfl)
+      hM11s2.up rfl
+  rcases eval_worker_cleanup_slot_ok hM11s2
+      (w_deny_of_all (by simp [wv11s2]) (by simp [wv11s2]) (by simp [wv11s2]) (by simp [wv11s2]))
+      (by simp [wv11s2, SmallView]) (w_nre_of_check (by simp [wv11s2]))
+      1#u64 1#u64 1#u64 0#u64 wRecPd wSl1Off (wIdx1 vSn1) wlMaint
+      rfl rfl rfl rfl ⟨rfl, rfl, rfl, rfl⟩ rfl (by change listContains u64Eqb [1#u64] 1#u64 = true; rfl)
+      rfl rfl rfl rfl with ⟨dWClSl, hWClSl, hMWClSl'⟩
+  have hM11s3 : Matches dWClSl.next (wv11s3 vSn1) := w_mcast hMWClSl'
+  let sc11s3 : ConcreteWorld := { tw11s2.simCore with coreWorld := dWClSl.next }
+  let tw11s3 : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw11s2 with simCore := sc11s3, durableSqlWorld := snapOf sc11s3 }
+  have hs11s3 : WStep tw11s2 tw11s3 :=
+    ConcreteTcbStep.reclaimPausedCleanupSlot tw11s2 (we wcClSl1) 1#u64 1#u64 wSl1Off dWClSl (snapOf sc11s3)
+      hCr hPb (by rw [hRec]) (by rw [hSb])
+      (by rw [store_get_eq_lookup _ u64Eqb u64_id_eq_slot _ 1#u64, hM11s2.slots]; rfl)
+      (by rw [show tw11s2.simCore.sandboxId = 1#u64 from hSb]; rfl)
+      rfl hWClSl hM11s3.up rfl
+  rcases eval_receipt_succeeded_ok hM11s3
+      (w_deny_of_all (by simp [wv11s3]) (by simp [wv11s3]) (by simp [wv11s3]) (by simp [wv11s3]))
+      (by simp [wv11s3, SmallView]) (we wcClSl1) (by simp [denyAllEff, denyAllCmd]) 14#u64
+      rfl rfl wlMaint rfl rfl
+      (eval_cmd_res_present_cleanup_slot hM11s3 1#u64 1#u64 1#u64 wSl1Recl rfl rfl rfl rfl)
+      (fun _ _ _ _ h => by cases h) (w_nre_of_check (by simp [wv11s3])) with ⟨dRClSl, hRClSl, hMRClSl'⟩
+  have hM11r : Matches dRClSl.next (wv11r vSn1) := w_mcast hMRClSl'
+  let sc11r0 : ConcreteWorld := { tw11s3.simCore with coreWorld := dRClSl.next, handoff := some wHandoffReg }
+  let tw11r0 : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw11s3 with simCore := sc11r0, durableSqlWorld := snapOf sc11r0 }
+  have hs11r0 : WStep tw11s3 tw11r0 :=
+    ConcreteTcbStep.effectStep tw11s3 (.Receipt (we wcClSl1) (.Succeeded 14#u64)) dRClSl (some wHandoffReg) (snapOf sc11r0)
+      hCr hPb hRClSl
+      (by rw [hSb, hRec]; exact eval_current_capture_some hM11r 1#u64 wRecPd { wOpPause1 with status := .Succeeded } rfl rfl rfl wPlP1Reg rfl rfl rfl rfl)
+      hM11r.up rfl
+  -- M11d: PR-6 Background Reclaim Step 3 — reclaimPausedBeginHostSlotRelease (Occupied → Releasing)
+  let sc11r1 : ConcreteWorld := { tw11r0.simCore with hostSlot := some wHostSlotRel }
+  let tw11r1 : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw11r0 with simCore := sc11r1, durableSqlWorld := snapOf sc11r1 }
+  have hs11r1 : WStep tw11r0 tw11r1 :=
+    ConcreteTcbStep.reclaimPausedBeginHostSlotRelease tw11r0 1#u64 wHostSlotOcc wHostSlotRel (snapOf sc11r1)
+      hCr hPb (by rw [hRec]) hHs rfl
+      (by simp [Extracted.SandboxControllerCore.maintenance.slots.reduce_slot,
+            core.option.Option.ok_or,
+            core.result.Result.Insts.CoreOpsTry.branch,
+            core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
+            Extracted.SandboxControllerCore.maintenance.slots.HostBinding.Insts.CoreCmpPartialEqHostBinding.eq,
+            Extracted.SandboxControllerCore.maintenance.slots.HostSlotPhase.Insts.CoreCmpPartialEqHostSlotPhase.eq,
+            Extracted.SandboxControllerCore.maintenance.slots.HostSlotPhase.read_discriminant,
+            Extracted.SandboxControllerCore.ids.TenantId.Insts.CoreCmpPartialEqTenantId.eq,
+            Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq,
+            Extracted.SandboxControllerCore.ids.VmId.Insts.CoreCmpPartialEqVmId.eq,
+            Extracted.SandboxControllerCore.ids.NetSlotId.Insts.CoreCmpPartialEqNetSlotId.eq,
+            wHostSlotOcc, wHostSlotRel, wHostBinding1, bind_tc_ok])
+      hM11r.up rfl
+  -- M11e: PR-6 Background Reclaim Step 4 — reclaimPausedConfirmHostSlotRelease (Releasing → Free)
+  let sc11r : ConcreteWorld := { tw11r1.simCore with hostSlot := some wHostSlotFree }
+  let tw11r : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw11r1 with simCore := sc11r, durableSqlWorld := snapOf sc11r }
+  have hs11r2 : WStep tw11r1 tw11r :=
+    ConcreteTcbStep.reclaimPausedConfirmHostSlotRelease tw11r1 1#u64 wHostSlotRel wHostSlotFree (snapOf sc11r)
+      hCr hPb (by rw [hRec]) rfl rfl
+      (by simp [Extracted.SandboxControllerCore.maintenance.slots.reduce_slot,
+            core.option.Option.ok_or,
+            core.result.Result.Insts.CoreOpsTry.branch,
+            core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
+            Extracted.SandboxControllerCore.maintenance.slots.HostBinding.Insts.CoreCmpPartialEqHostBinding.eq,
+            Extracted.SandboxControllerCore.maintenance.slots.HostSlotPhase.Insts.CoreCmpPartialEqHostSlotPhase.eq,
+            Extracted.SandboxControllerCore.maintenance.slots.HostSlotPhase.read_discriminant,
+            Extracted.SandboxControllerCore.ids.TenantId.Insts.CoreCmpPartialEqTenantId.eq,
+            Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq,
+            Extracted.SandboxControllerCore.ids.VmId.Insts.CoreCmpPartialEqVmId.eq,
+            Extracted.SandboxControllerCore.ids.NetSlotId.Insts.CoreCmpPartialEqNetSlotId.eq,
+            wHostSlotRel, wHostSlotFree, wHostBinding1, bind_tc_ok])
+      hM11r.up rfl
+  have hStar : WStar tw11 tw11r :=
+    w_star_trans (w_step_trans hs11v1) <| w_star_trans (w_step_trans hs11v2) <| w_star_trans (w_step_trans hs11v3) <| w_star_trans (w_step_trans hs11v4) <|
+    w_star_trans (w_step_trans hs11s1) <| w_star_trans (w_step_trans hs11s2) <| w_star_trans (w_step_trans hs11s3) <| w_star_trans (w_step_trans hs11r0) <|
+    w_star_trans (w_step_trans hs11r1) (w_step_trans hs11r2)
+  exact ⟨tw11r, hM11r, hStar, hSb, hRec, rfl, rfl, hPr, hCl, hRd, hLp, hOp, hMp, hSa, hSp, hCv, hCf, hDv, hCr, hEe, hUe, hDd, hSd, hUn, hRs, rfl, hAw, hPb⟩
 
 private theorem w_trace_part2
-    (vSn1 : alloc.vec.Vec CoreSnapshotId) (hVSn1 : vSn1.val = [101#u64])
-    (tw11 : ConcreteTcbWorld Nat CoreWorld) (hM11 : Matches tw11.core.coreWorld (wv11 vSn1))
-    (hSb : tw11.core.sandboxId = 1#u64) (hRec : tw11.core.record = wRecPd)
-    (hHo : tw11.core.handoff = some wHandoffReg) (hPr : tw11.core.promote = wPromoteIdle)
-    (hCl : tw11.core.claim = { wClaim0 with activation := none, material_use := true })
-    (hRd : tw11.core.routesDropped = true)
-    (hLp : tw11.core.loadPaused = true) (hOp : tw11.core.openPins = 1)
-    (hMp : tw11.core.materialPhase = .Held) (hSa : tw11.core.successorAdopted = false)
-    (hSp : tw11.core.sessionPhase = .Unloaded) (hCv : tw11.core.centerVersion = 2)
-    (hCf : tw11.core.centerFenced = false) (hDv : tw11.core.durableVersion = 2)
-    (hCr : tw11.core.crashed = false) (hEe : tw11.core.expectedEndAtMs = 1000#u64)
-    (hUe : tw11.core.unloadedEndAtMs = 1000#u64) (hDd : tw11.core.dataDigest = 42)
-    (hSd : tw11.core.sealedDigest = some 42) (hUn : tw11.unreapedPhysicalVms = [])
-    (hRs : tw11.redisState = 2) (hSq : tw11.durableSqlWorld = tw11.core.coreWorld) (hAw : tw11.authorizedWriter = 7) :
+    (vSn1 : alloc.vec.Vec CoreSnapshotId) (_hVSn1 : vSn1.val = [101#u64])
+    (tw11 : ConcreteTcbWorld Nat DurableControllerSnapshot) (hM11 : Matches tw11.simCore.coreWorld (wv11r vSn1))
+    (hSb : tw11.simCore.sandboxId = 1#u64) (hRec : tw11.simCore.record = wRecPd)
+    (_hHo : tw11.simCore.handoff = some wHandoffReg) (hHs : tw11.simCore.hostSlot = some wHostSlotFree)
+    (hPr : tw11.simCore.promote = wPromoteIdle)
+    (hCl : tw11.simCore.claim = { wClaim0 with activation := none, material_use := true })
+    (hRd : tw11.simCore.routesDropped = true)
+    (_hLp : tw11.simCore.loadPaused = true) (hOp : tw11.simCore.openPins = 1)
+    (hMp : tw11.simCore.materialPhase = .Held) (hSa : tw11.simCore.successorAdopted = false)
+    (hSp : tw11.simCore.sessionPhase = .Unloaded) (hCv : tw11.simCore.centerVersion = 2)
+    (hCf : tw11.simCore.centerFenced = false) (hDv : tw11.simCore.durableVersion = 2)
+    (hCr : tw11.simCore.crashed = false) (hEe : tw11.simCore.expectedEndAtMs = 1000#u64)
+    (hUe : tw11.simCore.unloadedEndAtMs = 1000#u64) (_hDd : tw11.simCore.dataDigest = 42)
+    (hSd : tw11.simCore.sealedDigest = some 42) (hUn : tw11.unreapedPhysicalVms = [])
+    (hRs : tw11.redisState = 2) (_hSq : tw11.durableSqlWorld = snapOf tw11.simCore)
+    (hAw : tw11.authorizedWriter = 7) (hPb : tw11.pendingBatchCount = 0) :
     ∃ (vVm2 : alloc.vec.Vec CoreVmId) (vSl2 : alloc.vec.Vec CoreNetSlotId)
       (vStop2 : alloc.vec.Vec CoreVmId) (vClose2 : alloc.vec.Vec CoreNetSlotId)
-      (tw20 : ConcreteTcbWorld Nat CoreWorld),
+      (tw20 : ConcreteTcbWorld Nat DurableControllerSnapshot),
       vVm2.val = [2#u64, 1#u64] ∧
       vSl2.val = [2#u64, 1#u64] ∧
       vStop2.val = [2#u64, 1#u64] ∧
       vClose2.val = [2#u64, 1#u64] ∧
-      Matches tw20.core.coreWorld (wv20 vSn1 vVm2 vSl2 vStop2 vClose2) ∧
+      Matches tw20.simCore.coreWorld (wv20 vSn1 vVm2 vSl2 vStop2 vClose2) ∧
       WStar tw11 tw20 ∧
-      tw20.core.sandboxId = 1#u64 ∧
-      tw20.core.record = wRecRun2 ∧
-      tw20.core.handoff = none ∧
-      tw20.core.promote = wPromoteIdle ∧
-      tw20.core.claim = { wClaim0 with activation := some wActivateAction, material_use := true } ∧
-      tw20.core.routesDropped = true ∧
-      tw20.core.loadPaused = true ∧
-      tw20.core.openPins = 1 ∧
-      tw20.core.materialPhase = .Held ∧
-      tw20.core.successorAdopted = false ∧
-      tw20.core.sessionPhase = .Running ∧
-      tw20.core.centerVersion = 2 ∧
-      tw20.core.centerFenced = false ∧
-      tw20.core.durableVersion = 2 ∧
-      tw20.core.crashed = false ∧
-      tw20.core.expectedEndAtMs = 1000#u64 ∧
-      tw20.core.unloadedEndAtMs = 1000#u64 ∧
-      tw20.core.dataDigest = 42 ∧
-      tw20.core.sealedDigest = some 42 ∧
+      tw20.simCore.sandboxId = 1#u64 ∧
+      tw20.simCore.record = wRecRun2 ∧
+      tw20.simCore.handoff = none ∧
+      tw20.simCore.hostSlot = some wHostSlotFree ∧
+      tw20.simCore.promote = wPromoteIdle ∧
+      tw20.simCore.claim = { wClaim0 with activation := some wActivateAction, material_use := true } ∧
+      tw20.simCore.routesDropped = true ∧
+      tw20.simCore.loadPaused = true ∧
+      tw20.simCore.openPins = 1 ∧
+      tw20.simCore.materialPhase = .Held ∧
+      tw20.simCore.successorAdopted = false ∧
+      tw20.simCore.sessionPhase = .Running ∧
+      tw20.simCore.centerVersion = 2 ∧
+      tw20.simCore.centerFenced = false ∧
+      tw20.simCore.durableVersion = 2 ∧
+      tw20.simCore.crashed = false ∧
+      tw20.simCore.expectedEndAtMs = 1000#u64 ∧
+      tw20.simCore.unloadedEndAtMs = 1000#u64 ∧
+      tw20.simCore.dataDigest = 42 ∧
+      tw20.simCore.sealedDigest = some 42 ∧
       tw20.unreapedPhysicalVms = [] ∧
       tw20.redisState = 2 ∧
-      tw20.durableSqlWorld = tw20.core.coreWorld ∧
-      tw20.authorizedWriter = 7 := by
+      tw20.durableSqlWorld = snapOf tw20.simCore ∧
+      tw20.authorizedWriter = 7 ∧
+      tw20.pendingBatchCount = 0 := by
   -- M12: requestResume (op 20, ep 3, gen 2)
   have hResClaim : Extracted.SandproofControllerService.controller.lifecycle_inbox.source_work.restore.permits_resume_claim
-      tw11.core.claim wResumeReq (toSvcRecord wRecPd) (some wSvcCapSrc) = ok true := by
+      tw11.simCore.claim wResumeReq (toSvcRecord wRecPd) (some wSvcCapSrc) = ok true := by
     rw [hCl]
     simp [Extracted.SandproofControllerService.controller.lifecycle_inbox.source_work.restore.permits_resume_claim,
-      wClaim0, wResumeReq, toSvcRecord, wRecF1, wRecP1, wRec0, wCapSrc, wSvcCapSrc,
+      wClaim0, wResumeReq, toSvcRecord, wRec0, wCapSrc, wSvcCapSrc,
       sandbox_controller_core.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq,
       sandbox_controller_core.ids.OperationId.Insts.CoreCmpPartialEqOperationId.eq,
       sandbox_controller_core.ids.TenantId.Insts.CoreCmpPartialEqTenantId.eq,
       sandbox_controller_core.model.Actor.Insts.CoreCmpPartialEqActor.eq,
       sandbox_controller_core.model.Phase.Insts.CoreCmpPartialEqPhase.eq,
       sandbox_controller_core.model.RestoreSource.Insts.CoreCmpPartialEqRestoreSource.eq,
-      Extracted.SandboxControllerCore.ids.SnapshotId.Insts.CoreCmpPartialEqSnapshotId.eq,
-      Extracted.SandboxControllerCore.model.SnapshotManifestRef.Insts.CoreCmpPartialEqSnapshotManifestRef.eq,
-      Extracted.SandboxControllerCore.ids.ManifestDigest.Insts.CoreCmpPartialEqManifestDigest.eq,
+      
+      
+      
       core.option.Option.is_none, core.option.Option.is_some,
       core.option.Option.Insts.CoreCmpPartialEqOption.eq,
-      toSvcPhase, toSvcRestoreSource, read_discriminant, bind_tc_ok, U64.checked_add, lift]
+      toSvcPhase, toSvcRestoreSource, bind_tc_ok, U64.checked_add, lift]
     have hAdd : core.num.checked_add_UScalar 1#u64 1#u64 = some 2#u64 := by
       have hS := core.num.checked_add_UScalar_bv_spec 1#u64 1#u64
       cases hc : core.num.checked_add_UScalar 1#u64 1#u64 with
-      | none =>
-        rw [hc] at hS
-        dsimp only at hS; scalar_tac
-      | some z =>
-        rw [hc] at hS
-        exact congrArg some (by apply UScalar.eq_of_val_eq; exact hS.2.1)
+      | none => rw [hc] at hS; dsimp only at hS; scalar_tac
+      | some z => rw [hc] at hS; exact congrArg some (by apply UScalar.eq_of_val_eq; exact hS.2.1)
     rw [hAdd]; simp [bind_tc_ok]
   have hResAdm : Extracted.SandproofCenterCore.lifecycle.resume.permits_resume_admission
       .Unloaded false true 100#u64 1000#u64 2000#u64 200#u64 true 0#usize 4#usize =
@@ -8523,24 +9344,34 @@ private theorem w_trace_part2
     simp [Extracted.SandproofCenterCore.lifecycle.resume.permits_resume_admission,
       Extracted.SandproofCenterCore.lifecycle.SessionPhase.Insts.CoreCmpPartialEqSessionPhase.eq,
       Extracted.SandproofCenterCore.lifecycle.SessionPhase.read_discriminant,
-      core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default, read_discriminant, bind_tc_ok]
+      core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default, bind_tc_ok]
   rcases eval_req_resume_ok hM11
-      (w_deny_of_all (by simp [wv11]) (by simp [wv11]) (by simp [wv11]) (by simp [wv11]))
-      (by simp [wv11, SmallView])
+      (w_deny_of_all (by simp [wv11r])
+        (by simp [wv11r])
+        (by simp [wv11r])
+        (by simp [wv11r]))
+      (by simp [wv11r, SmallView])
       1#u64 20#u64 1#u64 wRecPd wCapSrc wSnap1Dur (wIdx1 vSn1) 3#u64 2#u64
       rfl rfl rfl rfl rfl rfl ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩ rfl rfl rfl rfl
-      (by simp [denyAllAuth, wRecPd]) (by simp [denyAllAuth, wRecPd]) rfl
+      (by simp [denyAllAuth]) (by simp [denyAllAuth]) rfl
       (by decide) rfl (by decide) rfl rfl rfl
-      (by simp [wv11, listPut, u64Eqb]) (by simp [wv11, listPut, opKeyEqb, u64Eqb]) (by simp [wv11, listPut, opKeyEqb, u64Eqb]) (by simp [wv11]) (by simp [wv11]) (by simp [wv11]) (by simp [wv11]) with
+      (by simp [wv11r, listPut, u64Eqb])
+      (by simp [wv11r, listPut, opKeyEqb])
+      (by simp [wv11r, listPut, opKeyEqb])
+      (by simp [wv11r])
+      (by simp [wv11r])
+      (by simp [wv11r])
+      (by simp [wv11r]) with
     ⟨dRes, hRes, hMRes'⟩
   have hM12 : Matches dRes.next (wv12 vSn1) := w_mcast hMRes'
-  let tw12 : ConcreteTcbWorld Nat CoreWorld :=
-    { tw11 with core := { tw11.core with coreWorld := dRes.next, record := wRecSt, handoff := none,
-                                         loadPaused := true, sessionPhase := .Resuming }, durableSqlWorld := dRes.next }
+  let sc12 : ConcreteWorld :=
+    { tw11.simCore with coreWorld := dRes.next, record := wRecSt, handoff := none,
+                        loadPaused := true, sessionPhase := .Resuming }
+  let tw12 : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw11 with simCore := sc12, durableSqlWorld := snapOf sc12 }
   have hs12 : WStep tw11 tw12 := ConcreteTcbStep.requestResume tw11
     { actor := .Tenant 1#u64, sandbox := 1#u64, operation := 20#u64 } dRes wRecSt wCapSrc wResumeReq
-    (some wSvcCapSrc) false true true 100#u64 1000#u64 2000#u64 200#u64 0#usize 4#usize false false true dRes.next
-    hCr hSb.symm (hRec ▸ rfl) (by rw [hRec]; exact hResClaim) (by rw [hSp]; exact hResAdm)
+    (some wSvcCapSrc) false true true 100#u64 1000#u64 2000#u64 200#u64 0#usize 4#usize false false true (snapOf sc12)
+    hCr hPb hSb.symm (hRec ▸ rfl) (by rw [hRec]; exact hResClaim) (by rw [hSp]; exact hResAdm)
     rfl hRes (by rw [hSb]; exact sb_get_of_matches hM12 1#u64 wRecSt rfl) hM12.up rfl
   -- M13: Fence2
   rcases eval_dispatch_non_commit_ok hM12
@@ -8551,17 +9382,19 @@ private theorem w_trace_part2
       (eval_capture_allowed_non_cap (we wcF2) ⟨(fun _ _ _ _ h => by cases h), (fun _ _ _ _ _ _ _ h => by cases h), (fun _ _ _ _ _ h => by cases h)⟩)
       (w_nre_of_check (by simp [wv12])) with ⟨dDF2, hDF2, hMDF2'⟩
   have hM13a : Matches dDF2.next (wv13a vSn1) := w_mcast hMDF2'
-  let tw13a : ConcreteTcbWorld Nat CoreWorld := { tw12 with core := { tw12.core with coreWorld := dDF2.next, handoff := none }, durableSqlWorld := dDF2.next }
-  have hs13a : WStep tw12 tw13a := ConcreteTcbStep.effectStep tw12 (.Dispatch (we wcF2)) dDF2 none dDF2.next
-    hCr hDF2 (by rw [hSb]; exact eval_current_capture_none_of_not_pause hM13a 1#u64 wRecSt (fun op h => by cases h; exact Or.inl (fun he => by cases he))) hM13a.up rfl
+  let sc13a : ConcreteWorld := { tw12.simCore with coreWorld := dDF2.next, handoff := none }
+  let tw13a : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw12 with simCore := sc13a, durableSqlWorld := snapOf sc13a }
+  have hs13a : WStep tw12 tw13a := ConcreteTcbStep.effectStep tw12 (.Dispatch (we wcF2)) dDF2 none (snapOf sc13a)
+    hCr hPb hDF2 (by rw [hSb]; exact eval_current_capture_none_of_not_pause hM13a 1#u64 wRecSt (fun op h => by cases h; exact Or.inl (fun he => by cases he))) hM13a.up rfl
   rcases eval_worker_install_fence_start_ok hM13a
       (w_deny_of_all (by simp [wv13a]) (by simp [wv13a]) (by simp [wv13a]) (by simp [wv13a]))
       (by simp [wv13a, SmallView]) (w_nre_of_check (by simp [wv13a]))
       1#u64 3#u64 0#u64 wRecSt { epoch := 2#u64, terminal := false } (wl 20#u64)
       rfl rfl rfl rfl rfl (by change 2 ≤ 3; decide) rfl rfl rfl rfl rfl with ⟨dWF2, hWF2, hMWF2'⟩
   have hM13b : Matches dWF2.next (wv13b vSn1) := w_mcast hMWF2'
-  let tw13b : ConcreteTcbWorld Nat CoreWorld := { tw13a with core := { tw13a.core with coreWorld := dWF2.next, record := wRecSt }, durableSqlWorld := dWF2.next }
-  have hs13b : WStep tw13a tw13b := ConcreteTcbStep.workerInstallFence tw13a (we wcF2) 3#u64 false dWF2 wRecSt dWF2.next hCr (by rw [hSb]) hWF2
+  let sc13b : ConcreteWorld := { tw13a.simCore with coreWorld := dWF2.next, record := wRecSt }
+  let tw13b : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw13a with simCore := sc13b, durableSqlWorld := snapOf sc13b }
+  have hs13b : WStep tw13a tw13b := ConcreteTcbStep.workerInstallFence tw13a (we wcF2) 3#u64 false dWF2 wRecSt (snapOf sc13b) hCr hPb (by rw [hSb]) hWF2
     (by rw [hSb]; exact sb_get_of_matches hM13b 1#u64 wRecSt rfl) hM13b.up rfl
   rcases eval_receipt_succeeded_ok hM13b
       (w_deny_of_all (by simp [wv13b]) (by simp [wv13b]) (by simp [wv13b]) (by simp [wv13b]))
@@ -8570,9 +9403,10 @@ private theorem w_trace_part2
       (eval_cmd_res_present_fence hM13b 1#u64 3#u64 false { epoch := 3#u64, terminal := false } rfl (by decide) (Or.inl rfl))
       (fun _ _ _ _ h => by cases h) (w_nre_of_check (by simp [wv13b])) with ⟨dRF2, hRF2, hMRF2'⟩
   have hM13 : Matches dRF2.next (wv13 vSn1) := w_mcast hMRF2'
-  let tw13 : ConcreteTcbWorld Nat CoreWorld := { tw13b with core := { tw13b.core with coreWorld := dRF2.next, handoff := none }, durableSqlWorld := dRF2.next }
-  have hs13c : WStep tw13b tw13 := ConcreteTcbStep.effectStep tw13b (.Receipt (we wcF2) (.Succeeded 6#u64)) dRF2 none dRF2.next
-    hCr hRF2 (by rw [hSb]; exact eval_current_capture_none_of_not_pause hM13 1#u64 wRecSt (fun op h => by cases h; exact Or.inl (fun he => by cases he))) hM13.up rfl
+  let sc13 : ConcreteWorld := { tw13b.simCore with coreWorld := dRF2.next, handoff := none }
+  let tw13 : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw13b with simCore := sc13, durableSqlWorld := snapOf sc13 }
+  have hs13c : WStep tw13b tw13 := ConcreteTcbStep.effectStep tw13b (.Receipt (we wcF2) (.Succeeded 6#u64)) dRF2 none (snapOf sc13)
+    hCr hPb hRF2 (by rw [hSb]; exact eval_current_capture_none_of_not_pause hM13 1#u64 wRecSt (fun op h => by cases h; exact Or.inl (fun he => by cases he))) hM13.up rfl
   -- M14: ReserveStartup
   rcases eval_sched_reserve_startup_ok hM13 (by simp [wv13, SmallView])
       1#u64 20#u64 wRecSt wOpResume wPlRes 3#u64 3#u64
@@ -8582,8 +9416,9 @@ private theorem w_trace_part2
   have hVStop2 : vStop2.val = [2#u64, 1#u64] := by rw [hVStop2']; change listInsertUnique u64Eqb [1#u64] 2#u64 = [2#u64, 1#u64]; rfl
   have hVClose2 : vClose2.val = [2#u64, 1#u64] := by rw [hVClose2']; change listInsertUnique u64Eqb [1#u64] 2#u64 = [2#u64, 1#u64]; rfl
   have hM14 : Matches dRSU.next (wv14 vSn1 vStop2 vClose2) := w_mcast hMRSU'
-  let tw14 : ConcreteTcbWorld Nat CoreWorld := { tw13 with core := { tw13.core with coreWorld := dRSU.next }, durableSqlWorld := dRSU.next }
-  have hs14 : WStep tw13 tw14 := ConcreteTcbStep.schedulerStep tw13 (.ReserveStartup { sandbox := 1#u64, operation := 20#u64 }) dRSU dRSU.next hCr hRSU hM14.up rfl
+  let sc14 : ConcreteWorld := { tw13.simCore with coreWorld := dRSU.next }
+  let tw14 : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw13 with simCore := sc14, durableSqlWorld := snapOf sc14 }
+  have hs14 : WStep tw13 tw14 := ConcreteTcbStep.schedulerStep tw13 (.ReserveStartup { sandbox := 1#u64, operation := 20#u64 }) dRSU (snapOf sc14) hCr hPb hRSU hM14.up rfl
   -- M15: DispatchPrepare
   rcases eval_sched_dispatch_prepare_ok hM14
       (w_deny_of_all (by simp [wv14]) (by simp [wv14]) (by simp [wv14]) (by simp [wv14]))
@@ -8592,8 +9427,9 @@ private theorem w_trace_part2
       rfl rfl rfl rfl rfl rfl rfl rfl rfl ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
       rfl ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩ rfl rfl rfl rfl rfl with ⟨dDP, hDP, hMDP'⟩
   have hM15 : Matches dDP.next (wv15 vSn1 vStop2 vClose2) := w_mcast hMDP'
-  let tw15 : ConcreteTcbWorld Nat CoreWorld := { tw14 with core := { tw14.core with coreWorld := dDP.next }, durableSqlWorld := dDP.next }
-  have hs15 : WStep tw14 tw15 := ConcreteTcbStep.schedulerStep tw14 (.DispatchPrepare 1#u64 2#u64 2#u64) dDP dDP.next hCr hDP hM15.up rfl
+  let sc15 : ConcreteWorld := { tw14.simCore with coreWorld := dDP.next }
+  let tw15 : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw14 with simCore := sc15, durableSqlWorld := snapOf sc15 }
+  have hs15 : WStep tw14 tw15 := ConcreteTcbStep.schedulerStep tw14 (.DispatchPrepare 1#u64 2#u64 2#u64) dDP (snapOf sc15) hCr hPb hDP hM15.up rfl
   -- M16: Prep1 (auto-enqueues Net1, Act1, Fp1)
   rcases eval_dispatch_non_commit_ok hM15
       (w_deny_of_all (by simp [wv15]) (by simp [wv15]) (by simp [wv15]) (by simp [wv15]))
@@ -8603,15 +9439,16 @@ private theorem w_trace_part2
       (eval_capture_allowed_non_cap (we wcPr1) ⟨(fun _ _ _ _ h => by cases h), (fun _ _ _ _ _ _ _ h => by cases h), (fun _ _ _ _ _ h => by cases h)⟩)
       (w_nre_of_check (by simp [wv15])) with ⟨dDPr, hDPr, hMDPr'⟩
   have hM16a : Matches dDPr.next (wv16a vSn1 vStop2 vClose2) := w_mcast hMDPr'
-  let tw16a : ConcreteTcbWorld Nat CoreWorld := { tw15 with core := { tw15.core with coreWorld := dDPr.next, handoff := none }, durableSqlWorld := dDPr.next }
-  have hs16a : WStep tw15 tw16a := ConcreteTcbStep.effectStep tw15 (.Dispatch (we wcPr1)) dDPr none dDPr.next
-    hCr hDPr (by rw [hSb]; exact eval_current_capture_none_of_not_pause hM16a 1#u64 wRecSt (fun op h => by cases h; exact Or.inl (fun he => by cases he))) hM16a.up rfl
+  let sc16a : ConcreteWorld := { tw15.simCore with coreWorld := dDPr.next, handoff := none }
+  let tw16a : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw15 with simCore := sc16a, durableSqlWorld := snapOf sc16a }
+  have hs16a : WStep tw15 tw16a := ConcreteTcbStep.effectStep tw15 (.Dispatch (we wcPr1)) dDPr none (snapOf sc16a)
+    hCr hPb hDPr (by rw [hSb]; exact eval_current_capture_none_of_not_pause hM16a 1#u64 wRecSt (fun op h => by cases h; exact Or.inl (fun he => by cases he))) hM16a.up rfl
   rcases eval_worker_prepare_ok hM16a
       (w_deny_of_all (by simp [wv16a]) (by simp [wv16a]) (by simp [wv16a]) (by simp [wv16a]))
       (by simp [wv16a, SmallView]) (w_nre_of_check (by simp [wv16a]))
       1#u64 3#u64 2#u64 2#u64 2#u64 wCapSrc 0#u64 wRecSt wOpResume (wPlResS vStop2 vClose2) wSnap1Dur
       (wIdx1 vSn1) (wl 20#u64)
-      rfl rfl rfl rfl rfl rfl (by simp [denyAllAuth, wRecSt]) (by simp [denyAllAuth, wRecSt])
+      rfl rfl rfl rfl rfl rfl (by simp [denyAllAuth]) (by simp [denyAllAuth])
       rfl rfl rfl rfl rfl ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩ rfl rfl rfl rfl ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
       rfl (by change ([1#u64] : List CoreVmId).length ≤ 8; decide) (by change ([1#u64] : List CoreNetSlotId).length ≤ 8; decide)
       rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl
@@ -8620,9 +9457,10 @@ private theorem w_trace_part2
   have hVVm2 : vVm2.val = [2#u64, 1#u64] := by rw [hVVm2']; change listInsertUnique u64Eqb [1#u64] 2#u64 = [2#u64, 1#u64]; rfl
   have hVSl2 : vSl2.val = [2#u64, 1#u64] := by rw [hVSl2']; change listInsertUnique u64Eqb [1#u64] 2#u64 = [2#u64, 1#u64]; rfl
   have hM16b : Matches dWPr.next (wv16b vSn1 vVm2 vSl2 vStop2 vClose2) := w_mcast hMWPr'
-  let tw16b : ConcreteTcbWorld Nat CoreWorld := { tw16a with core := { tw16a.core with coreWorld := dWPr.next, record := wRecPr }, durableSqlWorld := dWPr.next }
-  have hs16b : WStep tw16a tw16b := ConcreteTcbStep.workerPrepareVm tw16a (we wcPr1) 3#u64 2#u64 2#u64 2#u64 (some wCapSrc) dWPr wRecPr dWPr.next
-    hCr (by rw [hSb]) (fun _ => by change tw11.core.claim.activation = none; rw [hCl]) hWPr (by rw [hSb]; exact sb_get_of_matches hM16b 1#u64 wRecPr rfl) hM16b.up rfl
+  let sc16b : ConcreteWorld := { tw16a.simCore with coreWorld := dWPr.next, record := wRecPr }
+  let tw16b : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw16a with simCore := sc16b, durableSqlWorld := snapOf sc16b }
+  have hs16b : WStep tw16a tw16b := ConcreteTcbStep.workerPrepareVm tw16a (we wcPr1) 3#u64 2#u64 2#u64 2#u64 (some wCapSrc) dWPr wRecPr (snapOf sc16b)
+    hCr hPb (by rw [hSb]) (fun _ => by change tw11.simCore.claim.activation = none; rw [hCl]) hWPr (by rw [hSb]; exact sb_get_of_matches hM16b 1#u64 wRecPr rfl) hM16b.up rfl
   rcases eval_receipt_succeeded_ok hM16b
       (w_deny_of_all (by simp [wv16b]) (by simp [wv16b]) (by simp [wv16b]) (by simp [wv16b]))
       (by simp [wv16b, SmallView]) (we wcPr1) (by simp [denyAllEff, denyAllCmd]) 7#u64
@@ -8631,9 +9469,10 @@ private theorem w_trace_part2
         rfl rfl rfl rfl (fun h => by cases h) rfl rfl rfl rfl)
       (fun _ _ _ _ h => by cases h) (w_nre_of_check (by simp [wv16b])) with ⟨dRPr, hRPr, hMRPr'⟩
   have hM16 : Matches dRPr.next (wv16 vSn1 vVm2 vSl2 vStop2 vClose2) := w_mcast hMRPr'
-  let tw16 : ConcreteTcbWorld Nat CoreWorld := { tw16b with core := { tw16b.core with coreWorld := dRPr.next, handoff := none }, durableSqlWorld := dRPr.next }
-  have hs16c : WStep tw16b tw16 := ConcreteTcbStep.effectStep tw16b (.Receipt (we wcPr1) (.Succeeded 7#u64)) dRPr none dRPr.next
-    hCr hRPr (by rw [hSb]; exact eval_current_capture_none_of_not_pause hM16 1#u64 wRecPr (fun op h => by cases h; exact Or.inl (fun he => by cases he))) hM16.up rfl
+  let sc16 : ConcreteWorld := { tw16b.simCore with coreWorld := dRPr.next, handoff := none }
+  let tw16 : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw16b with simCore := sc16, durableSqlWorld := snapOf sc16 }
+  have hs16c : WStep tw16b tw16 := ConcreteTcbStep.effectStep tw16b (.Receipt (we wcPr1) (.Succeeded 7#u64)) dRPr none (snapOf sc16)
+    hCr hPb hRPr (by rw [hSb]; exact eval_current_capture_none_of_not_pause hM16 1#u64 wRecPr (fun op h => by cases h; exact Or.inl (fun he => by cases he))) hM16.up rfl
   -- M17: Net1
   have hD16 : DenyAllView (wv16 vSn1 vVm2 vSl2 vStop2 vClose2) := w_deny_of_all (by simp [wv16]) (by simp [wv16]) (by simp [wv16]) (by simp [wv16])
   rcases eval_dispatch_non_commit_ok hM16 hD16 (by simp [wv16, SmallView])
@@ -8642,26 +9481,29 @@ private theorem w_trace_part2
       (eval_capture_allowed_non_cap (we wcNet1) ⟨(fun _ _ _ _ h => by cases h), (fun _ _ _ _ _ _ _ h => by cases h), (fun _ _ _ _ _ h => by cases h)⟩)
       (w_nre_of_check (by simp [wv16])) with ⟨dDNet, hDNet, hMDNet'⟩
   have hM17a : Matches dDNet.next (wv17a vSn1 vVm2 vSl2 vStop2 vClose2) := w_mcast hMDNet'
-  let tw17a : ConcreteTcbWorld Nat CoreWorld := { tw16 with core := { tw16.core with coreWorld := dDNet.next, handoff := none }, durableSqlWorld := dDNet.next }
-  have hs17a : WStep tw16 tw17a := ConcreteTcbStep.effectStep tw16 (.Dispatch (we wcNet1)) dDNet none dDNet.next
-    hCr hDNet (by rw [hSb]; exact eval_current_capture_none_of_not_pause hM17a 1#u64 wRecPr (fun op h => by cases h; exact Or.inl (fun he => by cases he))) hM17a.up rfl
+  let sc17a : ConcreteWorld := { tw16.simCore with coreWorld := dDNet.next, handoff := none }
+  let tw17a : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw16 with simCore := sc17a, durableSqlWorld := snapOf sc17a }
+  have hs17a : WStep tw16 tw17a := ConcreteTcbStep.effectStep tw16 (.Dispatch (we wcNet1)) dDNet none (snapOf sc17a)
+    hCr hPb hDNet (by rw [hSb]; exact eval_current_capture_none_of_not_pause hM17a 1#u64 wRecPr (fun op h => by cases h; exact Or.inl (fun he => by cases he))) hM17a.up rfl
   rcases eval_worker_net_ok hM17a (w_deny_of_all (by simp [wv17a]) (by simp [wv17a]) (by simp [wv17a]) (by simp [wv17a]))
       (by simp [wv17a, SmallView]) (w_nre_of_check (by simp [wv17a]))
       1#u64 3#u64 2#u64 2#u64 2#u64 0#u64 wRecPr wSl2Raw (wIdx2 vSn1 vVm2 vSl2) (wl 20#u64)
       rfl rfl rfl rfl rfl rfl rfl rfl rfl ⟨rfl, rfl, rfl, rfl, rfl⟩ rfl rfl
-      (by simp [wIdx2, hVSl2, listContains, u64Eqb])
+      (by simp [hVSl2, listContains, u64Eqb])
       rfl rfl rfl rfl with ⟨dWNet, hWNet, hMWNet'⟩
   have hM17b : Matches dWNet.next (wv17b vSn1 vVm2 vSl2 vStop2 vClose2) := w_mcast hMWNet'
-  let tw17b : ConcreteTcbWorld Nat CoreWorld := { tw17a with core := { tw17a.core with coreWorld := dWNet.next }, durableSqlWorld := dWNet.next }
-  have hs17b : WStep tw17a tw17b := ConcreteTcbStep.workerConfigureNetwork tw17a (we wcNet1) 3#u64 2#u64 2#u64 2#u64 .DenyAll dWNet dWNet.next hCr (by rw [hSb]) hWNet hM17b.up rfl
+  let sc17b : ConcreteWorld := { tw17a.simCore with coreWorld := dWNet.next }
+  let tw17b : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw17a with simCore := sc17b, durableSqlWorld := snapOf sc17b }
+  have hs17b : WStep tw17a tw17b := ConcreteTcbStep.workerConfigureNetwork tw17a (we wcNet1) 3#u64 2#u64 2#u64 2#u64 .DenyAll dWNet (snapOf sc17b) hCr hPb (by rw [hSb]) hWNet hM17b.up rfl
   rcases eval_receipt_succeeded_ok hM17b (w_deny_of_all (by simp [wv17b]) (by simp [wv17b]) (by simp [wv17b]) (by simp [wv17b]))
       (by simp [wv17b, SmallView]) (we wcNet1) (by simp [denyAllEff, denyAllCmd]) 8#u64 rfl rfl (wl 20#u64) rfl rfl
       (eval_cmd_res_present_net hM17b 1#u64 3#u64 2#u64 2#u64 2#u64 wSl2Cfg rfl rfl rfl rfl rfl rfl)
       (fun _ _ _ _ h => by cases h) (w_nre_of_check (by simp [wv17b])) with ⟨dRNet, hRNet, hMRNet'⟩
   have hM17 : Matches dRNet.next (wv17 vSn1 vVm2 vSl2 vStop2 vClose2) := w_mcast hMRNet'
-  let tw17 : ConcreteTcbWorld Nat CoreWorld := { tw17b with core := { tw17b.core with coreWorld := dRNet.next, handoff := none }, durableSqlWorld := dRNet.next }
-  have hs17c : WStep tw17b tw17 := ConcreteTcbStep.effectStep tw17b (.Receipt (we wcNet1) (.Succeeded 8#u64)) dRNet none dRNet.next
-    hCr hRNet (by rw [hSb]; exact eval_current_capture_none_of_not_pause hM17 1#u64 wRecPr (fun op h => by cases h; exact Or.inl (fun he => by cases he))) hM17.up rfl
+  let sc17 : ConcreteWorld := { tw17b.simCore with coreWorld := dRNet.next, handoff := none }
+  let tw17 : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw17b with simCore := sc17, durableSqlWorld := snapOf sc17 }
+  have hs17c : WStep tw17b tw17 := ConcreteTcbStep.effectStep tw17b (.Receipt (we wcNet1) (.Succeeded 8#u64)) dRNet none (snapOf sc17)
+    hCr hPb hRNet (by rw [hSb]; exact eval_current_capture_none_of_not_pause hM17 1#u64 wRecPr (fun op h => by cases h; exact Or.inl (fun he => by cases he))) hM17.up rfl
   -- M18: Fp1
   rcases eval_dispatch_non_commit_ok hM17 (w_deny_of_all (by simp [wv17]) (by simp [wv17]) (by simp [wv17]) (by simp [wv17]))
       (by simp [wv17, SmallView]) (we wcFp1) (by simp [denyAllEff, denyAllCmd]) rfl
@@ -8670,24 +9512,27 @@ private theorem w_trace_part2
       (eval_capture_allowed_non_cap (we wcFp1) ⟨(fun _ _ _ _ h => by cases h), (fun _ _ _ _ _ _ _ h => by cases h), (fun _ _ _ _ _ h => by cases h)⟩)
       (w_nre_of_check (by simp [wv17])) with ⟨dDFp, hDFp, hMDFp'⟩
   have hM18a : Matches dDFp.next (wv18a vSn1 vVm2 vSl2 vStop2 vClose2) := w_mcast hMDFp'
-  let tw18a : ConcreteTcbWorld Nat CoreWorld := { tw17 with core := { tw17.core with coreWorld := dDFp.next, handoff := none }, durableSqlWorld := dDFp.next }
-  have hs18a : WStep tw17 tw18a := ConcreteTcbStep.effectStep tw17 (.Dispatch (we wcFp1)) dDFp none dDFp.next
-    hCr hDFp (by rw [hSb]; exact eval_current_capture_none_of_not_pause hM18a 1#u64 wRecPr (fun op h => by cases h; exact Or.inl (fun he => by cases he))) hM18a.up rfl
+  let sc18a : ConcreteWorld := { tw17.simCore with coreWorld := dDFp.next, handoff := none }
+  let tw18a : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw17 with simCore := sc18a, durableSqlWorld := snapOf sc18a }
+  have hs18a : WStep tw17 tw18a := ConcreteTcbStep.effectStep tw17 (.Dispatch (we wcFp1)) dDFp none (snapOf sc18a)
+    hCr hPb hDFp (by rw [hSb]; exact eval_current_capture_none_of_not_pause hM18a 1#u64 wRecPr (fun op h => by cases h; exact Or.inl (fun he => by cases he))) hM18a.up rfl
   rcases eval_worker_fpol_ok hM18a (w_deny_of_all (by simp [wv18a]) (by simp [wv18a]) (by simp [wv18a]) (by simp [wv18a]))
       (by simp [wv18a, SmallView]) (w_nre_of_check (by simp [wv18a]))
       1#u64 3#u64 2#u64 1#u64 { digest := 1#u64 } 0#u64 wRecPr (wl 20#u64)
       rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl with ⟨dWFp, hWFp, hMWFp'⟩
   have hM18b : Matches dWFp.next (wv18b vSn1 vVm2 vSl2 vStop2 vClose2) := w_mcast hMWFp'
-  let tw18b : ConcreteTcbWorld Nat CoreWorld := { tw18a with core := { tw18a.core with coreWorld := dWFp.next }, durableSqlWorld := dWFp.next }
-  have hs18b : WStep tw18a tw18b := ConcreteTcbStep.workerApplyFilePolicy tw18a (we wcFp1) 3#u64 2#u64 1#u64 { digest := 1#u64 } dWFp dWFp.next hCr (by rw [hSb]) hWFp hM18b.up rfl
+  let sc18b : ConcreteWorld := { tw18a.simCore with coreWorld := dWFp.next }
+  let tw18b : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw18a with simCore := sc18b, durableSqlWorld := snapOf sc18b }
+  have hs18b : WStep tw18a tw18b := ConcreteTcbStep.workerApplyFilePolicy tw18a (we wcFp1) 3#u64 2#u64 1#u64 { digest := 1#u64 } dWFp (snapOf sc18b) hCr hPb (by rw [hSb]) hWFp hM18b.up rfl
   rcases eval_receipt_succeeded_ok hM18b (w_deny_of_all (by simp [wv18b]) (by simp [wv18b]) (by simp [wv18b]) (by simp [wv18b]))
       (by simp [wv18b, SmallView]) (we wcFp1) (by simp [denyAllEff, denyAllCmd]) 9#u64 rfl rfl (wl 20#u64) rfl rfl
       (eval_cmd_res_present_fpol hM18b 1#u64 3#u64 2#u64 1#u64 { digest := 1#u64 } wFp2 rfl rfl (by decide) rfl rfl)
       (fun _ _ _ _ h => by cases h) (w_nre_of_check (by simp [wv18b])) with ⟨dRFp, hRFp, hMRFp'⟩
   have hM18 : Matches dRFp.next (wv18 vSn1 vVm2 vSl2 vStop2 vClose2) := w_mcast hMRFp'
-  let tw18 : ConcreteTcbWorld Nat CoreWorld := { tw18b with core := { tw18b.core with coreWorld := dRFp.next, handoff := none }, durableSqlWorld := dRFp.next }
-  have hs18c : WStep tw18b tw18 := ConcreteTcbStep.effectStep tw18b (.Receipt (we wcFp1) (.Succeeded 9#u64)) dRFp none dRFp.next
-    hCr hRFp (by rw [hSb]; exact eval_current_capture_none_of_not_pause hM18 1#u64 wRecPr (fun op h => by cases h; exact Or.inl (fun he => by cases he))) hM18.up rfl
+  let sc18 : ConcreteWorld := { tw18b.simCore with coreWorld := dRFp.next, handoff := none }
+  let tw18 : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw18b with simCore := sc18, durableSqlWorld := snapOf sc18 }
+  have hs18c : WStep tw18b tw18 := ConcreteTcbStep.effectStep tw18b (.Receipt (we wcFp1) (.Succeeded 9#u64)) dRFp none (snapOf sc18)
+    hCr hPb hRFp (by rw [hSb]; exact eval_current_capture_none_of_not_pause hM18 1#u64 wRecPr (fun op h => by cases h; exact Or.inl (fun he => by cases he))) hM18.up rfl
   -- M19: Act1 (S-C2 + S-C6!)
   rcases eval_dispatch_non_commit_ok hM18 (w_deny_of_all (by simp [wv18]) (by simp [wv18]) (by simp [wv18]) (by simp [wv18]))
       (by simp [wv18, SmallView]) (we wcAct1) (by simp [denyAllEff, denyAllCmd]) rfl
@@ -8696,31 +9541,33 @@ private theorem w_trace_part2
       (eval_capture_allowed_non_cap (we wcAct1) ⟨(fun _ _ _ _ h => by cases h), (fun _ _ _ _ _ _ _ h => by cases h), (fun _ _ _ _ _ h => by cases h)⟩)
       (w_nre_of_check (by simp [wv18])) with ⟨dDAct, hDAct, hMDAct'⟩
   have hM19a : Matches dDAct.next (wv19a vSn1 vVm2 vSl2 vStop2 vClose2) := w_mcast hMDAct'
-  let tw19a : ConcreteTcbWorld Nat CoreWorld := { tw18 with core := { tw18.core with coreWorld := dDAct.next, handoff := none }, durableSqlWorld := dDAct.next }
-  have hs19a : WStep tw18 tw19a := ConcreteTcbStep.effectStep tw18 (.Dispatch (we wcAct1)) dDAct none dDAct.next
-    hCr hDAct (by rw [hSb]; exact eval_current_capture_none_of_not_pause hM19a 1#u64 wRecPr (fun op h => by cases h; exact Or.inl (fun he => by cases he))) hM19a.up rfl
+  let sc19a : ConcreteWorld := { tw18.simCore with coreWorld := dDAct.next, handoff := none }
+  let tw19a : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw18 with simCore := sc19a, durableSqlWorld := snapOf sc19a }
+  have hs19a : WStep tw18 tw19a := ConcreteTcbStep.effectStep tw18 (.Dispatch (we wcAct1)) dDAct none (snapOf sc19a)
+    hCr hPb hDAct (by rw [hSb]; exact eval_current_capture_none_of_not_pause hM19a 1#u64 wRecPr (fun op h => by cases h; exact Or.inl (fun he => by cases he))) hM19a.up rfl
   rcases eval_worker_activate_ok hM19a (w_deny_of_all (by simp [wv19a]) (by simp [wv19a]) (by simp [wv19a]) (by simp [wv19a]))
       (by simp [wv19a, SmallView]) (w_nre_of_check (by simp [wv19a]))
       1#u64 3#u64 2#u64 2#u64 2#u64 0#u64 wRecPr wVm2Prep wSl2Cfg (wIdx2 vSn1 vVm2 vSl2) (wl 20#u64)
       rfl rfl rfl rfl rfl rfl rfl rfl ⟨rfl, rfl, rfl, rfl⟩ rfl ⟨rfl, rfl⟩ rfl rfl
-      (by simp [wIdx2, hVVm2, listContains, u64Eqb])
+      (by simp [hVVm2, listContains, u64Eqb])
       (fun vi hv => by
-        simp [wIdx2, hVVm2] at hv
+        simp [hVVm2] at hv
         rcases hv with rfl | rfl
         · exact ⟨wVm2Prep, rfl, (fun h => by cases h)⟩
-        · exact ⟨wVm1St, rfl, (fun h => by cases h)⟩)
+        · exact ⟨wVm1Recl, rfl, (fun h => by cases h)⟩)
       rfl rfl rfl rfl with ⟨dWAct, hWAct, hMWAct'⟩
   have hM19b : Matches dWAct.next (wv19b vSn1 vVm2 vSl2 vStop2 vClose2) := w_mcast hMWAct'
-  let tw19b : ConcreteTcbWorld Nat CoreWorld :=
-    { tw19a with core := { tw19a.core with coreWorld := dWAct.next, claim := { tw19a.core.claim with activation := some wActivateAction }, dataDigest := 42 }, durableSqlWorld := dWAct.next }
+  let sc19b : ConcreteWorld :=
+    { tw19a.simCore with coreWorld := dWAct.next, claim := { tw19a.simCore.claim with activation := some wActivateAction }, dataDigest := 42 }
+  let tw19b : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw19a with simCore := sc19b, durableSqlWorld := snapOf sc19b }
   have hs19b : WStep tw19a tw19b := ConcreteTcbStep.workerActivateResumeVm tw19a (we wcAct1) 3#u64 2#u64 2#u64 dWAct
-    wCapSrc 42 2 wActivateAction 1#u64 3#u64 2#u64 dWAct.next hCr rfl rfl (by rw [hSb]) rfl
+    wCapSrc 42 2 wActivateAction 1#u64 3#u64 2#u64 (snapOf sc19b) hCr hPb rfl rfl (by rw [hSb]) rfl
     (by change Extracted.SandproofControllerService.controller.lifecycle_inbox.source_work.restore.decide_activation_claim
-          tw11.core.claim wActivateAction = ok .RecordNew
+          tw11.simCore.claim wActivateAction = ok .RecordNew
         rw [hCl]
         simp [Extracted.SandproofControllerService.controller.lifecycle_inbox.source_work.restore.decide_activation_claim,
           sandbox_controller_core.model.EffectId.command,
-          wClaim0, wActivateAction, bind_tc_ok])
+          wActivateAction, bind_tc_ok])
     hWAct ⟨rfl, rfl⟩ ⟨rfl, rfl⟩ ⟨rfl, rfl⟩ hM19b.up rfl
   have hD19b : DenyAllView (wv19b vSn1 vVm2 vSl2 vStop2 vClose2) := w_deny_of_all (by simp [wv19b]) (by simp [wv19b]) (by simp [wv19b]) (by simp [wv19b])
   rcases eval_receipt_succeeded_ok hM19b hD19b (by simp [wv19b, SmallView])
@@ -8729,20 +9576,21 @@ private theorem w_trace_part2
         { sandbox := 1#u64, operation := 20#u64 } (wPlResS vStop2 vClose2) rfl rfl rfl rfl rfl rfl rfl rfl)
       (fun s _ _ _ h => by cases h; exact ⟨wRecPr, rfl, rfl⟩) (w_nre_of_check (by simp [wv19b])) with ⟨dRAct, hRAct, hMRAct'⟩
   have hM19 : Matches dRAct.next (wv19 vSn1 vVm2 vSl2 vStop2 vClose2) := w_mcast hMRAct'
-  let tw19 : ConcreteTcbWorld Nat CoreWorld := { tw19b with core := { tw19b.core with coreWorld := dRAct.next, handoff := none }, durableSqlWorld := dRAct.next }
-  have hs19c : WStep tw19b tw19 := ConcreteTcbStep.effectStep tw19b (.Receipt (we wcAct1) (.Succeeded 10#u64)) dRAct none dRAct.next
-    hCr hRAct (by rw [hSb]; exact eval_current_capture_none_of_not_pause hM19 1#u64 wRecPr (fun op h => by cases h; exact Or.inl (fun he => by cases he))) hM19.up rfl
+  let sc19 : ConcreteWorld := { tw19b.simCore with coreWorld := dRAct.next, handoff := none }
+  let tw19 : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw19b with simCore := sc19, durableSqlWorld := snapOf sc19 }
+  have hs19c : WStep tw19b tw19 := ConcreteTcbStep.effectStep tw19b (.Receipt (we wcAct1) (.Succeeded 10#u64)) dRAct none (snapOf sc19)
+    hCr hPb hRAct (by rw [hSb]; exact eval_current_capture_none_of_not_pause hM19 1#u64 wRecPr (fun op h => by cases h; exact Or.inl (fun he => by cases he))) hM19.up rfl
   -- M20: publishRunning
   have hD19 : DenyAllView (wv19 vSn1 vVm2 vSl2 vStop2 vClose2) := w_deny_of_all (by simp [wv19]) (by simp [wv19]) (by simp [wv19]) (by simp [wv19])
   rcases eval_pub_running_ok hM19 hD19 (by simp [wv19, SmallView])
       1#u64 wRecPr wOpResume wOpLedRes 2#u64 2#u64 wVm2Exec wSl2Cfg wFp2 (wIdx2 vSn1 vVm2 vSl2)
-      rfl rfl rfl rfl rfl (by simp [denyAllAuth, wRecPr, wRecSt, wRecPd]) (by simp [denyAllAuth, wRecPr, wRecSt, wRecPd])
+      rfl rfl rfl rfl rfl (by simp [denyAllAuth]) (by simp [denyAllAuth])
       rfl rfl rfl ⟨rfl, rfl, rfl, rfl⟩ rfl ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩ rfl
       (fun si hs => by
-        simp [wIdx2, hVSl2] at hs
+        simp [hVSl2] at hs
         rcases hs with rfl | rfl
         · exact ⟨wSl2Cfg, rfl, rfl⟩
-        · exact ⟨wSl1Off, rfl, rfl⟩)
+        · exact ⟨wSl1Recl, rfl, rfl⟩)
       rfl rfl
       (effect_succeeded_eval hM19 hD19 wcF2 (by simp [denyAllCmd]) (wlOk 20#u64 6#u64) rfl 6#u64 rfl)
       (effect_succeeded_eval hM19 hD19 wcPr1 (by simp [denyAllCmd]) (wlOk 20#u64 7#u64) rfl 7#u64 rfl)
@@ -8751,9 +9599,9 @@ private theorem w_trace_part2
       (effect_succeeded_eval hM19 hD19 wcFp1 (by simp [denyAllCmd]) (wlOk 20#u64 9#u64) rfl 9#u64 rfl)
       rfl rfl ⟨rfl, rfl, rfl⟩ (fun _ _ _ h => by cases h) rfl with ⟨dPubR, hPubR, hMPubR'⟩
   have hM20 : Matches dPubR.next (wv20 vSn1 vVm2 vSl2 vStop2 vClose2) := w_mcast hMPubR'
-  let tw20 : ConcreteTcbWorld Nat CoreWorld :=
-    { tw19 with core := { tw19.core with coreWorld := dPubR.next, record := wRecRun2, sessionPhase := .Running }, durableSqlWorld := dPubR.next }
-  have hs20 : WStep tw19 tw20 := ConcreteTcbStep.publishRunning tw19 dPubR wRecRun2 dPubR.next hCr (by rw [hSb]; exact hPubR)
+  let sc20 : ConcreteWorld := { tw19.simCore with coreWorld := dPubR.next, record := wRecRun2, sessionPhase := .Running }
+  let tw20 : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw19 with simCore := sc20, durableSqlWorld := snapOf sc20 }
+  have hs20 : WStep tw19 tw20 := ConcreteTcbStep.publishRunning tw19 dPubR wRecRun2 (snapOf sc20) hCr hPb (by rw [hSb]; exact hPubR)
     (by rw [hSb]; exact sb_get_of_matches hM20 1#u64 wRecRun2 rfl) hM20.up rfl
   have hStar : WStar tw11 tw20 :=
     w_star_trans (w_step_trans hs12) <|
@@ -8766,73 +9614,78 @@ private theorem w_trace_part2
     w_star_trans (w_step_trans hs19a) <| w_star_trans (w_step_trans hs19b) <| w_star_trans (w_step_trans hs19c) <|
     w_step_trans hs20
   exact ⟨vVm2, vSl2, vStop2, vClose2, tw20, hVVm2, hVSl2, hVStop2, hVClose2, hM20, hStar,
-    hSb, rfl, rfl, hPr, (by dsimp only [tw20, tw19, tw19b, tw19a, tw18, tw18b, tw18a, tw17, tw17b, tw17a, tw16, tw16b, tw16a, tw15, tw14, tw13, tw13b, tw13a, tw12]; rw [hCl]), hRd, rfl, hOp, hMp, hSa, rfl, hCv, hCf, hDv, hCr, hEe, hUe, rfl, hSd, hUn, hRs, rfl, hAw⟩
+    hSb, rfl, rfl, hHs, hPr,
+    (by dsimp only [tw20, sc20, tw19, sc19, tw19b, sc19b, tw19a, sc19a, tw18, sc18, tw18b, sc18b, tw18a, sc18a, tw17, sc17, tw17b, sc17b, tw17a, sc17a, tw16, sc16, tw16b, sc16b, tw16a, sc16a, tw15, sc15, tw14, sc14, tw13, sc13, tw13b, sc13b, tw13a, sc13a, tw12, sc12]; rw [hCl]),
+    hRd, rfl, hOp, hMp, hSa, rfl, hCv, hCf, hDv, hCr, hEe, hUe, rfl, hSd, hUn, hRs, rfl, hAw, hPb⟩
 
 private theorem w_trace_part3
-    (vSn1 : alloc.vec.Vec CoreSnapshotId) (hVSn1 : vSn1.val = [101#u64])
+    (vSn1 : alloc.vec.Vec CoreSnapshotId) (_hVSn1 : vSn1.val = [101#u64])
     (vVm2 : alloc.vec.Vec CoreVmId) (hVVm2 : vVm2.val = [2#u64, 1#u64])
     (vSl2 : alloc.vec.Vec CoreNetSlotId) (hVSl2 : vSl2.val = [2#u64, 1#u64])
-    (vStop2 : alloc.vec.Vec CoreVmId) (hVStop2 : vStop2.val = [2#u64, 1#u64])
-    (vClose2 : alloc.vec.Vec CoreNetSlotId) (hVClose2 : vClose2.val = [2#u64, 1#u64])
-    (tw20 : ConcreteTcbWorld Nat CoreWorld) (hM20 : Matches tw20.core.coreWorld (wv20 vSn1 vVm2 vSl2 vStop2 vClose2))
-    (hSb : tw20.core.sandboxId = 1#u64) (hRec : tw20.core.record = wRecRun2)
-    (hHo : tw20.core.handoff = none) (hPr : tw20.core.promote = wPromoteIdle)
-    (hCl : tw20.core.claim = { wClaim0 with activation := some wActivateAction, material_use := true })
-    (hRd : tw20.core.routesDropped = true)
-    (hLp : tw20.core.loadPaused = true) (hOp : tw20.core.openPins = 1)
-    (hMp : tw20.core.materialPhase = .Held) (hSa : tw20.core.successorAdopted = false)
-    (hSp : tw20.core.sessionPhase = .Running) (hCv : tw20.core.centerVersion = 2)
-    (hCf : tw20.core.centerFenced = false) (hDv : tw20.core.durableVersion = 2)
-    (hCr : tw20.core.crashed = false) (hEe : tw20.core.expectedEndAtMs = 1000#u64)
-    (hUe : tw20.core.unloadedEndAtMs = 1000#u64) (hDd : tw20.core.dataDigest = 42)
-    (hSd : tw20.core.sealedDigest = some 42) (hUn : tw20.unreapedPhysicalVms = [])
-    (hRs : tw20.redisState = 2) (hSq : tw20.durableSqlWorld = tw20.core.coreWorld)
-    (hAw : tw20.authorizedWriter = 7) :
-    ∃ twFinal : ConcreteTcbWorld Nat CoreWorld,
+    (vStop2 : alloc.vec.Vec CoreVmId) (_hVStop2 : vStop2.val = [2#u64, 1#u64])
+    (vClose2 : alloc.vec.Vec CoreNetSlotId) (_hVClose2 : vClose2.val = [2#u64, 1#u64])
+    (tw20 : ConcreteTcbWorld Nat DurableControllerSnapshot) (hM20 : Matches tw20.simCore.coreWorld (wv20 vSn1 vVm2 vSl2 vStop2 vClose2))
+    (hSb : tw20.simCore.sandboxId = 1#u64) (hRec : tw20.simCore.record = wRecRun2)
+    (_hHo : tw20.simCore.handoff = none) (_hHs : tw20.simCore.hostSlot = some wHostSlotFree)
+    (hPr : tw20.simCore.promote = wPromoteIdle)
+    (_hCl : tw20.simCore.claim = { wClaim0 with activation := some wActivateAction, material_use := true })
+    (_hRd : tw20.simCore.routesDropped = true)
+    (_hLp : tw20.simCore.loadPaused = true) (hOp : tw20.simCore.openPins = 1)
+    (_hMp : tw20.simCore.materialPhase = .Held) (_hSa : tw20.simCore.successorAdopted = false)
+    (_hSp : tw20.simCore.sessionPhase = .Running) (hCv : tw20.simCore.centerVersion = 2)
+    (hCf : tw20.simCore.centerFenced = false) (_hDv : tw20.simCore.durableVersion = 2)
+    (hCr : tw20.simCore.crashed = false) (_hEe : tw20.simCore.expectedEndAtMs = 1000#u64)
+    (_hUe : tw20.simCore.unloadedEndAtMs = 1000#u64) (hDd : tw20.simCore.dataDigest = 42)
+    (hSd : tw20.simCore.sealedDigest = some 42) (hUn : tw20.unreapedPhysicalVms = [])
+    (hRs : tw20.redisState = 2) (_hSq : tw20.durableSqlWorld = snapOf tw20.simCore)
+    (hAw : tw20.authorizedWriter = 7) (hPb : tw20.pendingBatchCount = 0) :
+    ∃ twFinal : ConcreteTcbWorld Nat DurableControllerSnapshot,
       WStar tw20 twFinal ∧
-      twFinal.core.dataDigest = 42 ∧
-      twFinal.core.sealedDigest = some 42 ∧
-      twFinal.core.record.phase = .Destroyed ∧
-      twFinal.core.record.terminal = true ∧
-      twFinal.core.promote.state = .Settled ∧
-      twFinal.core.openPins = 0 ∧
-      twFinal.core.materialPhase = .Settled ∧
-      twFinal.core.centerVersion = 3 ∧
-      twFinal.core.durableVersion = 3 ∧
+      twFinal.simCore.dataDigest = 42 ∧
+      twFinal.simCore.sealedDigest = some 42 ∧
+      twFinal.simCore.record.phase = .Destroyed ∧
+      twFinal.simCore.record.terminal = true ∧
+      twFinal.simCore.promote.state = .Settled ∧
+      twFinal.simCore.openPins = 0 ∧
+      twFinal.simCore.materialPhase = .Settled ∧
+      twFinal.simCore.centerVersion = 3 ∧
+      twFinal.simCore.durableVersion = 3 ∧
       twFinal.redisState = 3 ∧
-      twFinal.durableSqlWorld = twFinal.core.coreWorld ∧
+      twFinal.durableSqlWorld = snapOf twFinal.simCore ∧
       twFinal.unreapedPhysicalVms = [] ∧
-      twFinal.core.crashed = false ∧
-      twFinal.core.centerFenced = false := by
+      twFinal.simCore.crashed = false ∧
+      twFinal.simCore.centerFenced = false := by
   -- M21 (steady state `Phase.Running`): Promote (Idle → WinnerPinned → Mode1Applying → Mode1Committed → Settled;
-  -- Redis CAS 2 → 3, SQLite commits `tw20.core.coreWorld`, `dataDigest = 42`).
+  -- Redis CAS 2 → 3, SQLite commits `snapOf`, `dataDigest = 42`).
   let promPin : CorePromoteRecord :=
     { state := .WinnerPinned, winner_branch_id := 1#u64, winner_snapshot_id := 101#u64,
       mode1_commit_version := 0#u64, winner_pinned_mode2 := true, mode1_durable := false }
   let promApp : CorePromoteRecord := { promPin with state := .Mode1Applying }
   let promCom : CorePromoteRecord := { promApp with state := .Mode1Committed, mode1_commit_version := 3#u64, mode1_durable := true }
   let promSet : CorePromoteRecord := { promCom with state := .Settled, winner_pinned_mode2 := false }
-  let tw20a : ConcreteTcbWorld Nat CoreWorld := { tw20 with core := { tw20.core with promote := promPin } }
-  let tw20b : ConcreteTcbWorld Nat CoreWorld := { tw20a with core := { tw20a.core with promote := promApp } }
-  let tw20c : ConcreteTcbWorld Nat CoreWorld :=
-    { tw20b with
-      core := { tw20b.core with promote := promCom, centerVersion := 3, durableVersion := 3 }
-      redisState := 3
-      durableSqlWorld := tw20.core.coreWorld }
-  let tw20p : ConcreteTcbWorld Nat CoreWorld := { tw20c with core := { tw20c.core with promote := promSet } }
-  have hs20a : WStep tw20 tw20a := ConcreteTcbStep.promotePinWinner tw20 1#u64 101#u64 promPin
-    hCr (by rw [hRec]; intro h; cases h) (by rw [hRec]; intro h; cases h) (by rw [hRec]; intro h; cases h)
+  let sc20a : ConcreteWorld := { tw20.simCore with promote := promPin }
+  let tw20a : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw20 with simCore := sc20a, durableSqlWorld := snapOf sc20a }
+  let sc20b : ConcreteWorld := { tw20a.simCore with promote := promApp }
+  let tw20b : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw20a with simCore := sc20b, durableSqlWorld := snapOf sc20b }
+  let sc20c : ConcreteWorld := { tw20b.simCore with promote := promCom, centerVersion := 3, durableVersion := 3 }
+  let tw20c : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw20b with simCore := sc20c, redisState := 3, durableSqlWorld := snapOf sc20c }
+  let sc20p : ConcreteWorld := { tw20c.simCore with promote := promSet }
+  let tw20p : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw20c with simCore := sc20p, durableSqlWorld := snapOf sc20p }
+  have hs20a : WStep tw20 tw20a := ConcreteTcbStep.promotePinWinner tw20 1#u64 101#u64 promPin (snapOf sc20a)
+    hCr hPb (by rw [hRec]; intro h; cases h) (by rw [hRec]; intro h; cases h) (by rw [hRec]; intro h; cases h)
     (by rw [hPr]; rfl)
     (by rw [hPr]; simp [Extracted.SandboxControllerCore.promote.begin_promote_pin_winner,
           Extracted.SandboxControllerCore.promote.promote_record_idle, wPromoteIdle, promPin, bind_tc_ok])
-  have hs20b : WStep tw20a tw20b := ConcreteTcbStep.promoteApplyMode1 tw20a promApp
-    hCr (by change tw20.core.record.phase ≠ .Pausing; rw [hRec]; intro h; cases h)
-    (by change tw20.core.record.phase ≠ .Revoking; rw [hRec]; intro h; cases h)
-    (by change tw20.core.record.phase ≠ .Destroyed; rw [hRec]; intro h; cases h) rfl
-    (by dsimp only [tw20a]; simp [Extracted.SandboxControllerCore.promote.begin_promote_mode1_apply, promPin, promApp])
+    hM20.up rfl
+  have hs20b : WStep tw20a tw20b := ConcreteTcbStep.promoteApplyMode1 tw20a promApp (snapOf sc20b)
+    hCr hPb (by change tw20.simCore.record.phase ≠ .Pausing; rw [hRec]; intro h; cases h)
+    (by change tw20.simCore.record.phase ≠ .Revoking; rw [hRec]; intro h; cases h)
+    (by change tw20.simCore.record.phase ≠ .Destroyed; rw [hRec]; intro h; cases h) rfl
+    (by dsimp only [tw20a, sc20a]; simp [Extracted.SandboxControllerCore.promote.begin_promote_mode1_apply, promPin, promApp])
+    hM20.up rfl
   have hs20c : WStep tw20b tw20c := by
     have hStep := ConcreteTcbStep.promoteCommitMode1
-      (S := Nat) (W := CoreWorld)
+      (S := Nat) (W := DurableControllerSnapshot)
       (decodeSql := id) (readRedis := id)
       (captureSnapshot := witnessCaptureSnapshot) (sealedDigestRel := witnessSealedDigest)
       (loadedExecuting := witnessLoadedExec) (stopReceipt := witnessStopReceipt)
@@ -8840,56 +9693,72 @@ private theorem w_trace_part3
       (cas := witnessCas) (redisCommitted := witnessRedisCommitted) (redisDurable := witnessRedisDurable)
       (holdsLease := witnessHoldsLease) (sqliteCommit := witnessSqliteCommit)
       (sqlitePersisted := witnessSqlitePersisted)
-      tw20b 3#u64 promCom 3 3 7 tw20.core.coreWorld
-      hCr (by change tw20.core.record.phase ≠ .Pausing; rw [hRec]; intro h; cases h)
-      (by change tw20.core.record.phase ≠ .Revoking; rw [hRec]; intro h; cases h)
-      (by change tw20.core.record.phase ≠ .Destroyed; rw [hRec]; intro h; cases h) rfl
-      (by change Extracted.SandproofCenterStore.store.permits_commit_start tw20.core.centerFenced = ok (core.result.Result.Ok ())
+      tw20b 3#u64 promCom 3 3 7 (snapOf sc20c)
+      hCr hPb (by change tw20.simCore.record.phase ≠ .Pausing; rw [hRec]; intro h; cases h)
+      (by change tw20.simCore.record.phase ≠ .Revoking; rw [hRec]; intro h; cases h)
+      (by change tw20.simCore.record.phase ≠ .Destroyed; rw [hRec]; intro h; cases h) rfl
+      (by change Extracted.SandproofCenterStore.store.permits_commit_start tw20.simCore.centerFenced = ok (core.result.Result.Ok ())
           rw [hCf]; simp [Extracted.SandproofCenterStore.store.permits_commit_start])
-      (by dsimp only [tw20b, tw20a]; simp [Extracted.SandboxControllerCore.promote.commit_promote_mode1, promApp, promPin, promCom, bind_tc_ok])
-      (by change decide (tw20.redisState = tw20.core.centerVersion ∧ 3 = tw20.core.centerVersion + 1 ∧ 3 = 3) = true
+      (by dsimp only [tw20b, sc20b, tw20a, sc20a]; simp [Extracted.SandboxControllerCore.promote.commit_promote_mode1, promApp, promPin, promCom])
+      (by change decide (tw20.redisState = tw20.simCore.centerVersion ∧ 3 = tw20.simCore.centerVersion + 1 ∧ 3 = 3) = true
           rw [hRs, hCv]; rfl)
       rfl (by change 3 > 0; decide)
-      (by change (7 : Nat) = 7; rfl) hM20.up rfl
+      (by change (7 : Nat) = 7; rfl) hM20.up
+      (by have hAwB : tw20b.authorizedWriter = 7 := hAw
+          simp [sc20c, hAwB])
     have hIf : (if (7 : Nat) = tw20b.authorizedWriter then 3 else 0) = 3 := by
       change (if (7 : Nat) = tw20.authorizedWriter then 3 else 0) = 3; rw [hAw]; rfl
     rwa [hIf] at hStep
-  have hs20d : WStep tw20c tw20p := ConcreteTcbStep.promoteSettle tw20c promSet hCr
-    (by dsimp only [tw20c, tw20b, tw20a]; simp [Extracted.SandboxControllerCore.promote.decide_promote_delete_mode2_winner, promCom, promApp, promPin, bind_tc_ok])
-    (by dsimp only [tw20c, tw20b, tw20a]; simp [Extracted.SandboxControllerCore.promote.settle_promote_delete_winner, Extracted.SandboxControllerCore.promote.decide_promote_delete_mode2_winner, promCom, promApp, promPin, promSet, bind_tc_ok])
+  have hs20d : WStep tw20c tw20p := ConcreteTcbStep.promoteSettle tw20c promSet (snapOf sc20p) hCr hPb
+    (by dsimp only [tw20c, sc20c, tw20b, sc20b, tw20a, sc20a]; simp [Extracted.SandboxControllerCore.promote.decide_promote_delete_mode2_winner, promCom, promApp, promPin])
+    (by dsimp only [tw20c, sc20c, tw20b, sc20b, tw20a, sc20a]; simp [Extracted.SandboxControllerCore.promote.settle_promote_delete_winner, Extracted.SandboxControllerCore.promote.decide_promote_delete_mode2_winner, promCom, promApp, promPin, promSet, bind_tc_ok])
+    hM20.up rfl
   -- M22: requestPause (op 30, ep 4, gen 2)
   rcases eval_req_pause_ok hM20 (w_deny_of_all (by simp [wv20]) (by simp [wv20]) (by simp [wv20]) (by simp [wv20]))
       (by simp [wv20, SmallView])
       1#u64 30#u64 1#u64 wRecRun2 2#u64 (wIdx2 vSn1 vVm2 vSl2) 4#u64
-      rfl rfl rfl rfl rfl rfl rfl (by simp [denyAllAuth, wRecRun2, wAuthRun2]) (by simp [denyAllAuth, wRecRun2, wAuthRun2])
+      rfl rfl rfl rfl rfl rfl rfl (by simp [denyAllAuth]) (by simp [denyAllAuth])
       rfl rfl rfl (by decide) rfl rfl rfl rfl rfl
-      (by simp [wv20, listPut, u64Eqb]) (by simp [wv20, listPut, opKeyEqb, u64Eqb]) (by simp [wv20, listPut, opKeyEqb, u64Eqb]) (by simp [wv20]) (by simp [wv20]) (by simp [wv20]) (by simp [wv20]) with
+      (by simp [wv20, listPut, u64Eqb]) (by simp [wv20, listPut, opKeyEqb]) (by simp [wv20, listPut, opKeyEqb]) (by simp [wv20]) (by simp [wv20]) (by simp [wv20]) (by simp [wv20]) with
     ⟨dP2, hP2, hMP2'⟩
   have hM21 : Matches dP2.next (wv21 vSn1 vVm2 vSl2 vStop2 vClose2) := w_mcast hMP2'
-  let tw21 : ConcreteTcbWorld Nat CoreWorld :=
-    { tw20p with core := { tw20p.core with coreWorld := dP2.next, record := wRecP2, handoff := some wHandoffAcc,
-                                           routesDropped := false, sessionPhase := .Unloading }, durableSqlWorld := dP2.next }
+  let sc21 : ConcreteWorld :=
+    { tw20p.simCore with coreWorld := dP2.next, record := wRecP2, handoff := some wHandoffAcc,
+                         routesDropped := false, sessionPhase := .Unloading }
+  let tw21 : ConcreteTcbWorld Nat DurableControllerSnapshot :=
+    { tw20p with simCore := sc21, durableSqlWorld := snapOf sc21 }
   have hs21 : WStep tw20p tw21 := ConcreteTcbStep.requestPause tw20p
-    { actor := .Tenant 1#u64, sandbox := 1#u64, operation := 30#u64 } dP2 wRecP2 (some wHandoffAcc) dP2.next
-    hCr hSb.symm hP2 (by rw [hSb]; exact sb_get_of_matches hM21 1#u64 wRecP2 rfl)
+    { actor := .Tenant 1#u64, sandbox := 1#u64, operation := 30#u64 } dP2 wRecP2 (some wHandoffAcc) (snapOf sc21)
+    hCr hPb hSb.symm hP2 (by rw [hSb]; exact sb_get_of_matches hM21 1#u64 wRecP2 rfl)
     (by rw [hSb]; exact eval_current_capture_some hM21 1#u64 wRecP2 wOpPause2 rfl rfl rfl (wPlP2 vVm2 vSl2) rfl rfl rfl rfl)
     hM21.up rfl
-  -- M23: crash (`durableSqlWorld` stays `dP2.next` and `redisState` stays `3`)
+  -- M23: crash (reloads strictly from `decodeSql tw21.durableSqlWorld`, resets `pendingBatchCount := 0`)
   have hCrash : Extracted.SandboxControllerCore.recovery_monitor.handle_runtime dP2.next .Crash =
       ok (core.result.Result.Ok { event := .ControllerCrash, next := { dP2.next with controller_up := false } }) := by
     unfold Extracted.SandboxControllerCore.recovery_monitor.handle_runtime
       Extracted.SandboxControllerCore.recovery_monitor.handle_controller_crash
     have hUp21 : dP2.next.controller_up = true := hM21.up
     rw [if_pos hUp21, world_clone_eq, bind_tc_ok]
-  let tw22 : ConcreteTcbWorld Nat CoreWorld :=
-    { tw21 with core := { tw21.core with coreWorld := { dP2.next with controller_up := false },
-                                         crashed := true, centerFenced := true, centerVersion := 0,
-                                         routesDropped := false } }
-  have hs22 : WStep tw21 tw22 := ConcreteTcbStep.crash tw21 _ hCr hCrash
-  -- M24: recover (reloads `{ id tw22.durableSqlWorld with controller_up := false }`, commits `dP2.next`,
+  let sc22 : ConcreteWorld :=
+    { (id tw21.durableSqlWorld).toConcreteWorld true true 0 false with
+      coreWorld := { dP2.next with controller_up := false } }
+  let tw22 : ConcreteTcbWorld Nat DurableControllerSnapshot :=
+    { tw21 with simCore := sc22, pendingBatchCount := 0 }
+  have hs22 : WStep tw21 tw22 :=
+    ConcreteTcbStep.crash
+      (S := Nat) (W := DurableControllerSnapshot)
+      (decodeSql := id) (readRedis := id)
+      (captureSnapshot := witnessCaptureSnapshot) (sealedDigestRel := witnessSealedDigest)
+      (loadedExecuting := witnessLoadedExec) (stopReceipt := witnessStopReceipt)
+      (deleteMaterial := witnessDeleteMaterial) (activated := witnessActivated)
+      (cas := witnessCas) (redisCommitted := witnessRedisCommitted) (redisDurable := witnessRedisDurable)
+      (holdsLease := witnessHoldsLease) (sqliteCommit := witnessSqliteCommit)
+      (sqlitePersisted := witnessSqlitePersisted)
+      tw21 _ hCr hCrash
+  -- M24: recover (reloads strictly from `decodeSql tw22.durableSqlWorld`, consumes `recAction`,
   -- restores `centerVersion := 3` directly from `tw22.redisState`)
   have hRecov : Extracted.SandboxControllerCore.recovery_monitor.handle_runtime
-      { id tw22.durableSqlWorld with controller_up := false } .Recover =
+      { (id tw22.durableSqlWorld).coreWorld with controller_up := false } .Recover =
       ok (core.result.Result.Ok { event := .ControllerRecover, next := dP2.next }) := by
     unfold Extracted.SandboxControllerCore.recovery_monitor.handle_runtime
       Extracted.SandboxControllerCore.recovery_monitor.handle_controller_recover
@@ -8898,33 +9767,40 @@ private theorem w_trace_part3
     have hUpT : dP2.next.controller_up = true := hM21.up
     change ok (core.result.Result.Ok ({ event := .ControllerRecover, next := { dP2.next with controller_up := true } } : CoreRuntimeDecision)) = _
     cases hW : dP2.next; simp_all
-  let tw23 : ConcreteTcbWorld Nat CoreWorld :=
-    { tw22 with core := { tw22.core with coreWorld := dP2.next, crashed := false, centerFenced := false,
-                                         centerVersion := 3, routesDropped := false }, durableSqlWorld := dP2.next }
-  have hs23 : WStep tw22 tw23 := ConcreteTcbStep.recover tw22 _ 3 true true true .AlreadySettled dP2.next
-    rfl hRecov
+  let sc23 : ConcreteWorld :=
+    { (id tw22.durableSqlWorld).toConcreteWorld false false 3 false with
+      coreWorld := dP2.next
+      promote := { (id tw22.durableSqlWorld).promote with state := .Settled } }
+  let tw23 : ConcreteTcbWorld Nat DurableControllerSnapshot :=
+    { tw22 with simCore := sc23, durableSqlWorld := snapOf sc23, pendingBatchCount := 0 }
+  have hs23 : WStep tw22 tw23 := ConcreteTcbStep.recover tw22 _ 3 true true true .AlreadySettled (snapOf sc23)
+    rfl rfl hRecov
     (by simp [Extracted.SandproofCenterStore.authority.recover_lifts_fence])
     (by change Extracted.SandboxControllerCore.promote.recover_promote_after_crash promSet = ok .AlreadySettled
-        simp [Extracted.SandboxControllerCore.promote.recover_promote_after_crash, promSet, promCom, promApp, promPin])
+        simp [Extracted.SandboxControllerCore.promote.recover_promote_after_crash, promSet])
     (fun _ => rfl) (fun h => by cases h) hM21.up rfl
+  have hSb23 : tw23.simCore.sandboxId = 1#u64 := by
+    dsimp only [tw23, sc23, tw22, sc22, tw21, sc21, tw20p, sc20p, tw20c, sc20c, tw20b, sc20b, tw20a, sc20a]
+    exact hSb
   -- M25: requestKill (op 40, ep 5, gen 2)
   have hD21 : DenyAllView (wv21 vSn1 vVm2 vSl2 vStop2 vClose2) := w_deny_of_all (by simp [wv21]) (by simp [wv21]) (by simp [wv21]) (by simp [wv21])
   rcases eval_req_kill_ok hM21 hD21 (by simp [wv21, SmallView])
       1#u64 40#u64 1#u64 wRecP2 wOpPause2 wOpLedP2 (wIdx2 vSn1 vVm2 vSl2) 5#u64 wAuthRun2
       rfl rfl (fun h => by cases h) rfl rfl rfl rfl ⟨rfl, rfl⟩ (fun _ _ _ h => by cases h)
-      (by simp [wv21, listLookup, opKeyEqb, u64Eqb]) (by simp [wv21, listLookup, opKeyEqb, u64Eqb])
-      rfl rfl (by simp [denyAllAuth, wRecP2, wRecRun2, wAuthRun2]) (by simp [denyAllAuth, wRecP2, wRecRun2, wAuthRun2])
-      (by simp [Extracted.SandboxControllerCore.model.Authority.without_resume, Extracted.SandboxControllerCore.model.Authority.Insts.CoreCloneClone.clone, Extracted.SandboxControllerCore.model.WorkspaceApiAccess.Insts.CoreCloneClone.clone, Extracted.SandboxControllerCore.model.NetworkPolicy.Insts.CoreCloneClone.clone, Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCloneClone.clone, Extracted.SandboxControllerCore.ids.VmId.Insts.CoreCloneClone.clone, Extracted.SandboxControllerCore.ids.FsId.Insts.CoreCloneClone.clone, Extracted.SandboxControllerCore.ids.NetSlotId.Insts.CoreCloneClone.clone, core.clone.impls.CloneU64.clone, lift, bind_tc_ok, wRecP2, wRecRun2, wAuthRun2]) rfl (by decide) rfl (by simp [wv21, listLookup, logEffEqb, cmdEqb, u64Eqb]) (by simp [wv21, listLookup, effEqb, logEffEqb, cmdEqb, u64Eqb])
-      (fun plans' h => by rw [h]; simp [wv21, listPut, opKeyEqb, u64Eqb])
-      (by simp [wv21, listPut, opKeyEqb, u64Eqb, wOpPause2]) (by simp [wv21, listPut, u64Eqb]) (by simp [wv21]) (by simp [wv21]) (by simp [wv21]) (by simp [wv21]) with
+      (by simp [wv21, listLookup, opKeyEqb]) (by simp [wv21, listLookup, opKeyEqb])
+      rfl rfl (by simp [denyAllAuth]) (by simp [denyAllAuth])
+      (by simp [Extracted.SandboxControllerCore.model.Authority.without_resume, Extracted.SandboxControllerCore.model.Authority.Insts.CoreCloneClone.clone, Extracted.SandboxControllerCore.model.WorkspaceApiAccess.Insts.CoreCloneClone.clone, Extracted.SandboxControllerCore.model.NetworkPolicy.Insts.CoreCloneClone.clone, Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCloneClone.clone, Extracted.SandboxControllerCore.ids.VmId.Insts.CoreCloneClone.clone, Extracted.SandboxControllerCore.ids.FsId.Insts.CoreCloneClone.clone, Extracted.SandboxControllerCore.ids.NetSlotId.Insts.CoreCloneClone.clone, core.clone.impls.CloneU64.clone, lift, bind_tc_ok, wAuthRun2]) rfl (by decide) rfl (by simp [wv21, listLookup, logEffEqb, cmdEqb]) (by simp [wv21, listLookup, effEqb, cmdEqb])
+      (fun plans' h => by rw [h]; simp [wv21, listPut, opKeyEqb])
+      (by simp [wv21, listPut, opKeyEqb, wOpPause2]) (by simp [wv21, listPut, u64Eqb]) (by simp [wv21]) (by simp [wv21]) (by simp [wv21]) (by simp [wv21]) with
     ⟨dKill, hKill, hMKill'⟩
   have hM25 : Matches dKill.next (wv25 vSn1 vVm2 vSl2 vStop2 vClose2) := w_mcast hMKill'
-  let tw25 : ConcreteTcbWorld Nat CoreWorld :=
-    { tw23 with core := { tw23.core with coreWorld := dKill.next, record := wRecKill, handoff := none,
-                                         sessionPhase := .Terminating }, durableSqlWorld := dKill.next }
+  let sc25 : ConcreteWorld :=
+    { tw23.simCore with coreWorld := dKill.next, record := wRecKill, handoff := none, sessionPhase := .Terminating }
+  let tw25 : ConcreteTcbWorld Nat DurableControllerSnapshot :=
+    { tw23 with simCore := sc25, durableSqlWorld := snapOf sc25 }
   have hs25 : WStep tw23 tw25 := ConcreteTcbStep.requestKill tw23
-    { actor := .Tenant 1#u64, sandbox := 1#u64, operation := 40#u64 } dKill wRecKill dKill.next rfl hSb.symm hKill
-    (by rw [hSb]; exact sb_get_of_matches hM25 1#u64 wRecKill rfl) hM25.up rfl
+    { actor := .Tenant 1#u64, sandbox := 1#u64, operation := 40#u64 } dKill wRecKill (snapOf sc25) rfl rfl hSb23.symm hKill
+    (by rw [hSb23]; exact sb_get_of_matches hM25 1#u64 wRecKill rfl) hM25.up rfl
   -- M26: Fence4 (terminal)
   have hD25 : DenyAllView (wv25 vSn1 vVm2 vSl2 vStop2 vClose2) := w_deny_of_all (by simp [wv25]) (by simp [wv25]) (by simp [wv25]) (by simp [wv25])
   rcases eval_dispatch_non_commit_ok hM25 hD25 (by simp [wv25, SmallView])
@@ -8933,127 +9809,135 @@ private theorem w_trace_part3
       (eval_capture_allowed_non_cap (we wcF4) ⟨(fun _ _ _ _ h => by cases h), (fun _ _ _ _ _ _ _ h => by cases h), (fun _ _ _ _ _ h => by cases h)⟩)
       (w_nre_of_check (by simp [wv25])) with ⟨dDF4, hDF4, hMDF4'⟩
   have hM26a : Matches dDF4.next (wv26a vSn1 vVm2 vSl2 vStop2 vClose2) := w_mcast hMDF4'
-  let tw26a : ConcreteTcbWorld Nat CoreWorld := { tw25 with core := { tw25.core with coreWorld := dDF4.next, handoff := none }, durableSqlWorld := dDF4.next }
-  have hs26a : WStep tw25 tw26a := ConcreteTcbStep.effectStep tw25 (.Dispatch (we wcF4)) dDF4 none dDF4.next
-    rfl hDF4 (by rw [hSb]; exact eval_current_capture_none_of_not_pause hM26a 1#u64 wRecKill (fun op h => by cases h; exact Or.inl (fun he => by cases he))) hM26a.up rfl
+  let sc26a : ConcreteWorld := { tw25.simCore with coreWorld := dDF4.next, handoff := none }
+  let tw26a : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw25 with simCore := sc26a, durableSqlWorld := snapOf sc26a }
+  have hs26a : WStep tw25 tw26a := ConcreteTcbStep.effectStep tw25 (.Dispatch (we wcF4)) dDF4 none (snapOf sc26a)
+    rfl rfl hDF4 (by rw [show tw25.simCore.sandboxId = 1#u64 from hSb23]; exact eval_current_capture_none_of_not_pause hM26a 1#u64 wRecKill (fun op h => by cases h; exact Or.inl (fun he => by cases he))) hM26a.up rfl
   rcases eval_worker_install_fence_rev_ok hM26a (w_deny_of_all (by simp [wv26a]) (by simp [wv26a]) (by simp [wv26a]) (by simp [wv26a]))
       (by simp [wv26a, SmallView]) (w_nre_of_check (by simp [wv26a]))
       1#u64 5#u64 true 0#u64 wRecKill 2#u64 wSl2Act { epoch := 3#u64, terminal := false } (wl 40#u64)
-      rfl (Or.inr rfl) rfl rfl rfl (by simp [denyAllAuth, wRecKill, wRecP2, wRecRun2, wAuthRun2]) (by simp [denyAllAuth, wRecKill, wRecP2, wRecRun2, wAuthRun2])
+      rfl (Or.inr rfl) rfl rfl rfl (by simp [denyAllAuth]) (by simp [denyAllAuth])
       rfl rfl rfl rfl rfl (by decide) rfl
-      ⟨wIdx2 vSn1 vVm2 vSl2, rfl, by simp [wIdx2, hVSl2, listContains, u64Eqb]⟩
+      ⟨wIdx2 vSn1 vVm2 vSl2, rfl, by simp [hVSl2, listContains, u64Eqb]⟩
       rfl rfl rfl rfl (Or.inl rfl) with ⟨dWF4, hWF4, hMWF4'⟩
   have hM26b : Matches dWF4.next (wv26b vSn1 vVm2 vSl2 vStop2 vClose2) := w_mcast hMWF4'
-  let tw26b : ConcreteTcbWorld Nat CoreWorld := { tw26a with core := { tw26a.core with coreWorld := dWF4.next, record := wRecKillCl }, durableSqlWorld := dWF4.next }
-  have hs26b : WStep tw26a tw26b := ConcreteTcbStep.workerInstallFence tw26a (we wcF4) 5#u64 true dWF4 wRecKillCl dWF4.next
-    rfl (by rw [hSb]) hWF4 (by rw [hSb]; exact sb_get_of_matches hM26b 1#u64 wRecKillCl rfl) hM26b.up rfl
+  let sc26b : ConcreteWorld := { tw26a.simCore with coreWorld := dWF4.next, record := wRecKillCl }
+  let tw26b : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw26a with simCore := sc26b, durableSqlWorld := snapOf sc26b }
+  have hs26b : WStep tw26a tw26b := ConcreteTcbStep.workerInstallFence tw26a (we wcF4) 5#u64 true dWF4 wRecKillCl (snapOf sc26b)
+    rfl rfl (by change tw23.simCore.sandboxId = 1#u64 at hSb23; show (we wcF4).logical.command = _; rw [show tw26a.simCore.sandboxId = 1#u64 from hSb23]) hWF4 (by rw [show tw26a.simCore.sandboxId = 1#u64 from hSb23]; exact sb_get_of_matches hM26b 1#u64 wRecKillCl rfl) hM26b.up rfl
   rcases eval_receipt_succeeded_ok hM26b (w_deny_of_all (by simp [wv26b]) (by simp [wv26b]) (by simp [wv26b]) (by simp [wv26b]))
       (by simp [wv26b, SmallView]) (we wcF4) (by simp [denyAllEff, denyAllCmd]) 11#u64 rfl rfl (wl 40#u64) rfl rfl
       (eval_cmd_res_present_fence hM26b 1#u64 5#u64 true { epoch := 5#u64, terminal := true } rfl (by decide) (Or.inr rfl))
       (fun _ _ _ _ h => by cases h) (w_nre_of_check (by simp [wv26b])) with ⟨dRF4, hRF4, hMRF4'⟩
   have hM26 : Matches dRF4.next (wv26 vSn1 vVm2 vSl2 vStop2 vClose2) := w_mcast hMRF4'
-  let tw26 : ConcreteTcbWorld Nat CoreWorld := { tw26b with core := { tw26b.core with coreWorld := dRF4.next, handoff := none }, durableSqlWorld := dRF4.next }
-  have hs26c : WStep tw26b tw26 := ConcreteTcbStep.effectStep tw26b (.Receipt (we wcF4) (.Succeeded 11#u64)) dRF4 none dRF4.next
-    rfl hRF4 (by rw [hSb]; exact eval_current_capture_none_of_not_pause hM26 1#u64 wRecKillCl (fun op h => by cases h; exact Or.inl (fun he => by cases he))) hM26.up rfl
+  let sc26 : ConcreteWorld := { tw26b.simCore with coreWorld := dRF4.next, handoff := none }
+  let tw26 : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw26b with simCore := sc26, durableSqlWorld := snapOf sc26 }
+  have hs26c : WStep tw26b tw26 := ConcreteTcbStep.effectStep tw26b (.Receipt (we wcF4) (.Succeeded 11#u64)) dRF4 none (snapOf sc26)
+    rfl rfl hRF4 (by rw [show tw26b.simCore.sandboxId = 1#u64 from hSb23]; exact eval_current_capture_none_of_not_pause hM26 1#u64 wRecKillCl (fun op h => by cases h; exact Or.inl (fun he => by cases he))) hM26.up rfl
   -- M27: schedulerStep (StopVm 1, 2, 2)
   have hD26 : DenyAllView (wv26 vSn1 vVm2 vSl2 vStop2 vClose2) := w_deny_of_all (by simp [wv26]) (by simp [wv26]) (by simp [wv26]) (by simp [wv26])
-  have hF4Ok : Extracted.SandboxControllerCore.effect.effect_succeeded_check tw26.core.coreWorld wcF4 = ok true :=
+  have hF4Ok : Extracted.SandboxControllerCore.effect.effect_succeeded_check tw26.simCore.coreWorld wcF4 = ok true :=
     effect_succeeded_eval hM26 hD26 wcF4 (by simp [denyAllCmd]) (wlOk 40#u64 11#u64) rfl 11#u64 rfl
   rcases eval_sched_stop_vm_ok hM26 hD26 (by simp [wv26, SmallView])
       1#u64 2#u64 2#u64 wRecKillCl wOpKill (wPlKill vVm2 vSl2) wVm2Exec
       rfl rfl rfl rfl rfl rfl rfl ⟨rfl, rfl, rfl⟩
-      (by simp [wPlKill, hVVm2, listContains, u64Eqb])
+      (by simp [hVVm2, listContains, u64Eqb])
       rfl hF4Ok rfl ⟨rfl, rfl, rfl⟩ rfl rfl with ⟨dSSt2, hSSt2, hMSSt2'⟩
   have hM27 : Matches dSSt2.next (wv27 vSn1 vVm2 vSl2 vStop2 vClose2) := w_mcast hMSSt2'
-  let tw27 : ConcreteTcbWorld Nat CoreWorld := { tw26 with core := { tw26.core with coreWorld := dSSt2.next }, durableSqlWorld := dSSt2.next }
-  have hs27 : WStep tw26 tw27 := ConcreteTcbStep.schedulerStep tw26 (.StopVm 1#u64 2#u64 2#u64) dSSt2 dSSt2.next rfl hSSt2 hM27.up rfl
+  let sc27 : ConcreteWorld := { tw26.simCore with coreWorld := dSSt2.next }
+  let tw27 : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw26 with simCore := sc27, durableSqlWorld := snapOf sc27 }
+  have hs27 : WStep tw26 tw27 := ConcreteTcbStep.schedulerStep tw26 (.StopVm 1#u64 2#u64 2#u64) dSSt2 (snapOf sc27) rfl rfl hSSt2 hM27.up rfl
   -- M28: Stop2 (exited = true)
   have hD27 : DenyAllView (wv27 vSn1 vVm2 vSl2 vStop2 vClose2) := w_deny_of_all (by simp [wv27]) (by simp [wv27]) (by simp [wv27]) (by simp [wv27])
   rcases eval_dispatch_stop_ok hM27 hD27 (by simp [wv27, SmallView])
       (we wcSt2) (by simp [denyAllEff, denyAllCmd]) rfl 1#u64 5#u64 2#u64 2#u64 rfl rfl with ⟨dDSt2, hDSt2, hMDSt2'⟩
   have hM28a : Matches dDSt2.next (wv28a vSn1 vVm2 vSl2 vStop2 vClose2) := w_mcast hMDSt2'
-  let tw28a : ConcreteTcbWorld Nat CoreWorld := { tw27 with core := { tw27.core with coreWorld := dDSt2.next, handoff := none }, durableSqlWorld := dDSt2.next }
-  have hs28a : WStep tw27 tw28a := ConcreteTcbStep.effectStep tw27 (.Dispatch (we wcSt2)) dDSt2 none dDSt2.next
-    rfl hDSt2 (by rw [hSb]; exact eval_current_capture_none_of_not_pause hM28a 1#u64 wRecKillCl (fun op h => by cases h; exact Or.inl (fun he => by cases he))) hM28a.up rfl
+  let sc28a : ConcreteWorld := { tw27.simCore with coreWorld := dDSt2.next, handoff := none }
+  let tw28a : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw27 with simCore := sc28a, durableSqlWorld := snapOf sc28a }
+  have hs28a : WStep tw27 tw28a := ConcreteTcbStep.effectStep tw27 (.Dispatch (we wcSt2)) dDSt2 none (snapOf sc28a)
+    rfl rfl hDSt2 (by rw [show tw27.simCore.sandboxId = 1#u64 from hSb23]; exact eval_current_capture_none_of_not_pause hM28a 1#u64 wRecKillCl (fun op h => by cases h; exact Or.inl (fun he => by cases he))) hM28a.up rfl
   rcases eval_worker_stop_revoking_ok hM28a (w_deny_of_all (by simp [wv28a]) (by simp [wv28a]) (by simp [wv28a]) (by simp [wv28a]))
       (by simp [wv28a, SmallView])
       1#u64 5#u64 2#u64 2#u64 0#u64 wRecKillCl wVm2Exec (wIdx2 vSn1 vVm2 vSl2) (wl 40#u64)
       rfl rfl rfl rfl rfl ⟨rfl, rfl, rfl⟩ rfl rfl
-      (by simp [wIdx2, hVVm2, listContains, u64Eqb])
+      (by simp [hVVm2, listContains, u64Eqb])
       rfl rfl rfl rfl with ⟨dWSt2, hWSt2, hMWSt2'⟩
   have hM28b : Matches dWSt2.next (wv28b vSn1 vVm2 vSl2 vStop2 vClose2) := w_mcast hMWSt2'
-  let tw28b : ConcreteTcbWorld Nat CoreWorld := { tw28a with core := { tw28a.core with coreWorld := dWSt2.next }, durableSqlWorld := dWSt2.next }
-  have hs28b : WStep tw28a tw28b := ConcreteTcbStep.workerStopVm tw28a (we wcSt2) 5#u64 2#u64 2#u64 dWSt2 true dWSt2.next
-    rfl (by rw [hSb]) hWSt2 rfl hM28b.up rfl
+  let sc28b : ConcreteWorld := { tw28a.simCore with coreWorld := dWSt2.next }
+  let tw28b : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw28a with simCore := sc28b, durableSqlWorld := snapOf sc28b }
+  have hs28b : WStep tw28a tw28b := ConcreteTcbStep.workerStopVm tw28a (we wcSt2) 5#u64 2#u64 2#u64 dWSt2 true (snapOf sc28b)
+    rfl rfl (by show (we wcSt2).logical.command = _; rw [show tw28a.simCore.sandboxId = 1#u64 from hSb23]) hWSt2 rfl hM28b.up rfl
   rcases eval_receipt_succeeded_ok hM28b (w_deny_of_all (by simp [wv28b]) (by simp [wv28b]) (by simp [wv28b]) (by simp [wv28b]))
       (by simp [wv28b, SmallView]) (we wcSt2) (by simp [denyAllEff, denyAllCmd]) 12#u64 rfl rfl (wl 40#u64) rfl rfl
       (eval_cmd_res_present_stop hM28b 1#u64 5#u64 2#u64 2#u64 wVm2St rfl rfl rfl rfl)
       (fun _ _ _ _ h => by cases h) (w_nre_of_check (by simp [wv28b])) with ⟨dRSt2, hRSt2, hMRSt2'⟩
   have hM28 : Matches dRSt2.next (wv28 vSn1 vVm2 vSl2 vStop2 vClose2) := w_mcast hMRSt2'
-  let tw28 : ConcreteTcbWorld Nat CoreWorld := { tw28b with core := { tw28b.core with coreWorld := dRSt2.next, handoff := none }, durableSqlWorld := dRSt2.next }
-  have hs28c : WStep tw28b tw28 := ConcreteTcbStep.effectStep tw28b (.Receipt (we wcSt2) (.Succeeded 12#u64)) dRSt2 none dRSt2.next
-    rfl hRSt2 (by rw [hSb]; exact eval_current_capture_none_of_not_pause hM28 1#u64 wRecKillCl (fun op h => by cases h; exact Or.inl (fun he => by cases he))) hM28.up rfl
+  let sc28 : ConcreteWorld := { tw28b.simCore with coreWorld := dRSt2.next, handoff := none }
+  let tw28 : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw28b with simCore := sc28, durableSqlWorld := snapOf sc28 }
+  have hs28c : WStep tw28b tw28 := ConcreteTcbStep.effectStep tw28b (.Receipt (we wcSt2) (.Succeeded 12#u64)) dRSt2 none (snapOf sc28)
+    rfl rfl hRSt2 (by rw [show tw28b.simCore.sandboxId = 1#u64 from hSb23]; exact eval_current_capture_none_of_not_pause hM28 1#u64 wRecKillCl (fun op h => by cases h; exact Or.inl (fun he => by cases he))) hM28.up rfl
   -- M29: publishDestroyed
   have hD28 : DenyAllView (wv28 vSn1 vVm2 vSl2 vStop2 vClose2) := w_deny_of_all (by simp [wv28]) (by simp [wv28]) (by simp [wv28]) (by simp [wv28])
-  have hStop2 : Extracted.SandboxControllerCore.publication.vm_has_stop_receipt tw28.core.coreWorld 1#u64 2#u64 2#u64 = ok true :=
+  have hStop2 : Extracted.SandboxControllerCore.publication.vm_has_stop_receipt tw28.simCore.coreWorld 1#u64 2#u64 2#u64 = ok true :=
     pub_vm_has_stop_receipt_ok hM28 hD28 1#u64 2#u64 2#u64 0 (by simp [wv28])
       (fun j hj => absurd hj (Nat.not_lt_zero _))
       (w_stop_cand_true hM28 hD28 1#u64 5#u64 2#u64 2#u64 (wlOk 40#u64 12#u64) 12#u64 rfl rfl rfl)
-  have hStop1 : Extracted.SandboxControllerCore.publication.vm_has_stop_receipt tw28.core.coreWorld 1#u64 1#u64 1#u64 = ok true :=
-    pub_vm_has_stop_receipt_ok hM28 hD28 1#u64 1#u64 1#u64 9 (by simp [wv28])
+  have hStop1 : Extracted.SandboxControllerCore.publication.vm_has_stop_receipt tw28.simCore.coreWorld 1#u64 1#u64 1#u64 = ok true :=
+    pub_vm_has_stop_receipt_ok hM28 hD28 1#u64 1#u64 1#u64 11 (by simp [wv28])
       (fun j hj => by
-        have hCases : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3 ∨ j = 4 ∨ j = 5 ∨ j = 6 ∨ j = 7 ∨ j = 8 := by omega
-        rcases hCases with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+        have hCases : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3 ∨ j = 4 ∨ j = 5 ∨ j = 6 ∨ j = 7 ∨ j = 8 ∨ j = 9 ∨ j = 10 := by omega
+        rcases hCases with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
           exact w_stop_cand_false hM28 1#u64 1#u64 1#u64 _ (by simp [wv28]))
       (w_stop_cand_true hM28 hD28 1#u64 2#u64 1#u64 1#u64 (wlOk 10#u64 5#u64) 5#u64 rfl rfl rfl)
-  have hF4Ok2 : Extracted.SandboxControllerCore.effect.effect_succeeded_check tw28.core.coreWorld wcF4 = ok true :=
+  have hF4Ok2 : Extracted.SandboxControllerCore.effect.effect_succeeded_check tw28.simCore.coreWorld wcF4 = ok true :=
     effect_succeeded_eval hM28 hD28 wcF4 (by simp [denyAllCmd]) (wlOk 40#u64 11#u64) rfl 11#u64 rfl
   rcases eval_pub_destroyed_ok hM28 hD28 (by simp [wv28, SmallView]) (w_nre_of_check (by simp [wv28]))
       1#u64 wRecKillCl wOpKill wOpLedKill (wIdx2 vSn1 vVm2 vSl2)
-      rfl rfl rfl rfl rfl (by simp [denyAllAuth, wRecKillCl]) (by simp [denyAllAuth, wRecKillCl])
+      rfl rfl rfl rfl rfl (by simp [denyAllAuth]) (by simp [denyAllAuth])
       rfl hF4Ok2 rfl
       (fun vi hv => by
-        simp [wIdx2, hVVm2] at hv
+        simp [hVVm2] at hv
         rcases hv with rfl | rfl
         · exact ⟨wVm2St, rfl, Or.inl rfl⟩
-        · exact ⟨wVm1St, rfl, Or.inl rfl⟩)
+        · exact ⟨wVm1Recl, rfl, Or.inr rfl⟩)
       (fun vi hv => by
-        simp [wIdx2, hVVm2] at hv
+        simp [hVVm2] at hv
         rcases hv with rfl | rfl
         · exact ⟨wVm2St, rfl, hStop2⟩
-        · exact ⟨wVm1St, rfl, hStop1⟩)
+        · exact ⟨wVm1Recl, rfl, hStop1⟩)
       (fun si hs => by
-        simp [wIdx2, hVSl2] at hs
+        simp [hVSl2] at hs
         rcases hs with rfl | rfl
         · exact ⟨wSl2Cfg, rfl, rfl⟩
-        · exact ⟨wSl1Off, rfl, rfl⟩)
+        · exact ⟨wSl1Recl, rfl, rfl⟩)
       (fun ei he _ => by
         simp [wv28] at he
-        rcases he with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+        rcases he with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
           first
           | exact ⟨.Committed, rfl, Or.inl rfl⟩
           | exact ⟨_, rfl, Or.inr ⟨_, rfl⟩⟩)
       rfl rfl rfl rfl ⟨rfl, rfl, rfl⟩ (fun _ _ _ h => by cases h) with ⟨dPubD, hPubD, hMPubD'⟩
   have hM29 : Matches dPubD.next (wv29 vSn1 vVm2 vSl2 vStop2 vClose2) := w_mcast hMPubD'
-  let tw29 : ConcreteTcbWorld Nat CoreWorld :=
-    { tw28 with core := { tw28.core with coreWorld := dPubD.next, record := wRecDest, sessionPhase := .Cleaned }, durableSqlWorld := dPubD.next }
-  have hs29 : WStep tw28 tw29 := ConcreteTcbStep.publishDestroyed tw28 dPubD wRecDest dPubD.next
-    rfl (by rw [hSb]; exact hPubD) (by rw [hSb]; exact sb_get_of_matches hM29 1#u64 wRecDest rfl) hM29.up rfl
+  let sc29 : ConcreteWorld := { tw28.simCore with coreWorld := dPubD.next, record := wRecDest, sessionPhase := .Cleaned }
+  let tw29 : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw28 with simCore := sc29, durableSqlWorld := snapOf sc29 }
+  have hs29 : WStep tw28 tw29 := ConcreteTcbStep.publishDestroyed tw28 dPubD wRecDest (snapOf sc29)
+    rfl rfl (by rw [show tw28.simCore.sandboxId = 1#u64 from hSb23]; exact hPubD) (by rw [show tw28.simCore.sandboxId = 1#u64 from hSb23]; exact sb_get_of_matches hM29 1#u64 wRecDest rfl) hM29.up rfl
   -- M30: releasePin (1 → 0) → retireSettleMaterial [S-C5 bound to `durable_snapshot = some wCapSrc` (`101`)]
-  let tw30a : ConcreteTcbWorld Nat CoreWorld := { tw29 with core := { tw29.core with openPins := 0 } }
-  have hs30a : WStep tw29 tw30a := ConcreteTcbStep.releasePin tw29 0 rfl hOp
-  let twFinal : ConcreteTcbWorld Nat CoreWorld :=
-    { tw30a with core := { tw30a.core with materialPhase := .Settled } }
+  let sc30a : ConcreteWorld := { tw29.simCore with openPins := 0 }
+  let tw30a : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw29 with simCore := sc30a, durableSqlWorld := snapOf sc30a }
+  have hs30a : WStep tw29 tw30a := ConcreteTcbStep.releasePin tw29 0 (snapOf sc30a) rfl rfl hOp hM29.up rfl
+  let scFinal : ConcreteWorld := { tw30a.simCore with materialPhase := .Settled }
+  let twFinal : ConcreteTcbWorld Nat DurableControllerSnapshot := { tw30a with simCore := scFinal, durableSqlWorld := snapOf scFinal }
   have hs30b : WStep tw30a twFinal := ConcreteTcbStep.retireSettleMaterial tw30a
-    wReleaseFacts true true true rfl
+    wReleaseFacts true true true (snapOf scFinal) rfl rfl
     (fun _ => by
-      dsimp only [tw30a, tw29]
+      dsimp only [tw30a, sc30a, tw29, sc29]
       simp [Extracted.SandproofControllerService.controller.lifecycle_inbox.source_work.retirement.closure.permits_terminal_retirement,
         Extracted.SandproofControllerService.controller.lifecycle_inbox.source_work.retirement.release.complete,
-        wReleaseFacts, toSvcRecord, wRecDest, wRecKillCl, wRecKill, wRecP2, wRecRun2, wRecPr, wRecSt, wRecPd, wRecF1, wRecP1, wRec0,
+        wReleaseFacts, toSvcRecord, wRec0,
         sandbox_controller_core.model.Phase.Insts.CoreCmpPartialEqPhase.eq,
         toSvcPhase, core.option.Option.is_some,
-        read_discriminant, bind_tc_ok]) rfl
+        bind_tc_ok]) rfl hM29.up rfl
   have hStar : WStar tw20 twFinal :=
     w_star_trans (w_step_trans hs20a) <|
     w_star_trans (w_step_trans hs20b) <|
@@ -9071,42 +9955,48 @@ private theorem w_trace_part3
   exact ⟨twFinal, hStar, hDd, hSd, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, hUn, rfl, rfl⟩
 
 private theorem w_full_lifecycle_trace :
-    ∃ twFinal : ConcreteTcbWorld Nat CoreWorld,
+    ∃ twFinal : ConcreteTcbWorld Nat DurableControllerSnapshot,
       WInv wInit ∧
       WStar wInit twFinal ∧
       WInv twFinal ∧
-      twFinal.core.dataDigest = 42 ∧
-      twFinal.core.sealedDigest = some 42 ∧
-      twFinal.core.record.phase = .Destroyed ∧
-      twFinal.core.record.terminal = true ∧
-      twFinal.core.promote.state = .Settled ∧
-      twFinal.core.openPins = 0 ∧
-      twFinal.core.materialPhase = .Settled ∧
-      twFinal.core.centerVersion = 3 ∧
-      twFinal.core.durableVersion = 3 ∧
+      twFinal.simCore.dataDigest = 42 ∧
+      twFinal.simCore.sealedDigest = some 42 ∧
+      twFinal.simCore.record.phase = .Destroyed ∧
+      twFinal.simCore.record.terminal = true ∧
+      twFinal.simCore.promote.state = .Settled ∧
+      twFinal.simCore.openPins = 0 ∧
+      twFinal.simCore.materialPhase = .Settled ∧
+      twFinal.simCore.centerVersion = 3 ∧
+      twFinal.simCore.durableVersion = 3 ∧
       twFinal.redisState = 3 ∧
-      twFinal.durableSqlWorld = twFinal.core.coreWorld ∧
+      twFinal.durableSqlWorld = snapOf twFinal.simCore ∧
       twFinal.unreapedPhysicalVms = [] ∧
-      twFinal.core.crashed = false ∧
-      twFinal.core.centerFenced = false := by
+      twFinal.simCore.crashed = false ∧
+      twFinal.simCore.centerFenced = false := by
   have hInv0 := wInit_inv
   rcases w_trace_part1 with
-    ⟨vSn1, tw11, hVSn1, hM11, hS1, hSb1, hRec1, hHo1, hPr1, hCl1, hRd1, hLp1,
-     hOp1, hMp1, hSa1, hSp1, hCv1, hCf1, hDv1, hCr1, hEe1, hUe1, hDd1, hSd1, hUn1, hRs1, hSq1, hAw1⟩
+    ⟨vSn1, tw11a, hVSn1, hM11a, hS1a, hSb1a, hRec1a, hHo1a, hHs1a, hPr1a, hCl1a, hRd1a, hLp1a,
+     hOp1a, hMp1a, hSa1a, hSp1a, hCv1a, hCf1a, hDv1a, hCr1a, hEe1a, hUe1a, hDd1a, hSd1a, hUn1a, hRs1a, hSq1a, hAw1a, hPb1a⟩
+  rcases w_trace_part1b vSn1 hVSn1 tw11a hM11a
+      hSb1a hRec1a hHo1a hHs1a hPr1a hCl1a hRd1a hLp1a hOp1a hMp1a hSa1a hSp1a hCv1a hCf1a hDv1a hCr1a
+      hEe1a hUe1a hDd1a hSd1a hUn1a hRs1a hSq1a hAw1a hPb1a with
+    ⟨tw11, hM11, hS1b, hSb1, hRec1, hHo1, hHs1, hPr1, hCl1, hRd1, hLp1,
+     hOp1, hMp1, hSa1, hSp1, hCv1, hCf1, hDv1, hCr1, hEe1, hUe1, hDd1, hSd1, hUn1, hRs1, hSq1, hAw1, hPb1⟩
+  have hS1 : WStar wInit tw11 := w_star_trans hS1a hS1b
   rcases w_trace_part2 vSn1 hVSn1 tw11 hM11
-      hSb1 hRec1 hHo1 hPr1 hCl1 hRd1 hLp1 hOp1 hMp1 hSa1 hSp1 hCv1 hCf1 hDv1 hCr1
-      hEe1 hUe1 hDd1 hSd1 hUn1 hRs1 hSq1 hAw1 with
+      hSb1 hRec1 hHo1 hHs1 hPr1 hCl1 hRd1 hLp1 hOp1 hMp1 hSa1 hSp1 hCv1 hCf1 hDv1 hCr1
+      hEe1 hUe1 hDd1 hSd1 hUn1 hRs1 hSq1 hAw1 hPb1 with
     ⟨vVm2, vSl2, vStop2, vClose2, tw20, hVVm2, hVSl2, hVStop2, hVClose2, hM20, hS2,
-     hSb2, hRec2, hHo2, hPr2, hCl2, hRd2, hLp2, hOp2, hMp2, hSa2, hSp2, hCv2, hCf2,
-     hDv2, hCr2, hEe2, hUe2, hDd2, hSd2, hUn2, hRs2, hSq2, hAw2⟩
+     hSb2, hRec2, hHo2, hHs2, hPr2, hCl2, hRd2, hLp2, hOp2, hMp2, hSa2, hSp2, hCv2, hCf2,
+     hDv2, hCr2, hEe2, hUe2, hDd2, hSd2, hUn2, hRs2, hSq2, hAw2, hPb2⟩
   rcases w_trace_part3 vSn1 hVSn1 vVm2 hVVm2 vSl2 hVSl2 vStop2 hVStop2 vClose2 hVClose2 tw20 hM20
-      hSb2 hRec2 hHo2 hPr2 hCl2 hRd2 hLp2 hOp2 hMp2 hSa2 hSp2 hCv2 hCf2 hDv2 hCr2
-      hEe2 hUe2 hDd2 hSd2 hUn2 hRs2 hSq2 hAw2 with
+      hSb2 hRec2 hHo2 hHs2 hPr2 hCl2 hRd2 hLp2 hOp2 hMp2 hSa2 hSp2 hCv2 hCf2 hDv2 hCr2
+      hEe2 hUe2 hDd2 hSd2 hUn2 hRs2 hSq2 hAw2 hPb2 with
     ⟨twFinal, hS3, hDdF, hSdF, hPhF, hTermF, hPromF, hPinsF, hMatF, hCvF, hDvF, hRsF, hSqF, hUnF, hCrF, hCfF⟩
   have hStar : WStar wInit twFinal := w_star_trans hS1 (w_star_trans hS2 hS3)
   have hInvFinal : WInv twFinal :=
     (v9_end_to_end_with_tcb_boundaries_ok
-      (S := Nat) (W := CoreWorld) (B := Nat → Nat)
+      (S := Nat) (W := DurableControllerSnapshot) (B := Nat → Nat)
       (decodeSql := id) (readRedis := id)
       (captureSnapshot := witnessCaptureSnapshot) (sealedDigestRel := witnessSealedDigest)
       (loadedExecuting := witnessLoadedExec) (stopReceipt := witnessStopReceipt)
@@ -9153,24 +10043,24 @@ bounded transition-state convergence out of `Pausing` and `Frozen`, see
   stack := "pure_lean"]
 def V9EndToEndReachabilityWitness : Prop :=
   V9EndToEndWithTcbBoundaries ∧
-  (∃ twFinal : ConcreteTcbWorld Nat CoreWorld,
+  (∃ twFinal : ConcreteTcbWorld Nat DurableControllerSnapshot,
     WInv wInit ∧
     WStar wInit twFinal ∧
     WInv twFinal ∧
-    twFinal.core.dataDigest = 42 ∧
-    twFinal.core.sealedDigest = some 42 ∧
-    twFinal.core.record.phase = .Destroyed ∧
-    twFinal.core.record.terminal = true ∧
-    twFinal.core.promote.state = .Settled ∧
-    twFinal.core.openPins = 0 ∧
-    twFinal.core.materialPhase = .Settled ∧
-    twFinal.core.centerVersion = 3 ∧
-    twFinal.core.durableVersion = 3 ∧
+    twFinal.simCore.dataDigest = 42 ∧
+    twFinal.simCore.sealedDigest = some 42 ∧
+    twFinal.simCore.record.phase = .Destroyed ∧
+    twFinal.simCore.record.terminal = true ∧
+    twFinal.simCore.promote.state = .Settled ∧
+    twFinal.simCore.openPins = 0 ∧
+    twFinal.simCore.materialPhase = .Settled ∧
+    twFinal.simCore.centerVersion = 3 ∧
+    twFinal.simCore.durableVersion = 3 ∧
     twFinal.redisState = 3 ∧
-    twFinal.durableSqlWorld = twFinal.core.coreWorld ∧
+    twFinal.durableSqlWorld = snapOf twFinal.simCore ∧
     twFinal.unreapedPhysicalVms = [] ∧
-    twFinal.core.crashed = false ∧
-    twFinal.core.centerFenced = false) ∧
+    twFinal.simCore.crashed = false ∧
+    twFinal.simCore.centerFenced = false) ∧
   (∃ (s₀ sEnd : Mode2State (Nat → Nat)),
     s₀.unauthorizedAccessLog = [] ∧
     s₀.symlinkEscapeLog = [] ∧

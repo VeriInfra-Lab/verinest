@@ -47,6 +47,25 @@ fn auto_resume_enabled_for_create(create: &CreateBinding) -> Result<bool, PortEr
         serde_json::from_slice(&create.options).map_err(|_| PortError::Busy)?;
     Ok(options.idle_policy.is_some_and(|policy| policy.auto_resume))
 }
+fn sandbox_lifecycle_from_options(options: &CreateOptions) -> sandproof_api::SandboxLifecycle {
+    match options.idle_policy {
+        Some(policy) => sandproof_api::SandboxLifecycle {
+            on_timeout: match policy.on_timeout {
+                sandproof_protocol::lifecycle::TimeoutAction::Pause => {
+                    sandproof_api::SandboxOnTimeout::Pause
+                }
+                sandproof_protocol::lifecycle::TimeoutAction::Destroy => {
+                    sandproof_api::SandboxOnTimeout::Kill
+                }
+            },
+            auto_resume: policy.auto_resume,
+        },
+        None => sandproof_api::SandboxLifecycle {
+            on_timeout: sandproof_api::SandboxOnTimeout::Kill,
+            auto_resume: false,
+        },
+    }
+}
 pub(crate) fn live(record: &Sandbox, now: u64) -> bool {
     record.phase() == SessionPhase::Running
         && record
@@ -129,6 +148,106 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
     /// Owner, immutable template, confirmed current result and time must agree.
     pub fn get(&self, tenant: &str, sandbox: &str) -> Result<InstanceDetail, PortError> {
         self.detail_attempt(tenant, sandbox)?.ok_or(PortError::Busy)
+    }
+    /// Owner-authorized SDK sandbox detail including real `SandboxLifecycle`
+    /// (`on_timeout`, `auto_resume`). When `phase == Unloaded && auto_resume == true`,
+    /// issues the initial token and returns full details so `exec`/`read`/`write`
+    /// and `client.connect()` can trigger transparent auto-resume seamlessly.
+    /// # Errors
+    /// Foreign, terminal, or non-auto-resume unloaded sandboxes fail with `NotFound`.
+    pub fn get_sandbox_detail(
+        &self,
+        tenant: &str,
+        sandbox: &str,
+    ) -> Result<sandproof_api::SandboxDetail, PortError> {
+        let tenant = tenant_id(tenant)?;
+        let sandbox: SandboxId = sandbox.try_into().map_err(|_| PortError::NotFound)?;
+        let view = self.public_snapshot()?;
+        let record = view.find(&tenant, &sandbox)?;
+        let now = self.now()?;
+        let (original_intent, create) = original_create(record)?;
+        let options: CreateOptions =
+            serde_json::from_slice(&create.options).map_err(|_| PortError::Busy)?;
+        if options.template.is_some() || options.validate().is_err() {
+            return Err(PortError::Busy);
+        }
+        let lifecycle = sandbox_lifecycle_from_options(&options);
+        let auto_resume_enabled = lifecycle.auto_resume;
+        if live(record, now) {
+            if !view
+                .state
+                .node_is_reachable(&original_intent.request.binding.node, now)
+            {
+                return Err(PortError::Busy);
+            }
+            let template =
+                view.bound_template(&create.template_revision, &create.template_digest)?;
+            let route = route_for_record(&view.state, record, now)?;
+            let restored = view.restored_routes.iter().find(|restored| {
+                matches!(&restored.execution.target, TargetId::Original { .. })
+                    && restored.matches_parent(&route.identity)
+            });
+            if restored.is_none() && view.checkpoint_fenced(&route.identity, None) {
+                return Err(PortError::Busy);
+            }
+            let mut detail = self.detail_for_record(&view.state, &tenant, record, template)?;
+            if let Some(restored) = restored {
+                Self::restored_route(&view, restored, now)?;
+                detail.envd_access_token = self.tokens.issue_restored(restored)?;
+            }
+            let mut sdk_detail: sandproof_api::SandboxDetail = detail.try_into()?;
+            sdk_detail.lifecycle = lifecycle;
+            return Ok(sdk_detail);
+        }
+        if record.phase() == SessionPhase::Unloaded && auto_resume_enabled && !record.terminating()
+        {
+            let template =
+                view.bound_template(&create.template_revision, &create.template_digest)?;
+            Self::check_template(create, template)?;
+            let (started_at_ms, end_at_ms) = record
+                .operations()
+                .last()
+                .and_then(|op| op.unloaded())
+                .and_then(|obs| obs.outcome.unloaded())
+                .map_or((0_u64, 0_u64), |facts| {
+                    (facts.started_at_ms, facts.end_at_ms)
+                });
+            let info = InstanceInfo {
+                template_id: template.template_id.clone(),
+                sandbox_id: original_intent
+                    .request
+                    .binding
+                    .session
+                    .as_protocol_id()
+                    .as_str()
+                    .to_owned(),
+                owner: tenant.as_str().parse().map_err(|_| PortError::Busy)?,
+                metadata: options.metadata.clone(),
+                started_at_ms: i64::try_from(started_at_ms).map_err(|_| PortError::Busy)?,
+                end_at_ms: i64::try_from(end_at_ms).map_err(|_| PortError::Busy)?,
+                envd_version: template.envd_version.clone(),
+                cpu_count: u32::from(template.resources.cpu_count),
+                memory_mb: template.resources.memory_mib,
+                disk_size_mb: bytes_to_mebibytes(template.resources.disk_bytes)
+                    .ok_or(PortError::Busy)?,
+            };
+            let envd_access_token = self.tokens.issue_initial(original_intent)?;
+            let detail = InstanceDetail {
+                info,
+                envd_access_token,
+                domain: self.config.domain.clone(),
+                allow_internet_access: options
+                    .networking
+                    .as_ref()
+                    .map(|networking| networking.allow_internet_access),
+                network: options.networking.and_then(|networking| networking.network),
+            };
+            let mut sdk_detail: sandproof_api::SandboxDetail = detail.try_into()?;
+            sdk_detail.info.state = "unloaded".into();
+            sdk_detail.lifecycle = lifecycle;
+            return Ok(sdk_detail);
+        }
+        Err(PortError::NotFound)
     }
     fn detail_attempt(
         &self,

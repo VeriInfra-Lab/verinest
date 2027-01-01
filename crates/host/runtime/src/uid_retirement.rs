@@ -280,6 +280,103 @@ pub(super) fn require_host_uid_unheld(uid: u32) -> Result<(), RuntimeError> {
     require_uid_unheld(Path::new("/proc"), uid, &mut budget)
 }
 
+/// Capability check for O(1) UID retirement via isolated cgroup v2 leaf kill
+/// and exclusive `host_slot` `vm_uid`. When `false`, callers must fall back to
+/// `require_host_uid_unheld`.
+pub(super) fn supports_o1_uid_retirement_probe(
+    cgroup_parent: Option<&Path>,
+    has_exclusive_slot_uid: bool,
+    vm_uid: u32,
+) -> bool {
+    supports_o1_uid_retirement_probe_with(
+        cgroup_parent,
+        has_exclusive_slot_uid,
+        vm_uid,
+        super::cgroup::cgroup_v2_kill_supported,
+    )
+}
+
+fn supports_o1_uid_retirement_probe_with(
+    cgroup_parent: Option<&Path>,
+    has_exclusive_slot_uid: bool,
+    vm_uid: u32,
+    kill_supported: impl FnOnce(&Path) -> bool,
+) -> bool {
+    vm_uid != 0
+        && vm_uid != u32::MAX
+        && has_exclusive_slot_uid
+        && cgroup_parent.is_some_and(kill_supported)
+}
+
 #[cfg(test)]
 #[path = "uid_retirement_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod o1_probe_tests {
+    use super::*;
+
+    #[test]
+    fn supports_o1_uid_retirement_probe_requires_valid_exclusive_uid_and_cgroup_kill() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("cgroup.kill"), b"0\n").unwrap();
+        fs::write(dir.path().join("cgroup.events"), b"populated 0\n").unwrap();
+
+        // Real helper checks CGROUP2_MAGIC, so a regular tempdir must fail closed.
+        assert!(!supports_o1_uid_retirement_probe(
+            Some(dir.path()),
+            true,
+            60_001
+        ));
+        assert!(!supports_o1_uid_retirement_probe(None, true, 60_001));
+        assert!(!supports_o1_uid_retirement_probe(
+            Some(dir.path()),
+            false,
+            60_001
+        ));
+        assert!(!supports_o1_uid_retirement_probe(Some(dir.path()), true, 0));
+        assert!(!supports_o1_uid_retirement_probe(
+            Some(dir.path()),
+            true,
+            u32::MAX
+        ));
+
+        // When cgroup_v2_kill_supported holds, all preconditions must still hold.
+        assert!(supports_o1_uid_retirement_probe_with(
+            Some(dir.path()),
+            true,
+            60_001,
+            |_| true,
+        ));
+        assert!(!supports_o1_uid_retirement_probe_with(
+            None,
+            true,
+            60_001,
+            |_| true,
+        ));
+        assert!(!supports_o1_uid_retirement_probe_with(
+            Some(dir.path()),
+            false,
+            60_001,
+            |_| true,
+        ));
+        assert!(!supports_o1_uid_retirement_probe_with(
+            Some(dir.path()),
+            true,
+            0,
+            |_| true,
+        ));
+        assert!(!supports_o1_uid_retirement_probe_with(
+            Some(dir.path()),
+            true,
+            u32::MAX,
+            |_| true,
+        ));
+        assert!(!supports_o1_uid_retirement_probe_with(
+            Some(dir.path()),
+            true,
+            60_001,
+            |_| false,
+        ));
+    }
+}

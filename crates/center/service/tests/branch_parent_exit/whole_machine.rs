@@ -455,7 +455,7 @@ fn frozen_resume_write_loss_replays_without_reviving_subsequent_close() {
     let (original, receipt) = pending_resume(&mut authority, create, false);
     let node = &original.parent.node;
     let owner = &original.operation.owner;
-    proxy.lose_after(1);
+    proxy.lose_after(0);
     assert_eq!(
         authority.confirm_branch_resume(node, &receipt, || Ok(30)),
         Err(PortError::OutcomeUnknown)
@@ -531,7 +531,7 @@ fn appended_close_survives_redis_reopen_and_lost_confirmation() {
     let resume = &install.permit.resume;
     let closed = &original.targets[0].sandbox;
 
-    proxy.lose_after(1);
+    proxy.lose_after(0);
     assert_eq!(
         authority.revoke_branch(owner, closed),
         Err(PortError::OutcomeUnknown)
@@ -614,7 +614,7 @@ fn appended_close_survives_redis_reopen_and_lost_confirmation() {
         work
     );
 
-    proxy.lose_after(1);
+    proxy.lose_after(0);
     assert_eq!(
         authority.confirm_branch_resume_cleanup(node, &cleanup),
         Err(PortError::OutcomeUnknown)

@@ -12,6 +12,8 @@ bash scripts/python-entry.sh tools/check_docs.py
 python3 tools/check_external_tcb.py
 python3 tools/check_verified_roots_wired.py --self-test
 python3 tools/check_verified_roots_wired.py
+python3 tools/check_v9_composition_complete.py --self-test
+python3 tools/check_v9_composition_complete.py
 
 CARGO_CMD=(cargo --config scripts/check-profiles.toml)
 KERNEL_PACKAGES=(

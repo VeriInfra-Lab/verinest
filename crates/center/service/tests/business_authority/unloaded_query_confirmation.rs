@@ -30,7 +30,7 @@ async fn normal_unloaded_projection_uses_exactly_one_durable_confirmation() {
     let router = router(&app);
     let before = revision(&fixture);
     let view = public_query(&router, &session).await;
-    assert_eq!(revision(&fixture) - before, 1);
+    assert_eq!(revision(&fixture) - before, 0);
     assert_eq!(view.0, 200);
     assert_eq!(view.1["phase"], "unloaded");
     assert_eq!(
@@ -41,8 +41,8 @@ async fn normal_unloaded_projection_uses_exactly_one_durable_confirmation() {
     assert_eq!(public_query(&router, &session).await, view);
     assert_eq!(
         revision(&fixture) - before,
-        1,
-        "each new request confirms again"
+        0,
+        "each new request confirms via read-only READ_CONFIRM without writing"
     );
 }
 
@@ -60,7 +60,7 @@ async fn due_unloaded_query_uses_two_commits_and_never_reallocates_termination()
     let router = router(&app);
     let before = revision(&fixture);
     let view = public_query(&router, &session).await;
-    assert_eq!(revision(&fixture) - before, 2);
+    assert_eq!(revision(&fixture) - before, 1);
     assert_eq!(view.0, 200);
     assert_eq!(view.1["phase"], "terminating");
     assert_eq!(view.1["current_version"], 3);
@@ -118,7 +118,7 @@ async fn unloaded_query_still_expires_other_due_rows_in_the_same_envelope() {
         view.1["unload_outcome"],
         serde_json::to_value(first_observation.outcome).unwrap()
     );
-    assert_eq!(revision(&fixture) - before, 2);
+    assert_eq!(revision(&fixture) - before, 1);
     assert_eq!(
         app.query_lifecycle("8", &second).unwrap().phase,
         PublicSessionPhase::Terminating

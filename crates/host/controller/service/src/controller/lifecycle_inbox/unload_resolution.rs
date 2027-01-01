@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "stage", rename_all = "snake_case", deny_unknown_fields)]
-pub(super) enum UnloadResolution {
+pub(in crate::controller) enum UnloadResolution {
     BeforeAdmission {
         original: Box<NativeCreateSnapshot>,
         result: Option<CurrentReadyFacts>,
@@ -23,7 +23,7 @@ pub(super) enum UnloadResolution {
     },
 }
 impl UnloadResolution {
-    pub(super) fn result(&self) -> Option<&CurrentReadyFacts> {
+    pub(in crate::controller) fn result(&self) -> Option<&CurrentReadyFacts> {
         match self {
             Self::BeforeAdmission { result, .. } => result.as_ref(),
             Self::AfterCapture { facts } => Some(facts),

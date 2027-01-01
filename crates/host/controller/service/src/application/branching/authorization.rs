@@ -1,7 +1,4 @@
 use super::BranchAccessIdentity;
-
-#[path = "observation_guard.rs"]
-pub(crate) mod observation_guard;
 use crate::application::{ApplicationError, DataKind, HostBranchRoute};
 use sandproof_protocol::lifecycle::AuthenticatedCenterContext;
 use std::sync::Arc;

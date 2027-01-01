@@ -130,12 +130,30 @@ impl<H: LifecycleReceiver> LifecycleReceiver for RejectTemplateCache<H> {
         self.0.observe_resume(intent, context).await
     }
 
+    async fn observe_resume_wait(
+        &self,
+        intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+        wait_ms: u64,
+    ) -> Result<sandproof_protocol::lifecycle::ResumeObservation, ReceiveError> {
+        self.0.observe_resume_wait(intent, context, wait_ms).await
+    }
+
     async fn observe_unload(
         &self,
         intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
         context: AuthenticatedCenterContext,
     ) -> Result<sandproof_protocol::lifecycle::UnloadObservation, ReceiveError> {
         self.0.observe_unload(intent, context).await
+    }
+
+    async fn observe_unload_wait(
+        &self,
+        intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        context: AuthenticatedCenterContext,
+        wait_ms: u64,
+    ) -> Result<sandproof_protocol::lifecycle::UnloadObservation, ReceiveError> {
+        self.0.observe_unload_wait(intent, context, wait_ms).await
     }
 
     async fn confirm_renewal(
@@ -166,12 +184,28 @@ impl<H: LifecycleReceiver> LifecycleReceiver for RejectTemplateCache<H> {
     ) -> Result<sandproof_protocol::lifecycle::TerminalLifecycleObservation, ReceiveError> {
         self.0.observe_terminal(intent, context).await
     }
+    async fn observe_terminal_wait(
+        &self,
+        intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+        wait_ms: u64,
+    ) -> Result<sandproof_protocol::lifecycle::TerminalLifecycleObservation, ReceiveError> {
+        self.0.observe_terminal_wait(intent, context, wait_ms).await
+    }
     async fn observe_create(
         &self,
         intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
         context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
     ) -> Result<sandproof_protocol::lifecycle::CreateObservation, ReceiveError> {
         self.0.observe_create(intent, context).await
+    }
+    async fn observe_create_wait(
+        &self,
+        intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+        wait_ms: u64,
+    ) -> Result<sandproof_protocol::lifecycle::CreateObservation, ReceiveError> {
+        self.0.observe_create_wait(intent, context, wait_ms).await
     }
     async fn observe_checkpoint_create(
         &self,

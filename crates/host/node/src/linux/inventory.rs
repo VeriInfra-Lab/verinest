@@ -3,8 +3,7 @@ use super::{
     BTreeMap, BTreeSet, CreateOptions, File, HostInventory, HostSlotContext, LinuxWorker,
     MetadataExt, NodeResult, ObservedSlot, OsStrExt, PREWARM_PREFIX, Path, PathBuf,
     PrewarmStartupAction, RuntimeError, RuntimePhysicalObserver, SlotBinding, VmState,
-    check_trusted_path, core, decide_prewarm_startup_action, fs, helper_observation_pending,
-    host_slots, prewarm_pool,
+    check_trusted_path, core, fs, helper_observation_pending, host_slots, prewarm_pool,
 };
 
 /// Exhaustive classification of a physical host-slot record during inventory.
@@ -147,30 +146,44 @@ impl LinuxWorker {
             )
             .collect();
         let mut bound = retiring.clone();
-        for entry in fs::read_dir(self.config.state_dir.join("slots"))? {
-            let entry = entry?;
-            let name = entry
-                .file_name()
-                .into_string()
-                .map_err(|_| "non-UTF8 slot name")?;
-            if !name.starts_with(&prefix) {
-                continue;
+        // Hold only the read lock while scanning and decoding slots/ so concurrent
+        // node_state_lock writers/unlinks cannot race with check_trusted_path/open,
+        // and drop it strictly before calling helpers that acquire node_state_lock.
+        let slot_bindings = {
+            let _guard = self
+                .node_state_lock
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut decoded = Vec::new();
+            for entry in fs::read_dir(self.config.state_dir.join("slots"))? {
+                let entry = entry?;
+                let name = entry
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| "non-UTF8 slot name")?;
+                if !name.starts_with(&prefix) {
+                    continue;
+                }
+                let number = name
+                    .strip_prefix(&prefix)
+                    .and_then(|tail| tail.strip_suffix(".json"))
+                    .ok_or("invalid slot filename")?
+                    .parse::<u64>()?;
+                let path = entry.path();
+                check_trusted_path(&path)?;
+                let metadata = fs::symlink_metadata(&path)?;
+                if !metadata.is_file() || metadata.uid() != 0 || metadata.mode() & 0o077 != 0 {
+                    return Err("untrusted slot record".into());
+                }
+                let binding: SlotBinding = crate::json_file::from_reader(File::open(&path)?)?;
+                if binding.slot.0 != number {
+                    return Err("slot filename or VM identity mismatch".into());
+                }
+                decoded.push(binding);
             }
-            let number = name
-                .strip_prefix(&prefix)
-                .and_then(|tail| tail.strip_suffix(".json"))
-                .ok_or("invalid slot filename")?
-                .parse::<u64>()?;
-            let path = entry.path();
-            check_trusted_path(&path)?;
-            let metadata = fs::symlink_metadata(&path)?;
-            if !metadata.is_file() || metadata.uid() != 0 || metadata.mode() & 0o077 != 0 {
-                return Err("untrusted slot record".into());
-            }
-            let binding: SlotBinding = crate::json_file::from_reader(File::open(&path)?)?;
-            if binding.slot.0 != number {
-                return Err("slot filename or VM identity mismatch".into());
-            }
+            decoded
+        };
+        for binding in slot_bindings {
             let vm_name = self.vm_name(binding.vm);
             let host_entry = host_slots
                 .iter()
@@ -333,6 +346,9 @@ impl LinuxWorker {
         let prewarm_prefix = format!("{PREWARM_PREFIX}{}-", self.config.namespace);
         let prewarm_root = self.config.chroot_base.join(prewarm_pool::PREWARM_DIR_NAME);
         let bound_netns_ids = self.prewarm_pool.collect_active_bound_netns_ids(&bound)?;
+        let unlaunched_prewarm_ids = self
+            .prewarm_pool
+            .collect_unlaunched_prepare_intent_shell_ids(&self.config.chroot_base.join(".claims"));
         match fs::read_dir(networks) {
             Ok(entries) => {
                 check_trusted_path(networks)?;
@@ -373,10 +389,16 @@ impl LinuxWorker {
                     } else {
                         bound.contains(&name)
                     };
-                    match decide_prewarm_startup_action(
+                    let intent_trusted = is_prewarm_prefix
+                        && unlaunched_prewarm_ids.contains(&name)
+                        && self
+                            .prewarm_pool
+                            .is_unlaunched_intent_shell_trusted(&name, &prewarm_root.join(&name));
+                    match super::prewarm_pool::decide_prewarm_startup_action_with_intent(
                         is_prewarm_prefix,
                         has_active_binding,
                         ever_bound,
+                        intent_trusted,
                     ) {
                         PrewarmStartupAction::ReclaimUnboundPrewarmed => continue,
                         PrewarmStartupAction::RejectAmbiguousResource => {
@@ -428,7 +450,16 @@ impl LinuxWorker {
                         &bound,
                         &bound_netns_ids,
                     );
-                    match decide_prewarm_startup_action(true, has_active_binding, ever_bound) {
+                    let intent_trusted = unlaunched_prewarm_ids.contains(&name)
+                        && self
+                            .prewarm_pool
+                            .is_unlaunched_intent_shell_trusted(&name, &entry.path());
+                    match super::prewarm_pool::decide_prewarm_startup_action_with_intent(
+                        true,
+                        has_active_binding,
+                        ever_bound,
+                        intent_trusted,
+                    ) {
                         PrewarmStartupAction::RejectAmbiguousResource => {
                             return Err(
                                 format!("ambiguous prewarmed shell directory {name}").into()
@@ -655,7 +686,7 @@ mod tests {
             pool.has_active_sandbox_binding(&prewarm_name, &shell_dir, &bound, &bound_netns_ids);
         assert!(has_active_binding);
         assert_eq!(
-            decide_prewarm_startup_action(true, has_active_binding, false),
+            prewarm_pool::decide_prewarm_startup_action(true, has_active_binding, false),
             PrewarmStartupAction::RejectAmbiguousResource
         );
     }

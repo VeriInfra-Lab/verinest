@@ -42,7 +42,7 @@ fn initial_single_slot_state() -> CenterState {
             mode: NodeMode::Accepting,
             healthy_until_ms: 2000,
             free: limit,
-            free_execution_slots: Some(1),
+            free_execution_slots: 1,
             templates: vec![AvailableTemplate {
                 revision: binding.template_revision,
                 digest: binding.template_digest,
@@ -195,7 +195,7 @@ fn center_one_slot_one_lane_full_create_pause_resume_destroy() {
         disk_bytes: 0,
     };
     let refreshed = unloaded
-        .refresh_node_capacity(&node, 2000, paused_free, Some(1))
+        .refresh_node_capacity(&node, 2000, paused_free, 1)
         .unwrap();
     let mut resume_key = unload_intent.request.binding.key.clone();
     resume_key.sequence = 3.try_into().unwrap();

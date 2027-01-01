@@ -43,9 +43,10 @@ def OpenFenceCrashRouteExhaustive : Prop :=
       (classify_crash_dispatch_route (Command.InstallFence s e false)
         status phase term cc obs jb hce cam tcm huap acm)
       (isUncertainStatus status ∧
-        ((term = false ∧ phase = Phase.Starting ∧ obs = true) ∨
+        ((term = false ∧ (phase = Phase.Starting ∨ phase = Phase.Pausing) ∧ obs = true) ∨
          (term = true ∧ phase = Phase.Revoking)))
-      (isUncertainStatus status ∧ term = false ∧ phase = Phase.Starting ∧ obs = false ∧
+      (isUncertainStatus status ∧ term = false ∧
+        (phase = Phase.Starting ∨ phase = Phase.Pausing) ∧ obs = false ∧
         jb = some true)
       False
       False
@@ -301,7 +302,8 @@ interrupted by a terminal `Kill` transitioning into `Phase.Revoking`. -/
 def isValidLifecyclePhase (cmd : Command) (phase : Phase) (term : Bool) : Prop :=
   match cmd with
   | Command.InstallFence _ _ false =>
-      (term = false ∧ phase = Phase.Starting) ∨ (term = true ∧ phase = Phase.Revoking)
+      (term = false ∧ (phase = Phase.Starting ∨ phase = Phase.Pausing)) ∨
+      (term = true ∧ phase = Phase.Revoking)
   | Command.InstallFence _ _ true =>
       term = true ∧ phase = Phase.Revoking
   | Command.PrepareVm _ _ _ _ _ _ =>
@@ -351,7 +353,7 @@ def isActionableCrashState
   else
     match cmd with
     | Command.InstallFence _ _ false =>
-        term = false ∧ phase = Phase.Starting ∧ jb = some true
+        term = false ∧ (phase = Phase.Starting ∨ phase = Phase.Pausing) ∧ jb = some true
     | Command.InstallFence _ _ true =>
         term = true ∧ phase = Phase.Revoking ∧ jb = some true
     | Command.PrepareVm _ _ _ _ _ _ =>

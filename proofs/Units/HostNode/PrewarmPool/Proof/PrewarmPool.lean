@@ -90,25 +90,38 @@ theorem prewarm_replenish_bounded_and_quiescent_ok : PrewarmReplenishBoundedAndQ
 @[qedup.proof of := PrewarmStartupReclaimSafety]
 theorem prewarm_startup_reclaim_safety_ok : PrewarmStartupReclaimSafety := by
   intro is_prewarm_prefix has_active_sandbox_binding ever_bound_to_tenant
-  cases is_prewarm_prefix <;> cases has_active_sandbox_binding <;> cases ever_bound_to_tenant <;>
-    simp [decide_prewarm_startup_action]
+    referenced_by_unlaunched_intent
+  cases is_prewarm_prefix <;> cases has_active_sandbox_binding <;>
+    cases ever_bound_to_tenant <;> cases referenced_by_unlaunched_intent <;>
+    simp [decide_prewarm_startup_action_with_intent]
+
+@[qedup.proof of := PrewarmStartupActiveBindingOverridesIntent]
+theorem prewarm_startup_active_binding_overrides_intent_ok :
+    PrewarmStartupActiveBindingOverridesIntent := by
+  refine ⟨?_, ?_⟩
+  · intro ever_bound referenced_by_unlaunched_intent
+    cases ever_bound <;> cases referenced_by_unlaunched_intent <;>
+      simp [decide_prewarm_startup_action_with_intent]
+  · intro ever_bound
+    cases ever_bound <;> simp [decide_prewarm_startup_action_with_intent]
 
 @[qedup.proof of := PrewarmAndDurableInventoryDisjoint]
 theorem prewarm_and_durable_inventory_disjoint_ok : PrewarmAndDurableInventoryDisjoint := by
   refine ⟨?_, ?_, ?_, ?_⟩
-  · intro has_active ever_bound
-    cases has_active <;> cases ever_bound <;> simp [decide_prewarm_startup_action]
+  · intro has_active ever_bound intent
+    cases has_active <;> cases ever_bound <;> cases intent <;>
+      simp [decide_prewarm_startup_action_with_intent]
   · intro has_active ever_bound state
     dsimp only
     intro hbound
     cases has_active <;> cases ever_bound <;> cases state <;>
-      simp [decide_prewarm_startup_action] at hbound ⊢
-  · intro has_active ever_bound
-    simp [decide_prewarm_startup_action]
-  · intro durable durable_phase observed can_install has_active ever_bound
+      simp [decide_prewarm_startup_action_with_intent] at hbound ⊢
+  · intro has_active ever_bound intent
+    simp [decide_prewarm_startup_action_with_intent]
+  · intro durable durable_phase observed can_install has_active ever_bound intent
     dsimp only
     intro hAdm
-    refine ⟨by simp [decide_prewarm_startup_action], ?_⟩
+    refine ⟨by simp [decide_prewarm_startup_action_with_intent], ?_⟩
     cases durable_phase
     · cases observed with
       | none =>

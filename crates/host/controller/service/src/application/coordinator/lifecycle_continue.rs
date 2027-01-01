@@ -1,7 +1,5 @@
 //! Same original application owner; short decisions and lock-free physical calls.
-use super::{
-    ApplicationError, ControllerApplication, ControllerHost, NeverCrash, core, map_journal,
-};
+use super::{ApplicationError, ControllerApplication, ControllerHost, core, map_journal};
 use crate::capture::{OriginalContinuePermit, OriginalContinueWorkRequest};
 use sandproof_protocol::lifecycle::{AcceptedLifecycleIntent, AuthenticatedCenterContext};
 use sandproof_protocol::{WorkAction, WorkOutcome, WorkReceipt};
@@ -14,7 +12,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         context: &AuthenticatedCenterContext,
     ) -> Result<Option<bool>, ApplicationError> {
         let origin = {
-            let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+            let inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
             inner
                 .journal
                 .lifecycle_unload_before_admission_origin(intent, context)
@@ -26,7 +24,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         let ready = self
             .observe_lifecycle_execution(&origin, context)
             .map_err(map_journal)?;
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         Ok(Some(
             inner
                 .journal
@@ -34,7 +32,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                     &ready,
                     context,
                     self.clock.now_ms()?,
-                    &mut NeverCrash,
+                    &mut self.crash_injector(),
                 )
                 .map_err(map_journal)?
                 .is_some(),
@@ -54,14 +52,14 @@ impl<H: ControllerHost> ControllerApplication<H> {
             return Err(error);
         }
         {
-            let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+            let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
             inner
                 .journal
                 .close_lifecycle_unload_before_admission(
                     intent,
                     context,
                     self.clock.now_ms()?,
-                    &mut NeverCrash,
+                    &mut self.crash_injector(),
                 )
                 .map_err(map_journal)?;
         }
@@ -73,7 +71,18 @@ impl<H: ControllerHost> ControllerApplication<H> {
         &self,
         action: &WorkAction<core::EffectId>,
     ) -> Result<Option<ContinueExecution>, ApplicationError> {
-        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        {
+            let proj = self.readers.projection().map_err(map_journal)?;
+            let sandbox = action.command.command().sandbox();
+            if proj.world.sandbox_record(sandbox).is_some_and(|r| {
+                r.phase == core::Phase::Starting
+                    && r.current_operation
+                        .is_some_and(|op| op.kind == core::OperationKind::Create)
+            }) {
+                return Ok(None);
+            }
+        }
+        let inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         let Some(work) = inner
             .journal
             .lifecycle_original_continue_action_work(action)
@@ -103,7 +112,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         action: &WorkAction<core::EffectId>,
     ) -> Result<Option<WorkReceipt<H::Evidence>>, ApplicationError> {
         {
-            let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+            let inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
             let world = inner.journal.world().map_err(map_journal)?;
             if !core::capture::continuation::continuation_activation_pending(
                 &world,
@@ -131,7 +140,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         host: &H,
     ) -> Result<bool, ApplicationError> {
         let (record, context) = {
-            let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+            let inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
             let Some(record) = inner
                 .journal
                 .lifecycle_capture_record(sandbox)
@@ -201,13 +210,13 @@ impl<H: ControllerHost> ControllerApplication<H> {
         } else {
             None
         };
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         match inner.journal.prepare_lifecycle_original_continue(
             &record.work,
             &context,
             end,
             self.clock.now_ms()?,
-            &mut NeverCrash,
+            &mut self.crash_injector(),
         ) {
             Ok(_) => Ok(true),
             Err(
@@ -225,7 +234,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         host: &H,
     ) -> Result<Option<bool>, ApplicationError> {
         let candidate = {
-            let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+            let inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
             inner
                 .journal
                 .lifecycle_original_continue_activation(sandbox)
@@ -240,7 +249,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         if !matches!(&receipt.outcome, WorkOutcome::ObservedSuccess(_)) {
             return Ok(Some(false));
         }
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         let record = inner
             .journal
             .lifecycle_capture_action_record(&action)
@@ -258,7 +267,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 &receipt,
                 &context,
                 self.clock.now_ms()?,
-                &mut NeverCrash,
+                &mut self.crash_injector(),
             )
             .map_err(map_journal)?;
         Ok(Some(true))

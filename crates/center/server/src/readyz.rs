@@ -97,7 +97,7 @@ fn project(state: &CenterState, observed_at_ms: u64) -> ReadyzResponse {
                 healthy_until_ms: node.healthy_until_ms,
                 retention_slots: node.retention_slots,
                 free: node.free,
-                free_execution_slots: node.effective_free_execution_slots(),
+                free_execution_slots: node.free_execution_slots,
                 limit: node.limit,
                 templates,
             }
@@ -216,7 +216,7 @@ mod tests {
     fn sample_state_with_templates(
         healthy_until_ms: u64,
         free: Resources,
-        free_exec: Option<u64>,
+        free_exec: u64,
         templates: Vec<AvailableTemplate>,
     ) -> CenterState {
         let deployment: sandproof_protocol::DeploymentId = "dep-readyz".try_into().unwrap();
@@ -269,7 +269,7 @@ mod tests {
         .unwrap()
     }
 
-    fn sample_state(healthy_until_ms: u64, free: Resources, free_exec: Option<u64>) -> CenterState {
+    fn sample_state(healthy_until_ms: u64, free: Resources, free_exec: u64) -> CenterState {
         sample_state_with_templates(
             healthy_until_ms,
             free,
@@ -289,7 +289,7 @@ mod tests {
             memory_bytes: 2048,
             disk_bytes: 0,
         };
-        let state = sample_state(5000, free_paused, Some(1));
+        let state = sample_state(5000, free_paused, 1);
         let admission = RequestAdmission::new(RequestAdmissionLimits {
             max_pending_requests: 2,
             control_reserve: 1,
@@ -372,7 +372,7 @@ mod tests {
         let unsorted = sample_state_with_templates(
             5000,
             Resources::ZERO,
-            Some(1),
+            1,
             vec![
                 AvailableTemplate {
                     revision: "rev-b".try_into().unwrap(),
@@ -412,7 +412,7 @@ mod tests {
             serde_json::json!(["rev-a", "rev-b"])
         );
 
-        let unsynced = sample_state_with_templates(5000, Resources::ZERO, Some(1), vec![]);
+        let unsynced = sample_state_with_templates(5000, Resources::ZERO, 1, vec![]);
         let app_empty = router(
             vec![ApiCredential {
                 tenant: "1".into(),
@@ -444,7 +444,7 @@ mod tests {
 
     #[tokio::test]
     async fn readyz_reports_not_ready_when_runtime_lease_expired() {
-        let state = sample_state(3000, Resources::ZERO, Some(0));
+        let state = sample_state(3000, Resources::ZERO, 0);
         let app = router(
             vec![ApiCredential {
                 tenant: "1".into(),

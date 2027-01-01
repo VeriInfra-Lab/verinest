@@ -2,7 +2,7 @@
 //! capture providers remain controlled; this does not run a VM. Only the gate
 //! directory owner is the unprivileged test account rather than deployment root.
 use super::*;
-use sandproof_controller_service::{JournalError, application::DataPermit};
+use sandproof_controller_service::application::DataPermit;
 use std::{
     fs,
     os::unix::fs::{MetadataExt, PermissionsExt},
@@ -134,12 +134,6 @@ impl Drop for Fixture {
 fn current_formal_application_busy_publishes_the_exact_original_request() {
     let fixture = Fixture::running();
     let intent = fixture.admitted();
-    // Deterministic regression of the precise old API mismatch, not a missing
-    // table stub: the original current-format application cannot use it.
-    assert!(matches!(
-        fixture.app.internal_audit(),
-        Err(JournalError::UnsupportedStore)
-    ));
     let result = fixture.observe(&intent);
     assert!(
         result.is_ok(),

@@ -98,6 +98,7 @@ impl CenterState {
             _ => return Err(DecisionError::Conflict),
         };
         next.sandboxes[index].operations[0].create_refusal = Some(reason);
+        next.release_fork_pins_for_child(&binding.session);
         if !next.is_valid() {
             return Err(DecisionError::Invalid);
         }
@@ -172,6 +173,12 @@ impl CenterState {
             .last_mut()
             .ok_or(DecisionError::Invalid)?
             .running = Some(facts.clone());
+        if matches!(
+            current.intent().request.operation,
+            LifecycleOperation::Create { .. }
+        ) {
+            next.release_fork_pins_for_child(&binding.session);
+        }
         if !next.is_valid() {
             return Err(DecisionError::Invalid);
         }
@@ -196,6 +203,9 @@ impl CenterState {
         let current = record.operations.last().ok_or(DecisionError::Invalid)?;
         let matches_request = result.matches_request(current.intent());
         let is_pending = result.status == TerminalStatus::Pending;
+        if !is_pending && self.has_active_fork_pins_for(&binding.session) {
+            return Err(DecisionError::Conflict);
+        }
         let is_cleaned = record.phase() == SessionPhase::Cleaned;
         let (retention_started, recorded_at_ms) = if is_cleaned {
             let retained = current.terminal.as_ref().ok_or(DecisionError::Invalid)?;
@@ -248,6 +258,9 @@ impl CenterState {
             retain_until_ms,
             retention_started_at_ms: record.acceptance_times_not_after(now_ms).then_some(now_ms),
         });
+        if result.status == TerminalStatus::Cleaned {
+            next.release_fork_pins_for_child(&binding.session);
+        }
         if !next.is_valid() {
             return Err(DecisionError::Invalid);
         }

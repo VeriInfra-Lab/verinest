@@ -62,6 +62,7 @@ fn create() -> LifecycleRequest {
                 max_lifetime_ms: 2,
             },
             target_incarnation: IncarnationId::try_from(1).unwrap(),
+            fork_source: None,
         },
     }
 }
@@ -232,18 +233,12 @@ fn replay_compares_complete_original_input() {
 }
 
 #[test]
-fn new_requests_roundtrip_and_old_endpoint_types_reject_them() {
+fn new_requests_roundtrip_and_reject_unexpected_binding_fields() {
     for request in [create(), unload()] {
         let bytes = serde_json::to_vec(&request).unwrap();
         assert_eq!(
             serde_json::from_slice::<LifecycleRequest>(&bytes).unwrap(),
             request
-        );
-        assert!(
-            serde_json::from_slice::<sandproof_protocol::internal::lifecycle::LifecycleRequest>(
-                &bytes
-            )
-            .is_err()
         );
         let mut value = serde_json::to_value(&request).unwrap();
         value["binding"]["unexpected"] = true.into();

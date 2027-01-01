@@ -9,7 +9,7 @@
 use super::{NodeResult, check_trusted_path};
 use rustix::fs::{Mode, OFlags};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, DirBuilder, File};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -19,9 +19,26 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const PREWARM_PREFIX: &str = "sp-prewarm-";
-pub const MAX_PREWARM_POOL_SIZE: u32 = 32;
+pub const MAX_PREWARM_POOL_SIZE: u32 = 256;
 pub(crate) const PREWARM_DIR_NAME: &str = ".prewarm";
 pub(crate) const PREWARM_META_FILE: &str = "meta.json";
+use sandbox_runtime::HOST_TAP_MAC;
+
+fn raise_tap0_args(shell_id: &str) -> [&str; 11] {
+    [
+        "netns",
+        "exec",
+        shell_id,
+        "/usr/bin/ip",
+        "link",
+        "set",
+        "dev",
+        "tap0",
+        "address",
+        HOST_TAP_MAC,
+        "up",
+    ]
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PrewarmSlotState {
@@ -112,10 +129,40 @@ pub const fn decide_prewarm_startup_action(
     has_active_sandbox_binding: bool,
     ever_bound_to_tenant: bool,
 ) -> PrewarmStartupAction {
+    decide_prewarm_startup_action_with_intent(
+        is_prewarm_prefix,
+        has_active_sandbox_binding,
+        ever_bound_to_tenant,
+        false,
+    )
+}
+
+/// Pure startup decision extending [`decide_prewarm_startup_action`] with the
+/// H-2 handoff-window intent check (Aeneas-extractable, zero I/O types).
+///
+/// When a prewarm-prefixed shell has NO active sandbox binding and is explicitly
+/// referenced by a trusted unlaunched `.claims/*/prepare-intent.json` (where
+/// `record.json` is absent), it is safe to reclaim instead of refusing cold boot.
+#[allow(
+    clippy::fn_params_excessive_bools,
+    reason = "pure decision signature matches Lean 4 H-2 prewarm startup contract"
+)]
+pub const fn decide_prewarm_startup_action_with_intent(
+    is_prewarm_prefix: bool,
+    has_active_sandbox_binding: bool,
+    ever_bound_to_tenant: bool,
+    referenced_by_unlaunched_intent: bool,
+) -> PrewarmStartupAction {
     if !is_prewarm_prefix {
         return PrewarmStartupAction::HandOffToDurableAudit;
     }
-    if has_active_sandbox_binding || ever_bound_to_tenant {
+    if has_active_sandbox_binding {
+        return PrewarmStartupAction::RejectAmbiguousResource;
+    }
+    if referenced_by_unlaunched_intent {
+        return PrewarmStartupAction::ReclaimUnboundPrewarmed;
+    }
+    if ever_bound_to_tenant {
         PrewarmStartupAction::RejectAmbiguousResource
     } else {
         PrewarmStartupAction::ReclaimUnboundPrewarmed
@@ -166,6 +213,60 @@ pub struct ClaimedPrewarmShell {
     pub shell_dir: PathBuf,
 }
 
+/// RAII guard that retires a claimed prewarmed shell (or releases an unclaimed
+/// atomic reservation back to `ready`) on explicit [`Self::release`] or drop.
+pub(crate) struct ClaimedPrewarmShellGuard<'a> {
+    pool: &'a PrewarmPool,
+    reserved: Option<String>,
+    shell: Option<ClaimedPrewarmShell>,
+}
+
+impl<'a> ClaimedPrewarmShellGuard<'a> {
+    pub(crate) const fn new(pool: &'a PrewarmPool) -> Self {
+        Self {
+            pool,
+            reserved: None,
+            shell: None,
+        }
+    }
+
+    pub(crate) fn set_reserved(&mut self, shell_id: Option<String>) {
+        if let Some(prev) = std::mem::replace(&mut self.reserved, shell_id) {
+            self.pool.release_reserved_shell_id(&prev);
+        }
+    }
+
+    pub(crate) fn set(&mut self, shell: Option<ClaimedPrewarmShell>) {
+        self.reserved = None;
+        if let Some(prev) = std::mem::replace(&mut self.shell, shell) {
+            self.pool.retire_claimed_shell(&prev);
+        }
+    }
+
+    /// Explicitly release any held reservation or claimed shell immediately
+    /// (called right after `adopt_prewarmed_network_after_intent_with` finishes
+    /// so the guard is never held across `spawn_jailer` or `/snapshot/load`).
+    pub(crate) fn release(&mut self) {
+        if let Some(shell_id) = self.reserved.take() {
+            self.pool.release_reserved_shell_id(&shell_id);
+        }
+        if let Some(shell) = self.shell.take() {
+            self.pool.retire_claimed_shell(&shell);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn as_ref(&self) -> Option<&ClaimedPrewarmShell> {
+        self.shell.as_ref()
+    }
+}
+
+impl Drop for ClaimedPrewarmShellGuard<'_> {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PrewarmShellMeta {
@@ -191,6 +292,8 @@ struct PrewarmPoolInner {
     next_seq: u64,
     preparing_count: u32,
     ready: VecDeque<PrewarmSlotEntry>,
+    reserved: BTreeMap<String, PrewarmSlotEntry>,
+    quarantined: Vec<PrewarmSlotEntry>,
 }
 
 /// Thread-safe, `tokio`-free pool of fresh-empty prewarmed network shells.
@@ -326,6 +429,86 @@ impl PrewarmPool {
         }
     }
 
+    /// Atomically dequeue and reserve the front shell ID from the ready queue so
+    /// concurrent callers can never reserve the same `prewarm_shell_id` before
+    /// persisting `PrepareIntent.prewarm_shell_id`.
+    ///
+    /// Callers must either consume the reservation via [`Self::claim_prewarm_shell_by_id`]
+    /// or return it via [`Self::release_reserved_shell_id`] (typically via
+    /// [`ClaimedPrewarmShellGuard`]).
+    #[must_use]
+    pub fn reserve_ready_shell_id(&self) -> Option<String> {
+        let mut inner = self.lock_inner();
+        let entry = inner.ready.pop_front()?;
+        let shell_id = entry.shell_id.clone();
+        inner.reserved.insert(shell_id.clone(), entry);
+        Some(shell_id)
+    }
+
+    /// Return an unclaimed atomic reservation to the front of the ready queue.
+    pub fn release_reserved_shell_id(&self, shell_id: &str) {
+        let mut inner = self.lock_inner();
+        if let Some(entry) = inner.reserved.remove(shell_id) {
+            inner.ready.push_front(entry);
+        }
+    }
+
+    /// Claim the exact prewarmed shell persisted in `PrepareIntent.prewarm_shell_id`.
+    /// Checks atomically reserved entries first, then falls back to `ready`.
+    /// Returns `None` cleanly if that specific shell is no longer available or fails
+    /// validation, ensuring `PrepareIntent` never points to a different shell.
+    #[must_use]
+    pub fn claim_prewarm_shell_by_id(
+        &self,
+        expected_shell_id: &str,
+    ) -> Option<ClaimedPrewarmShell> {
+        let entry = {
+            let mut inner = self.lock_inner();
+            if let Some(entry) = inner.reserved.remove(expected_shell_id) {
+                entry
+            } else {
+                let pos = inner
+                    .ready
+                    .iter()
+                    .position(|entry| entry.shell_id == expected_shell_id)?;
+                inner.ready.remove(pos)?
+            }
+        };
+        self.finalize_popped_entry(entry)
+    }
+
+    /// Collect `prewarm_shell_id` values referenced by trusted, unlaunched
+    /// `.claims/<id>/prepare-intent.json` records (where `record.json` is absent)
+    /// so cold-start inventory can safely adopt/reclaim them after a crash in the
+    /// prewarm handoff window. Fails closed on any unreadable, symlinked, wrong
+    /// owner/mode/nlink, or invalid record.
+    #[must_use]
+    #[allow(clippy::unused_self)]
+    pub(crate) fn collect_unlaunched_prepare_intent_shell_ids(
+        &self,
+        claims_dir: &Path,
+    ) -> BTreeSet<String> {
+        let mut ids = BTreeSet::new();
+        let Ok(entries) = fs::read_dir(claims_dir) else {
+            return ids;
+        };
+        for entry in entries.flatten() {
+            let Ok(resource_id) = entry.file_name().into_string() else {
+                continue;
+            };
+            let entry_dir = entry.path();
+            if let Ok(Some(shell_id)) =
+                sandbox_runtime::read_unlaunched_prepare_intent_prewarm_shell_id(
+                    &entry_dir,
+                    &resource_id,
+                )
+            {
+                ids.insert(shell_id);
+            }
+        }
+        ids
+    }
+
     /// Claim one ready fresh prewarmed shell, discarding corrupt/stale/inconsistent entries.
     #[must_use]
     pub fn claim_prewarm_shell(&self) -> Option<ClaimedPrewarmShell> {
@@ -334,88 +517,94 @@ impl PrewarmPool {
                 let mut inner = self.lock_inner();
                 inner.ready.pop_front()
             }?;
-            let disk_meta = self.read_trusted_meta(&entry.shell_dir).ok();
-            let (
-                state,
-                ever_bound_to_tenant,
-                pool_epoch_matches,
-                host_boot_matches,
-                netns_inode,
-                netns_device,
-                disk_opt,
-            ) = match disk_meta {
-                Some(disk)
-                    if disk.shell_id == entry.shell_id
-                        && disk.netns_name == entry.meta.netns_name =>
-                {
-                    let state = if disk.state == PrewarmSlotState::ReadyFresh {
-                        entry.meta.state
-                    } else {
-                        disk.state
-                    };
-                    let ever_bound = entry.meta.ever_bound_to_tenant || disk.ever_bound_to_tenant;
-                    let epoch_ok = entry.meta.pool_epoch == self.pool_epoch
-                        && disk.pool_epoch == self.pool_epoch;
-                    let boot_ok = entry.meta.host_boot_id == self.host_boot_id
-                        && disk.host_boot_id == self.host_boot_id;
-                    let inode = disk.netns_inode;
-                    let device = disk.netns_device;
-                    (
-                        state,
-                        ever_bound,
-                        epoch_ok,
-                        boot_ok,
-                        inode,
-                        device,
-                        Some(disk),
-                    )
-                }
-                _ => (
-                    PrewarmSlotState::Quarantined,
-                    entry.meta.ever_bound_to_tenant,
-                    false,
-                    false,
-                    entry.meta.netns_inode,
-                    entry.meta.netns_device,
-                    None,
-                ),
-            };
-            match decide_prewarm_claim(
-                state,
-                ever_bound_to_tenant,
-                pool_epoch_matches,
-                host_boot_matches,
-            ) {
-                PrewarmClaimDecision::ClaimFreshSlot => {
-                    let Some(mut claimed_meta) = disk_opt else {
-                        self.teardown_shell_best_effort(&entry.meta.netns_name, &entry.shell_dir);
-                        continue;
-                    };
-                    claimed_meta.state = PrewarmSlotState::Claimed;
-                    claimed_meta.ever_bound_to_tenant = true;
-                    if self
-                        .write_meta(&entry.shell_dir, &claimed_meta, true)
-                        .is_err()
-                    {
-                        self.teardown_shell_best_effort(&claimed_meta.netns_name, &entry.shell_dir);
-                        continue;
-                    }
-                    self.notify_claim_wake();
-                    return Some(ClaimedPrewarmShell {
-                        shell_id: claimed_meta.shell_id,
-                        netns_name: claimed_meta.netns_name,
-                        netns_inode,
-                        netns_device,
-                        shell_dir: entry.shell_dir,
-                    });
-                }
-                PrewarmClaimDecision::DiscardCorruptSlot
-                | PrewarmClaimDecision::FallbackColdProvision => {
-                    // Any popped entry that failed ClaimFreshSlot (including inconsistent
-                    // Empty/Preparing/Claimed entries in `ready`) must be discarded so
-                    // we continue searching for a clean ReadyFresh slot.
+            if let Some(claimed) = self.finalize_popped_entry(entry) {
+                return Some(claimed);
+            }
+        }
+    }
+
+    fn finalize_popped_entry(&self, entry: PrewarmSlotEntry) -> Option<ClaimedPrewarmShell> {
+        let disk_meta = self.read_trusted_meta(&entry.shell_dir).ok();
+        let (
+            state,
+            ever_bound_to_tenant,
+            pool_epoch_matches,
+            host_boot_matches,
+            netns_inode,
+            netns_device,
+            disk_opt,
+        ) = match disk_meta {
+            Some(disk)
+                if disk.shell_id == entry.shell_id && disk.netns_name == entry.meta.netns_name =>
+            {
+                let state = if disk.state == PrewarmSlotState::ReadyFresh {
+                    entry.meta.state
+                } else {
+                    disk.state
+                };
+                let ever_bound = entry.meta.ever_bound_to_tenant || disk.ever_bound_to_tenant;
+                let epoch_ok =
+                    entry.meta.pool_epoch == self.pool_epoch && disk.pool_epoch == self.pool_epoch;
+                let boot_ok = entry.meta.host_boot_id == self.host_boot_id
+                    && disk.host_boot_id == self.host_boot_id;
+                let inode = disk.netns_inode;
+                let device = disk.netns_device;
+                (
+                    state,
+                    ever_bound,
+                    epoch_ok,
+                    boot_ok,
+                    inode,
+                    device,
+                    Some(disk),
+                )
+            }
+            _ => (
+                PrewarmSlotState::Quarantined,
+                entry.meta.ever_bound_to_tenant,
+                false,
+                false,
+                entry.meta.netns_inode,
+                entry.meta.netns_device,
+                None,
+            ),
+        };
+        match decide_prewarm_claim(
+            state,
+            ever_bound_to_tenant,
+            pool_epoch_matches,
+            host_boot_matches,
+        ) {
+            PrewarmClaimDecision::ClaimFreshSlot => {
+                let Some(mut claimed_meta) = disk_opt else {
                     self.teardown_shell_best_effort(&entry.meta.netns_name, &entry.shell_dir);
+                    return None;
+                };
+                claimed_meta.state = PrewarmSlotState::Claimed;
+                claimed_meta.ever_bound_to_tenant = true;
+                if self
+                    .write_meta(&entry.shell_dir, &claimed_meta, true)
+                    .is_err()
+                {
+                    self.teardown_shell_best_effort(&claimed_meta.netns_name, &entry.shell_dir);
+                    return None;
                 }
+                self.notify_claim_wake();
+                Some(ClaimedPrewarmShell {
+                    shell_id: claimed_meta.shell_id,
+                    netns_name: claimed_meta.netns_name,
+                    netns_inode,
+                    netns_device,
+                    shell_dir: entry.shell_dir,
+                })
+            }
+            PrewarmClaimDecision::DiscardCorruptSlot
+            | PrewarmClaimDecision::FallbackColdProvision => {
+                // Any popped entry that failed ClaimFreshSlot (including inconsistent
+                // Empty/Preparing/Claimed entries in `ready`) must be discarded so
+                // we continue searching for a clean ReadyFresh slot.
+                self.teardown_shell_best_effort(&entry.meta.netns_name, &entry.shell_dir);
+                None
             }
         }
     }
@@ -437,7 +626,23 @@ impl PrewarmPool {
         {
             return;
         }
-        let _ = fs::remove_dir_all(&shell.shell_dir);
+        match fs::remove_dir_all(&shell.shell_dir) {
+            Ok(()) => {
+                if let Err(err) = File::open(self.prewarm_root()).and_then(|dir| dir.sync_all()) {
+                    eprintln!(
+                        "[sandproof-warn] stage=retire_claimed_shell_fsync shell={} error={err}",
+                        shell.shell_id
+                    );
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                eprintln!(
+                    "[sandproof-warn] stage=retire_claimed_shell_remove shell={} error={err}",
+                    shell.shell_id
+                );
+            }
+        }
     }
 
     /// Trim one excess ready shell, returning `Ok(true)` if one was removed.
@@ -473,11 +678,17 @@ impl PrewarmPool {
         if let Err(err) = self.delete_netns_if_present(&disk_meta.netns_name) {
             let mut quarantined_meta = disk_meta;
             quarantined_meta.state = PrewarmSlotState::Quarantined;
-            let _ = self.write_meta(&entry.shell_dir, &quarantined_meta, true);
+            let write_res = self.write_meta(&entry.shell_dir, &quarantined_meta, true);
             let mut retracked = entry;
             retracked.meta = quarantined_meta;
-            let mut inner = self.lock_inner();
-            inner.ready.push_back(retracked);
+            // Never push Quarantined shells back into inner.ready.
+            self.lock_inner().quarantined.push(retracked);
+            if let Err(write_err) = write_res {
+                return Err(format!(
+                    "{err}; failed to persist quarantined prewarm meta: {write_err}"
+                )
+                .into());
+            }
             return Err(err);
         }
         if entry.shell_dir.exists() {
@@ -541,6 +752,8 @@ impl PrewarmPool {
             Err(error) => return Err(error.into()),
         }
 
+        let unlaunched_prewarm_ids =
+            self.collect_unlaunched_prepare_intent_shell_ids(&self.chroot_base.join(".claims"));
         let mut reclaimed: u32 = 0;
         for shell_id in candidates {
             let shell_dir = prewarm_root.join(&shell_id);
@@ -551,10 +764,13 @@ impl PrewarmPool {
                 active_bound_netns_ids,
             );
             let ever_bound_to_tenant = self.inspect_startup_meta_bound(&shell_dir, &shell_id);
-            match decide_prewarm_startup_action(
+            let referenced_by_unlaunched_intent = unlaunched_prewarm_ids.contains(&shell_id)
+                && self.is_unlaunched_intent_shell_trusted(&shell_id, &shell_dir);
+            match decide_prewarm_startup_action_with_intent(
                 true,
                 has_active_sandbox_binding,
                 ever_bound_to_tenant,
+                referenced_by_unlaunched_intent,
             ) {
                 PrewarmStartupAction::ReclaimUnboundPrewarmed => {
                     self.delete_netns_if_present(&shell_id)?;
@@ -563,6 +779,7 @@ impl PrewarmPool {
                     }
                     let mut inner = self.lock_inner();
                     inner.ready.retain(|entry| entry.shell_id != shell_id);
+                    inner.reserved.remove(&shell_id);
                     reclaimed = reclaimed.saturating_add(1);
                 }
                 PrewarmStartupAction::RejectAmbiguousResource => {
@@ -578,25 +795,34 @@ impl PrewarmPool {
 
     /// Graceful shutdown reclamation: tears down ONLY idle `ReadyFresh` shells
     /// still tracked in `inner.ready`, never touching in-flight `Claimed` shells.
+    /// Pops entries one-by-one so an error on one shell never drops or leaks
+    /// the remaining ready shells.
     ///
     /// # Errors
     /// Fails closed if any tracked entry is tenant-bound, corrupted, or cannot be
     /// cleanly deleted.
     pub fn reclaim_idle_ready_shells_on_shutdown(&self) -> NodeResult<u32> {
-        let entries: Vec<PrewarmSlotEntry> = {
-            let mut inner = self.lock_inner();
-            inner.ready.drain(..).collect()
-        };
         let mut reclaimed: u32 = 0;
-        for entry in entries {
+        loop {
+            let Some(entry) = self.lock_inner().ready.pop_front() else {
+                break;
+            };
             if entry.meta.ever_bound_to_tenant || entry.meta.state != PrewarmSlotState::ReadyFresh {
-                return Err(format!(
+                let err: Box<dyn std::error::Error> = format!(
                     "refusing shutdown reclaim of non-fresh shell {}",
                     entry.shell_id
                 )
-                .into());
+                .into();
+                self.lock_inner().quarantined.push(entry);
+                return Err(err);
             }
-            let disk_meta = self.read_trusted_meta(&entry.shell_dir)?;
+            let disk_meta = match self.read_trusted_meta(&entry.shell_dir) {
+                Ok(meta) => meta,
+                Err(err) => {
+                    self.lock_inner().quarantined.push(entry);
+                    return Err(err);
+                }
+            };
             if disk_meta.ever_bound_to_tenant
                 || disk_meta.state != PrewarmSlotState::ReadyFresh
                 || disk_meta.shell_id != entry.shell_id
@@ -604,23 +830,35 @@ impl PrewarmPool {
                 || disk_meta.pool_epoch != self.pool_epoch
                 || disk_meta.host_boot_id != self.host_boot_id
             {
-                return Err(format!(
+                let err: Box<dyn std::error::Error> = format!(
                     "refusing shutdown reclaim of non-fresh or mismatched shell {} on disk",
                     entry.shell_id
                 )
-                .into());
+                .into();
+                self.lock_inner().quarantined.push(entry);
+                return Err(err);
             }
             if let Err(err) = self.delete_netns_if_present(&disk_meta.netns_name) {
                 let mut quarantined_meta = disk_meta;
                 quarantined_meta.state = PrewarmSlotState::Quarantined;
-                let _ = self.write_meta(&entry.shell_dir, &quarantined_meta, true);
+                let write_res = self.write_meta(&entry.shell_dir, &quarantined_meta, true);
                 let mut retracked = entry;
                 retracked.meta = quarantined_meta;
-                self.lock_inner().ready.push_back(retracked);
+                // Never push Quarantined shells back into inner.ready.
+                self.lock_inner().quarantined.push(retracked);
+                if let Err(write_err) = write_res {
+                    return Err(format!(
+                        "{err}; failed to persist quarantined prewarm meta: {write_err}"
+                    )
+                    .into());
+                }
                 return Err(err);
             }
-            if entry.shell_dir.exists() {
-                fs::remove_dir_all(&entry.shell_dir)?;
+            if entry.shell_dir.exists()
+                && let Err(err) = fs::remove_dir_all(&entry.shell_dir)
+            {
+                self.lock_inner().quarantined.push(entry);
+                return Err(err.into());
             }
             reclaimed = reclaimed.saturating_add(1);
         }
@@ -631,14 +869,27 @@ impl PrewarmPool {
     /// network namespace under `self.netns_dir`, skipping `NotFound` entries
     /// and failing closed on symlinks, non-regular files, or untrusted owners.
     ///
+    /// Half-handed-off slots whose `.claims/<vm>/prepare-intent.json` has no
+    /// `record.json` yet and records a `prewarm_shell_id` are excluded so a
+    /// `SIGKILL` between `mount_bind` and `remove_dir_all` never causes
+    /// `RejectAmbiguousResource` during cold-boot reconciliation.
+    ///
     /// # Errors
     /// Returns an error if any active VM netns entry is untrusted or unreadable.
     pub(crate) fn collect_active_bound_netns_ids(
         &self,
         active_bound_names: &BTreeSet<String>,
     ) -> NodeResult<BTreeSet<(u64, u64)>> {
+        let claims_dir = self.chroot_base.join(".claims");
         let mut ids = BTreeSet::new();
         for name in active_bound_names {
+            let entry_dir = claims_dir.join(name);
+            if matches!(
+                sandbox_runtime::read_unlaunched_prepare_intent_prewarm_shell_id(&entry_dir, name),
+                Ok(Some(_))
+            ) {
+                continue;
+            }
             let path = self.netns_dir.join(name);
             match fs::symlink_metadata(&path) {
                 Ok(metadata)
@@ -696,6 +947,52 @@ impl PrewarmPool {
             },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(_) => true,
+        }
+    }
+
+    /// Verify that a shell referenced by an unlaunched `prepare-intent.json`
+    /// is structurally trusted (no symlinks, expected owner/mode, and if
+    /// `meta.json` exists it parses cleanly and matches `shell_id`) before
+    /// cold-start reconciliation reclaims it.
+    pub(crate) fn is_unlaunched_intent_shell_trusted(
+        &self,
+        shell_id: &str,
+        shell_dir: &Path,
+    ) -> bool {
+        let netns_path = self.netns_dir.join(shell_id);
+        match fs::symlink_metadata(&netns_path) {
+            Ok(meta)
+                if meta.file_type().is_symlink()
+                    || !meta.is_file()
+                    || meta.uid() != self.trusted_owner =>
+            {
+                return false;
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+        match fs::symlink_metadata(shell_dir) {
+            Ok(meta)
+                if meta.file_type().is_symlink()
+                    || !meta.is_dir()
+                    || meta.uid() != self.trusted_owner
+                    || meta.mode() & 0o077 != 0 =>
+            {
+                false
+            }
+            Ok(_) => {
+                let meta_path = shell_dir.join(PREWARM_META_FILE);
+                match fs::symlink_metadata(&meta_path) {
+                    Ok(_) => self
+                        .read_trusted_meta(shell_dir)
+                        .is_ok_and(|meta| meta.shell_id == shell_id && meta.netns_name == shell_id),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                    Err(_) => false,
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
         }
     }
 
@@ -826,19 +1123,7 @@ impl PrewarmPool {
                 "tap0",
             ],
         )?;
-        run_ip(
-            "raise prewarm tap0",
-            &[
-                "netns",
-                "exec",
-                shell_id,
-                "/usr/bin/ip",
-                "link",
-                "set",
-                "tap0",
-                "up",
-            ],
-        )?;
+        run_ip("raise prewarm tap0", &raise_tap0_args(shell_id))?;
 
         let meta = PrewarmShellMeta {
             shell_id: shell_id.to_owned(),
@@ -1035,6 +1320,7 @@ fn run_nft_in_namespace(id: &str, operation: &'static str, script: &str) -> Node
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     fn test_pool(
         chroot_base: PathBuf,
@@ -1739,6 +2025,109 @@ mod tests {
         std::os::unix::fs::symlink(&target, netns.join(&symlink_vm)).unwrap();
         let symlink_set = BTreeSet::from([symlink_vm]);
         assert!(pool.collect_active_bound_netns_ids(&symlink_set).is_err());
+
+        // Half-handed-off slot (prepare-intent.json with prewarm_shell_id and
+        // no record.json) must be excluded from active_bound_netns_ids so a
+        // SIGKILL between mount_bind and remove_dir_all never triggers
+        // RejectAmbiguousResource during cold-boot reconciliation.
+        let half_vm = "vm-0123456789abcdef-3".to_owned();
+        let shell_id = format!("{PREWARM_PREFIX}0123456789abcdef-99");
+        let half_netns = pool.netns_dir.join(&half_vm);
+        fs::write(&half_netns, b"netns").unwrap();
+        let claim_dir = pool.chroot_base.join(".claims").join(&half_vm);
+        fs::create_dir_all(&claim_dir).unwrap();
+        fs::set_permissions(
+            pool.chroot_base.join(".claims"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        fs::set_permissions(&claim_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let intent_json = serde_json::json!({
+            "version": 1,
+            "resource_id": half_vm,
+            "host_slot": null,
+            "jail": {
+                "version": 1,
+                "resource_id": half_vm,
+                "host_slot": null,
+                "vm_uid": 60001,
+                "vm_gid": 60001,
+                "parent": {
+                    "device": 1,
+                    "inode": 42,
+                    "birth_seconds": 1,
+                    "birth_nanoseconds": 0
+                }
+            },
+            "private_netns": true,
+            "prewarm_shell_id": shell_id
+        });
+        let intent_path = claim_dir.join("prepare-intent.json");
+        fs::write(&intent_path, serde_json::to_vec(&intent_json).unwrap()).unwrap();
+        fs::set_permissions(&intent_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            sandbox_runtime::read_unlaunched_prepare_intent_prewarm_shell_id(&claim_dir, &half_vm)
+                .unwrap()
+                .as_deref(),
+            Some(shell_id.as_str())
+        );
+        assert!(
+            pool.collect_active_bound_netns_ids(&BTreeSet::from([half_vm]))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn shutdown_reclaim_pops_one_by_one_and_never_requeues_quarantined() {
+        let dir = tempfile::tempdir().unwrap();
+        let chroot = dir.path().join("chroot");
+        let netns = dir.path().join("netns");
+        fs::create_dir(&chroot).unwrap();
+        fs::create_dir(&netns).unwrap();
+        let pool = test_pool(chroot, netns, 2, 102, "boot-q");
+        let bad = PrewarmSlotEntry {
+            shell_id: format!("{PREWARM_PREFIX}0123456789abcdef-1"),
+            shell_dir: pool.prewarm_root().join("bad"),
+            meta: PrewarmShellMeta {
+                shell_id: format!("{PREWARM_PREFIX}0123456789abcdef-1"),
+                netns_name: format!("{PREWARM_PREFIX}0123456789abcdef-1"),
+                netns_inode: 1,
+                netns_device: 1,
+                pool_epoch: 102,
+                host_boot_id: "boot-q".into(),
+                ever_bound_to_tenant: true,
+                state: PrewarmSlotState::ReadyFresh,
+            },
+        };
+        let second = PrewarmSlotEntry {
+            shell_id: format!("{PREWARM_PREFIX}0123456789abcdef-2"),
+            shell_dir: pool.prewarm_root().join("second"),
+            meta: PrewarmShellMeta {
+                shell_id: format!("{PREWARM_PREFIX}0123456789abcdef-2"),
+                netns_name: format!("{PREWARM_PREFIX}0123456789abcdef-2"),
+                netns_inode: 2,
+                netns_device: 1,
+                pool_epoch: 102,
+                host_boot_id: "boot-q".into(),
+                ever_bound_to_tenant: false,
+                state: PrewarmSlotState::ReadyFresh,
+            },
+        };
+        {
+            let mut inner = pool.lock_inner();
+            inner.ready.push_back(bad);
+            inner.ready.push_back(second);
+        }
+        assert!(pool.reclaim_idle_ready_shells_on_shutdown().is_err());
+        let inner = pool.lock_inner();
+        // First bad shell moved to quarantined (not re-queued); second shell remains in ready.
+        assert_eq!(inner.quarantined.len(), 1);
+        assert_eq!(inner.ready.len(), 1);
+        assert_eq!(
+            inner.ready[0].shell_id,
+            format!("{PREWARM_PREFIX}0123456789abcdef-2")
+        );
     }
 
     #[test]
@@ -1832,5 +2221,203 @@ mod tests {
         pool.write_meta(&d1, &stale_epoch, true).unwrap();
         assert!(pool.reclaim_idle_ready_shells_on_shutdown().is_err());
         assert!(netns.join(&id1).exists());
+    }
+
+    #[test]
+    fn claimed_prewarm_shell_guard_retires_shell_on_drop_and_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let chroot = dir.path().join("chroot");
+        let netns = dir.path().join("netns");
+        fs::create_dir(&chroot).unwrap();
+        fs::create_dir(&netns).unwrap();
+        let pool = test_pool(chroot, netns.clone(), 2, 103, "boot-guard");
+
+        for (seq, should_panic) in [(0_u64, false), (1_u64, true)] {
+            let id = format!("{PREWARM_PREFIX}0123456789abcdef-{seq}");
+            let netns_file = netns.join(&id);
+            fs::write(&netns_file, b"").unwrap();
+            let meta_dir = insert_fake_ready(
+                &pool,
+                seq,
+                PrewarmShellMeta {
+                    shell_id: id.clone(),
+                    netns_name: id.clone(),
+                    netns_inode: fs::symlink_metadata(&netns_file).unwrap().ino(),
+                    netns_device: fs::symlink_metadata(&netns_file).unwrap().dev(),
+                    pool_epoch: 103,
+                    host_boot_id: "boot-guard".into(),
+                    ever_bound_to_tenant: false,
+                    state: PrewarmSlotState::ReadyFresh,
+                },
+            );
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut guard = ClaimedPrewarmShellGuard::new(&pool);
+                let shell = pool.claim_prewarm_shell();
+                assert!(shell.is_some());
+                guard.set(shell);
+                assert!(guard.as_ref().is_some());
+                assert!(!should_panic, "simulated unwind");
+            }));
+            assert_eq!(res.is_err(), should_panic);
+            assert!(!meta_dir.exists(), "shell dir leaked for seq={seq}");
+            assert!(!netns_file.exists(), "netns leaked for seq={seq}");
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines, reason = "end-to-end H-2 prewarm pool test")]
+    fn peek_and_claim_by_id_and_unlaunched_intent_shell_collection() {
+        let dir = tempfile::tempdir().unwrap();
+        let chroot = dir.path().join("chroot");
+        let netns = dir.path().join("netns");
+        fs::create_dir(&chroot).unwrap();
+        fs::create_dir(&netns).unwrap();
+        let pool = test_pool(chroot.clone(), netns.clone(), 2, 104, "boot-h2");
+        let id1 = format!("{PREWARM_PREFIX}0123456789abcdef-1");
+        let id2 = format!("{PREWARM_PREFIX}0123456789abcdef-2");
+        for (seq, id) in [(1_u64, &id1), (2_u64, &id2)] {
+            let netns_file = netns.join(id);
+            fs::write(&netns_file, b"").unwrap();
+            let meta = PrewarmShellMeta {
+                shell_id: id.clone(),
+                netns_name: id.clone(),
+                netns_inode: fs::symlink_metadata(&netns_file).unwrap().ino(),
+                netns_device: fs::symlink_metadata(&netns_file).unwrap().dev(),
+                pool_epoch: 104,
+                host_boot_id: "boot-h2".into(),
+                ever_bound_to_tenant: false,
+                state: PrewarmSlotState::ReadyFresh,
+            };
+            let _ = insert_fake_ready(&pool, seq, meta);
+        }
+        // Atomic dequeue: two concurrent callers never receive the same shell ID.
+        let r1 = pool.reserve_ready_shell_id().unwrap();
+        assert_eq!(r1, id1);
+        let r2 = pool.reserve_ready_shell_id().unwrap();
+        assert_eq!(r2, id2);
+        assert!(pool.reserve_ready_shell_id().is_none());
+        // Returning an unclaimed reservation puts it back at the front.
+        pool.release_reserved_shell_id(&r1);
+        // Claiming a nonexistent ID leaves queues untouched.
+        assert!(
+            pool.claim_prewarm_shell_by_id("sp-prewarm-missing-9")
+                .is_none()
+        );
+        assert_eq!(pool.lock_inner().ready.len(), 1);
+        assert_eq!(pool.lock_inner().reserved.len(), 1);
+        // Claiming by exact ID consumes the reserved shell.
+        let claimed = pool.claim_prewarm_shell_by_id(&id2).unwrap();
+        assert_eq!(claimed.shell_id, id2);
+        assert_eq!(pool.lock_inner().reserved.len(), 0);
+        // Next reserve gets id1 back.
+        let r1_again = pool.reserve_ready_shell_id().unwrap();
+        assert_eq!(r1_again, id1);
+        pool.release_reserved_shell_id(&r1_again);
+
+        let claims_dir = chroot.join(".claims");
+        let unlaunched = claims_dir.join("vm-unlaunched");
+        let launched = claims_dir.join("vm-launched");
+        fs::create_dir_all(&unlaunched).unwrap();
+        fs::create_dir_all(&launched).unwrap();
+        let make_intent = |resource_id: &str, shell_id: &str| {
+            serde_json::json!({
+                "version": 1,
+                "resource_id": resource_id,
+                "host_slot": null,
+                "jail": {
+                    "version": 1,
+                    "resource_id": resource_id,
+                    "host_slot": null,
+                    "vm_uid": 60001,
+                    "vm_gid": 60001,
+                    "parent": {
+                        "device": 1,
+                        "inode": 42,
+                        "birth_seconds": 1,
+                        "birth_nanoseconds": 0
+                    }
+                },
+                "private_netns": true,
+                "prewarm_shell_id": shell_id
+            })
+            .to_string()
+        };
+        let unlaunched_intent = unlaunched.join("prepare-intent.json");
+        fs::write(&unlaunched_intent, make_intent("vm-unlaunched", &id2)).unwrap();
+        fs::set_permissions(&unlaunched_intent, fs::Permissions::from_mode(0o600)).unwrap();
+        let launched_intent = launched.join("prepare-intent.json");
+        fs::write(&launched_intent, make_intent("vm-launched", &id1)).unwrap();
+        fs::set_permissions(&launched_intent, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(launched.join("record.json"), b"{}").unwrap();
+
+        let adopted = pool.collect_unlaunched_prepare_intent_shell_ids(&claims_dir);
+        assert!(adopted.contains(&id2));
+        assert!(!adopted.contains(&id1));
+
+        // Wrong permissions (0o644) must fail closed and NOT be adopted.
+        fs::set_permissions(&unlaunched_intent, fs::Permissions::from_mode(0o644)).unwrap();
+        let rejected = pool.collect_unlaunched_prepare_intent_shell_ids(&claims_dir);
+        assert!(rejected.is_empty());
+
+        // Active-binding guard: even if a shell ID is listed in unlaunched_prewarm_ids,
+        // active binding ALWAYS yields RejectAmbiguousResource.
+        assert_eq!(
+            decide_prewarm_startup_action_with_intent(true, true, true, true),
+            PrewarmStartupAction::RejectAmbiguousResource
+        );
+        // Without active binding, an unlaunched prepare-intent.json reference
+        // allows safe cold-boot reclamation of a Claimed prewarm shell (H-2 fix).
+        assert_eq!(
+            decide_prewarm_startup_action_with_intent(true, false, true, true),
+            PrewarmStartupAction::ReclaimUnboundPrewarmed
+        );
+        assert_eq!(
+            decide_prewarm_startup_action_with_intent(true, false, true, false),
+            PrewarmStartupAction::RejectAmbiguousResource
+        );
+        // End-to-end reclaim_unbound_prewarm_shells succeeds when prepare-intent.json
+        // is valid and unlaunched, reclaiming both netns and .prewarm/<shell_id>.
+        fs::set_permissions(&unlaunched_intent, fs::Permissions::from_mode(0o600)).unwrap();
+        let reclaimed = pool
+            .reclaim_unbound_prewarm_shells(&BTreeSet::new(), &BTreeSet::new())
+            .unwrap();
+        // Both id1 (unbound ReadyFresh) and id2 (Claimed but referenced by a
+        // valid unlaunched prepare-intent.json) are cleanly reclaimed.
+        assert_eq!(reclaimed, 2);
+        assert!(!netns.join(&id1).exists());
+        assert!(!chroot.join(".prewarm").join(&id1).exists());
+        assert!(!netns.join(&id2).exists());
+        assert!(!chroot.join(".prewarm").join(&id2).exists());
+        assert_eq!(MAX_PREWARM_POOL_SIZE, 256);
+
+        // Corrupt meta.json for an intent-referenced shell must still fail closed.
+        let bad_id = format!("{PREWARM_PREFIX}0123456789abcdef-99");
+        let bad_dir = chroot.join(".prewarm").join(&bad_id);
+        fs::create_dir_all(&bad_dir).unwrap();
+        fs::set_permissions(&bad_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let bad_meta = bad_dir.join(PREWARM_META_FILE);
+        fs::write(&bad_meta, b"{corrupt").unwrap();
+        fs::set_permissions(&bad_meta, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(!pool.is_unlaunched_intent_shell_trusted(&bad_id, &bad_dir));
+    }
+
+    #[test]
+    fn raise_tap0_sets_fixed_host_tap_mac_before_up() {
+        assert_eq!(
+            raise_tap0_args("sp-prewarm-ns-0"),
+            [
+                "netns",
+                "exec",
+                "sp-prewarm-ns-0",
+                "/usr/bin/ip",
+                "link",
+                "set",
+                "dev",
+                "tap0",
+                "address",
+                "06:00:ac:10:00:01",
+                "up",
+            ]
+        );
     }
 }

@@ -1264,19 +1264,22 @@ fn run_create_cuts_with_cycle0_pause() {
             let reopened =
                 open_app_with_limits(&db, Arc::clone(&base), Arc::clone(&matrix), false, 64, 2);
             reopened.establish_lifecycle_host_epoch().unwrap();
-            let _ = reopened.recover_on_startup();
+            reopened.recover_on_startup().unwrap();
             for _ in 0..4 {
-                let _ = reopened.advance_lifecycle_create_with_verification(
-                    &create,
-                    &context,
-                    Some(local::fixture::template()),
-                    local::fixture::compute(),
-                    None,
-                );
-                if let Ok(work) = reopened.lifecycle_work_state(&create, &context)
-                    && let Some(local_binding) = work.local
-                {
-                    let _ = reopened.advance_current_workflow(local_binding.sandbox);
+                reopened
+                    .advance_lifecycle_create_with_verification(
+                        &create,
+                        &context,
+                        Some(local::fixture::template()),
+                        local::fixture::compute(),
+                        None,
+                    )
+                    .unwrap();
+                let work = reopened.lifecycle_work_state(&create, &context).unwrap();
+                if let Some(local_binding) = work.local {
+                    reopened
+                        .advance_current_workflow(local_binding.sandbox)
+                        .unwrap();
                 }
             }
             let work_state = reopened.lifecycle_work_state(&create, &context).unwrap();
@@ -1312,6 +1315,14 @@ fn run_create_cuts_with_cycle0_pause() {
                     app.advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
                         .unwrap()
                 );
+                if let Some(sb) = sandbox {
+                    for _ in 0..8 {
+                        if app.pending_workflows().unwrap().is_empty() {
+                            break;
+                        }
+                        app.advance_current_workflow(sb).unwrap();
+                    }
+                }
                 let obs = app.observe_lifecycle_unloaded(&unload, &context).unwrap();
                 assert!(
                     obs.outcome.unloaded().is_some(),
@@ -1369,17 +1380,28 @@ fn run_cycle0_pause_cuts() {
                 open_app_with_limits(&db, Arc::clone(&base), Arc::clone(&matrix), true, 64, 2);
             app.record_lifecycle_intent(&create, &context).unwrap();
             app.establish_lifecycle_host_epoch().unwrap();
-            app.advance_lifecycle_create_with_verification(
-                &create,
-                &context,
-                Some(local::fixture::template()),
-                local::fixture::compute(),
-                None,
-            )
-            .unwrap();
+            let created = app
+                .advance_lifecycle_create_with_verification(
+                    &create,
+                    &context,
+                    Some(local::fixture::template()),
+                    local::fixture::compute(),
+                    None,
+                )
+                .unwrap();
+            let sandbox = created.local.unwrap().sandbox;
             matrix.lock().unwrap().set_cut(cut);
             unload = prepare_unload(&app, &base, &create);
             let _ = app.advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node);
+            // Under fast-commit pause, advance_recorded_lifecycle_unload returns
+            // right after PublicationInput::Paused; drive background reclaim so
+            // post-commit stop/cleanup/release cuts actually fire.
+            for _ in 0..4 {
+                if matrix.lock().unwrap().cut_fired {
+                    break;
+                }
+                let _ = app.advance_current_workflow(sandbox);
+            }
         }
         assert!(
             matrix.lock().unwrap().cut_fired,
@@ -1394,12 +1416,49 @@ fn run_cycle0_pause_cuts() {
         let reopened =
             open_app_with_limits(&db, Arc::clone(&base), Arc::clone(&matrix), false, 64, 2);
         reopened.establish_lifecycle_host_epoch().unwrap();
-        let _ = reopened.recover_on_startup();
+        reopened.recover_on_startup().unwrap();
+        let pre_commit_barrier_before = matches!(
+            cut,
+            CutPoint::BeforeCommand(CommandCut::SealSnapshot | CommandCut::CommitSnapshot)
+        );
         for _ in 0..4 {
+            if reopened
+                .observe_lifecycle_unloaded(&unload, &context)
+                .unwrap()
+                .outcome
+                .unloaded()
+                .is_some()
+            {
+                break;
+            }
             let res =
                 reopened.advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node);
-            if matches!(res, Ok(true)) {
+            if pre_commit_barrier_before {
+                assert!(
+                    matches!(res, Ok(false) | Err(ApplicationError::OutcomeUnknown)),
+                    "{cut:?}: unresolved pre-commit barrier must fail closed with Ok(false) or OutcomeUnknown, got {res:?}"
+                );
                 break;
+            }
+            if res.unwrap() {
+                break;
+            }
+        }
+        // Drain any background StopVm -> CleanupVm -> CleanupSlot -> ConfirmRelease
+        // deferred after fast-commit pause so slots settle cleanly to Free.
+        if !pre_commit_barrier_before
+            && let Some(local_binding) = reopened
+                .lifecycle_work_state(&unload, &context)
+                .unwrap()
+                .local
+        {
+            for _ in 0..8 {
+                if reopened.pending_workflows().unwrap().is_empty() {
+                    break;
+                }
+                reopened
+                    .advance_current_workflow(local_binding.sandbox)
+                    .unwrap();
             }
         }
         let obs = reopened
@@ -1410,14 +1469,12 @@ fn run_cycle0_pause_cuts() {
             st.user_payload_bytes, PAYLOAD,
             "{cut:?}: source payload must never be corrupted"
         );
-        let pre_commit_before_effect = matches!(
-            cut,
-            CutPoint::BeforeCommand(
-                CommandCut::FreezeVm | CommandCut::SealSnapshot | CommandCut::CommitSnapshot
-            )
-        );
-        if pre_commit_before_effect {
-            // Under NoUnsafeRedispatch, an unconfirmed pre-effect FreezeVm /
+        // At max_transaction_inputs=16, FreezeVm coalesces inside the stuttering
+        // batch so BeforeCommand(FreezeVm) rolls back cleanly before commit and
+        // converges to Unloaded on reopen; SealSnapshot and CommitSnapshot are
+        // MustCommitBeforeExecute barriers that must fail closed under NoUnsafeRedispatch.
+        if pre_commit_barrier_before {
+            // Under NoUnsafeRedispatch, an unconfirmed pre-effect
             // SealSnapshot / CommitSnapshot must never be blindly re-dispatched
             // or forged as Unloaded; source data remains untouched.
             assert!(
@@ -1902,6 +1959,12 @@ fn run_slots_1_iron_triangle(
         app.advance_recorded_lifecycle_unload(&unload, &node)
             .unwrap()
     );
+    for _ in 0..8 {
+        if app.pending_workflows().unwrap().is_empty() {
+            break;
+        }
+        app.advance_current_workflow(sandbox).unwrap();
+    }
     let unloaded = app.observe_lifecycle_unloaded(&unload, &context).unwrap();
     assert!(unloaded.outcome.unloaded().is_some());
     assert_eq!(
@@ -1925,7 +1988,7 @@ fn run_slots_1_iron_triangle(
         1,
     );
     reopened.establish_lifecycle_host_epoch().unwrap();
-    let _ = reopened.recover_on_startup();
+    reopened.recover_on_startup().unwrap();
 
     let mut resume = unload.clone();
     resume.accepted_version = 3;
@@ -1992,7 +2055,7 @@ fn run_slots_1_iron_triangle(
         1,
     );
     reopened.establish_lifecycle_host_epoch().unwrap();
-    let _ = reopened.recover_on_startup();
+    reopened.recover_on_startup().unwrap();
 
     // 4. Destroy + verify slot Free and zero leaks.
     let mut destroy = resume;
@@ -2003,7 +2066,7 @@ fn run_slots_1_iron_triangle(
     reopened
         .record_lifecycle_intent(&destroy, &context)
         .unwrap();
-    let _ = reopened.accept_due_work();
+    reopened.accept_due_work().unwrap();
     assert!(reopened.advance_current_workflow(sandbox).unwrap());
     assert_eq!(reopened.maintain().unwrap().retired_sandboxes, 1);
     assert!(

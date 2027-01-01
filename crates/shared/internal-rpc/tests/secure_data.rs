@@ -11,11 +11,13 @@ use sandproof_controller_service::application::branching::{
     BranchTarget,
 };
 use sandproof_internal::{
-    CertificatePin, ClientTls, DataReceiver, InternalClient, InternalServer, LifecycleReceiver,
-    Limits, ProtectedHttp, ProtectedServer, ReceiveError, RegisteredEndpoint, ServerTls,
-    TransportError,
+    CacheReceiver, CertificatePin, ClientTls, DataReceiver, InternalClient, InternalServer,
+    LifecycleReceiver, Limits, ProtectedHttp, ProtectedServer, ReceiveError, RegisteredEndpoint,
+    ServerTls, TransportError,
+    cache::{CacheAvailability, CacheRequest},
+    status::{HostStatus, StatusReceiver, StatusRequest},
 };
-use sandproof_protocol::internal::{DATA_PATH_PREFIX, NodeIdentity, ProbeRequest};
+use sandproof_protocol::internal::{DATA_PATH_PREFIX, NodeIdentity, lifecycle::Resources};
 use sandproof_protocol::lifecycle::{
     AuthenticatedCenterContext, CenterIdentity, LifecycleAccessIdentity, OperationKey,
 };
@@ -60,6 +62,23 @@ impl sandproof_internal::ValidationReceiver for Streams {
         _: AuthenticatedCenterContext,
     ) -> Result<sandproof_internal::template::ValidationEvidence, ReceiveError> {
         Err(ReceiveError::Unavailable)
+    }
+}
+impl CacheReceiver for Streams {
+    async fn cache_template(&self, _: CacheRequest) -> Result<CacheAvailability, ReceiveError> {
+        Err(ReceiveError::Unavailable)
+    }
+}
+impl StatusReceiver for Streams {
+    async fn status(&self, request: StatusRequest) -> Result<HostStatus, ReceiveError> {
+        Ok(HostStatus {
+            node: request.node,
+            retention_slots: 2,
+            observed_at_ms: 1234,
+            free: Resources::ZERO,
+            free_execution_slots: 1,
+            idle_candidates: Vec::new(),
+        })
     }
 }
 impl LifecycleReceiver for Streams {
@@ -163,7 +182,7 @@ impl Fixture {
             .unwrap(),
             wire::node("host-a"),
             limits,
-            sandproof_internal::diagnostic::RejectTemplateCache::new(Streams(Arc::clone(&senders))),
+            Streams(Arc::clone(&senders)),
         )
         .with_center_peer(
             sandproof_internal::lifecycle::CenterPeerRegistration::new(
@@ -597,12 +616,7 @@ async fn command_stream_survives_management_deadline_and_keeps_bounded_socket_le
         "late guest output"
     );
     // A long stream does not make management unavailable when a slot is reserved.
-    let probe = ProbeRequest {
-        protocol_version: sandproof_protocol::internal::INTERNAL_PROTOCOL_VERSION,
-        node: wire::node("host-a"),
-        request_id: "probe-while-streaming".try_into().unwrap(),
-    };
-    f.client.probe(&probe).await.unwrap();
+    f.client.status().await.unwrap();
     let response2 = f
         .client
         .stream_data(&identity(), data_request(), Arc::new(()), max_deadline())
@@ -760,4 +774,624 @@ async fn branch_control_authenticates_the_exact_plan_and_checks_its_status() {
     // signed peer's wrong result is not a cleanup receipt.
     assert!(fixture.client.branch_control(&release).await.is_err());
     fixture.stop().await;
+}
+
+#[tokio::test]
+async fn streaming_keep_alive_reuses_clean_eof_and_rearms_request_timeout_on_next_request() {
+    use sandproof_internal::{CertificatePin, ProtectedHttp, ProtectedServer};
+    use std::convert::Infallible;
+    use tokio::sync::watch;
+
+    struct TwoPhaseHandler {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl ProtectedHttp for TwoPhaseHandler {
+        async fn respond(
+            &self,
+            _peer: CertificatePin,
+            _request: Request<hyper::body::Incoming>,
+            streaming: watch::Sender<bool>,
+        ) -> Result<hyper::Response<Body>, Infallible> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                // Request 1: streaming response that outlives request_timeout (200ms).
+                let _ = streaming.send(true);
+                tokio::time::sleep(Duration::from_millis(320)).await;
+                Ok(hyper::Response::builder()
+                    .status(StatusCode::OK)
+                    .body(Body::from("stream-ok"))
+                    .unwrap())
+            } else {
+                // Request 2: non-streaming request that stalls past request_timeout (200ms).
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                Ok(hyper::Response::builder()
+                    .status(StatusCode::OK)
+                    .body(Body::from("should-have-timed-out"))
+                    .unwrap())
+            }
+        }
+    }
+
+    let certs = tls::certificates();
+    let limits = Limits::new(4, Duration::from_millis(200), Duration::from_millis(200)).unwrap();
+    let server = ProtectedServer::new(
+        ServerTls::new(
+            certs.host.material(),
+            vec![certs.ca.der().clone()],
+            vec![certs.center.pin()],
+        )
+        .unwrap(),
+        limits,
+        TwoPhaseHandler {
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move { server.serve(listener, stop_rx).await });
+
+    let endpoint = RegisteredEndpoint::new(addr, "host.test".into(), wire::node("host-a")).unwrap();
+    let client = InternalClient::new(
+        ClientTls::new(
+            certs.center.material(),
+            vec![certs.ca.der().clone()],
+            vec![certs.host.pin()],
+        )
+        .unwrap(),
+        endpoint,
+        limits,
+    );
+
+    // Request 1 succeeds even though duration (320ms) > request_timeout (200ms)
+    // because streaming suspended req_deadline.
+    let resp1 = client
+        .stream_data(&identity(), data_request(), Arc::new(()), max_deadline())
+        .await
+        .expect("streaming request 1 should succeed past short request_timeout");
+    assert_eq!(resp1.status(), StatusCode::OK);
+    let body1 = resp1.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(body1, Bytes::from_static(b"stream-ok"));
+
+    // Give the background recycle task a moment to check the connection into stream_pool.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        client.pooled_stream_connections(),
+        1,
+        "clean EOF keep-alive streaming connection should be pooled"
+    );
+
+    // Request 2 reuses the pooled connection, does NOT set streaming=true, and stalls.
+    // The server MUST have re-armed request_timeout (200ms) and cut the request off.
+    let started = std::time::Instant::now();
+    let req2 = client
+        .stream_data(&identity(), data_request(), Arc::new(()), max_deadline())
+        .await;
+    assert!(
+        req2.is_err(),
+        "non-streaming request 2 after streaming must hit re-armed request_timeout"
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "request 2 should time out near 200ms, not hang for 600ms"
+    );
+
+    let _ = stop_tx.send(());
+    let _ = task.await;
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn streaming_keep_alive_closes_dirty_and_rejected_streams() {
+    use sandproof_internal::{CertificatePin, ProtectedHttp, ProtectedServer};
+    use std::convert::Infallible;
+    use tokio::sync::watch;
+
+    struct ModeHandler {
+        mode: Arc<std::sync::atomic::AtomicU8>,
+    }
+
+    impl ProtectedHttp for ModeHandler {
+        async fn respond(
+            &self,
+            _peer: CertificatePin,
+            _request: Request<hyper::body::Incoming>,
+            streaming: watch::Sender<bool>,
+        ) -> Result<hyper::Response<Body>, Infallible> {
+            let _ = streaming.send(true);
+            let mode = self.mode.load(std::sync::atomic::Ordering::SeqCst);
+            let resp = match mode {
+                // 0: chunked response body (client drops early before EOF)
+                0 => {
+                    let (tx, rx) = mpsc::channel(2);
+                    let _ = tx.send(Ok(Frame::data(Bytes::from_static(b"first")))).await;
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        drop(tx);
+                    });
+                    hyper::Response::builder()
+                        .status(StatusCode::OK)
+                        .body(Body::new(Frames(rx)))
+                        .unwrap()
+                }
+                // 1: Connection: close
+                1 => hyper::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(hyper::header::CONNECTION, "close")
+                    .body(Body::from("bye"))
+                    .unwrap(),
+                // 2: 401
+                2 => hyper::Response::builder()
+                    .status(StatusCode::UNAUTHORIZED)
+                    .body(Body::empty())
+                    .unwrap(),
+                // 3: 413
+                3 => hyper::Response::builder()
+                    .status(StatusCode::PAYLOAD_TOO_LARGE)
+                    .body(Body::empty())
+                    .unwrap(),
+                // 4: 429
+                _ => hyper::Response::builder()
+                    .status(StatusCode::TOO_MANY_REQUESTS)
+                    .body(Body::empty())
+                    .unwrap(),
+            };
+            Ok(resp)
+        }
+    }
+
+    let certs = tls::certificates();
+    let limits = Limits::new(4, Duration::from_secs(2), Duration::from_secs(2)).unwrap();
+    let mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let server = ProtectedServer::new(
+        ServerTls::new(
+            certs.host.material(),
+            vec![certs.ca.der().clone()],
+            vec![certs.center.pin()],
+        )
+        .unwrap(),
+        limits,
+        ModeHandler {
+            mode: Arc::clone(&mode),
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move { server.serve(listener, stop_rx).await });
+
+    let endpoint = RegisteredEndpoint::new(addr, "host.test".into(), wire::node("host-a")).unwrap();
+    let client = InternalClient::new(
+        ClientTls::new(
+            certs.center.material(),
+            vec![certs.ca.der().clone()],
+            vec![certs.host.pin()],
+        )
+        .unwrap(),
+        endpoint,
+        limits,
+    );
+
+    // Case 0: drop body before EOF -> must NOT pool.
+    mode.store(0, std::sync::atomic::Ordering::SeqCst);
+    let resp0 = client
+        .stream_data(&identity(), data_request(), Arc::new(()), max_deadline())
+        .await
+        .unwrap();
+    drop(resp0);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        client.pooled_stream_connections(),
+        0,
+        "dropped incomplete stream must close"
+    );
+
+    // Cases 1..=4: Connection: close, 401, 413, 429 -> must NOT pool even after reading body to EOF.
+    for case in 1u8..=4u8 {
+        mode.store(case, std::sync::atomic::Ordering::SeqCst);
+        let resp = client
+            .stream_data(&identity(), data_request(), Arc::new(()), max_deadline())
+            .await
+            .unwrap();
+        let _ = resp.into_body().collect().await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            client.pooled_stream_connections(),
+            0,
+            "case {case} must never return connection to stream pool"
+        );
+    }
+
+    let _ = stop_tx.send(());
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn sixty_four_long_streams_never_starve_control_probe() {
+    let certs = tls::certificates();
+    let limits = Limits::new(64, Duration::from_secs(2), Duration::from_secs(5)).unwrap();
+    assert_eq!(limits.max_connections(), 64);
+    assert_eq!(limits.control_connections(), 16);
+    let senders = Arc::new(Mutex::new(Vec::new()));
+    let server = InternalServer::new(
+        ServerTls::new(
+            certs.host.material(),
+            vec![certs.ca.der().clone()],
+            vec![certs.center.pin()],
+        )
+        .unwrap(),
+        wire::node("host-a"),
+        limits,
+        Streams(Arc::clone(&senders)),
+    )
+    .with_center_peer(
+        sandproof_internal::lifecycle::CenterPeerRegistration::new(
+            center(),
+            wire::node("host-a"),
+            vec![certs.center.pin()],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let client = InternalClient::new(
+        ClientTls::new(
+            certs.center.material(),
+            vec![certs.ca.der().clone()],
+            vec![certs.host.pin()],
+        )
+        .unwrap(),
+        RegisteredEndpoint::new(address, "host.test".into(), wire::node("host-a")).unwrap(),
+        limits,
+    );
+    let (stop, shutdown) = oneshot::channel();
+    let task = tokio::spawn(async move { server.serve(listener, shutdown).await });
+
+    // Saturate all 64 stream_data slots simultaneously.
+    let mut responses = Vec::with_capacity(64);
+    for _ in 0..64 {
+        let resp = client
+            .stream_data(&identity(), data_request(), Arc::new(()), max_deadline())
+            .await
+            .expect("all 64 stream_data slots must be usable");
+        responses.push(resp);
+    }
+    assert_eq!(client.active_stream_calls(), 64);
+    assert_eq!(client.active_control_calls(), 0);
+
+    // 65th stream_data must fail closed with Overloaded.
+    assert!(matches!(
+        client
+            .stream_data(&identity(), data_request(), Arc::new(()), max_deadline())
+            .await,
+        Err(TransportError::Overloaded)
+    ));
+
+    // Control status RPC must still succeed immediately with zero starvation!
+    client
+        .status()
+        .await
+        .expect("control RPC must never be starved by 64 long streams");
+
+    drop(responses);
+    idle_client(&client).await;
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+struct RestartTestReply {
+    label: &'static str,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl sandproof_internal::ProtectedHttp for RestartTestReply {
+    async fn respond(
+        &self,
+        _peer: sandproof_internal::CertificatePin,
+        request: Request<hyper::body::Incoming>,
+        _streaming: tokio::sync::watch::Sender<bool>,
+    ) -> Result<hyper::Response<Body>, std::convert::Infallible> {
+        assert_eq!(request.method(), hyper::Method::POST);
+        let _ = request.into_body().collect().await;
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(hyper::Response::builder()
+            .status(StatusCode::OK)
+            .body(Body::from(self.label))
+            .unwrap())
+    }
+}
+
+#[tokio::test]
+async fn first_post_succeeds_after_server_abrupt_kill_and_restart_on_same_port() {
+    use sandproof_internal::ProtectedServer;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let certs = tls::certificates();
+    let limits = Limits::new(4, Duration::from_secs(2), Duration::from_secs(5)).unwrap();
+    let make_server = |label, calls| {
+        ProtectedServer::new(
+            ServerTls::new(
+                certs.host.material(),
+                vec![certs.ca.der().clone()],
+                vec![certs.center.pin()],
+            )
+            .unwrap(),
+            limits,
+            RestartTestReply { label, calls },
+        )
+    };
+
+    // Generation 1 server on an ephemeral port.
+    let gen1_calls = Arc::new(AtomicUsize::new(0));
+    let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener1.local_addr().unwrap();
+    let (_stop1_tx, stop1_rx) = oneshot::channel::<()>();
+    let server1 = make_server("gen1-ok", Arc::clone(&gen1_calls));
+    let task1 = tokio::spawn(async move { server1.serve(listener1, stop1_rx).await });
+
+    let endpoint = RegisteredEndpoint::new(addr, "host.test".into(), wire::node("host-a")).unwrap();
+    let client = InternalClient::new(
+        ClientTls::new(
+            certs.center.material(),
+            vec![certs.ca.der().clone()],
+            vec![certs.host.pin()],
+        )
+        .unwrap(),
+        endpoint,
+        limits,
+    );
+
+    // Warm up 2 concurrent streaming POSTs so 2 keep-alive connections enter stream_pool.
+    let id = identity();
+    let (r1, r2) = tokio::join!(
+        client.stream_data(&id, data_request(), Arc::new(()), max_deadline()),
+        client.stream_data(&id, data_request(), Arc::new(()), max_deadline()),
+    );
+    for resp in [r1.unwrap(), r2.unwrap()] {
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.into_body().collect().await.unwrap().to_bytes(),
+            Bytes::from_static(b"gen1-ok")
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(client.pooled_stream_connections(), 2);
+    assert_eq!(gen1_calls.load(Ordering::SeqCst), 2);
+
+    // Abruptly kill Generation 1 (simulating SIGKILL: drops accepted TCP sockets
+    // without HTTP shutdown) and restart Generation 2 on the exact same port.
+    task1.abort();
+    let _ = task1.await;
+    // Brief pause so kernel delivers FIN/RST to idle pooled sockets and frees the port.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let gen2_calls = Arc::new(AtomicUsize::new(0));
+    let listener2 = TcpListener::bind(addr).await.unwrap();
+    let (stop2_tx, stop2_rx) = oneshot::channel::<()>();
+    let server2 = make_server("gen2-ok", Arc::clone(&gen2_calls));
+    let task2 = tokio::spawn(async move { server2.serve(listener2, stop2_rx).await });
+
+    // The VERY FIRST POST after kill+restart must succeed with 200 OK (never 502)
+    // and execute exactly once on the new server.
+    let resp = client
+        .stream_data(&identity(), data_request(), Arc::new(()), max_deadline())
+        .await
+        .expect("1st POST after abrupt server restart must detect dead pooled sockets and succeed");
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.into_body().collect().await.unwrap().to_bytes(),
+        Bytes::from_static(b"gen2-ok")
+    );
+    assert_eq!(gen2_calls.load(Ordering::SeqCst), 1);
+
+    // Subsequent POST reuses the freshly pooled Generation 2 connection.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(client.pooled_stream_connections(), 1);
+    let resp2 = client
+        .stream_data(&identity(), data_request(), Arc::new(()), max_deadline())
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+    assert_eq!(
+        resp2.into_body().collect().await.unwrap().to_bytes(),
+        Bytes::from_static(b"gen2-ok")
+    );
+    assert_eq!(gen2_calls.load(Ordering::SeqCst), 2);
+
+    let _ = stop2_tx.send(());
+    let _ = task2.await;
+}
+
+#[tokio::test]
+async fn connect_failure_evicts_stale_idle_stream_pool_before_restart() {
+    use sandproof_internal::ProtectedServer;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let certs = tls::certificates();
+    let limits = Limits::new(4, Duration::from_secs(2), Duration::from_secs(5)).unwrap();
+    let make_server = |label, calls| {
+        ProtectedServer::new(
+            ServerTls::new(
+                certs.host.material(),
+                vec![certs.ca.der().clone()],
+                vec![certs.center.pin()],
+            )
+            .unwrap(),
+            limits,
+            RestartTestReply { label, calls },
+        )
+    };
+
+    let gen1_calls = Arc::new(AtomicUsize::new(0));
+    let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener1.local_addr().unwrap();
+    let (_stop1_tx, stop1_rx) = oneshot::channel::<()>();
+    let task1 = tokio::spawn({
+        let server1 = make_server("gen1-ok", Arc::clone(&gen1_calls));
+        async move { server1.serve(listener1, stop1_rx).await }
+    });
+
+    let endpoint = RegisteredEndpoint::new(addr, "host.test".into(), wire::node("host-a")).unwrap();
+    let client = InternalClient::new(
+        ClientTls::new(
+            certs.center.material(),
+            vec![certs.ca.der().clone()],
+            vec![certs.host.pin()],
+        )
+        .unwrap(),
+        endpoint,
+        limits,
+    );
+
+    // Warm 2 streaming keep-alive connections while control pool stays empty.
+    let id = identity();
+    let (r1, r2) = tokio::join!(
+        client.stream_data(&id, data_request(), Arc::new(()), max_deadline()),
+        client.stream_data(&id, data_request(), Arc::new(()), max_deadline()),
+    );
+    for resp in [r1.unwrap(), r2.unwrap()] {
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _ = resp.into_body().collect().await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(client.pooled_connections(), 0);
+    assert_eq!(client.pooled_stream_connections(), 2);
+
+    // Kill Generation 1 without restarting yet; a control `status()` call hits
+    // `connect_http1()` ECONNREFUSED and MUST evict the idle stream pool too.
+    task1.abort();
+    let _ = task1.await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let status_err = client.status().await.unwrap_err();
+    assert_eq!(status_err, TransportError::Communication);
+    assert_eq!(
+        client.pooled_stream_connections(),
+        0,
+        "connect_http1 failure must evict stale idle stream connections immediately"
+    );
+
+    // Restart Generation 2 on the same port and assert 1st POST succeeds cleanly.
+    let gen2_calls = Arc::new(AtomicUsize::new(0));
+    let listener2 = TcpListener::bind(addr).await.unwrap();
+    let (stop2_tx, stop2_rx) = oneshot::channel::<()>();
+    let task2 = tokio::spawn({
+        let server2 = make_server("gen2-ok", Arc::clone(&gen2_calls));
+        async move { server2.serve(listener2, stop2_rx).await }
+    });
+    let resp = client
+        .stream_data(&id, data_request(), Arc::new(()), max_deadline())
+        .await
+        .expect("1st POST after restart must succeed with 200 OK");
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.into_body().collect().await.unwrap().to_bytes(),
+        Bytes::from_static(b"gen2-ok")
+    );
+    assert_eq!(gen2_calls.load(Ordering::SeqCst), 1);
+
+    let _ = stop2_tx.send(());
+    let _ = task2.await;
+}
+
+struct DisconnectOnSecondPost {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl sandproof_internal::ProtectedHttp for DisconnectOnSecondPost {
+    async fn respond(
+        &self,
+        _peer: sandproof_internal::CertificatePin,
+        request: Request<hyper::body::Incoming>,
+        _streaming: tokio::sync::watch::Sender<bool>,
+    ) -> Result<hyper::Response<Body>, std::convert::Infallible> {
+        let _ = request.into_body().collect().await;
+        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        if call == 1 {
+            return Ok(hyper::Response::builder()
+                .status(StatusCode::OK)
+                .body(Body::from("warm-ok"))
+                .unwrap());
+        }
+        // Hold past ProtectedServer's short request_timeout so the live server
+        // drops ONLY this connection mid-request (after receiving the POST).
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        Ok(hyper::Response::builder()
+            .status(StatusCode::OK)
+            .body(Body::from("too-late"))
+            .unwrap())
+    }
+}
+
+#[tokio::test]
+async fn mid_request_disconnect_never_retries_post_zero_double_execution() {
+    use sandproof_internal::ProtectedServer;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let certs = tls::certificates();
+    let server_limits =
+        Limits::new(4, Duration::from_millis(200), Duration::from_millis(250)).unwrap();
+    let client_limits = Limits::new(4, Duration::from_secs(2), Duration::from_secs(5)).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let server = ProtectedServer::new(
+        ServerTls::new(
+            certs.host.material(),
+            vec![certs.ca.der().clone()],
+            vec![certs.center.pin()],
+        )
+        .unwrap(),
+        server_limits,
+        DisconnectOnSecondPost {
+            calls: Arc::clone(&calls),
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move { server.serve(listener, stop_rx).await });
+
+    let endpoint = RegisteredEndpoint::new(addr, "host.test".into(), wire::node("host-a")).unwrap();
+    let client = InternalClient::new(
+        ClientTls::new(
+            certs.center.material(),
+            vec![certs.ca.der().clone()],
+            vec![certs.host.pin()],
+        )
+        .unwrap(),
+        endpoint,
+        client_limits,
+    );
+
+    // 1st POST warms the stream pool.
+    let id = identity();
+    let resp1 = client
+        .stream_data(&id, data_request(), Arc::new(()), max_deadline())
+        .await
+        .unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+    let _ = resp1.into_body().collect().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(client.pooled_stream_connections(), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // 2nd POST reuses the pooled connection, reaches the live server (calls -> 2),
+    // and the live server drops the socket mid-request before sending headers.
+    // InternalClient MUST NOT retry (zero double-execution risk!).
+    let err = client
+        .stream_data(&id, data_request(), Arc::new(()), max_deadline())
+        .await
+        .unwrap_err();
+    assert_eq!(err, TransportError::Communication);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "mid-request disconnect after POST transmission must never retry on a live server"
+    );
+    assert_eq!(client.pooled_stream_connections(), 0);
+
+    let _ = stop_tx.send(());
+    let _ = task.await;
 }

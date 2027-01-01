@@ -28,8 +28,8 @@ def ReplayOperationRejectsConflict : Prop :=
 /-- Exact characterization of `running_incarnation` across all 5 `LifecycleOperation` variants. -/
 @[qedup.spec id := "running_incarnation_characterization", root := "sandproof_center_core::lifecycle::resume::running_incarnation"]
 def RunningIncarnationCharacterization : Prop :=
-  (∀ cb inc,
-    running_incarnation (sandproof_protocol.lifecycle.request.LifecycleOperation.Create cb inc) =
+  (∀ cb inc fork_source,
+    running_incarnation (sandproof_protocol.lifecycle.request.LifecycleOperation.Create cb inc fork_source) =
       ok (some inc)) ∧
   (∀ src cap target digest,
     running_incarnation (sandproof_protocol.lifecycle.request.LifecycleOperation.Resume src cap target digest) =
@@ -80,14 +80,14 @@ def SandboxPhaseOfExhaustive : Prop :=
     sandbox_phase_of (some op) released = ok SessionPhase.StateLost) ∧
   (∀ (op : LifecycleOperationRecord) (released : Bool),
     op.resume_state_lost = false →
-    (∀ cb inc facts,
+    (∀ cb inc fork_source facts,
       op.intent.request.operation =
-        sandproof_protocol.lifecycle.request.LifecycleOperation.Create cb inc →
+        sandproof_protocol.lifecycle.request.LifecycleOperation.Create cb inc fork_source →
       op.running = some facts →
       sandbox_phase_of (some op) released = ok SessionPhase.Running) ∧
-    (∀ cb inc,
+    (∀ cb inc fork_source,
       op.intent.request.operation =
-        sandproof_protocol.lifecycle.request.LifecycleOperation.Create cb inc →
+        sandproof_protocol.lifecycle.request.LifecycleOperation.Create cb inc fork_source →
       op.running = none →
       sandbox_phase_of (some op) released = ok SessionPhase.Creating) ∧
     (∀ inc delta flag facts,

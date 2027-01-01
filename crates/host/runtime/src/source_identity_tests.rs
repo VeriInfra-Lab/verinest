@@ -19,6 +19,9 @@ fn new_claim_retains_exact_original_boot_and_rejects_corruption() {
         start_time_ticks: source.start_time_ticks,
         boot_id: source.boot_id.clone(),
         launch_cpu_domain: vec![0],
+        jail: None,
+        cgroup: None,
+        network: None,
     };
     let saved = serde_json::to_vec(&record).unwrap();
     let restored: ProcessRecord = serde_json::from_slice(&saved).unwrap();
@@ -47,6 +50,9 @@ fn valid_foreign_boot_never_selects_the_current_process_with_the_same_pid() {
         start_time_ticks: source.start_time_ticks,
         boot_id: alternate.into(),
         launch_cpu_domain: vec![0],
+        jail: None,
+        cgroup: None,
+        network: None,
     };
     assert!(verified_process(&record).unwrap().is_none());
     assert!(source.is_alive().unwrap());
@@ -61,6 +67,9 @@ fn current_claim_requires_actual_launch_cpu_domain_and_rejects_bad_sets() {
         start_time_ticks: source.start_time_ticks,
         boot_id: source.boot_id,
         launch_cpu_domain: vec![0, 2],
+        jail: None,
+        cgroup: None,
+        network: None,
     };
     let mut missing = serde_json::to_value(&record).unwrap();
     missing.as_object_mut().unwrap().remove("launch_cpu_domain");
@@ -70,7 +79,7 @@ fn current_claim_requires_actual_launch_cpu_domain_and_rejects_bad_sets() {
         vec![0, 0],
         vec![2, 1],
         vec![8192],
-        (0..257).collect(),
+        (0..2049).collect(),
     ] {
         let invalid = ProcessRecord {
             launch_cpu_domain: domain,

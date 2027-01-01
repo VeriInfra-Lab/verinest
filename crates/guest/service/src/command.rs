@@ -195,6 +195,11 @@ impl ExecutionDeadline {
     }
 }
 
+/// Default per-subscriber output buffer (`1 MiB`) for async backpressure,
+/// keeping `records * subscribers * output_bytes <= 64 MiB` inside a 512 MiB
+/// microVM while streaming arbitrarily large bursts without `Lagged` drops.
+pub const DEFAULT_OUTPUT_BUFFER_BYTES: usize = 1024 * 1024;
+
 /// Explicit component limits, not production defaults or total RAM bounds.
 /// A record slot covers its owner and every retained handle/subscription.
 #[derive(Clone, Copy, Debug, serde::Deserialize)]
@@ -210,6 +215,18 @@ pub struct OwnerLimits {
     /// acceptance limit. HTTP admission separately bounds the complete decoded
     /// request and retains its capacity through dispatch and cancellation.
     pub input_chunk_bytes: usize,
+}
+
+impl Default for OwnerLimits {
+    fn default() -> Self {
+        Self {
+            records: 32,
+            subscribers: 2,
+            queued_chunks: 32,
+            output_bytes: DEFAULT_OUTPUT_BUFFER_BYTES,
+            input_chunk_bytes: 64 * 1024,
+        }
+    }
 }
 
 impl OwnerLimits {

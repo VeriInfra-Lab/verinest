@@ -515,30 +515,34 @@ class IdleClientAndRetryTests(unittest.TestCase):
         for bad in ("1_0", "0_5", "1_0.5", "", "   ", "-1", "nan", "inf", "abc", None):
             self.assertIsNone(_parse_retry_after(bad))
 
-        # Case-insensitive lookup on plain dict exc.headers (e.g. "RETRY-AFTER")
+        # Case-insensitive lookup on plain dict response headers (e.g. "RETRY-AFTER")
         sb = self.client.create(template="base")
-        http_err = urllib.error.HTTPError(
-            url=f"{self.base_url}/process.Process/Start",
-            code=503,
-            msg="Service Unavailable",
-            hdrs={"RETRY-AFTER": "0.05"},  # type: ignore[arg-type]
-            fp=io.BytesIO(b'{"code":503,"message":"resuming"}'),
+        resp_503 = mock.MagicMock(
+            status=503,
+            version=11,
+            headers=mock.MagicMock(get_all=lambda k: ["keep-alive"] if k.lower() == "connection" else None),
         )
+        resp_503.getheaders.return_value = [("RETRY-AFTER", "0.05")]
+        resp_503.read.return_value = b'{"code":503,"message":"resuming"}'
+        resp_503.isclosed.return_value = True
+
+        resp_200 = mock.MagicMock(
+            status=200,
+            version=11,
+            headers=mock.MagicMock(get_all=lambda k: ["keep-alive"] if k.lower() == "connection" else None),
+        )
+        resp_200.getheaders.return_value = [("Content-Type", "application/connect+json")]
+        resp_200.read.return_value = _ok_exec_bytes(b"ok\n")
+        resp_200.isclosed.return_value = True
+
+        fake_conn = mock.MagicMock()
+        fake_conn.sock = mock.MagicMock()
+        fake_conn.getresponse.side_effect = [resp_503, resp_200]
         self.sleeps.clear()
         with mock.patch.object(
-            self.client.transport._opener,
-            "open",
-            side_effect=[
-                http_err,
-                mock.MagicMock(
-                    __enter__=lambda s: mock.MagicMock(
-                        status=200,
-                        headers={"Content-Type": "application/connect+json"},
-                        read=lambda: _ok_exec_bytes(b"ok\n"),
-                    ),
-                    __exit__=lambda s, *a: False,
-                ),
-            ],
+            self.client.transport,
+            "_checkout_conn",
+            return_value=(fake_conn, False),
         ):
             res = sb.exec("echo ok")
             self.assertEqual(res.stdout, "ok\n")
@@ -623,14 +627,22 @@ class IdleClientAndRetryTests(unittest.TestCase):
             sb.write_file("/tmp/f.txt", "nope")
         self.assertEqual(self.sleeps, [])
 
-        # 6. health() does NOT pass retry_on_retry_after_503=True (uses standard idempotent backoff, not Retry-After sleep)
+        # 6. idempotent health() also honors server Retry-After on 503
         self.sleeps.clear()
         self.extra_responses[("GET", "/health")] = [
             (503, {"Retry-After": "0.2"}, b'{"code":503,"message":"unloaded"}'),
             (204, {}, b""),
         ]
         self.assertTrue(sb.health())
-        # Standard delay_for_attempt(0) == 0.01, NOT 0.2 from Retry-After
+        self.assertEqual(self.sleeps, [0.2])
+
+        # Plain idempotent 503 without Retry-After uses standard RetryConfig backoff
+        self.sleeps.clear()
+        self.extra_responses[("GET", "/health")] = [
+            (503, {}, b'{"code":503,"message":"unloaded"}'),
+            (204, {}, b""),
+        ]
+        self.assertTrue(sb.health())
         self.assertEqual(self.sleeps, [0.01])
 
     def test_data_plane_retries_429_request_admission_limit_transparently(self):
@@ -815,11 +827,11 @@ class CliMcpOpsIdleTests(unittest.TestCase):
             mcp._call_tool("sandbox_create", {"auto_resume": False})
 
     def test_ops_operations_per_sandbox_bounds_and_validation(self):
-        self.assertEqual(DEFAULT_OPERATIONS_PER_SANDBOX, 8)
+        self.assertEqual(DEFAULT_OPERATIONS_PER_SANDBOX, 32)
         self.assertEqual(MIN_OPERATIONS_PER_SANDBOX, 8)
         self.assertEqual(MAX_OPERATIONS_PER_SANDBOX, 128)
 
-        with tempfile.TemporaryDirectory(dir="/tmp", prefix="vn-ops-bound-") as tmp:
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="vnb-") as tmp:
             root = Path(tmp)
             for valid_ops, slots, ret in ((8, 2, 4), (16, 2, 4), (32, 2, 4), (128, 1, 1)):
                 host_cfg = build_host_config(
@@ -843,30 +855,32 @@ class CliMcpOpsIdleTests(unittest.TestCase):
                 validate_host_config(host_cfg)
                 validate_center_config(center_cfg)
 
-            # Oversized ops at inbox_sessions=4 fail fast with clear OpsError naming 16 MiB limit and max ops
-            for oversized_ops in (64, 128):
+            # Oversized ops at inbox_sessions=64 (max supported = 113) fail fast with clear OpsError naming 64 MiB limit
+            for oversized_ops in (114, 128):
                 with self.assertRaises(OpsError) as ctx:
                     build_host_config(
-                        state_dir=root / f"over-{oversized_ops}",
-                        capture_layout_parent=root / f"cap-over-{oversized_ops}",
+                        state_dir=root / f"o{oversized_ops}",
+                        capture_layout_parent=root / f"c{oversized_ops}",
                         deployment_id="dep-1",
                         center_id="ctr-1",
+                        retention_slots=64,
                         operations_per_sandbox=oversized_ops,
                     )
                 msg = str(ctx.exception)
-                self.assertIn("16 MiB", msg)
-                self.assertIn("16777216", msg)
-                self.assertIn("is 45", msg)
+                self.assertIn("64 MiB", msg)
+                self.assertIn("67108864", msg)
+                self.assertIn("maximum supported operations_per_sandbox for inbox_sessions=64 is", msg)
 
                 with self.assertRaises(OpsError) as init_ctx:
                     with mock.patch.dict(os.environ, {"VERINEST_ALIAS_ROOT": str(root / "a")}):
                         init_deployment(
-                            root / f"init-over-{oversized_ops}",
+                            root / f"i{oversized_ops}",
                             firecracker=Path("/usr/bin/firecracker"),
                             prefer_bind_mount=False,
+                            retention_slots=64,
                             operations_per_sandbox=oversized_ops,
                         )
-                self.assertIn("16 MiB", str(init_ctx.exception))
+                self.assertIn("64 MiB", str(init_ctx.exception))
 
             for invalid_ops in (7, 4, 129, True, False, "32"):
                 with self.assertRaises(ValueError):
@@ -908,27 +922,42 @@ class CliMcpOpsIdleTests(unittest.TestCase):
                     validate_center_config(bad_c)
 
             over_h = json.loads(json.dumps(base_host))
-            over_h["native"]["maintenance"]["max_operations_per_sandbox"] = 64
-            over_h["inbox"]["max_operations_per_session"] = 64
+            over_h["inbox"]["max_sessions"] = 64
+            over_h["native"]["maintenance"]["max_operations_per_sandbox"] = 128
+            over_h["inbox"]["max_operations_per_session"] = 128
             with self.assertRaises(OpsError):
                 validate_host_config(over_h)
 
             over_c = json.loads(json.dumps(base_center))
-            over_c["bounds"]["operations_per_sandbox"] = 64
+            over_c["bounds"]["max_sandboxes"] = 64
+            over_c["bounds"]["operations_per_sandbox"] = 128
             with self.assertRaises(OpsError):
                 validate_center_config(over_c)
 
-            # init_deployment propagates operations_per_sandbox to both host.json and center.json
+            # init_deployment propagates operations_per_sandbox and new CLI-facing limits
             with mock.patch.dict(os.environ, {"VERINEST_ALIAS_ROOT": str(root / "a")}):
                 meta = init_deployment(
                     root / "init-32",
                     firecracker=Path("/usr/bin/firecracker"),
                     prefer_bind_mount=False,
                     operations_per_sandbox=32,
+                    result_retention_ms=600000,
+                    max_options_bytes=8192,
+                    max_templates=4,
+                    max_timeout_secs=900,
                 )
             init_host = json.loads(Path(meta["host_config"]).read_text(encoding="utf-8"))
             init_center = json.loads(Path(meta["center_config"]).read_text(encoding="utf-8"))
             self.assertEqual(init_host["native"]["maintenance"]["max_operations_per_sandbox"], 32)
+            self.assertEqual(init_host["inbox"]["max_options_bytes"], 8192)
+            self.assertEqual(init_host["native"]["max_timeout_secs"], 900)
+            self.assertEqual(init_center["bounds"]["result_retention_ms"], 600000)
+            self.assertEqual(init_center["bounds"]["max_options_bytes"], 8192)
+            self.assertEqual(init_center["template_registry"]["max_templates_global"], 4)
+            self.assertEqual(init_center["redis"]["max_block_bytes"], 64 * 1024 * 1024)
+            self.assertEqual(
+                init_center["redis"]["memory_bytes"], 64 * 1024 * 1024 * 4 + 16 * 1024 * 1024
+            )
             self.assertEqual(init_host["inbox"]["max_operations_per_session"], 32)
             self.assertEqual(init_center["bounds"]["operations_per_sandbox"], 32)
 

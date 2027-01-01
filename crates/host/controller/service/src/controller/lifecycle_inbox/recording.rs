@@ -31,6 +31,8 @@ pub(super) enum RecordOutcome {
 
 pub(super) trait RecordEffects: InboxLoadEffects + InboxSaveEffects {
     fn releasing(&mut self, local: InternalLocalBinding) -> bool;
+    fn paused_reclaim_pending(&mut self, local: InternalLocalBinding)
+    -> Result<bool, JournalError>;
     fn terminate_local(&mut self, local: InternalLocalBinding) -> Result<(), JournalError>;
     fn current_operation(&mut self, sandbox: core::SandboxId) -> Option<core::OperationId>;
 }
@@ -94,6 +96,18 @@ pub(super) fn record_transaction_using<
     Ok(state)
 }
 
+/// Pure Destroy recording gate: refuses recording `Destroy` while the host
+/// slot is `Releasing` or a fast-committed `Paused` sandbox still has pending
+/// physical reclaim (`CleanupVm -> CleanupSlot -> BeginRelease -> ConfirmRelease`),
+/// preventing `released_execution` from seeing `CorruptStore`.
+#[must_use]
+pub(crate) fn permits_destroy_recording(
+    host_slot_releasing: bool,
+    paused_reclaim_pending: bool,
+) -> bool {
+    !host_slot_releasing && !paused_reclaim_pending
+}
+
 fn guard_destroy<E: RecordEffects>(
     effects: &mut E,
     inbox: &Inbox,
@@ -102,9 +116,12 @@ fn guard_destroy<E: RecordEffects>(
     if matches!(intent.request.operation, LifecycleOperation::Destroy {})
         && let Some(index) = inbox.session_index(&intent.request.binding.session)
         && let Some(local) = inbox.sessions[index].local
-        && effects.releasing(local)
     {
-        return Err(JournalError::UnresolvedAction);
+        let releasing = effects.releasing(local);
+        let reclaim_pending = effects.paused_reclaim_pending(local)?;
+        if !permits_destroy_recording(releasing, reclaim_pending) {
+            return Err(JournalError::UnresolvedAction);
+        }
     }
     Ok(())
 }
@@ -272,8 +289,67 @@ impl<D: RecordCodec> RecordEffects for StandardRecord<'_, '_, D> {
             })
         })
     }
+    fn paused_reclaim_pending(
+        &mut self,
+        local: InternalLocalBinding,
+    ) -> Result<bool, JournalError> {
+        let world = self.tx.world();
+        let Some(row) = world.sandbox_record(local.sandbox) else {
+            return Ok(false);
+        };
+        if row.owner != local.owner {
+            return Err(JournalError::CorruptStore);
+        }
+        let committed = super::pending::unload_execution_committed_locally(
+            row.terminal,
+            row.phase,
+            row.current_vm.is_some(),
+            row.durable_snapshot.is_some(),
+        );
+        if !committed {
+            return Ok(false);
+        }
+        let resources = world.resource_index(local.sandbox);
+        let all_vms_reclaimed = resources.vms.iter().all(|vm| {
+            world
+                .vm_record(*vm)
+                .is_some_and(|v| v.status == core::VmStatus::Reclaimed)
+        });
+        let all_slots_reclaimed = resources.slots.iter().all(|slot| {
+            world
+                .slot_record(*slot)
+                .is_some_and(|sl| sl.reclaimed && !sl.active)
+        });
+        let workflow_complete = matches!(
+            core::workflow::next_step(&world, local.sandbox),
+            core::workflow::WorkflowStep::Complete
+        );
+        let host_slots = match super::super::bounded::config(&self.tx)? {
+            Some(host) => super::super::bounded::validate_contexts(&self.tx, &world, &host)?,
+            None => Vec::new(),
+        };
+        let has_non_free_host_slot = host_slots.iter().any(|context| {
+            context.binding.sandbox == local.sandbox
+                && world
+                    .maintenance_state()
+                    .and_then(|state| state.host_slot(context.position))
+                    .is_none_or(|slot| slot.phase != core::maintenance::slots::HostSlotPhase::Free)
+        });
+        let completed = super::pending::unload_completed_locally(
+            row.terminal,
+            row.phase,
+            row.current_vm.is_some(),
+            row.net_slot.is_some(),
+            row.durable_snapshot.is_some(),
+            all_vms_reclaimed,
+            all_slots_reclaimed,
+            workflow_complete,
+            has_non_free_host_slot,
+        );
+        Ok(committed && !completed)
+    }
     fn terminate_local(&mut self, local: InternalLocalBinding) -> Result<(), JournalError> {
-        super::super::internal_inbox::terminate_local(&self.tx, self.namespace, local)
+        super::super::admission::terminate_local(&self.tx, self.namespace, local)
     }
     fn current_operation(&mut self, sandbox: core::SandboxId) -> Option<core::OperationId> {
         self.tx
@@ -351,6 +427,260 @@ impl<D: RecordCodec> RecordTransaction for StandardRecord<'_, '_, D> {
     }
 }
 
+pub(super) struct BorrowedRecord<'a, 'tx, 'journal> {
+    pub(super) tx: &'tx mut WorldTransaction<'journal>,
+    pub(super) namespace: &'a str,
+    pub(super) roster: Option<&'a crate::application::branching::BranchSnapshot>,
+}
+
+impl ReadConfigEffects for BorrowedRecord<'_, '_, '_> {
+    fn query_i64(&mut self, statement: &str) -> Result<i64, JournalError> {
+        StandardConfigRead {
+            connection: &*self.tx,
+        }
+        .query_i64(statement)
+    }
+    fn query_bytes(&mut self, statement: &str) -> Result<Vec<u8>, JournalError> {
+        StandardConfigRead {
+            connection: &*self.tx,
+        }
+        .query_bytes(statement)
+    }
+    fn decode_maintenance(&mut self, bytes: &[u8]) -> Result<MaintenanceConfig, JournalError> {
+        Ok(serde_json::from_slice(bytes)?)
+    }
+}
+
+impl InboxLoadEffects for BorrowedRecord<'_, '_, '_> {
+    fn query_bool(&mut self, statement: &str) -> Result<bool, JournalError> {
+        StandardConfigRead {
+            connection: &*self.tx,
+        }
+        .query_bool(statement)
+    }
+    fn query_i64_pair(&mut self, statement: &str) -> Result<(i64, i64), JournalError> {
+        StandardConfigRead {
+            connection: &*self.tx,
+        }
+        .query_i64_pair(statement)
+    }
+    fn query_bytes_pair(&mut self, statement: &str) -> Result<(Vec<u8>, Vec<u8>), JournalError> {
+        StandardConfigRead {
+            connection: &*self.tx,
+        }
+        .query_bytes_pair(statement)
+    }
+    fn decode_inbox(&mut self, bytes: &[u8]) -> Result<Inbox, JournalError> {
+        Ok(serde_json::from_slice(bytes)?)
+    }
+    fn encode_inbox(&mut self, inbox: &Inbox) -> Result<Vec<u8>, JournalError> {
+        Ok(serde_json::to_vec(inbox)?)
+    }
+    fn digest(&mut self, bytes: &[u8]) -> [u8; 32] {
+        InboxLoadEffects::digest(
+            &mut StandardConfigRead {
+                connection: &*self.tx,
+            },
+            bytes,
+        )
+    }
+}
+
+impl InboxSaveEffects for BorrowedRecord<'_, '_, '_> {
+    fn encode(&mut self, inbox: &Inbox) -> Result<Vec<u8>, JournalError> {
+        Ok(serde_json::to_vec(inbox)?)
+    }
+    fn digest(&mut self, bytes: &[u8]) -> [u8; 32] {
+        InboxSaveEffects::digest(
+            &mut StandardInboxSave {
+                connection: &*self.tx,
+            },
+            bytes,
+        )
+    }
+    fn update(
+        &mut self,
+        statement: &str,
+        bytes: &[u8],
+        digest: &[u8],
+    ) -> Result<usize, JournalError> {
+        self.tx.execute_inbox_update(statement, bytes, digest)
+    }
+}
+
+fn check_before_commit_in_tx(
+    tx: &WorldTransaction<'_>,
+    roster: Option<&crate::application::branching::BranchSnapshot>,
+    intent: &AcceptedLifecycleIntent,
+) -> Result<(), JournalError> {
+    let scope = unload_branch_scope(intent);
+    let is_unload = scope.is_some();
+    let has_roster = roster.is_some();
+    let branching_registered =
+        is_unload && !has_roster && any_sqlite_table_present(tx, BRANCHING_TABLES)?;
+    #[cfg(unix)]
+    let checkpoint_registered =
+        is_unload && any_sqlite_table_present(tx, CHECKPOINT_MATERIAL_TABLES)?;
+    #[cfg(not(unix))]
+    let checkpoint_registered = false;
+    let decision = decide_recording_unload_hooks(
+        is_unload,
+        has_roster,
+        branching_registered,
+        checkpoint_registered,
+    );
+    if matches!(decision.branch, RecordingUnloadBranchAction::NoOp)
+        && matches!(decision.material, RecordingUnloadMaterialAction::NoOp)
+    {
+        return Ok(());
+    }
+    let Some((binding, source)) = scope else {
+        return Ok(());
+    };
+    unload_guards::branch_then_material(
+        || match decision.branch {
+            RecordingUnloadBranchAction::NoOp => Ok(()),
+            RecordingUnloadBranchAction::SaveFrozenBranchRoster => {
+                let Some(roster) = roster else {
+                    return Ok(());
+                };
+                super::save_frozen_branch_roster(tx, intent, roster)
+            }
+            RecordingUnloadBranchAction::CheckParentUnload => {
+                super::super::branching::check_parent_unload(tx, binding, source)
+            }
+        },
+        || match decision.material {
+            RecordingUnloadMaterialAction::NoOp => Ok(()),
+            RecordingUnloadMaterialAction::CheckParentUnload => {
+                #[cfg(unix)]
+                {
+                    super::super::checkpoint_material::check_parent_unload(tx, binding, source)
+                }
+                #[cfg(not(unix))]
+                {
+                    Ok(())
+                }
+            }
+        },
+    )
+}
+
+fn paused_reclaim_pending_in_tx(
+    tx: &WorldTransaction<'_>,
+    local: InternalLocalBinding,
+) -> Result<bool, JournalError> {
+    let world = tx.world();
+    let Some(row) = world.sandbox_record(local.sandbox) else {
+        return Ok(false);
+    };
+    if row.owner != local.owner {
+        return Err(JournalError::CorruptStore);
+    }
+    let committed = super::pending::unload_execution_committed_locally(
+        row.terminal,
+        row.phase,
+        row.current_vm.is_some(),
+        row.durable_snapshot.is_some(),
+    );
+    if !committed {
+        return Ok(false);
+    }
+    let resources = world.resource_index(local.sandbox);
+    let all_vms_reclaimed = resources.vms.iter().all(|vm| {
+        world
+            .vm_record(*vm)
+            .is_some_and(|v| v.status == core::VmStatus::Reclaimed)
+    });
+    let all_slots_reclaimed = resources.slots.iter().all(|slot| {
+        world
+            .slot_record(*slot)
+            .is_some_and(|sl| sl.reclaimed && !sl.active)
+    });
+    let workflow_complete = matches!(
+        core::workflow::next_step(&world, local.sandbox),
+        core::workflow::WorkflowStep::Complete
+    );
+    let host_slots = match super::super::bounded::config(tx)? {
+        Some(host) => super::super::bounded::validate_contexts(tx, &world, &host)?,
+        None => Vec::new(),
+    };
+    let has_non_free_host_slot = host_slots.iter().any(|context| {
+        context.binding.sandbox == local.sandbox
+            && world
+                .maintenance_state()
+                .and_then(|state| state.host_slot(context.position))
+                .is_none_or(|slot| slot.phase != core::maintenance::slots::HostSlotPhase::Free)
+    });
+    let completed = super::pending::unload_completed_locally(
+        row.terminal,
+        row.phase,
+        row.current_vm.is_some(),
+        row.net_slot.is_some(),
+        row.durable_snapshot.is_some(),
+        all_vms_reclaimed,
+        all_slots_reclaimed,
+        workflow_complete,
+        has_non_free_host_slot,
+    );
+    Ok(committed && !completed)
+}
+
+impl RecordEffects for BorrowedRecord<'_, '_, '_> {
+    fn releasing(&mut self, local: InternalLocalBinding) -> bool {
+        self.tx.world().maintenance_state().is_some_and(|state| {
+            state.host_slots().iter().any(|(_, slot)| {
+                slot.binding.sandbox == local.sandbox
+                    && slot.phase == core::maintenance::slots::HostSlotPhase::Releasing
+            })
+        })
+    }
+    fn paused_reclaim_pending(
+        &mut self,
+        local: InternalLocalBinding,
+    ) -> Result<bool, JournalError> {
+        paused_reclaim_pending_in_tx(self.tx, local)
+    }
+    fn terminate_local(&mut self, local: InternalLocalBinding) -> Result<(), JournalError> {
+        super::super::admission::terminate_local(self.tx, self.namespace, local)
+    }
+    fn current_operation(&mut self, sandbox: core::SandboxId) -> Option<core::OperationId> {
+        self.tx
+            .world()
+            .sandbox_record(sandbox)
+            .and_then(|record| record.current_operation)
+            .map(|operation| operation.id)
+    }
+}
+
+pub(super) fn record_in_tx(
+    tx: &mut WorldTransaction<'_>,
+    namespace: &str,
+    roster: Option<&crate::application::branching::BranchSnapshot>,
+    intent: &AcceptedLifecycleIntent,
+    context: &AuthenticatedCenterContext,
+) -> Result<(LifecycleWorkState, bool), JournalError> {
+    let mut effects = BorrowedRecord {
+        tx,
+        namespace,
+        roster,
+    };
+    let outcome = record_using::<
+        super::native_retirement::StandardRetirementEncoding,
+        super::model::StandardTerminalEncoding,
+        super::renewal_confirmation::StandardRenewalEncoding,
+        super::unload_resolution::StandardUnloadEncoding,
+        crate::capture::StandardGraphicBytes,
+        _,
+    >(&mut effects, intent, context)?;
+    let state = match outcome {
+        RecordOutcome::Replay(state) => return Ok((state, false)),
+        RecordOutcome::Recorded(state) => state,
+    };
+    check_before_commit_in_tx(effects.tx, effects.roster, intent)?;
+    Ok((state, true))
+}
+
 pub(super) const BRANCHING_TABLES: &[&str] = &[
     "controller_host_branch_config",
     "controller_host_branch_batches",
@@ -394,5 +724,18 @@ fn unload_branch_scope(
             source_incarnation, ..
         } => Some((&intent.request.binding, source_incarnation)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permits_destroy_recording_exhaustive() {
+        assert!(permits_destroy_recording(false, false));
+        assert!(!permits_destroy_recording(true, false));
+        assert!(!permits_destroy_recording(false, true));
+        assert!(!permits_destroy_recording(true, true));
     }
 }

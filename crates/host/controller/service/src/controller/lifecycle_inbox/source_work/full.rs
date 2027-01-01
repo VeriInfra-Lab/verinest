@@ -77,6 +77,13 @@ fn matches_action(
             })
 }
 fn save(connection: &rusqlite::Connection, sources: &codec::Sources) -> Result<(), JournalError> {
+    save_returning_ids(connection, sources).map(|_| ())
+}
+
+fn save_returning_ids(
+    connection: &rusqlite::Connection,
+    sources: &codec::Sources,
+) -> Result<Vec<i64>, JournalError> {
     for record in &sources.records {
         if let Some(capture) = &record.capture
             && end::reserved_record_bytes(capture)? > RECORD_BYTES
@@ -84,7 +91,7 @@ fn save(connection: &rusqlite::Connection, sources: &codec::Sources) -> Result<(
             return Err(JournalError::MaintenanceCapacity);
         }
     }
-    codec::save(connection, sources, sources.max_sessions)
+    codec::save_returning_ids(connection, sources, sources.max_sessions)
 }
 
 /// Pure overflow-free capture material byte-budget reservation extracted from
@@ -200,6 +207,20 @@ impl super::SourceWork {
         })
     }
 }
+pub(in crate::controller) fn capture_record_in_conn(
+    tx: &rusqlite::Connection,
+    world: &core::World,
+    sandbox: core::SandboxId,
+) -> Result<Option<SourceWorkRecord>, JournalError> {
+    codec::validate(tx, world)?;
+    Ok(codec::load(tx)?.and_then(|s| {
+        s.records
+            .into_iter()
+            .filter(|r| r.work.anchor.local.sandbox == sandbox)
+            .max_by_key(|r| r.work.request().accepted_version)
+    }))
+}
+
 impl super::ControllerJournal {
     /// Read the latest accepted source question, not execution permission.
     /// # Errors

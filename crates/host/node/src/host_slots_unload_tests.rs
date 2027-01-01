@@ -75,7 +75,7 @@ fn never_bound_position_resumes_after_owned_staging_obstruction_is_removed() {
                 .is_some_and(|parent| parent.ends_with("secrets"))
         })
         .unwrap();
-    let marker = node_staging::path(&secret).unwrap();
+    let marker = secret.with_file_name(".unknown-stage-marker");
     let bytes = b"isolated original pre-dispatch staging refusal\n";
     fs::write(&marker, bytes).unwrap();
     fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
@@ -313,4 +313,212 @@ fn exclusive_gate_survives_the_durable_free_write() {
         })
         .unwrap();
     assert_eq!(replay, 17);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+#[ignore = "requires isolated root Linux and SANDPROOF_NODE_AUDIT_TEST_PARENT"]
+fn slot_position_hint_hits_validates_gate_and_falls_back_after_release_and_reuse() {
+    let (_dir, config) = root_layout_fixture();
+    let state = Release::prepare(config);
+    let original = state.occupied.context;
+    let orig_key = (original.binding.sandbox.0, original.binding.generation);
+
+    // Fast path hits for an occupied incarnation and serves credential/data gate paths.
+    let fast = state
+        .worker
+        .read_occupied_position_fast(
+            original.binding.sandbox,
+            original.binding.generation,
+            Some(original.binding.vm),
+        )
+        .unwrap()
+        .expect("occupied hint should hit");
+    assert_eq!(fast.context, original);
+    assert_eq!(
+        state
+            .worker
+            .credential_context(original.binding.sandbox, original.binding.generation)
+            .unwrap(),
+        original
+    );
+    drop(
+        state
+            .worker
+            .acquire_data_gate(
+                original.binding.sandbox,
+                original.binding.vm,
+                original.binding.generation,
+            )
+            .unwrap(),
+    );
+
+    // Tampered helper gate bytes reject fast path, evict hint, and fail closed via full scan.
+    let gate_path = state.worker.gate_path(original.position);
+    let original_gate_bytes = fs::read(&gate_path).unwrap();
+    let mut tampered = original_gate_bytes.clone();
+    tampered.push(b'!');
+    fs::write(&gate_path, &tampered).unwrap();
+    assert!(
+        state
+            .worker
+            .read_occupied_position_fast(
+                original.binding.sandbox,
+                original.binding.generation,
+                Some(original.binding.vm),
+            )
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !state
+            .worker
+            .slot_position_hints
+            .lock()
+            .unwrap()
+            .contains_key(&orig_key)
+    );
+    assert!(
+        state
+            .worker
+            .credential_context(original.binding.sandbox, original.binding.generation)
+            .is_err()
+    );
+    assert!(
+        state
+            .worker
+            .acquire_data_gate(
+                original.binding.sandbox,
+                original.binding.vm,
+                original.binding.generation,
+            )
+            .is_err()
+    );
+
+    // Restore original gate bytes in place (same dev/inode/mode) and repopulate hint.
+    fs::write(&gate_path, &original_gate_bytes).unwrap();
+    assert_eq!(
+        state
+            .worker
+            .credential_context(original.binding.sandbox, original.binding.generation)
+            .unwrap(),
+        original
+    );
+
+    // Release evicts hint; reusing the same position must reject a stale hint and hit the successor.
+    state.check(NodeRetirement::remove_original_files).unwrap();
+    assert!(
+        !state
+            .worker
+            .slot_position_hints
+            .lock()
+            .unwrap()
+            .contains_key(&orig_key)
+    );
+    assert!(
+        state
+            .worker
+            .read_occupied_position_fast(
+                original.binding.sandbox,
+                original.binding.generation,
+                Some(original.binding.vm),
+            )
+            .unwrap()
+            .is_none()
+    );
+    let successor = super::tests::context(2, Some(1));
+    state.worker.bind_host_slot(&successor, true).unwrap();
+    assert_eq!(
+        state
+            .worker
+            .read_occupied_position_fast(
+                successor.binding.sandbox,
+                successor.binding.generation,
+                Some(successor.binding.vm),
+            )
+            .unwrap()
+            .expect("successor hint should hit")
+            .context,
+        successor
+    );
+    // Manually inject a stale hint for the released generation pointing at the reused slot.
+    state
+        .worker
+        .slot_position_hints
+        .lock()
+        .unwrap()
+        .insert(orig_key, successor.position);
+    assert!(
+        state
+            .worker
+            .read_occupied_position_fast(
+                original.binding.sandbox,
+                original.binding.generation,
+                Some(original.binding.vm),
+            )
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !state
+            .worker
+            .slot_position_hints
+            .lock()
+            .unwrap()
+            .contains_key(&orig_key)
+    );
+    assert!(
+        state
+            .worker
+            .credential_context(original.binding.sandbox, original.binding.generation)
+            .is_err()
+    );
+}
+
+#[test]
+#[ignore = "requires isolated root Linux and SANDPROOF_NODE_AUDIT_TEST_PARENT"]
+fn concurrent_real_worker_state_lock_and_retirement_prevent_not_found() {
+    let (_dir, config) = root_layout_fixture();
+    let state = Release::prepare(config);
+    let worker = &state.worker;
+    let fence_path = worker.fence_path(state.occupied.context.binding.sandbox);
+    let original_fence = stamp(&fence_path).unwrap();
+    assert!(original_fence.is_some());
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for epoch in 1..=20_u64 {
+                let _guard = worker
+                    .node_state_lock
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(expected) = stamp(&fence_path).unwrap() {
+                    remove_exact_batch(std::iter::once((fence_path.as_path(), Some(&expected))))
+                        .unwrap();
+                }
+                let bytes = serde_json::to_vec(&Fence {
+                    epoch,
+                    terminal: false,
+                })
+                .unwrap();
+                node_staging::write_with_lock(
+                    &worker.config,
+                    &fence_path,
+                    &bytes,
+                    false,
+                    Some(&worker.node_state_lock),
+                )
+                .unwrap();
+                check_trusted_path(&fence_path).unwrap();
+            }
+        });
+        for _ in 0..3 {
+            scope.spawn(|| {
+                for _ in 0..30 {
+                    let rows = worker.read_host_positions().unwrap();
+                    assert_eq!(rows.len(), 1);
+                    assert_eq!(rows[0].context, state.occupied.context);
+                }
+            });
+        }
+    });
 }

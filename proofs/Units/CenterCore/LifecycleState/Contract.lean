@@ -445,4 +445,60 @@ def NextCaptureWithHighwaterMonotone : Prop :=
         compacted_capture_highwater.val < next.val ∧
         history_max_capture.val < next.val)
 
+/-- Exact exhaustive 6-way classification of `permits_fork_snapshot_admission`:
+enforces all 5 rejection gates in exact order (`NotFound`, `Stale`, `Conflict`, `Unavailable`,
+`Capacity`) and returns `Ok ()` iff all guards pass. -/
+@[qedup.spec id := "permits_fork_snapshot_admission_exhaustive", root := "sandproof_center_core::lifecycle::fork::permits_fork_snapshot_admission"]
+def PermitsForkSnapshotAdmissionExhaustive : Prop :=
+  ∀ (owner_matches : Bool) (parent_phase : SessionPhase)
+    (parent_terminating has_committed_snapshot expected_parent_version_matches
+     node_reachable node_fits_child child_is_fresh_session : Bool),
+    let g_not_found := owner_matches = false
+    let g_stale := owner_matches = true ∧ expected_parent_version_matches = false
+    let g_conflict :=
+      owner_matches = true ∧ expected_parent_version_matches = true ∧
+      (parent_phase ≠ SessionPhase.Unloaded ∨
+       parent_terminating = true ∨
+       has_committed_snapshot = false)
+    let g_unavailable :=
+      owner_matches = true ∧ expected_parent_version_matches = true ∧
+      parent_phase = SessionPhase.Unloaded ∧ parent_terminating = false ∧
+      has_committed_snapshot = true ∧ node_reachable = false
+    let g_capacity :=
+      owner_matches = true ∧ expected_parent_version_matches = true ∧
+      parent_phase = SessionPhase.Unloaded ∧ parent_terminating = false ∧
+      has_committed_snapshot = true ∧ node_reachable = true ∧
+      (node_fits_child = false ∨ child_is_fresh_session = false)
+    let g_ok :=
+      owner_matches = true ∧ expected_parent_version_matches = true ∧
+      parent_phase = SessionPhase.Unloaded ∧ parent_terminating = false ∧
+      has_committed_snapshot = true ∧ node_reachable = true ∧
+      node_fits_child = true ∧ child_is_fresh_session = true
+    let r := fork.permits_fork_snapshot_admission owner_matches parent_phase
+      parent_terminating has_committed_snapshot expected_parent_version_matches
+      node_reachable node_fits_child child_is_fresh_session
+    (r = ok (core.result.Result.Ok ()) ↔ g_ok) ∧
+    (r = ok (core.result.Result.Err DecisionError.NotFound) ↔ g_not_found) ∧
+    (r = ok (core.result.Result.Err DecisionError.Stale) ↔ g_stale) ∧
+    (r = ok (core.result.Result.Err DecisionError.Conflict) ↔ g_conflict) ∧
+    (r = ok (core.result.Result.Err DecisionError.Unavailable) ↔ g_unavailable) ∧
+    (r = ok (core.result.Result.Err DecisionError.Capacity) ↔ g_capacity)
+
+/-- Mode 1 fork snapshot admission strictly requires matching owner, non-terminating `Unloaded`
+parent with a committed snapshot, and a fresh child session. -/
+@[qedup.spec id := "permits_fork_snapshot_admission_preserves_parent_unloaded", root := "sandproof_center_core::lifecycle::fork::permits_fork_snapshot_admission"]
+def PermitsForkSnapshotAdmissionPreservesParentUnloaded : Prop :=
+  ∀ (owner_matches : Bool) (parent_phase : SessionPhase)
+    (parent_terminating has_committed_snapshot expected_parent_version_matches
+     node_reachable node_fits_child child_is_fresh_session : Bool),
+    fork.permits_fork_snapshot_admission owner_matches parent_phase
+      parent_terminating has_committed_snapshot expected_parent_version_matches
+      node_reachable node_fits_child child_is_fresh_session =
+      ok (core.result.Result.Ok ()) →
+    (owner_matches = true ∧
+     parent_phase = SessionPhase.Unloaded ∧
+     parent_terminating = false ∧
+     has_committed_snapshot = true ∧
+     child_is_fresh_session = true)
+
 end Proofs.Units.CenterCore.LifecycleState

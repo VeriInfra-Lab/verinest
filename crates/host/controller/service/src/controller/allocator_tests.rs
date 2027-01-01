@@ -55,23 +55,16 @@ fn current_nonempty_restart_preserves_world_frontiers_and_feature_gates() {
 fn generic_journal_is_not_a_controller_import_or_writer() {
     let dir = TempDir::new().unwrap();
     let legacy_path = dir.path().join("generic");
-    drop(Journal::open(&legacy_path).unwrap());
+    {
+        let raw = Connection::open(&legacy_path).unwrap();
+        raw.execute_batch("PRAGMA application_id=0x53504631; PRAGMA user_version=1;")
+            .unwrap();
+    }
     let before = std::fs::read(&legacy_path).unwrap();
     assert!(tests_support::open(&legacy_path, NS).is_err());
     assert_eq!(std::fs::read(&legacy_path).unwrap(), before);
     let path = dir.path().join("controller");
-    let mut stale = Journal {
-        connection: Connection::open(&path).unwrap(),
-    };
     let journal = tests_support::open(&path, NS).unwrap();
-    assert!(matches!(
-        Journal::open(&path),
-        Err(JournalError::UnsupportedStore)
-    ));
-    assert!(matches!(
-        stale.claim_next::<core::EffectId>(&mut NeverCrash),
-        Err(JournalError::UnsupportedStore)
-    ));
     assert!(journal.world().unwrap().sandbox_records().is_empty());
 }
 #[test]

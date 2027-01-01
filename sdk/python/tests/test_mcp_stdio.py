@@ -34,9 +34,6 @@ EXPECTED_TOOLS = {
     "sandbox_resume",
     "sandbox_destroy",
     "sandbox_status",
-    "sandbox_branch_speculate",
-    "sandbox_promote",
-    "verinest_promote",
 }
 
 
@@ -181,36 +178,7 @@ class McpStdioEndToEndTests(unittest.TestCase):
         )
         self.assertEqual(read_after["result"]["structuredContent"]["content"], "persisted!")
 
-        # 5. Mode 2 branch speculate + exec on branch + promote
-        spec_resp = self._rpc(
-            11,
-            "tools/call",
-            {"name": "sandbox_branch_speculate", "arguments": {"count": 2, "batch_name": "try1"}},
-        )
-        self.assertFalse(spec_resp["result"]["isError"])
-        branches = spec_resp["result"]["structuredContent"]["branches"]
-        self.assertEqual(len(branches), 2)
-        winner_id = branches[0]["sandbox_id"]
-        loser_id = branches[1]["sandbox_id"]
-
-        b_exec = self._rpc(
-            12,
-            "tools/call",
-            {"name": "sandbox_exec", "arguments": {"sandbox_id": winner_id, "command": "pytest"}},
-        )
-        self.assertFalse(b_exec["result"]["isError"])
-        self.assertEqual(b_exec["result"]["structuredContent"]["sandbox_id"], winner_id)
-
-        promo_resp = self._rpc(
-            13,
-            "tools/call",
-            {"name": "sandbox_promote", "arguments": {"winner_branch_id": winner_id, "batch_name": "try1"}},
-        )
-        self.assertFalse(promo_resp["result"]["isError"])
-        self.assertEqual(promo_resp["result"]["structuredContent"]["winner_branch_id"], winner_id)
-        self.assertEqual(promo_resp["result"]["structuredContent"]["closed_branches"], [loser_id])
-
-        # 6. Destroy default sandbox cleanly
+        # 5. Destroy default sandbox cleanly
         destroy_resp = self._rpc(14, "tools/call", {"name": "sandbox_destroy", "arguments": {}})
         self.assertFalse(destroy_resp["result"]["isError"])
         self.assertEqual(destroy_resp["result"]["structuredContent"]["phase"], "cleaned")

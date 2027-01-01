@@ -70,6 +70,12 @@ NotFound（HTTP 404）。这些都是本次拒绝，不表示历史请求从未�
 精确完整 Cleaned stamp 完成；较新高水位、行缺失或不同结果均不足。回复期限已过或 stamp 已被后继替换时
 结果仍未知；该等待不延长结果保留期，不续期也不生成新工作。
 
+### Mode 1 单层活体 Fork 合同（PR-10 / Phase 2.5）
+
+- `POST /sandproof/lifecycle/sessions/{session}/fork` 仅允许从处于已提交 `Unloaded` 且非终态、持有完整持久化快照的父沙箱派生单层子沙箱；经 `permits_fork_snapshot_admission` 纯决策守卫依次核验 owner、期望父版本、父阶段与快照、目标节点可达、容量及新会话唯一性。
+- 接纳时中心写入 `ForkSnapshotPin` 保护父快照引用，直到子沙箱进入 `Running`、记录 `CreateRefusal` 或终态 `Cleaned`；宿主机在同设备 XFS CoW 克隆基底上加载快照并轮换子沙箱来宾凭据与令牌（跳过冷启动模板初始化），确保跨分支磁盘与内存状态隔离。
+- 已暂停（`Unloaded`）的父沙箱释放执行槽位、CPU 与内存预留，但仍保留 `1 × rootfs_bytes` 磁盘配额；因此单租户同时保留 `1` 个暂停父沙箱与 `K` 个活体子沙箱时，需要 `max_disk_bytes_per_tenant >= (K + 1) × rootfs_bytes`（例如 `K=64` 扇出配置 `max_active >= 65`）。
+
 ### 可观察状态和持久事实
 
 稳定阶段为 Running、Unloaded、Terminal；Pausing、Resuming、Terminating 表示持久进行中操作。`Frozen` 是原 VMM 的物理观察，不等于已卸载；`LoadedPaused` 不是成功恢复。失败结果带原操作和保留责任；明确暴露 StateLost / 不可恢复，不伪造连续性。
@@ -104,6 +110,22 @@ NotFound（HTTP 404）。这些都是本次拒绝，不表示历史请求从未�
 4. 已登记的完整 bundle 接管状态保存责任之后，停止原 VMM，排空其相关助手/旧工作并清理运行分量。只有原 VMM 已退出、运行位置安全可复用、bundle 仍有效时才提交 Unloaded；中心保存相同事实再发布成功。
 5. 提交前普通失败保留原唯一 live/frozen 状态。恢复原运行前必须先解决提交未知，持久撤销本次 capture 的恢复资格，并使旧捕获工作结束/失效，保证迟到结果不会成为恢复来源。原 VMM 再运行后，该旧捕获只能被清理。不能套用“失败就 kill”的通用补偿。
 6. 提交后失败保留已接管责任的材料，继续原卸载或获授权的终止；不无条件擦除它。destroy/寿命到期明确允许丢弃用户状态，但仍须关闭未来执行、保留已产生资源的收尾责任。
+
+#### 执行已卸载与物理槽位已回收的分界（PR-6 已验证合同）
+
+为避免在暂停热路径上同步阻塞物理资源回收，合同明确区分两个独立状态（已在 Phase 2 PR-6 及 Phase 2.5 完成 Lean 4 证明与 `msra` 真机 KVM 验收）：
+
+| 状态层级 | 判定条件 | 允许的语义与限制 |
+| --- | --- | --- |
+| **Execution unloaded**（执行已卸载） | `row_ready_for_unloaded` 成立（`!terminal`、`phase = Paused`、`current_vm = none`、操作身份与 `durable_snapshot` 匹配、`may_stop_original` 成立），且捕获完成、存在材料字节、`StopVm` 成功、寿命匹配且未过期（`unloaded_fast_commit_ready`）。对应 `UnloadedFacts`、`Paused RSS = 0.0 MiB`、耐久快照已提交、`unload_execution_committed_locally = true`。 | 可先提交执行层 `Unloaded`（无需等待 `ConfirmRelease`）；若回收尚未结束，则 `unload_completed_locally = false`，仍由后台高优先级回收通道继续推进。 |
+| **Physical slot reclaimed**（物理槽位已回收） | `CleanupVm`、`CleanupSlot`、`BeginRelease`、`ConfirmRelease` 全部完成，`HostSlotPhase::Free`，所有 VM 与网络槽位已回收且工作流达到 `WorkflowStep::Complete`（`unload_completed_locally = true`）。 | 物理槽位才可安全复用或参与终局销毁关闭（`released_execution` 仍须核对完整 `HostReleaseWitness`）。 |
+
+并发与排序约束：
+
+- 待回收的已暂停沙箱通过 `classify_pending_workflow_cleanup` 归入高优先级清理类，驱动 `decide_scheduler_tick` 优先选择 `DrainReleasingSlot`。
+- 同一沙箱尚有待完成清理时，`decide_resume_candidate_scheduling` 返回 `DeferForCleanup` 延迟该沙箱的 `Resume`；不同沙箱且无待清理时立即返回 `DispatchResume`，在 `slots >= 2` 宿主上保持跨沙箱并行。
+- 只要 `host_slot_releasing = true` 或 `paused_reclaim_pending = true`，`permits_destroy_recording` 严格拒绝新 `Destroy` 记录，避免 `released_execution` 触发 `CorruptStore`。
+- 后台回收沿抽象阶段推进度量 `CleanupVm (4) → CleanupSlot (3) → BeginRelease (2) → ConfirmRelease (1) → Reclaimed (0)` 严格递减收敛（该度量定义于抽象阶段归纳类型，与 `core::workflow::next_step` 精化关系独立）；崩溃重启后，已提交的 `CleanupVm`/`CleanupSlot` 由 `reconcile_dispatched_post_commit_action` 恢复为 `ResumePostCommitUnload`，`BeginRelease`/`ConfirmRelease` 沿 `audit_host_slot_context_pair` 合法 WAL 滞后对继续收尾。
 
 完整材料是逻辑全量、自包含文件集，允许固定文件系统在独立 inode 间共享 CoW 块，
 不建立依赖父保存点的应用层增量链。捕获到 store、bundle 到恢复 jail 的 state/RAM/磁盘
@@ -332,7 +354,7 @@ TTL 只发起授权终止，不能直接 unlink 正在加载或运行的材料�
 
 [中心核心](../crates/center/core/src/lib.rs)只决定全局创建、固定绑定、已归一化续期、销毁及窗口意图；[持久组装](../crates/center/store/src/authority.rs)负责决定后 CAS、当前状态耐久重确认和可脱离决定锁发送的派发包。[中心应用](../crates/center/service/src/application.rs)与 SDK 适配复用原输入、列表筛选/排序/分页和错误合同；connect 只延长原寿命，set_timeout 可缩短，零或负值接受终止。派发不跨决定锁；回复错配或通信失败不释放资源，停止与精确清理分开，真实就绪时间不能改为中心收件时间。查询/新路由每次耐久确认权威视图，不使用 Redis 故障前缓存授权；部署密钥产生实例绑定令牌，续期不更换。公开等待使用同一绝对截止点，内部重发和可选确认不得反复重置期限。
 
-[宿主持久收件](../crates/host/controller/service/src/controller/internal_inbox.rs)使用原控制器连接、进程租约和事务守卫；规范化全文、摘要、观察编号与终止记忆一起提交。`Recorded` **只代表持久收件**，不是创建准入或 VM 成功；已映射实例的销毁收件同时提交原核心 Kill，禁止恢复继续启动。[宿主服务](../crates/host/service/src/lib.rs)与[后台推进](../crates/host/service/src/driver.rs)复用原维护、恢复、到期和生命周期执行，不建第二队列/算法。所有接收、执行、确认及扫描共享同一非等待工作名额，取消后直到实际任务退出才归还；不能按请求另建接收句柄。有效局部失败停放该实例，共享权威故障中止扫描。该服务不连接 Redis、不安装用户 API key。
+[宿主持久收件](../crates/host/controller/service/src/controller/lifecycle_inbox.rs)使用原控制器连接、进程租约和事务守卫；规范化全文、摘要、观察编号与终止记忆一起提交。`Recorded` **只代表持久收件**，不是创建准入或 VM 成功；已映射实例的销毁收件同时提交原核心 Kill，禁止恢复继续启动。[宿主服务](../crates/host/service/src/lib.rs)与[后台推进](../crates/host/service/src/driver.rs)复用原维护、恢复、到期和生命周期执行，不建第二队列/算法。所有接收、执行、确认及扫描共享同一非等待工作名额，取消后直到实际任务退出才归还；不能按请求另建接收句柄。有效局部失败停放该实例，共享权威故障中止扫描。该服务不连接 Redis、不安装用户 API key。
 
 `admit_internal_create` 复用原创建准入事务：GLOBAL 租户到本地租户的稳定单射、全局实例到本地实例/创建操作，与额度、完整选项、原寿命、物理位置和 outbox 同事务提交。拒绝不消耗本地编号/映射；提交未知先恢复原记录，同请求不分配第二实例。已有映射或更新意图先于新时钟/模板检查，重放不重新定时或解释别名；映射是责任而非绕过执行检查的许可。租户映射在仍被原收件箱引用时保持稳定；最后一个原窗口确认退休后可回收，后续请求为同一全局租户分配新的单调本地编号。历史模板发布记录保留其原编号，不能要求已退休的映射永久存在；只有原验证结果已结算、中心记录消失且原窗口退休高水位已覆盖时，发布组合才接受同租户的新本地编号。不同全局租户复用同一个历史本地编号、重复本地实例或活跃映射变化仍拒绝。宿主缓存提供 GLOBAL 原描述及 LOCAL 路径投影，准入核对原摘要、资源和 owner；远端选项不能携带宿主路径，网络规则复用原判定。启动使用原绝对截止点，重试不延后，获批时长为完整秒且不超过本机上限；可信时钟偏差观察不代替宿主独立到期。
 
@@ -804,6 +826,8 @@ V1 寿命合同：创建与连接省略寿命时按固定 SDK v2 的 300 秒处�
 这些期限约束可返回的管道交换与退出观察，不保证操作系统调度、进程创建、文件同步或不可中断内核调用一定按时返回；永久故障时只保证保守占额，不承诺最终完成。64 个额度是当前固定宿主策略，不是 SDK 参数，也不是整机进程/内存配额。
 
 ### 故障域与驻留预算
+
+> **PR-16（`42d89b8c`）实现对齐说明**：宿主机控制器写路径通过 `GroupCommitJournal`（`SAVEPOINT` 批隔离、并发门控 `8ms` 自适应 linger、$N=1$ 零等待、`observed_prior_mutation` 防幻觉回执）与 `WalReadService`（`Arc<CommittedProjection>` 零 SQL 读 + 16 连接只读 WAL 池 + `PRAGMA data_version` 外部篡改检测）协同执行；Center 控制面使用两波严格可线性化 `BatchedAuthority` 与无进展指数退避（`BackgroundRoundStatus.made_progress`）；`InternalClient` 在 `connect_http1`/`data_connection` 失败时立即清空 `pool` 与 `stream_pool`，并基于 Hyper 线性 `try_send_request`（仅当 `take_message()` 确认未序列化/未写字节时单次重拨，杜绝活连接双执行）消除宿主 `SIGKILL` 冷重启后首条流请求 `HTTP 502`。`C-1` 保持纯私有 XFS `FICLONE`（无 `.fork-shared` 硬链接），`node_staging` 统一使用 `state_dir/.staging/`，`HostScalingProfile` 按槽位与 CPU 派生 `max_work` / `control` 上限至 `64`。
 
 区分请求/流局部、实例局部和真正共享依赖故障。坏请求、失效订阅或单实例恢复错误按原身份保留/收尾，不经自有错误传播、扫描、队列、引用或锁无限阻断可独立处理的健康实例；共享 Redis/SQLite 权威损坏可按范围失败关闭。中心决定锁不跨远程 I/O；本地串行路径在声明期限/调度条件下释放等待，跨实例并行优化仍归 #284，不新增固定 SLA。外部持续不返回的影响须明示，不能把自身工作启用/出队/引用释放/无环等待假定正确。
 

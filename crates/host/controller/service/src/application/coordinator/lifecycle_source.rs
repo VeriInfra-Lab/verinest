@@ -1,5 +1,5 @@
 //! Existing application owner; provider I/O is outside SQL and the application lock.
-use super::{ControllerApplication, ControllerHost, JournalError, NeverCrash};
+use super::{ControllerApplication, ControllerHost, JournalError};
 use crate::{SourceWork, SourceWorkRecord};
 use sandproof_protocol::lifecycle::{AcceptedLifecycleIntent, AuthenticatedCenterContext};
 
@@ -12,10 +12,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         intent: &AcceptedLifecycleIntent,
         context: &AuthenticatedCenterContext,
     ) -> Result<SourceWorkRecord, JournalError> {
-        let mut inner = self
-            .inner
-            .lock()
-            .map_err(|_| JournalError::ControllerBusy)?;
+        let mut inner = self.lock_exclusive()?;
         let now = self
             .clock
             .now_ms()
@@ -24,7 +21,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             intent,
             context,
             now,
-            &mut NeverCrash,
+            &mut self.crash_injector(),
         )
     }
 
@@ -39,10 +36,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         context: &AuthenticatedCenterContext,
     ) -> Result<SourceWorkRecord, JournalError> {
         let host = {
-            let inner = self
-                .inner
-                .lock()
-                .map_err(|_| JournalError::ControllerBusy)?;
+            let inner = self.lock_exclusive()?;
             let now = self
                 .clock
                 .now_ms()
@@ -53,15 +47,12 @@ impl<H: ControllerHost> ControllerApplication<H> {
             if record.observation.is_some() {
                 return Ok(record);
             }
-            std::sync::Arc::clone(&inner.host)
+            std::sync::Arc::clone(inner.host)
         };
         let observation = host
             .observe_lifecycle_source(work.requirement())
             .map_err(|_| JournalError::UnresolvedAction)?;
-        let mut inner = self
-            .inner
-            .lock()
-            .map_err(|_| JournalError::ControllerBusy)?;
+        let mut inner = self.lock_exclusive()?;
         let now = self
             .clock
             .now_ms()
@@ -71,7 +62,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             context,
             observation,
             now,
-            &mut NeverCrash,
+            &mut self.crash_injector(),
         )
     }
 }

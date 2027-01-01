@@ -135,7 +135,7 @@ fn finish(
         )
         .unwrap();
     } else {
-        crate::finish_compensating_create(
+        crate::controller::tests_support::finish_compensating_create(
             journal,
             local.sandbox,
             local.operation,

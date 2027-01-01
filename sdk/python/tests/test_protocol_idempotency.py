@@ -11,6 +11,7 @@ from pathlib import Path
 import sys
 import threading
 import unittest
+from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
 _SDK_ROOT = Path(__file__).resolve().parents[1]
@@ -27,6 +28,7 @@ from verinest import (  # noqa: E402
     VeriNestNotFoundError,
     VeriNestProtocolError,
     VeriNestRateLimitError,
+    VeriNestTimeoutError,
     VeriNestUnavailableError,
     VeriNestUnsupportedError,
     RetryConfig,
@@ -358,6 +360,7 @@ def make_handler(state: MockVeriNestState):
                         "sequence": body["sequence"],
                     }
                     acceptance = {"session": sb_id, "key": key_obj, "accepted_version": 1}
+                    raw_idle = body.get("idle_policy")
                     state.sessions[sb_id] = {
                         "session": sb_id,
                         "templateID": body["parameters"]["template_revision"],
@@ -367,6 +370,7 @@ def make_handler(state: MockVeriNestState):
                         "operation": key_obj,
                         "token": tok,
                         "metadata": {},
+                        "idle_policy": raw_idle if isinstance(raw_idle, dict) else None,
                     }
                     state.poll_countdown[sb_id] = 1
                     state.operations[op_key] = {"body": body, "acceptance": acceptance}
@@ -432,7 +436,16 @@ def make_handler(state: MockVeriNestState):
                                 "volumeMounts": [],
                                 "envdAccessToken": sess["token"],
                                 "domain": "verinest.local",
-                                "lifecycle": {"onTimeout": "kill", "autoResume": False},
+                                "lifecycle": {
+                                    "onTimeout": (
+                                        "pause"
+                                        if (sess.get("idle_policy") or {}).get("on_timeout") == "pause"
+                                        else "kill"
+                                    ),
+                                    "autoResume": bool(
+                                        (sess.get("idle_policy") or {}).get("auto_resume", False)
+                                    ),
+                                },
                             },
                         )
                     return
@@ -979,59 +992,6 @@ class ProtocolAndClientTests(unittest.TestCase):
         self.assertEqual(next_token, "next-cursor-token")
         self.assertEqual(total_running, 1)
 
-    def test_mode2_speculate_promote_and_unsupported_extensions(self):
-        sb = self.client.create(template="base")
-        self.state.exec_stdout = None  # Echo sandbox_id + cmd
-        batch = sb.speculate(count=3, checkpoint="hot-1")
-        self.assertEqual(len(batch), 3)
-        self.assertEqual([b.sandbox_id for b in batch], ["branch-1", "branch-2", "branch-3"])
-
-        out0 = batch[0].exec("try-a")
-        out1 = batch[1].exec("try-b")
-        self.assertIn("branch-1:try-a", out0.stdout)
-        self.assertIn("branch-2:try-b", out1.stdout)
-
-        promoted = batch.promote(batch[1])
-        self.assertEqual(promoted.winner.sandbox_id, "branch-2")
-        self.assertEqual(promoted.closed_branches, ["branch-1", "branch-3"])
-        self.assertTrue(self.state.branches["branch-1"]["closed"])
-        self.assertFalse(self.state.branches["branch-2"]["closed"])
-        self.assertTrue(self.state.branches["branch-3"]["closed"])
-
-        # Disabled branching extension -> VeriNestUnsupportedError
-        self.state.enable_branching = False
-        with self.assertRaises(VeriNestUnsupportedError):
-            sb.speculate(count=2, checkpoint="hot-1")
-
-    def test_mode2_checkpoint_save_fork_promote_restore_and_unsupported(self):
-        sb = self.client.create(template="base")
-        parent_target = {
-            "execution": {
-                "target": {"kind": "original", "session": sb.sandbox_id},
-                "session": sb.sandbox_id,
-                "incarnation": 1,
-                "generation": 1,
-            },
-            "version": 1,
-        }
-        ckpt = self.client.save_checkpoint(parent_target["execution"], version=1)
-        ckpt_id = ckpt["checkpoint"]
-        self.assertTrue(ckpt_id.startswith("ckpt-"))
-
-        batch = self.client.fork_checkpoint(ckpt_id, count=2)
-        self.assertEqual(len(batch), 2)
-        promoted = batch.promote(batch[0], restore_parent=True, parent_target=parent_target)
-        self.assertIsNotNone(promoted.checkpoint)
-        self.assertIsNotNone(promoted.restored_parent)
-        self.assertEqual(promoted.restored_parent["execution"]["generation"], 2)
-        self.assertEqual(promoted.closed_branches, [batch[1].sandbox_id])
-
-        self.client.delete_checkpoint(ckpt_id)
-
-        self.state.enable_checkpoint = False
-        with self.assertRaises(VeriNestUnsupportedError):
-            self.client.save_checkpoint(parent_target["execution"], version=2)
-
     def test_cli_end_to_end_sandbox_commands(self):
         base = ["--url", self.base_url, "--api-key", TEST_API_KEY]
 
@@ -1088,31 +1048,128 @@ class ProtocolAndClientTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)["phase"], "cleaned")
 
-    def test_readyz_template_cache_readiness_and_legacy_fallback(self):
+    def test_readyz_template_cache_readiness_strict(self):
         # 1. Server exposes templates; wait_ready waits through empty-cache polls until revision appears.
         self.state.readyz_template_countdown = 2
         self.state.readyz_templates = ["base-r1"]
         status = self.client.wait_ready(timeout=2.0, required_templates=["base-r1"])
         self.assertTrue(status.ready)
         self.assertEqual(status.nodes[0].templates, ["base-r1"])
-        self.assertTrue(status.has_templates(["base-r1"]))
-        self.assertFalse(status.has_templates(["other-r1"]))
         readyz_calls = [r for r in self.state.requests if r["path"] == "/sandproof/readyz"]
         self.assertEqual(len(readyz_calls), 3)
 
-        # 2. Legacy server omitting `templates` falls back cleanly to `status.ready`.
+        # 2. Server omitting `templates` MUST NOT satisfy required_templates (no silent legacy downgrade).
         self.state.readyz_templates = None
-        legacy = self.client.readyz()
-        self.assertTrue(legacy.ready)
-        self.assertIsNone(legacy.nodes[0].templates)
-        self.assertNotIn("templates", legacy.to_dict()["nodes"][0])
-        self.assertTrue(legacy.has_templates(["base-r1"]))
+        with self.assertRaises(VeriNestTimeoutError):
+            self.client.wait_ready(timeout=0.05, required_templates=["base-r1"])
 
         # 3. Draining or unhealthy node reporting a template must not satisfy readiness.
+        self.state.readyz_templates = ["base-r1"]
         draining_dict = status.to_dict()
         draining_dict["nodes"][0]["mode"] = "draining"
         draining_status = type(status).from_dict(draining_dict)
-        self.assertFalse(draining_status.has_templates(["base-r1"]))
+        with mock.patch.object(self.client, "readyz", return_value=draining_status):
+            with self.assertRaises(VeriNestTimeoutError):
+                self.client.wait_ready(timeout=0.05, required_templates=["base-r1"])
+
+    def test_poll_until_long_poll_skips_sleep_after_wait_and_backs_off_on_instant_or_error(self):
+        from verinest.protocol import poll_until
+
+        # 1. Server-side wait (>= 5ms) skips redundant sleep and resets backoff delay.
+        now = [0.0]
+        sleeps: list[float] = []
+        calls = [0]
+
+        def fake_clock() -> float:
+            return now[0]
+
+        def fake_sleep(dt: float) -> None:
+            sleeps.append(round(dt, 4))
+            now[0] += dt
+
+        def step_long_then_instant() -> tuple[bool, str | None]:
+            calls[0] += 1
+            if calls[0] == 1:
+                now[0] += 0.001  # instant pending -> sleep base delay (0.05) and back off to 0.075
+                return False, None
+            if calls[0] == 2:
+                now[0] += 0.020  # waited >= 5ms -> skip sleep AND reset delay to 0.05
+                return False, None
+            if calls[0] == 3:
+                now[0] += 0.002  # instant pending -> sleeps reset base delay (0.05), NOT 0.075
+                return False, None
+            return True, "ok"
+
+        res = poll_until(
+            step_long_then_instant,
+            timeout_s=5.0,
+            interval_s=0.05,
+            max_interval_s=1.0,
+            long_poll=True,
+            clock=fake_clock,
+            sleep=fake_sleep,
+        )
+        self.assertEqual(res, "ok")
+        self.assertEqual(sleeps, [0.05, 0.05])
+
+        # 2. Transient errors ALWAYS sleep & back off even if elapsed >= 5ms.
+        now[0] = 0.0
+        sleeps.clear()
+        calls[0] = 0
+
+        def step_error_after_wait() -> tuple[bool, str | None]:
+            calls[0] += 1
+            if calls[0] == 1:
+                now[0] += 0.050
+                raise VeriNestUnavailableError("transient 503", status_code=503)
+            if calls[0] == 2:
+                now[0] += 0.050
+                raise VeriNestAdmissionLimitError("admission 429", status_code=429)
+            return True, "recovered"
+
+        res = poll_until(
+            step_error_after_wait,
+            timeout_s=5.0,
+            interval_s=0.05,
+            max_interval_s=1.0,
+            long_poll=True,
+            clock=fake_clock,
+            sleep=fake_sleep,
+        )
+        self.assertEqual(res, "recovered")
+        self.assertEqual(sleeps, [0.05, 0.075])
+
+    def test_reused_keepalive_never_retries_non_idempotent_post(self) -> None:
+        import http.client
+        from unittest import mock
+        from verinest.protocol import HttpTransport
+
+        transport = HttpTransport("http://127.0.0.1:19999", timeout=2.0, retry_config=RetryConfig(max_retries=2))
+        fake_conn = mock.MagicMock()
+        fake_conn.request.side_effect = http.client.RemoteDisconnected("closed")
+
+        # 1. Non-idempotent POST on a reused socket MUST raise immediately (1 attempt only).
+        with mock.patch.object(transport, "_checkout_conn", return_value=(fake_conn, True)) as checkout:
+            with self.assertRaises(VeriNestUnavailableError):
+                transport.request_raw("POST", "/mutate", body=b"{}", idempotent=False)
+            self.assertEqual(checkout.call_count, 1)
+
+        # 2. Idempotent GET on a reused socket transparently retries once on a fresh socket.
+        ok_resp = mock.MagicMock()
+        ok_resp.status = 200
+        ok_resp.getheaders.return_value = [("Content-Type", "application/json"), ("Content-Length", "2")]
+        ok_resp.read.return_value = b"{}"
+        ok_resp.isclosed.return_value = True
+        fresh_conn = mock.MagicMock()
+        fresh_conn.getresponse.return_value = ok_resp
+        with mock.patch.object(
+            transport,
+            "_checkout_conn",
+            side_effect=[(fake_conn, True), (fresh_conn, False)],
+        ) as checkout:
+            status, _, data = transport.request_raw("GET", "/health", idempotent=True)
+            self.assertEqual((status, data), (200, b"{}"))
+            self.assertEqual(checkout.call_count, 2)
 
 
 if __name__ == "__main__":

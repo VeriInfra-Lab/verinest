@@ -10,7 +10,7 @@ use crate::{
     ControllerJournal, SourceWorkRecord, application::AbortUnlaunchedPermit,
     capture::CommittedCaptureExpectation,
 };
-use sandproof_protocol::{WorkAction, WorkOutcome, WorkReceipt};
+use sandproof_protocol::{WorkAction, WorkReceipt};
 
 /// Exhaustive 5-way crash-resume route for an action during recovery/reconciliation.
 #[must_use]
@@ -77,7 +77,7 @@ pub(crate) fn classify_crash_dispatch_route(
         core::Command::InstallFence {
             terminal: false, ..
         } => {
-            if !sandbox_terminal && matches!(phase, core::Phase::Starting) {
+            if !sandbox_terminal && matches!(phase, core::Phase::Starting | core::Phase::Pausing) {
                 if physical_observed {
                     CrashDispatchRoute::ObserveOnly
                 } else if reclaim_allowed {
@@ -282,23 +282,16 @@ pub(super) struct CrashDispatchResolution {
 
 /// Shared terminal guard for observed receipts across `execution.rs` and `recovery.rs`:
 /// - never accept any receipt for `ActivateVm` once the sandbox is terminal;
-/// - never accept `ObservedSuccess` for `PrepareVm` or `ActivateVm` during terminal `Revoking`.
+/// - allow `PrepareVm` receipts (including `ObservedSuccess` in terminal `Revoking`)
+///   so `record_late_startup` converges already-launched VMs via `StopVm + CleanupVm`
+///   and unlaunched aborted prepares converge via `DefinitiveFailure`.
 pub(super) fn filter_observed_receipt<E>(
     command: &core::Command,
     receipt: WorkReceipt<E>,
-    phase: core::Phase,
+    _phase: core::Phase,
     sandbox_terminal: bool,
 ) -> Option<WorkReceipt<E>> {
     if matches!(command, core::Command::ActivateVm { .. }) && sandbox_terminal {
-        return None;
-    }
-    if matches!(
-        command,
-        core::Command::PrepareVm { .. } | core::Command::ActivateVm { .. }
-    ) && sandbox_terminal
-        && matches!(phase, core::Phase::Revoking)
-        && matches!(receipt.outcome, WorkOutcome::ObservedSuccess(_))
-    {
         return None;
     }
     Some(receipt)
@@ -411,6 +404,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn b3_terminal_revoking_routes_open_fence_and_ipv4_to_observe_only() {
         let open_fence = core::Command::InstallFence {
             sandbox: core::SandboxId(1),
@@ -508,6 +502,93 @@ mod tests {
                 false,
             ),
             CrashDispatchRoute::RejectInvalid
+        );
+        // C-1: Pausing non-terminal open fence routes to ObserveOnly / SafeResumeAction.
+        assert_eq!(
+            classify_crash_dispatch_route(
+                &open_fence,
+                Some(core::EffectStatus::Dispatched),
+                core::Phase::Pausing,
+                false,
+                None,
+                true,
+                Some(false),
+                false,
+                false,
+                false,
+                false,
+                false,
+            ),
+            CrashDispatchRoute::ObserveOnly
+        );
+        assert_eq!(
+            classify_crash_dispatch_route(
+                &open_fence,
+                Some(core::EffectStatus::Dispatched),
+                core::Phase::Pausing,
+                false,
+                None,
+                false,
+                Some(true),
+                false,
+                false,
+                false,
+                false,
+                false,
+            ),
+            CrashDispatchRoute::SafeResumeAction
+        );
+    }
+
+    #[test]
+    fn c3_filter_observed_receipt_allows_prepare_in_revoking_and_blocks_activate() {
+        let resource = sandproof_protocol::ResourceRef {
+            kind: sandproof_protocol::ResourceKind::Vm,
+            id: "vm-1".try_into().unwrap(),
+        };
+        let identity = sandproof_protocol::ActionIdentity {
+            protocol_version: sandproof_protocol::PROTOCOL_VERSION,
+            owner: "owner-1".try_into().unwrap(),
+            sandbox: "sb-1".try_into().unwrap(),
+            operation: "op-2".try_into().unwrap(),
+            logical_action: "act-1".try_into().unwrap(),
+            epoch: 2,
+            generation: 2,
+            attempt: 0,
+            resource,
+        };
+        let prepare = core::Command::PrepareVm {
+            sandbox: core::SandboxId(1),
+            epoch: 2,
+            generation: 2,
+            vm: core::VmId(2),
+            slot: core::NetSlotId(2),
+            source: Some(core::RestoreSource {
+                snapshot: core::SnapshotId(1),
+                manifest: core::SnapshotManifestRef {
+                    digest: core::ManifestDigest(1),
+                },
+            }),
+        };
+        let activate = core::Command::ActivateVm {
+            sandbox: core::SandboxId(1),
+            epoch: 2,
+            generation: 2,
+            vm: core::VmId(2),
+        };
+        let prep_receipt = WorkReceipt {
+            identity: identity.clone(),
+            outcome: sandproof_protocol::WorkOutcome::ObservedSuccess(()),
+        };
+        let act_receipt = WorkReceipt {
+            identity,
+            outcome: sandproof_protocol::WorkOutcome::ObservedSuccess(()),
+        };
+        assert!(
+            filter_observed_receipt(&prepare, prep_receipt, core::Phase::Revoking, true).is_some()
+        );
+        assert!(
+            filter_observed_receipt(&activate, act_receipt, core::Phase::Revoking, true).is_none()
         );
     }
 }

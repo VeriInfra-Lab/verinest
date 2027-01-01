@@ -16,6 +16,20 @@ if not payload or string.len(payload) == 0 then return {3} end
 return {0, revision, payload}
 ";
 
+pub(crate) const READ_CONFIRM: &str = r"
+local kind = redis.call('TYPE', KEYS[1]).ok
+if kind == 'none' then return 1 end
+if kind ~= 'hash' or redis.call('HLEN', KEYS[1]) ~= 4 then return 3 end
+if redis.call('PTTL', KEYS[1]) ~= -1 then return 3 end
+if redis.call('HGET', KEYS[1], 'deployment') ~= ARGV[1] then return 3 end
+if redis.call('HGET', KEYS[1], 'format') ~= ARGV[2] then return 3 end
+if redis.call('HGET', KEYS[1], 'revision') ~= ARGV[3] then return 4 end
+if redis.call('HSTRLEN', KEYS[1], 'payload') > tonumber(ARGV[4]) then return 3 end
+local payload = redis.call('HGET', KEYS[1], 'payload')
+if not payload or string.len(payload) == 0 or payload ~= ARGV[5] then return 3 end
+return 0
+";
+
 pub(crate) const CAS: &str = r"
 local U64_MAX = '18446744073709551615'
 local function is_valid_u64_pos(s)

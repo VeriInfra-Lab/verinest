@@ -346,6 +346,94 @@ inductive ConcreteCoreStep : ConcreteWorld → ConcreteWorld → Prop where
           unloadedEndAtMs := facts.end_at_ms
           sealedDigest := some w.dataDigest }
 
+  | publishPausedFastCommit (w : ConcreteWorld) (source : CoreRestoreSource)
+      (dec : CorePublicationDecision) (nextRec : CoreSandboxRecord)
+      (nextHandoff : Option CoreCaptureHandoff)
+      (watchesOk branchesOk hostOk ctxOk branchesStillOk : Bool)
+      (leaseSc : Option Std.Usize) (opId : SvcOperationId) (svcPlan : SvcOperationPlan)
+      (captureCompleted hasMaterialBytes stopVmSucceeded lifetimeMatches withinDeadline : Bool)
+      (facts : CenterUnloadedFacts) (ps pm psd acc nowMs : Std.U64) :
+      w.crashed = false →
+      Extracted.SandproofCenterStore.store.permits_commit_start w.centerFenced =
+        ok (core.result.Result.Ok ()) →
+      Extracted.SandproofControllerService.application.coordinator.lifecycle_unload.decide_pre_freeze_drain
+        .Pausing watchesOk leaseSc branchesOk hostOk ctxOk branchesStillOk =
+        ok .ProceedToFreeze →
+      Extracted.SandboxControllerCore.publication.handle_publication
+        w.coreWorld (.Paused w.sandboxId source) = ok (core.result.Result.Ok dec) →
+      Extracted.SandboxControllerCore.store.Store.get Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
+        dec.next.sandboxes w.sandboxId = ok (some nextRec) →
+      Extracted.SandboxControllerCore.transition.current_capture dec.next w.sandboxId nextRec =
+        ok nextHandoff →
+      Extracted.SandproofControllerService.controller.lifecycle_inbox.source_work.full.unloaded.unloaded_fast_commit_ready
+        (toSvcRecord nextRec) opId svcPlan
+        captureCompleted hasMaterialBytes stopVmSucceeded lifetimeMatches withinDeadline = ok true →
+      Extracted.SandproofCenterCore.lifecycle.unloaded.unload_outcome_lifetime_valid
+        (.Unloaded facts) ps w.expectedEndAtMs pm psd acc nowMs = ok true →
+      ConcreteCoreStep w
+        { w with
+          coreWorld := dec.next
+          record := nextRec
+          handoff := nextHandoff
+          claim := { w.claim with activation := none, material_use := true }
+          routesDropped := watchesOk
+          materialPhase := .Held
+          openPins := w.openPins + 1
+          successorAdopted := false
+          sessionPhase := .Unloaded
+          centerVersion := w.centerVersion + 1
+          durableVersion := w.durableVersion + 1
+          unloadedEndAtMs := facts.end_at_ms
+          sealedDigest := some w.dataDigest }
+
+  | reclaimPausedCleanupVm (w : ConcreteWorld) (id : CoreEffectId) (gen : Std.U64)
+      (vm : CoreVmId) (stored : Extracted.SandboxControllerCore.model.Vm)
+      (dec : CoreWorkerDecision) :
+      w.crashed = false →
+      w.record.phase = .Paused →
+      id.logical.command = .CleanupVm w.sandboxId gen vm →
+      Extracted.SandboxControllerCore.store.Store.get Extracted.SandboxControllerCore.ids.VmId.Insts.CoreCmpPartialEqVmId
+        w.coreWorld.vms vm = ok (some stored) →
+      stored.sandbox = w.sandboxId →
+      stored.status ≠ .Reclaimed →
+      Extracted.SandboxControllerCore.worker.handle_worker w.coreWorld id =
+        ok (core.result.Result.Ok dec) →
+      ConcreteCoreStep w { w with coreWorld := dec.next }
+
+  | reclaimPausedCleanupSlot (w : ConcreteWorld) (id : CoreEffectId) (gen : Std.U64)
+      (slot : CoreNetSlotId) (stored : Extracted.SandboxControllerCore.model.NetSlot)
+      (dec : CoreWorkerDecision) :
+      w.crashed = false →
+      w.record.phase = .Paused →
+      id.logical.command = .CleanupSlot w.sandboxId gen slot →
+      Extracted.SandboxControllerCore.store.Store.get Extracted.SandboxControllerCore.ids.NetSlotId.Insts.CoreCmpPartialEqNetSlotId
+        w.coreWorld.net_slots slot = ok (some stored) →
+      stored.sandbox = w.sandboxId →
+      stored.reclaimed = false →
+      Extracted.SandboxControllerCore.worker.handle_worker w.coreWorld id =
+        ok (core.result.Result.Ok dec) →
+      ConcreteCoreStep w { w with coreWorld := dec.next }
+
+  | reclaimPausedBeginHostSlotRelease (w : ConcreteWorld) (pos : CoreHostSlotId)
+      (prior nextSlot : CoreHostSlotRecord) :
+      w.crashed = false →
+      w.record.phase = .Paused →
+      w.hostSlot = some prior →
+      prior.phase = .Occupied →
+      Extracted.SandboxControllerCore.maintenance.slots.reduce_slot
+        (some prior) (.BeginRelease pos prior.binding) = ok (core.result.Result.Ok nextSlot) →
+      ConcreteCoreStep w { w with hostSlot := some nextSlot }
+
+  | reclaimPausedConfirmHostSlotRelease (w : ConcreteWorld) (pos : CoreHostSlotId)
+      (prior nextSlot : CoreHostSlotRecord) :
+      w.crashed = false →
+      w.record.phase = .Paused →
+      w.hostSlot = some prior →
+      prior.phase = .Releasing →
+      Extracted.SandboxControllerCore.maintenance.slots.reduce_slot
+        (some prior) (.ConfirmRelease pos prior.binding) = ok (core.result.Result.Ok nextSlot) →
+      ConcreteCoreStep w { w with hostSlot := some nextSlot }
+
   | publishRunning (w : ConcreteWorld) (dec : CorePublicationDecision)
       (nextRec : CoreSandboxRecord) :
       w.crashed = false →
@@ -426,6 +514,12 @@ inductive ConcreteCoreStep : ConcreteWorld → ConcreteWorld → Prop where
       ConcreteCoreStep w
         { w with
           coreWorld := dec.next
+          promote :=
+            match recAction with
+            | .NothingToRecover => { w.promote with state := .Idle }
+            | .ResumeMode1Apply => w.promote
+            | .ResumeDeleteMode2Winner => { w.promote with state := .Mode1Committed, mode1_durable := true }
+            | .AlreadySettled => { w.promote with state := .Settled }
           crashed := false
           centerFenced := !reaffirmed
           centerVersion := w.durableVersion
@@ -490,6 +584,50 @@ inductive ConcreteCoreStar : ConcreteWorld → ConcreteWorld → Prop where
   | refl (w : ConcreteWorld) : ConcreteCoreStar w w
   | step {w w₁ w₂ : ConcreteWorld} :
       ConcreteCoreStep w w₁ → ConcreteCoreStar w₁ w₂ → ConcreteCoreStar w w₂
+
+/-- Predicate isolating the 4 real post-commit background reclaim steps on a `Phase.Paused`
+sandbox. -/
+def IsLazyReclaimStep (w w' : ConcreteWorld) : Prop :=
+  (∃ (id : CoreEffectId) (gen : Std.U64) (vm : CoreVmId)
+     (stored : Extracted.SandboxControllerCore.model.Vm) (dec : CoreWorkerDecision),
+     w.crashed = false ∧
+     w.record.phase = .Paused ∧
+     id.logical.command = .CleanupVm w.sandboxId gen vm ∧
+     Extracted.SandboxControllerCore.store.Store.get Extracted.SandboxControllerCore.ids.VmId.Insts.CoreCmpPartialEqVmId
+       w.coreWorld.vms vm = ok (some stored) ∧
+     stored.sandbox = w.sandboxId ∧
+     stored.status ≠ .Reclaimed ∧
+     Extracted.SandboxControllerCore.worker.handle_worker w.coreWorld id =
+       ok (core.result.Result.Ok dec) ∧
+     w' = { w with coreWorld := dec.next }) ∨
+  (∃ (id : CoreEffectId) (gen : Std.U64) (slot : CoreNetSlotId)
+     (stored : Extracted.SandboxControllerCore.model.NetSlot) (dec : CoreWorkerDecision),
+     w.crashed = false ∧
+     w.record.phase = .Paused ∧
+     id.logical.command = .CleanupSlot w.sandboxId gen slot ∧
+     Extracted.SandboxControllerCore.store.Store.get Extracted.SandboxControllerCore.ids.NetSlotId.Insts.CoreCmpPartialEqNetSlotId
+       w.coreWorld.net_slots slot = ok (some stored) ∧
+     stored.sandbox = w.sandboxId ∧
+     stored.reclaimed = false ∧
+     Extracted.SandboxControllerCore.worker.handle_worker w.coreWorld id =
+       ok (core.result.Result.Ok dec) ∧
+     w' = { w with coreWorld := dec.next }) ∨
+  (∃ (pos : CoreHostSlotId) (prior nextSlot : CoreHostSlotRecord),
+     w.crashed = false ∧
+     w.record.phase = .Paused ∧
+     w.hostSlot = some prior ∧
+     prior.phase = .Occupied ∧
+     Extracted.SandboxControllerCore.maintenance.slots.reduce_slot
+       (some prior) (.BeginRelease pos prior.binding) = ok (core.result.Result.Ok nextSlot) ∧
+     w' = { w with hostSlot := some nextSlot }) ∨
+  (∃ (pos : CoreHostSlotId) (prior nextSlot : CoreHostSlotRecord),
+     w.crashed = false ∧
+     w.record.phase = .Paused ∧
+     w.hostSlot = some prior ∧
+     prior.phase = .Releasing ∧
+     Extracted.SandboxControllerCore.maintenance.slots.reduce_slot
+       (some prior) (.ConfirmRelease pos prior.binding) = ok (core.result.Result.Ok nextSlot) ∧
+     w' = { w with hostSlot := some nextSlot })
 
 
 end Proofs.Properties.SystemRefinement

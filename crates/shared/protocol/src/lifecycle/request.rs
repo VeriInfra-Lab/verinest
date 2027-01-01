@@ -1,4 +1,6 @@
-use super::{CaptureId, ContentDigest, ExpectedSession, IncarnationId, OperationBinding};
+use super::{
+    CaptureId, ContentDigest, ExpectedSession, IncarnationId, OperationBinding, SessionId,
+};
 use crate::internal::NodeIdentity;
 use crate::internal::lifecycle::CreateBinding;
 use serde::{Deserialize, Serialize};
@@ -13,6 +15,16 @@ pub enum ValidationError {
     InvalidIncarnation,
 }
 
+/// Committed Mode 1 parent snapshot coordinates authorizing a single-layer fork.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForkSnapshotSource {
+    pub parent_session: SessionId,
+    pub parent_incarnation: IncarnationId,
+    pub capture: CaptureId,
+    pub manifest_digest: ContentDigest,
+}
+
 /// High-level requests; none contains a host path, PID or deletion list.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -20,6 +32,8 @@ pub enum LifecycleOperation {
     Create {
         create: CreateBinding,
         target_incarnation: IncarnationId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fork_source: Option<ForkSnapshotSource>,
     },
     Unload {
         source_incarnation: IncarnationId,
@@ -118,9 +132,19 @@ impl LifecycleRequest {
 
     pub(crate) fn validation_inputs(&self) -> (LifecycleOperationKind, bool, u64, u64) {
         match &self.operation {
-            LifecycleOperation::Create { create, .. } => {
-                (LifecycleOperationKind::Create, create.is_valid(), 0, 0)
-            }
+            LifecycleOperation::Create {
+                create,
+                fork_source,
+                ..
+            } => (
+                LifecycleOperationKind::Create,
+                create.is_valid()
+                    && fork_source
+                        .as_ref()
+                        .is_none_or(|src| src.parent_session != self.binding.session),
+                0,
+                0,
+            ),
             LifecycleOperation::Unload { .. } => (LifecycleOperationKind::Unload, false, 0, 0),
             LifecycleOperation::Resume {
                 source_incarnation,

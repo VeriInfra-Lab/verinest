@@ -198,7 +198,7 @@ async fn assert_initial_host_status(host: &HostLifecycle<local::TestHost>) {
         retention_slots: 2,
         observed_at_ms,
         free,
-        free_execution_slots: Some(free_execution_slots),
+        free_execution_slots,
         idle_candidates: Vec::new(),
     };
     status

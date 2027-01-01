@@ -54,7 +54,9 @@ async fn changing_cold_writer_rejects_new_saves_for_retained_templates_but_repla
                 Arc::clone(&application),
                 CheckpointSavePolicy {
                     writer_revision: Some(revision.try_into().unwrap()),
-                    scope: "workspace".try_into().unwrap(),
+                    scope: sandproof_protocol::checkpoint::host::WHOLE_ROOT_SCOPE
+                        .try_into()
+                        .unwrap(),
                     storage_bytes: 100.try_into().unwrap(),
                     historical_fork: None,
                     allow_restore: false,
@@ -107,7 +109,9 @@ async fn durable_checkpoint_http_reads_the_original_redis_acceptance_and_adoptio
         Arc::clone(&application),
         CheckpointSavePolicy {
             writer_revision: None,
-            scope: "workspace".try_into().unwrap(),
+            scope: sandproof_protocol::checkpoint::host::WHOLE_ROOT_SCOPE
+                .try_into()
+                .unwrap(),
             storage_bytes: 100.try_into().unwrap(),
             historical_fork: None,
             allow_restore: false,
@@ -125,7 +129,7 @@ async fn durable_checkpoint_http_reads_the_original_redis_acceptance_and_adoptio
     let submit_path = "/sandproof/lifecycle/checkpoint-operations";
     let operation_path = "/sandproof/lifecycle/operations/1/1";
 
-    proxy.lose_after(1);
+    proxy.lose_after(0);
     let lost = send_public(&router, "POST", submit_path, OWNER_KEY, Some(&value)).await;
     assert_eq!(lost.status(), StatusCode::INTERNAL_SERVER_ERROR);
     let fenced = send_public(&router, "GET", operation_path, OWNER_KEY, None).await;
@@ -162,7 +166,10 @@ async fn durable_checkpoint_http_reads_the_original_redis_acceptance_and_adoptio
         panic!("expected the original save plan");
     };
     assert_eq!(storage_bytes, &100);
-    assert_eq!(scope.as_str(), "workspace");
+    assert_eq!(
+        scope.as_str(),
+        sandproof_protocol::checkpoint::host::WHOLE_ROOT_SCOPE
+    );
     let checkpoint_path = format!("/sandproof/lifecycle/checkpoints/{}", checkpoint.as_str());
     let hidden = send_public(&router, "GET", &checkpoint_path, OWNER_KEY, None).await;
     assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
@@ -207,20 +214,22 @@ async fn public_delete_replays_the_redis_cutoff_and_retains_the_storage_charge()
     let saved = authority
         .accept_checkpoint_operation(&owner, &save_request, allocation, NOW)
         .unwrap();
-    let receipt = CheckpointReceipt {
-        plan: authority
-            .claim_checkpoint_dispatch(&saved.operation)
-            .unwrap(),
-        disposition: HostDisposition::Adopted {
+    let plan = authority
+        .claim_checkpoint_dispatch(&saved.operation)
+        .unwrap();
+    observe_whole_root_save(
+        &authority,
+        &plan.host.clone(),
+        plan,
+        WholeRootSaveEvidence {
             manifest: ContentDigest::from_sha256([7; 32]),
             adoption: ContentDigest::from_sha256([11; 32]),
             reserved_bytes: 100,
             physical_parents: Vec::new(),
         },
-    };
-    authority
-        .observe_checkpoint_operation(&receipt.plan.host, &receipt, NOW)
-        .unwrap();
+        NOW,
+    )
+    .unwrap();
 
     let (_, application, _) = templates::application(&authority, false);
     let router = router_with_admission(
@@ -228,7 +237,9 @@ async fn public_delete_replays_the_redis_cutoff_and_retains_the_storage_charge()
             Arc::new(application.with_clock(Arc::new(FixedClock))),
             CheckpointSavePolicy {
                 writer_revision: None,
-                scope: "workspace".try_into().unwrap(),
+                scope: sandproof_protocol::checkpoint::host::WHOLE_ROOT_SCOPE
+                    .try_into()
+                    .unwrap(),
                 storage_bytes: 100.try_into().unwrap(),
                 historical_fork: None,
                 allow_restore: false,
@@ -320,7 +331,9 @@ fn checkpoint_router_with_clock(
             Arc::new(application.with_clock(clock)),
             CheckpointSavePolicy {
                 writer_revision: None,
-                scope: "workspace".try_into().unwrap(),
+                scope: sandproof_protocol::checkpoint::host::WHOLE_ROOT_SCOPE
+                    .try_into()
+                    .unwrap(),
                 storage_bytes: 100.try_into().unwrap(),
                 historical_fork: Some(sandproof_center_service::CheckpointHistoricalForkPolicy {
                     trust_domain: "training".try_into().unwrap(),
@@ -361,8 +374,8 @@ async fn observe_original_recovery(
     let absent = send_public(router, "GET", &path, OWNER_KEY, None).await;
     assert_eq!(absent.status(), StatusCode::NOT_FOUND);
 
-    // Drop the reply after the initial Redis reaffirmation, at the CAS.
-    proxy.lose_after(1);
+    // Drop the CAS reply (preceding checks use read-only READ_CONFIRM).
+    proxy.lose_after(0);
     let lost = send_public(router, "POST", submit, OWNER_KEY, Some(body)).await;
     assert_eq!(lost.status(), StatusCode::INTERNAL_SERVER_ERROR);
     let unknown: serde_json::Value = read_public(lost).await;

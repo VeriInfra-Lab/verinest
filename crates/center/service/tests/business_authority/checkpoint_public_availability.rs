@@ -28,7 +28,7 @@ fn direct_checkpoint_authority(fixture: &Engine) -> SharedBusinessAuthority {
     let revisions = vec!["base-r1".try_into().unwrap()];
     state.metadata = state
         .metadata
-        .with_checkpoint_owner_retention(
+        .with_registered_checkpoint_versions(
             CheckpointLimits {
                 max_operations: 8,
                 max_storage_bytes_per_owner: 100,
@@ -38,6 +38,7 @@ fn direct_checkpoint_authority(fixture: &Engine) -> SharedBusinessAuthority {
                 result_retention_ms: 2000,
             },
             revisions.clone(),
+            vec![("base-r1".try_into().unwrap(), base_whole_root_material())],
             Vec::new(),
         )
         .unwrap()

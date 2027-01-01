@@ -8,6 +8,7 @@ namespace Proofs.Units.SandboxRuntime.RetirementPlan
 open Aeneas Aeneas.Std Result
 open Extracted.SandboxRuntime
 open Extracted.SandboxRuntime.linux.retirement
+open Extracted.SandboxRuntime.linux.prepare_intent
 
 /-- Claim directory anti-reuse match accepts iff a claim directory was expected,
 the observed path is a directory, and `(device, inode, owner, mode)` all match. -/
@@ -201,5 +202,296 @@ def BaseTemplateNeverRetired : Prop :=
     (is_base_template_artifact = true →
       Extracted.SandboxRuntime.snapshot_store.material_retirement.allow_artifact_retirement
         is_base_template_artifact closure_retirement_ok = ok false)
+
+/-- Constructive O(1) retirement probe mode (`FastCgroupAndTrackedHelpers`) is selected
+iff the VM ran inside an isolated cgroup v2 leaf, the cgroup leaf reached `populated 0`
+and was removed, the VM used an exclusive `host_slot` `vm_uid`, all tracked helper
+children in `helper_gate` were reaped and closed, and any configured private netns
+handle was unmounted and removed. -/
+@[qedup.spec id := "decide_retirement_probe_mode_fast_iff", root := "sandbox_runtime::linux::retirement::decide_retirement_probe_mode"]
+def DecideRetirementProbeModeFastIff : Prop :=
+  ∀ (has_cgroup_v2_leaf cgroup_populated_zero_and_removed
+     has_exclusive_vm_uid tracked_helpers_reaped_and_closed
+     has_private_netns named_netns_removed : Bool),
+    decide_retirement_probe_mode
+        has_cgroup_v2_leaf cgroup_populated_zero_and_removed
+        has_exclusive_vm_uid tracked_helpers_reaped_and_closed
+        has_private_netns named_netns_removed =
+        ok RetirementProbeMode.FastCgroupAndTrackedHelpers ↔
+      (has_cgroup_v2_leaf = true ∧
+       cgroup_populated_zero_and_removed = true ∧
+       has_exclusive_vm_uid = true ∧
+       tracked_helpers_reaped_and_closed = true ∧
+       (has_private_netns = true → named_netns_removed = true))
+
+/-- Fallback `/proc` retirement probe mode (`LegacyProcScan`) is selected iff any
+constructive O(1) precondition fails: missing cgroup v2 leaf, non-empty/unremoved
+cgroup leaf, non-exclusive `vm_uid`, unconfirmed helper reap/close, or an unremoved
+private netns handle. -/
+@[qedup.spec id := "decide_retirement_probe_mode_legacy_iff", root := "sandbox_runtime::linux::retirement::decide_retirement_probe_mode"]
+def DecideRetirementProbeModeLegacyIff : Prop :=
+  ∀ (has_cgroup_v2_leaf cgroup_populated_zero_and_removed
+     has_exclusive_vm_uid tracked_helpers_reaped_and_closed
+     has_private_netns named_netns_removed : Bool),
+    decide_retirement_probe_mode
+        has_cgroup_v2_leaf cgroup_populated_zero_and_removed
+        has_exclusive_vm_uid tracked_helpers_reaped_and_closed
+        has_private_netns named_netns_removed =
+        ok RetirementProbeMode.LegacyProcScan ↔
+      (has_cgroup_v2_leaf = false ∨
+       cgroup_populated_zero_and_removed = false ∨
+       has_exclusive_vm_uid = false ∨
+       tracked_helpers_reaped_and_closed = false ∨
+       (has_private_netns = true ∧ named_netns_removed = false))
+
+/-- When `has_private_netns = false`, `decide_retirement_probe_mode` selects
+`FastCgroupAndTrackedHelpers` iff all four cgroup/UID/helper-gate preconditions hold,
+independently of `named_netns_removed`. -/
+@[qedup.spec id := "decide_retirement_probe_mode_no_private_netns_iff", root := "sandbox_runtime::linux::retirement::decide_retirement_probe_mode"]
+def DecideRetirementProbeModeNoPrivateNetnsIff : Prop :=
+  ∀ (has_cgroup_v2_leaf cgroup_populated_zero_and_removed
+     has_exclusive_vm_uid tracked_helpers_reaped_and_closed
+     named_netns_removed : Bool),
+    decide_retirement_probe_mode
+        has_cgroup_v2_leaf cgroup_populated_zero_and_removed
+        has_exclusive_vm_uid tracked_helpers_reaped_and_closed
+        false named_netns_removed =
+        ok RetirementProbeMode.FastCgroupAndTrackedHelpers ↔
+      (has_cgroup_v2_leaf = true ∧
+       cgroup_populated_zero_and_removed = true ∧
+       has_exclusive_vm_uid = true ∧
+       tracked_helpers_reaped_and_closed = true)
+
+/-- When `has_private_netns = true`, `decide_retirement_probe_mode` selects
+`FastCgroupAndTrackedHelpers` iff all four cgroup/UID/helper-gate preconditions hold
+and `named_netns_removed = true`. -/
+@[qedup.spec id := "decide_retirement_probe_mode_private_netns_requires_removed_iff", root := "sandbox_runtime::linux::retirement::decide_retirement_probe_mode"]
+def DecideRetirementProbeModePrivateNetnsRequiresRemovedIff : Prop :=
+  ∀ (has_cgroup_v2_leaf cgroup_populated_zero_and_removed
+     has_exclusive_vm_uid tracked_helpers_reaped_and_closed
+     named_netns_removed : Bool),
+    decide_retirement_probe_mode
+        has_cgroup_v2_leaf cgroup_populated_zero_and_removed
+        has_exclusive_vm_uid tracked_helpers_reaped_and_closed
+        true named_netns_removed =
+        ok RetirementProbeMode.FastCgroupAndTrackedHelpers ↔
+      (has_cgroup_v2_leaf = true ∧
+       cgroup_populated_zero_and_removed = true ∧
+       has_exclusive_vm_uid = true ∧
+       tracked_helpers_reaped_and_closed = true ∧
+       named_netns_removed = true)
+
+/-- Pre-delete netns O(1) probe mode (`FastCgroupAndTrackedHelpers`) is selected
+iff the VM ran inside an isolated cgroup v2 leaf, an in-process drained-cgroup
+witness proves the leaf was emptied and removed, `vm_uid` is exclusive to a
+`host_slot`, all tracked helper children are reaped and closed, and the caller
+holds the exclusive helper gate. -/
+@[qedup.spec id := "decide_pre_delete_netns_probe_mode_fast_iff", root := "sandbox_runtime::linux::retirement::decide_pre_delete_netns_probe_mode"]
+def DecidePreDeleteNetnsProbeModeFastIff : Prop :=
+  ∀ (has_cgroup_v2_leaf cgroup_drained_witness has_exclusive_vm_uid
+     all_tracked_helpers_reaped exclusive_helper_gate_held : Bool),
+    decide_pre_delete_netns_probe_mode
+        has_cgroup_v2_leaf cgroup_drained_witness has_exclusive_vm_uid
+        all_tracked_helpers_reaped exclusive_helper_gate_held =
+        ok RetirementProbeMode.FastCgroupAndTrackedHelpers ↔
+      (has_cgroup_v2_leaf = true ∧
+       cgroup_drained_witness = true ∧
+       has_exclusive_vm_uid = true ∧
+       all_tracked_helpers_reaped = true ∧
+       exclusive_helper_gate_held = true)
+
+/-- Pre-delete netns fallback probe mode (`LegacyProcScan`) is selected iff any
+of the five O(1) preconditions fails. -/
+@[qedup.spec id := "decide_pre_delete_netns_probe_mode_legacy_iff", root := "sandbox_runtime::linux::retirement::decide_pre_delete_netns_probe_mode"]
+def DecidePreDeleteNetnsProbeModeLegacyIff : Prop :=
+  ∀ (has_cgroup_v2_leaf cgroup_drained_witness has_exclusive_vm_uid
+     all_tracked_helpers_reaped exclusive_helper_gate_held : Bool),
+    decide_pre_delete_netns_probe_mode
+        has_cgroup_v2_leaf cgroup_drained_witness has_exclusive_vm_uid
+        all_tracked_helpers_reaped exclusive_helper_gate_held =
+        ok RetirementProbeMode.LegacyProcScan ↔
+      ¬(has_cgroup_v2_leaf = true ∧
+        cgroup_drained_witness = true ∧
+        has_exclusive_vm_uid = true ∧
+        all_tracked_helpers_reaped = true ∧
+        exclusive_helper_gate_held = true)
+
+/-- Exact 5-way exhaustive characterization of `classify_prepare_crash_cleanup` across
+all five `PrepareCrashCleanupAction` variants. -/
+@[qedup.spec id := "classify_prepare_crash_cleanup_exhaustive", root := "sandbox_runtime::linux::prepare_intent::classify_prepare_crash_cleanup"]
+def ClassifyPrepareCrashCleanupExhaustive : Prop :=
+  ∀ (has_claim_dir has_prepare_intent intent_valid has_record
+     has_restore_loaded has_terminal_marker has_unknown_file
+     any_physical_resource_present : Bool),
+    (classify_prepare_crash_cleanup
+        has_claim_dir has_prepare_intent intent_valid has_record
+        has_restore_loaded has_terminal_marker has_unknown_file
+        any_physical_resource_present =
+        ok PrepareCrashCleanupAction.CleanAbsentClaim ↔
+      (has_claim_dir = false ∧
+       has_prepare_intent = false ∧
+       has_record = false ∧
+       has_restore_loaded = false ∧
+       has_terminal_marker = false ∧
+       has_unknown_file = false ∧
+       any_physical_resource_present = false)) ∧
+    (classify_prepare_crash_cleanup
+        has_claim_dir has_prepare_intent intent_valid has_record
+        has_restore_loaded has_terminal_marker has_unknown_file
+        any_physical_resource_present =
+        ok PrepareCrashCleanupAction.CleanUnlaunchedClaimOnly ↔
+      (has_claim_dir = true ∧
+       has_unknown_file = false ∧
+       has_terminal_marker = false ∧
+       has_restore_loaded = false ∧
+       has_prepare_intent = false ∧
+       has_record = false ∧
+       any_physical_resource_present = false)) ∧
+    (classify_prepare_crash_cleanup
+        has_claim_dir has_prepare_intent intent_valid has_record
+        has_restore_loaded has_terminal_marker has_unknown_file
+        any_physical_resource_present =
+        ok PrepareCrashCleanupAction.CleanUnlaunchedPreparedResources ↔
+      (has_claim_dir = true ∧
+       has_unknown_file = false ∧
+       has_terminal_marker = false ∧
+       has_restore_loaded = false ∧
+       has_prepare_intent = true ∧
+       intent_valid = true ∧
+       has_record = false)) ∧
+    (classify_prepare_crash_cleanup
+        has_claim_dir has_prepare_intent intent_valid has_record
+        has_restore_loaded has_terminal_marker has_unknown_file
+        any_physical_resource_present =
+        ok PrepareCrashCleanupAction.ReconcileLaunchedProcess ↔
+      (has_claim_dir = true ∧
+       has_unknown_file = false ∧
+       has_terminal_marker = false ∧
+       has_restore_loaded = false ∧
+       has_prepare_intent = true ∧
+       intent_valid = true ∧
+       has_record = true)) ∧
+    (classify_prepare_crash_cleanup
+        has_claim_dir has_prepare_intent intent_valid has_record
+        has_restore_loaded has_terminal_marker has_unknown_file
+        any_physical_resource_present =
+        ok PrepareCrashCleanupAction.RejectInvalidOrLoaded ↔
+      ((has_claim_dir = false ∧
+        (has_prepare_intent = true ∨
+         has_record = true ∨
+         has_restore_loaded = true ∨
+         has_terminal_marker = true ∨
+         has_unknown_file = true ∨
+         any_physical_resource_present = true)) ∨
+       (has_claim_dir = true ∧
+        (has_unknown_file = true ∨
+         has_terminal_marker = true ∨
+         has_restore_loaded = true ∨
+         (has_prepare_intent = false ∧
+          (has_record = true ∨ any_physical_resource_present = true)) ∨
+         (has_prepare_intent = true ∧ intent_valid = false)))))
+
+/-- Whenever any physical resource is present (`any_physical_resource_present = true`),
+`classify_prepare_crash_cleanup` never returns `CleanAbsentClaim` or `CleanUnlaunchedClaimOnly`;
+every outcome is either `CleanUnlaunchedPreparedResources` (with valid `prepare-intent.json`,
+no `record.json`, and no loaded/terminal/unknown marker), `ReconcileLaunchedProcess` (with
+valid `prepare-intent.json`, `record.json`, and no loaded/terminal/unknown marker), or
+`RejectInvalidOrLoaded`. -/
+@[qedup.spec id := "prepare_crash_cleanup_never_orphans_physical", root := "sandbox_runtime::linux::prepare_intent::classify_prepare_crash_cleanup"]
+def PrepareCrashCleanupNeverOrphansPhysical : Prop :=
+  ∀ (has_claim_dir has_prepare_intent intent_valid has_record
+     has_restore_loaded has_terminal_marker has_unknown_file
+     any_physical_resource_present : Bool),
+    any_physical_resource_present = true →
+    ((classify_prepare_crash_cleanup
+        has_claim_dir has_prepare_intent intent_valid has_record
+        has_restore_loaded has_terminal_marker has_unknown_file
+        any_physical_resource_present =
+        ok PrepareCrashCleanupAction.CleanUnlaunchedPreparedResources ∧
+      has_claim_dir = true ∧
+      has_prepare_intent = true ∧
+      intent_valid = true ∧
+      has_record = false ∧
+      has_restore_loaded = false ∧
+      has_terminal_marker = false ∧
+      has_unknown_file = false) ∨
+     (classify_prepare_crash_cleanup
+        has_claim_dir has_prepare_intent intent_valid has_record
+        has_restore_loaded has_terminal_marker has_unknown_file
+        any_physical_resource_present =
+        ok PrepareCrashCleanupAction.ReconcileLaunchedProcess ∧
+      has_claim_dir = true ∧
+      has_prepare_intent = true ∧
+      intent_valid = true ∧
+      has_record = true ∧
+      has_restore_loaded = false ∧
+      has_terminal_marker = false ∧
+      has_unknown_file = false) ∨
+     classify_prepare_crash_cleanup
+        has_claim_dir has_prepare_intent intent_valid has_record
+        has_restore_loaded has_terminal_marker has_unknown_file
+        any_physical_resource_present =
+        ok PrepareCrashCleanupAction.RejectInvalidOrLoaded) ∧
+    classify_prepare_crash_cleanup
+        has_claim_dir has_prepare_intent intent_valid has_record
+        has_restore_loaded has_terminal_marker has_unknown_file
+        any_physical_resource_present ≠
+        ok PrepareCrashCleanupAction.CleanAbsentClaim ∧
+    classify_prepare_crash_cleanup
+        has_claim_dir has_prepare_intent intent_valid has_record
+        has_restore_loaded has_terminal_marker has_unknown_file
+        any_physical_resource_present ≠
+        ok PrepareCrashCleanupAction.CleanUnlaunchedClaimOnly
+
+/-- Once a restore-loaded marker, terminal marker, or unknown claim file is present,
+`classify_prepare_crash_cleanup` unconditionally returns `RejectInvalidOrLoaded` and
+never permits any clean or reconcile branch. -/
+@[qedup.spec id := "prepare_crash_cleanup_forbids_reset_after_loaded", root := "sandbox_runtime::linux::prepare_intent::classify_prepare_crash_cleanup"]
+def PrepareCrashCleanupForbidsResetAfterLoaded : Prop :=
+  ∀ (has_claim_dir has_prepare_intent intent_valid has_record
+     has_restore_loaded has_terminal_marker has_unknown_file
+     any_physical_resource_present : Bool),
+    (has_restore_loaded = true ∨ has_terminal_marker = true ∨ has_unknown_file = true) →
+    classify_prepare_crash_cleanup
+        has_claim_dir has_prepare_intent intent_valid has_record
+        has_restore_loaded has_terminal_marker has_unknown_file
+        any_physical_resource_present =
+        ok PrepareCrashCleanupAction.RejectInvalidOrLoaded ∧
+    classify_prepare_crash_cleanup
+        has_claim_dir has_prepare_intent intent_valid has_record
+        has_restore_loaded has_terminal_marker has_unknown_file
+        any_physical_resource_present ≠
+        ok PrepareCrashCleanupAction.CleanAbsentClaim ∧
+    classify_prepare_crash_cleanup
+        has_claim_dir has_prepare_intent intent_valid has_record
+        has_restore_loaded has_terminal_marker has_unknown_file
+        any_physical_resource_present ≠
+        ok PrepareCrashCleanupAction.CleanUnlaunchedClaimOnly ∧
+    classify_prepare_crash_cleanup
+        has_claim_dir has_prepare_intent intent_valid has_record
+        has_restore_loaded has_terminal_marker has_unknown_file
+        any_physical_resource_present ≠
+        ok PrepareCrashCleanupAction.CleanUnlaunchedPreparedResources ∧
+    classify_prepare_crash_cleanup
+        has_claim_dir has_prepare_intent intent_valid has_record
+        has_restore_loaded has_terminal_marker has_unknown_file
+        any_physical_resource_present ≠
+        ok PrepareCrashCleanupAction.ReconcileLaunchedProcess
+
+/-- Exact 3-way exhaustive characterization of `decide_claim_file_deletion_phase`:
+`record.json` is always deleted first (even if `is_prepare_intent = true`), other claim files
+are deleted second, and `prepare-intent.json` (when not `record.json`) is deleted last. -/
+@[qedup.spec id := "decide_claim_file_deletion_phase_exhaustive", root := "sandbox_runtime::linux::prepare_intent::decide_claim_file_deletion_phase"]
+def DecideClaimFileDeletionPhaseExhaustive : Prop :=
+  ∀ (is_record is_prepare_intent : Bool),
+    (decide_claim_file_deletion_phase is_record is_prepare_intent =
+        ok ClaimDeletionPhase.DeleteRecordFirst ↔
+      is_record = true) ∧
+    (decide_claim_file_deletion_phase is_record is_prepare_intent =
+        ok ClaimDeletionPhase.DeleteOtherSecond ↔
+      (is_record = false ∧ is_prepare_intent = false)) ∧
+    (decide_claim_file_deletion_phase is_record is_prepare_intent =
+        ok ClaimDeletionPhase.DeletePrepareIntentLast ↔
+      (is_record = false ∧ is_prepare_intent = true))
 
 end Proofs.Units.SandboxRuntime.RetirementPlan

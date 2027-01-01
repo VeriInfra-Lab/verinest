@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct NativeRetirementReceipt {
+pub(in crate::controller) struct NativeRetirementReceipt {
     local: InternalLocalBinding,
     request_binding: ContentDigest,
     retirement: RetireRequest,

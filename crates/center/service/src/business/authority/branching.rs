@@ -29,7 +29,11 @@ impl SharedBusinessAuthority {
         batch: ResourceId,
         now_ms: u64,
     ) -> Result<PublicBranchBatch, PortError> {
-        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let mut authority = self
+            .0
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?;
         authority.snapshot_envelope().map_err(authority_error)?;
         authority
             .decide(|current| {
@@ -134,7 +138,11 @@ impl SharedBusinessAuthority {
         window: RequestWindowId,
         sequence: RequestSequence,
     ) -> Result<PublicBranchBatch, PortError> {
-        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let mut authority = self
+            .0
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?;
         let current = authority.snapshot_envelope().map_err(authority_error)?;
         let operation = OperationKey {
             deployment: current.center.deployment().clone(),
@@ -241,7 +249,11 @@ impl SharedBusinessAuthority {
     /// # Errors
     /// Missing, foreign or not-yet-published branches cannot be revoked here.
     pub fn revoke_branch(&self, owner: &TenantId, sandbox: &SandboxId) -> Result<(), PortError> {
-        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let mut authority = self
+            .0
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?;
         authority.snapshot_envelope().map_err(authority_error)?;
         authority
             .decide(|current| {
@@ -265,7 +277,11 @@ impl SharedBusinessAuthority {
     /// # Errors
     /// Unknown authority cannot supply a work list.
     pub fn pending_branch_work(&self, now_ms: u64) -> Result<Vec<BranchControlRequest>, PortError> {
-        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let mut authority = self
+            .0
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?;
         let current = authority.snapshot_envelope().map_err(authority_error)?;
         let Some(ledger) = &current.metadata.branch_batches else {
             return Ok(Vec::new());
@@ -380,7 +396,11 @@ impl SharedBusinessAuthority {
         request: &BranchControlRequest,
         source: ContentDigest,
     ) -> Result<(), PortError> {
-        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let mut authority = self
+            .0
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?;
         authority.snapshot_envelope().map_err(authority_error)?;
         authority
             .decide(|current| {
@@ -425,7 +445,11 @@ impl SharedBusinessAuthority {
         sandbox: &SandboxId,
         now_ms: u64,
     ) -> Result<BranchTarget, PortError> {
-        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let mut authority = self
+            .0
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?;
         let current = authority.snapshot_envelope().map_err(authority_error)?;
         require_parent(&current, &operation.owner, identity, now_ms, None)?;
         if current.metadata.checkpoints.as_ref().is_some_and(|checkpoints| {
@@ -525,7 +549,11 @@ impl SharedBusinessAuthority {
             &mut crate::branch_batch::BranchBatchRecord,
         ) -> Result<(), PortError>,
     ) -> Result<(), PortError> {
-        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let mut authority = self
+            .0
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?;
         authority.snapshot_envelope().map_err(authority_error)?;
         authority
             .decide(|current| {

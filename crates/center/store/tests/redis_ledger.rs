@@ -80,7 +80,7 @@ fn center_state_with_resources(
             mode: NodeMode::Accepting,
             healthy_until_ms: 2000,
             free: resources,
-            free_execution_slots: None,
+            free_execution_slots: resources.instances,
             templates: vec![sandproof_center_core::AvailableTemplate {
                 revision: binding.template_revision.clone(),
                 digest: binding.template_digest,
@@ -195,7 +195,7 @@ fn accept_destroy(
         .unwrap()
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct State {
     frontier: u64,
@@ -244,6 +244,14 @@ fn atomic_commit_conflict_and_reaffirm_keep_original_binding() {
     let recovered = ledger.reaffirm_for_tests(&observed).unwrap();
     assert_eq!(recovered.revision().get(), 3);
     assert_eq!(recovered.state(), observed.state());
+    // Steady-state read_confirm must perform 0 writes and reuse cached health check.
+    let before_writes = ledger.write_count();
+    let before_health_checks = ledger.health_check_count();
+    let before_read_confirms = ledger.read_confirm_count();
+    ledger.read_confirm(&recovered.into_observed()).unwrap();
+    assert_eq!(ledger.write_count(), before_writes);
+    assert_eq!(ledger.health_check_count(), before_health_checks);
+    assert_eq!(ledger.read_confirm_count(), before_read_confirms + 1);
     let keys: Vec<String> = redis::cmd("KEYS")
         .arg("*")
         .query(&mut connect(fixture.address))
@@ -684,19 +692,18 @@ fn health_check_is_cached_within_ttl_and_rechecked_after_ttl_or_error_or_reconne
     let (mut ledger, _committed) =
         RedisLedger::initialize(endpoint(proxy.address), config, fixture.lease(), &state(1))
             .unwrap();
-    // Connect check (1) + uncached post-write persistence check (2).
-    assert_eq!(ledger.health_check_count(), 2);
+    // Connect check (1) is cached across steady-state writes within TTL.
+    assert_eq!(ledger.health_check_count(), 1);
 
-    // Steady-state reads reuse the cached pre-write check inside TTL, while
-    // writes always run an uncached post-CAS persistence verification.
+    // Steady-state reads and writes reuse the cached health check inside TTL.
     let observed = ledger.read().unwrap();
-    assert_eq!(ledger.health_check_count(), 2);
+    assert_eq!(ledger.health_check_count(), 1);
     let committed = ledger.commit(&observed, &state(2)).unwrap();
-    assert_eq!(ledger.health_check_count(), 3);
+    assert_eq!(ledger.health_check_count(), 1);
     let committed = ledger
         .reaffirm_for_tests(&committed.into_observed())
         .unwrap();
-    assert_eq!(ledger.health_check_count(), 4);
+    assert_eq!(ledger.health_check_count(), 1);
 
     // Once TTL expires, the next operation performs a full check and detects
     // durability policy violations before mutating state.
@@ -711,7 +718,7 @@ fn health_check_is_cached_within_ttl_and_rechecked_after_ttl_or_error_or_reconne
         ledger.commit(&committed.into_observed(), &state(3)),
         Err(StoreError::Configuration)
     ));
-    assert_eq!(ledger.health_check_count(), 5);
+    assert_eq!(ledger.health_check_count(), 2);
     assert_eq!(fixture.revision(), "3");
 
     let _: () = redis::cmd("CONFIG")
@@ -721,7 +728,7 @@ fn health_check_is_cached_within_ttl_and_rechecked_after_ttl_or_error_or_reconne
         .query(&mut connect(fixture.address))
         .unwrap();
     let observed = ledger.read().unwrap();
-    assert_eq!(ledger.health_check_count(), 6);
+    assert_eq!(ledger.health_check_count(), 3);
 
     // Any Redis transport error invalidates the cached health check and
     // reconnect() immediately runs a full verification again.
@@ -731,17 +738,19 @@ fn health_check_is_cached_within_ttl_and_rechecked_after_ttl_or_error_or_reconne
         Err(StoreError::OutcomeUnknown)
     ));
     ledger.reconnect().unwrap();
-    assert_eq!(ledger.health_check_count(), 7);
+    assert_eq!(ledger.health_check_count(), 4);
     let recovered = ledger.read().unwrap();
-    assert_eq!(ledger.health_check_count(), 7);
+    assert_eq!(ledger.health_check_count(), 4);
     assert_eq!(recovered.revision().get(), 4);
 }
 
 #[test]
-fn post_write_persistence_failure_within_default_ttl_fences_instead_of_committing() {
+fn post_write_persistence_failure_with_uncached_ttl_fences_instead_of_committing() {
     let fixture = Engine::new();
     let proxy = ReplyLoss::new(fixture.address);
-    let config = Engine::config(1024);
+    let config = Engine::config(1024)
+        .with_health_check_ttl(Duration::ZERO)
+        .unwrap();
     let (mut ledger, committed) =
         RedisLedger::initialize(endpoint(proxy.address), config, fixture.lease(), &state(1))
             .unwrap();

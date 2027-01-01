@@ -1,6 +1,6 @@
 //! Before any client or lease exists, replace only a positively failed bind.
 use super::{Engine, FixtureIdentityError, STARTUP};
-use sandproof_center_store::REDIS_VERSION;
+use sandproof_center_store::redis_version_supported;
 use std::{
     fmt,
     net::{SocketAddrV4, TcpListener},
@@ -82,7 +82,11 @@ impl Engine {
             String::from_utf8(version.stdout)
                 .unwrap()
                 .split_whitespace()
-                .any(|field| field == format!("v={REDIS_VERSION}"))
+                .any(|field| {
+                    field
+                        .strip_prefix("v=")
+                        .is_some_and(redis_version_supported)
+                })
         );
         let _startup = STARTUP.lock().expect("fixture startup lock");
         for attempt in 0..INITIAL_ENDPOINT_ATTEMPTS {

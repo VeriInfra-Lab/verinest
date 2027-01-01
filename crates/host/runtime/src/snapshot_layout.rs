@@ -352,7 +352,7 @@ impl SnapshotLayout {
         Ok(self)
     }
 
-    pub(super) fn assign_new_capture_project(&self, directory: &File) -> Result<(), RuntimeError> {
+    pub(crate) fn assign_new_capture_project(&self, directory: &File) -> Result<(), RuntimeError> {
         if let Some(project) = &self.material_project {
             project.assign_new_empty(directory)?;
         }
@@ -432,6 +432,16 @@ impl SnapshotLayout {
     pub fn read_capture_completion(&self, key: [u8; 32]) -> Result<Vec<u8>, RuntimeError> {
         self.store_for_runtime(&self.runtime_root())?
             .read_completion(key)
+    }
+
+    /// Hot post-publish variant for callers whose writer already completed
+    /// `publish_completion`'s directory `fsync`. Recovery/cold reads must use
+    /// [`Self::read_capture_completion`].
+    /// # Errors
+    /// Missing, altered, foreign or incomplete records remain unknown.
+    pub fn read_capture_completion_synced(&self, key: [u8; 32]) -> Result<Vec<u8>, RuntimeError> {
+        self.store_for_runtime(&self.runtime_root())?
+            .read_completion_synced(key)
     }
 
     pub(crate) fn store_for_runtime(&self, path: &Path) -> Result<SnapshotStore, RuntimeError> {

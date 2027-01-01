@@ -194,8 +194,9 @@ fn retired_destroy_recovers_after_detached_reply_cannot_apply_to_removed_record(
         release.send(()).unwrap();
         assert_eq!(killer.join().unwrap(), Ok(()));
         assert_retired(&f, &request);
-        // Background confirmation re-records the same current Destroy.
-        assert_eq!(f.host.calls.load(Ordering::SeqCst), 3);
+        // Background confirmation reuses the cached recorded Destroy intent
+        // instead of issuing a redundant record_lifecycle RPC (1 create + 1 destroy).
+        assert_eq!(f.host.calls.load(Ordering::SeqCst), 2);
         assert_eq!(f.app.snapshot().unwrap().identity_frontiers(), (1, 2));
     }
 }

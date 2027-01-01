@@ -176,9 +176,11 @@ async fn original_unload_waits_for_both_gateway_body_and_actual_relay_before_fir
             Err(PortError::NotFound)
         ));
         assert!(capture_dispatches(&path).is_empty());
+        assert!(state.lock().unwrap().capture_attempts.is_empty());
         drop(permit);
         assert_eq!(advance(), Err(PortError::Busy));
         assert!(capture_dispatches(&path).is_empty());
+        assert!(state.lock().unwrap().capture_attempts.is_empty());
 
         let mut body = Some(body);
         if body_first {
@@ -195,6 +197,7 @@ async fn original_unload_waits_for_both_gateway_body_and_actual_relay_before_fir
         }
         assert_eq!(advance(), Err(PortError::Busy));
         assert!(capture_dispatches(&path).is_empty());
+        assert!(state.lock().unwrap().capture_attempts.is_empty());
 
         if body_first {
             exit.as_mut().unwrap().stop(&mut child).await;
@@ -204,15 +207,18 @@ async fn original_unload_waits_for_both_gateway_body_and_actual_relay_before_fir
             assert_eq!(result.to_bytes(), "accepted write result");
         }
         drop((read, write, child));
-        // The fixture cannot physically Pause a VM. The first Freeze is now
-        // durably dispatched and remains unknown, with no Full sent/success.
+        // The fixture cannot physically Pause a VM. At max_transaction_inputs=16,
+        // InstallFence + FreezeVm coalesce in-memory before commit: FreezeVm is
+        // attempted once after both drains finish, hits ConnectionLost, rolls back
+        // the uncommitted batch cleanly, and leaves no Full sent/success.
         assert_eq!(advance(), Ok(false));
-        let dispatched = capture_dispatches(&path);
-        assert_eq!(dispatched.len(), 1);
+        let attempts = state.lock().unwrap().capture_attempts.clone();
+        assert_eq!(attempts.len(), 1);
         assert!(matches!(
-            dispatched[0].command.command(),
+            attempts[0].command.command(),
             core::Command::FreezeVm { .. }
         ));
+        assert!(capture_dispatches(&path).is_empty());
         assert!(matches!(
             app.observe_lifecycle_unloaded(&unload, &context)
                 .unwrap()
@@ -305,7 +311,10 @@ async fn original_unload_sender_closes_the_live_gateway_response() {
     tokio::time::timeout(bounded, async {
         loop {
             match app.advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node) {
-                Err(PortError::Busy) => tokio::task::yield_now().await,
+                Err(PortError::Busy) => {
+                    assert!(state.lock().unwrap().capture_attempts.is_empty());
+                    tokio::task::yield_now().await;
+                }
                 result => {
                     assert_eq!(result, Ok(false));
                     break;
@@ -315,7 +324,13 @@ async fn original_unload_sender_closes_the_live_gateway_response() {
     })
     .await
     .expect("original relay exit must release its independent gateway drain pin");
-    assert_eq!(capture_dispatches(&directory.path().join("db")).len(), 1);
+    let attempts = state.lock().unwrap().capture_attempts.clone();
+    assert_eq!(attempts.len(), 1);
+    assert!(matches!(
+        attempts[0].command.command(),
+        core::Command::FreezeVm { .. }
+    ));
+    assert!(capture_dispatches(&directory.path().join("db")).is_empty());
 }
 
 #[tokio::test]

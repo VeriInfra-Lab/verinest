@@ -5,6 +5,7 @@ use sandproof_protocol::lifecycle::ContentDigest;
 use serde::{Deserialize, Serialize};
 mod closure;
 mod release;
+pub use closure::permits_parent_material_retirement_with_fork_pins;
 pub(in crate::controller) use release::record_release as record_material_release;
 pub(super) use release::validate as validate_material_release;
 
@@ -308,6 +309,11 @@ fn terminal_source(
     if row.owner != record.work.anchor.local.owner
         || !release::complete(&record.material_release, record.restore.is_some())
         || !checkpoint::material_retirement_pins_closed(connection, world, sandbox)?
+        || super::super::fork_pins::active_pins_for_parent_sandbox(
+            connection,
+            &checkpoint::namespace(connection)?,
+            sandbox,
+        )? != 0
         || !full::material_writer_closed(record, world)?
     {
         return Err(JournalError::UnresolvedAction);
@@ -328,6 +334,22 @@ fn find<'a>(
         return Err(JournalError::Conflict);
     }
     Ok(record)
+}
+
+pub(super) fn record_needs_retirement_in_conn(
+    connection: &rusqlite::Connection,
+    world: &core::World,
+    records: &[SourceWorkRecord],
+    record: &SourceWorkRecord,
+) -> Result<bool, JournalError> {
+    if record.capture.is_none() || is_settled(record) {
+        return Ok(false);
+    }
+    validate_source_identity(connection, world, record)?;
+    if record.retirement.is_some() {
+        return Ok(true);
+    }
+    Ok(closure::eligible(connection, world, records, record)?.is_some())
 }
 
 impl ControllerJournal {

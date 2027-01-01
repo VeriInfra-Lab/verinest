@@ -413,7 +413,7 @@ fn native_history_reserves_final_kill_and_keeps_existing_progress_at_the_bound()
     );
     // The third native position belongs to termination, including all original
     // followups/receipts. No new fourth position is required for retries.
-    crate::kill(
+    crate::controller::tests_support::kill(
         &mut journal,
         core::KillRequest {
             actor: core::Actor::Tenant(core::TenantId(1)),
@@ -461,5 +461,6 @@ fn native_history_reserves_final_kill_and_keeps_existing_progress_at_the_bound()
         high
     );
     journal.publish_checkpoint(&mut NeverCrash).unwrap();
-    let _ = reopen(journal, &path);
+    let reopened = reopen(journal, &path);
+    assert!(reopened.uncertain_actions().unwrap().is_empty());
 }

@@ -33,7 +33,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
     /// # Errors
     /// Returns mapped journal/storage errors if the store is unreadable or corrupt.
     pub fn promote_record(&self, promote_key: &str) -> Result<PromoteRecord, ApplicationError> {
-        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         inner
             .journal
             .promote_load_record(promote_key)
@@ -51,7 +51,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         branch_id: u64,
         snapshot_id: u64,
     ) -> Result<PromoteRecord, ApplicationError> {
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         inner
             .journal
             .promote_pin_winner(promote_key, branch_id, snapshot_id)
@@ -81,7 +81,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             return Err(ApplicationError::Invalid);
         }
         let applying = {
-            let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+            let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
             let current = inner
                 .journal
                 .promote_load_record(promote_key)
@@ -100,7 +100,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         if apply_mode1(&applying).is_err() {
             return Err(ApplicationError::Failed);
         }
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         inner
             .journal
             .promote_commit_mode1(promote_key, mode1_version)
@@ -124,7 +124,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         F: FnOnce(&PromoteRecord) -> Result<(), E>,
     {
         let record = {
-            let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+            let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
             let current = inner
                 .journal
                 .promote_load_record(promote_key)
@@ -152,7 +152,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         if delete_mode2_winner(&record).is_err() {
             return Err(ApplicationError::Failed);
         }
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         inner
             .journal
             .promote_settle_delete_winner(promote_key)
@@ -167,7 +167,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         &self,
         promote_key: &str,
     ) -> Result<(PromoteRecord, PromoteRecoveryAction), ApplicationError> {
-        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         inner
             .journal
             .promote_recover(promote_key)
@@ -182,7 +182,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         &self,
         promote_key: &str,
     ) -> Result<(PromoteRecord, Option<PromoteBindingMetadata>), ApplicationError> {
-        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         inner
             .journal
             .promote_load_with_metadata(promote_key)
@@ -203,7 +203,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         diff_digest: [u8; 32],
         diff_bytes: u64,
     ) -> Result<(PromoteRecord, PromoteBindingMetadata), ApplicationError> {
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         inner
             .journal
             .promote_pin_winner_with_digest(
@@ -227,7 +227,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         expected_digest: [u8; 32],
         expected_bytes: u64,
     ) -> Result<(PromoteRecord, PromoteBindingMetadata), ApplicationError> {
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         inner
             .journal
             .promote_begin_mode1_apply_checked(promote_key, expected_digest, expected_bytes)
@@ -245,7 +245,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         expected_digest: [u8; 32],
         expected_bytes: u64,
     ) -> Result<(PromoteRecord, PromoteBindingMetadata), ApplicationError> {
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         inner
             .journal
             .promote_mark_diff_applied(promote_key, expected_digest, expected_bytes)
@@ -265,7 +265,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         expected_digest: [u8; 32],
         expected_bytes: u64,
     ) -> Result<(PromoteRecord, PromoteBindingMetadata), ApplicationError> {
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         inner
             .journal
             .promote_commit_verified_mode1(
@@ -293,7 +293,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         F: FnOnce(&PromoteRecord) -> Result<(), E>,
     {
         {
-            let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+            let inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
             let (_, meta) = inner
                 .journal
                 .promote_load_with_metadata(promote_key)
@@ -305,7 +305,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             }
         }
         let _settled = self.promote_delete_mode2_winner(promote_key, delete_mode2_winner)?;
-        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         let (record, meta) = inner
             .journal
             .promote_load_with_metadata(promote_key)
@@ -329,7 +329,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         promote_key: &str,
         vm_id: u64,
     ) -> Result<(), ApplicationError> {
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         inner
             .journal
             .record_promote_target_vm(promote_key, vm_id)
@@ -342,7 +342,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
     /// Returns mapped journal/storage errors if key validation fails or the
     /// store is unreadable/corrupt.
     pub fn promote_target_vm(&self, promote_key: &str) -> Result<Option<u64>, ApplicationError> {
-        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         inner
             .journal
             .load_promote_target_vm(promote_key)
@@ -561,7 +561,7 @@ mod tests {
         );
         app.promote_pin_winner(key, 5, 6).unwrap();
         {
-            let mut inner = app.inner.lock().unwrap();
+            let mut inner = app.lock_exclusive().unwrap();
             inner.journal.promote_begin_mode1_apply(key).unwrap();
             let err = inner
                 .journal

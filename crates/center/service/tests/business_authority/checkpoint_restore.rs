@@ -35,21 +35,19 @@ fn queued_restore(
         .claim_checkpoint_dispatch(&saved.operation)
         .unwrap();
     let save_host = plan.host.clone();
-    authority
-        .observe_checkpoint_operation(
-            &plan.host.clone(),
-            &CheckpointReceipt {
-                plan,
-                disposition: HostDisposition::Adopted {
-                    manifest: ContentDigest::from_sha256([5; 32]),
-                    adoption: ContentDigest::from_sha256([11; 32]),
-                    reserved_bytes: 100,
-                    physical_parents: Vec::new(),
-                },
-            },
-            NOW,
-        )
-        .unwrap();
+    observe_whole_root_save(
+        &authority,
+        &save_host,
+        plan,
+        WholeRootSaveEvidence {
+            manifest: ContentDigest::from_sha256([5; 32]),
+            adoption: ContentDigest::from_sha256([11; 32]),
+            reserved_bytes: 100,
+            physical_parents: Vec::new(),
+        },
+        NOW,
+    )
+    .unwrap();
 
     let mut replacement = expected.execution.clone();
     replacement.generation = 2.try_into().unwrap();
@@ -108,7 +106,7 @@ fn original_destroy_settles_activation_claim_lost_before_host_send() {
         .reconcile_restore_selection(host, &receipt, NOW)
         .unwrap();
     let limit = authority.snapshot().unwrap().required_block_bytes();
-    proxy.lose_after(1);
+    proxy.lose_after(0);
     assert_eq!(
         authority.checkpoint_restore_activation_dispatch(host, key, NOW),
         Err(PortError::OutcomeUnknown)
@@ -158,7 +156,7 @@ fn original_destroy_settles_activation_claim_lost_before_host_send() {
             .accept_lifecycle_terminal_observation(&foreign, NOW)
             .is_err()
     );
-    proxy.lose_after(1);
+    proxy.lose_after(0);
     assert!(
         authority
             .accept_lifecycle_terminal_observation(&terminal, NOW)
@@ -250,8 +248,8 @@ fn unknown_commit_replays_only_the_confirmed_replacement() {
     let host = receipt.plan.host.clone();
     let before = fixture.durable_block().1;
 
-    // The adapter reads the existing choice, then observation reaffirms it.
-    proxy.lose_after(2);
+    // Preceding reads use read-only READ_CONFIRM; lose the single observation CAS.
+    proxy.lose_after(0);
     assert_eq!(
         authority.reconcile_restore_selection(&host, &receipt, NOW),
         Err(PortError::OutcomeUnknown)
@@ -381,7 +379,7 @@ fn uncommitted_preparation_keeps_both_routes_closed_until_the_next_choice() {
     let host = receipt.plan.host.clone();
     let before = fixture.durable_block().1;
 
-    proxy.refuse_after(2);
+    proxy.refuse_after(0);
     assert_eq!(
         authority.reconcile_restore_selection(&host, &receipt, NOW),
         Err(PortError::OutcomeUnknown)
@@ -495,8 +493,8 @@ fn assert_keep_source_after_lost_resume(
         1
     );
     let before_resume = fixture.durable_block().1;
-    // Let the reaffirmation through and lose only the terminal CAS reply.
-    proxy.lose_after(1);
+    // Lose the single terminal CAS reply (preceding check is read-only READ_CONFIRM).
+    proxy.lose_after(0);
     assert_eq!(
         authority.confirm_checkpoint_restore_keep_source(host, &call, &reply, NOW),
         Err(PortError::OutcomeUnknown)
@@ -544,8 +542,8 @@ fn lost_restore_dispatch_claim_never_reissues_start() {
     let fixture = Engine::new();
     let proxy = reply_loss::ReplyLoss::new(fixture.address);
     let (mut authority, host, key) = queued_restore(&fixture, &proxy);
-    // Work projection and carrier lookup reaffirm, then claim reaffirms.
-    proxy.lose_after(3);
+    // Work projection, carrier lookup, and claim check use read-only READ_CONFIRM.
+    proxy.lose_after(0);
     assert_eq!(
         authority.checkpoint_restore_dispatch(&host, &key),
         Err(PortError::OutcomeUnknown)
@@ -670,7 +668,7 @@ fn claimed_restore_destroy_orders_late_preparation_without_releasing_its_reader(
             .unwrap();
         let terminal = cleaned_observation(&destroy);
 
-        proxy.lose_after(1);
+        proxy.lose_after(0);
         assert!(
             authority
                 .accept_lifecycle_terminal_observation(&terminal, NOW)
@@ -914,9 +912,8 @@ fn check_dispatched_restore_center_settlement(
     settle(&authority, &proof).unwrap();
     let (replayed, same_payload) = fixture.durable_block();
     assert_eq!(
-        replayed,
-        revision + 1,
-        "only the original authority reaffirm"
+        replayed, revision,
+        "replay uses read-only READ_CONFIRM without bumping revision"
     );
     assert_eq!(same_payload, payload);
 

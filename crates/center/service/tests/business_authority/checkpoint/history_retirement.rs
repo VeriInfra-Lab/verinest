@@ -50,21 +50,19 @@ fn canonical_save(
 
 fn publish_save(authority: &SharedBusinessAuthority, operation: &OperationKey, now_ms: u64) {
     let plan = authority.claim_checkpoint_dispatch(operation).unwrap();
-    authority
-        .observe_checkpoint_operation(
-            &plan.host,
-            &CheckpointReceipt {
-                plan: plan.clone(),
-                disposition: HostDisposition::Adopted {
-                    manifest: digest(10),
-                    adoption: digest(11),
-                    reserved_bytes: 30,
-                    physical_parents: Vec::new(),
-                },
-            },
-            now_ms,
-        )
-        .unwrap();
+    observe_whole_root_save(
+        authority,
+        &plan.host.clone(),
+        plan,
+        WholeRootSaveEvidence {
+            manifest: digest(10),
+            adoption: digest(11),
+            reserved_bytes: 30,
+            physical_parents: Vec::new(),
+        },
+        now_ms,
+    )
+    .unwrap();
 }
 
 fn delete_request(save: &Request, window: u64, sequence: u64, checkpoint: CheckpointId) -> Request {

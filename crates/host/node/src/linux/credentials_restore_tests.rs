@@ -105,16 +105,19 @@ fn sqlite_resume_target_enters_the_node_without_granting_a_cold_workspace() {
     };
     assert_eq!(
         launch_targets(Some(&pin), &launch, 2).unwrap(),
-        (None, Some(restore))
+        (None, Some(restore), None)
     );
     assert!(launch_targets(Some(&pin), &launch, 1).is_err());
     assert!(launch_targets(Some(&pin), &LifecycleLaunchTarget::Unmanaged, 2).is_err());
     let cold = LifecycleLaunchTarget::Create(restore.original_workspace().clone());
     assert_eq!(
         launch_targets(Some(&pin), &cold, 1).unwrap(),
-        (Some(restore.original_workspace()), None),
+        (Some(restore.original_workspace()), None, None),
     );
-    assert_eq!(launch_targets(None, &launch, 2).unwrap(), (None, None));
+    assert_eq!(
+        launch_targets(None, &launch, 2).unwrap(),
+        (None, None, None)
+    );
     let options = journal.create_options(admitted.sandbox).unwrap();
     let cold_record = launch_secret(Some(&pin), &cold, 1, &"a".repeat(64), &options).unwrap();
     let record = launch_secret(Some(&pin), &launch, 2, &"b".repeat(64), &options).unwrap();

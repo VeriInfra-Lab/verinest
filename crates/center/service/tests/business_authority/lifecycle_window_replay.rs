@@ -409,8 +409,8 @@ impl HostPort for CloseHost {
         let retired_through = match calls.len() {
             1 => (window.get() + 1).try_into().unwrap(),
             2 => {
-                // Let the Save pin and fresh retirement views succeed before losing the retirement CAS reply.
-                self.proxy.lose_after(2);
+                // Save pin and fresh retirement views use read-only READ_CONFIRM; lose the retirement CAS reply.
+                self.proxy.lose_after(0);
                 window
             }
             _ => panic!("retirement must not send a third close"),
@@ -502,14 +502,14 @@ async fn public_replay_after_both_window_close_cas_replies_are_lost() {
     let (pending_center, close) = before.center.begin_close(&terminal, 200).unwrap();
     let pending = before.with_center(pending_center);
     let revision = fixture.durable_block().0;
-    // The retirement scan, Save pin check and begin_close reaffirm before the ClosePending CAS.
-    proxy.lose_after(3);
+    // Retirement scan, Save pin check, and begin_close check use read-only READ_CONFIRM before the ClosePending CAS.
+    proxy.lose_after(0);
     assert_eq!(
         app.retire_terminal_history_once(),
         Err(PortError::OutcomeUnknown)
     );
     let saved = fixture.durable_block();
-    assert_eq!(saved, (revision + 4, serde_json::to_vec(&pending).unwrap()));
+    assert_eq!(saved, (revision + 1, serde_json::to_vec(&pending).unwrap()));
     assert_fenced(&app, &fixture, &public, &saved).await;
     assert!(calls.lock().unwrap().is_empty());
 
@@ -534,8 +534,8 @@ async fn public_replay_after_both_window_close_cas_replies_are_lost() {
         Err(PortError::OutcomeUnknown)
     );
     let saved = fixture.durable_block();
-    // Scan, close batch, Save pin check, fresh acknowledgement view, then retirement CAS.
-    assert_eq!(saved, (revision + 5, serde_json::to_vec(&retired).unwrap()));
+    // Scan, close batch, Save pin check, and acknowledgement view use read-only READ_CONFIRM, then 1 retirement CAS.
+    assert_eq!(saved, (revision + 1, serde_json::to_vec(&retired).unwrap()));
     assert_fenced(&app, &fixture, &public, &saved).await;
     app.recover_authority().unwrap();
     assert_eq!(app.retire_terminal_history_once(), Ok(()));
@@ -553,4 +553,114 @@ async fn public_replay_after_both_window_close_cas_replies_are_lost() {
         OWNER_KEY,
     )
     .await;
+}
+
+struct MultiCloseHost {
+    calls: Arc<Mutex<Vec<LifecycleWindowClose>>>,
+    barrier: Arc<std::sync::Barrier>,
+}
+
+impl HostPort for MultiCloseHost {
+    fn close_lifecycle_window(
+        &self,
+        request: &LifecycleWindowClose,
+        _: Duration,
+    ) -> Result<ClosedLifecycleWindow, PortError> {
+        self.calls.lock().unwrap().push(request.clone());
+        // Require concurrent dispatch across worker threads before replying.
+        let _ = self.barrier.wait();
+        Ok(ClosedLifecycleWindow {
+            terminal: request.terminal.clone(),
+            retired_through: request.terminal.request.retention.window,
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn batched_confirm_and_concurrent_reconcile_closes_fold_multiple_lanes() {
+    let fixture = Engine::new();
+    let proxy = Arc::new(reply_loss::ReplyLoss::new(fixture.address));
+    let business = setup(&fixture, &proxy);
+    let clock = Arc::new(Time(AtomicU64::new(10)));
+    let public = router(&business, &clock);
+
+    // Create and clean 2 independent sessions in the same active window
+    // (matching the fixture's bounded sandbox capacity of 2).
+    let mut terminals = Vec::new();
+    for i in 0..2u64 {
+        let mut req = request();
+        req.window = 1.try_into().unwrap();
+        req.sequence = (i * 2 + 1).try_into().unwrap();
+        let accepted = create(&public, OWNER_KEY, &req).await;
+        let destroy = PublicDestroyRequest {
+            window: req.window,
+            sequence: (i * 2 + 2).try_into().unwrap(),
+            expected_version: accepted.accepted_version,
+        };
+        let resp = send_public(
+            &public,
+            "POST",
+            &format!("{}/destroy", session_path(&accepted)),
+            OWNER_KEY,
+            Some(&serde_json::to_value(&destroy).unwrap()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        let saved = business.snapshot().unwrap();
+        let intent = saved
+            .center
+            .lifecycle_session(&accepted.key.owner, &accepted.session)
+            .unwrap()
+            .operations()
+            .last()
+            .unwrap()
+            .intent()
+            .clone();
+        let terminal = cleaned_observation(&intent);
+        clock.0.store(100, Ordering::SeqCst);
+        let mut authority = business.clone();
+        AuthorityPort::accept_lifecycle_terminal_observation(&mut authority, &terminal, 100)
+            .unwrap();
+        business
+            .confirm_terminal(&ConfirmedLifecycleResult {
+                result: terminal.clone(),
+            })
+            .unwrap();
+        terminals.push(terminal);
+    }
+
+    clock.0.store(200, Ordering::SeqCst);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let app = CenterApplication::new(
+        business.clone(),
+        MultiCloseHost {
+            calls: Arc::clone(&calls),
+            barrier: Arc::new(std::sync::Barrier::new(2)),
+        },
+        templates::template_provider(&business),
+        CenterConfig {
+            domain: "sandbox.test".into(),
+            max_timeout_secs: 300,
+            max_lifetime_secs: 300,
+            startup_timeout_secs: 1,
+            reply_timeout: Duration::from_secs(2),
+            poll_interval: Duration::from_millis(1),
+            public_ipv4_enabled: false,
+        },
+        &[7; 32],
+    )
+    .unwrap()
+    .with_clock(clock);
+
+    let rev_before = fixture.durable_block().0;
+    app.retire_terminal_history_once().unwrap();
+    let rev_after = fixture.durable_block().0;
+    // 1 batched CAS for both begin_close transitions + 1 batched CAS for both close acks!
+    assert_eq!(
+        rev_after,
+        rev_before + 2,
+        "expected 1 CAS for begin_close batch + 1 CAS for close_ack batch"
+    );
+    assert_eq!(calls.lock().unwrap().len(), 2);
+    assert!(business.snapshot().unwrap().center.sandboxes().is_empty());
 }

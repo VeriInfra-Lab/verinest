@@ -2,7 +2,6 @@ import Qedup
 import Proofs.Models.LifecycleKernel
 import Proofs.Units.ControllerCore.PauseContinue.Proof.PauseContinue
 import Proofs.Units.ControllerCore.PauseCommit.Proof.PauseCommit
-import Proofs.Units.ControllerCore.AccessGate.Proof.AccessGate
 import Proofs.Units.ControllerService.FullCapture.Proof.FullCapture
 import Proofs.Units.ControllerService.DataDrain.Proof.DataDrain
 import Proofs.Units.CenterCore.Transitions.Proof.Transitions
@@ -26,7 +25,6 @@ namespace Proofs.Properties.PauseContinueSafety
 open Proofs.Models.LifecycleKernel
 open Proofs.Units.ControllerCore.PauseContinue
 open Proofs.Units.ControllerCore.PauseCommit
-open Proofs.Units.ControllerCore.AccessGate
 open Proofs.Units.ControllerService.FullCapture
 open Proofs.Units.ControllerService.DataDrain
 open Proofs.Units.CenterCore.Transitions
@@ -36,6 +34,7 @@ open Proofs.Units.CenterCore.Transitions
   uses := [
     "model:lifecycle_kernel#lc_g1_state_continuity",
     "unit:controller_core::pause_continue#pause_compensation_preserves_phase_and_vm",
+    "unit:controller_core::pause_continue#non_pause_compensation_revokes_and_terminates",
     "unit:controller_core::pause_continue#ordinary_failure_revokes_unregistered_capture",
     "unit:controller_core::pause_continue#ordinary_failure_preserves_registered_capture",
     "unit:controller_core::pause_commit#capture_handoff_accepted_cannot_stop",
@@ -56,11 +55,6 @@ open Proofs.Units.CenterCore.Transitions
     "unit:controller_service::data_drain#decide_pre_freeze_drain_blocks_inflight_writer",
     "unit:controller_service::data_drain#permits_slot_release_drain_requires_host_on_unknown",
     "unit:controller_service::data_drain#permits_relay_spawn_rejects_revoked_or_non_running",
-    "unit:controller_core::access_gate#handle_file_write_rejects_non_running",
-    "unit:controller_core::access_gate#handle_file_write_rejects_wrong_generation",
-    "unit:controller_core::access_gate#handle_exec_rejects_non_running_or_terminal",
-    "unit:controller_core::access_gate#handle_ingress_rejects_non_running_or_terminal",
-    "unit:controller_core::access_gate#handle_egress_rejects_non_running_or_terminal",
     "unit:center_core::transitions#unload_outcome_lifetime_valid_unloaded_iff",
     "unit:center_core::transitions#unload_outcome_lifetime_valid_exact"
   ],
@@ -68,6 +62,7 @@ open Proofs.Units.CenterCore.Transitions
 def V9PauseContinueSafety : Prop :=
   LC_G1_StateContinuity ∧
   PauseCompensationPreservesPhaseAndVm ∧
+  NonPauseCompensationRevokesAndTerminates ∧
   OrdinaryFailureRevokesUnregisteredCapture ∧
   OrdinaryFailurePreservesRegisteredCapture ∧
   CaptureHandoffAcceptedCannotStop ∧
@@ -89,11 +84,6 @@ def V9PauseContinueSafety : Prop :=
   DecidePreFreezeDrainBlocksInflightWriter ∧
   PermitsSlotReleaseDrainRequiresHostOnUnknown ∧
   PermitsRelaySpawnRejectsRevokedOrNonRunning ∧
-  HandleFileWriteRejectsNonRunning ∧
-  HandleFileWriteRejectsWrongGeneration ∧
-  HandleExecRejectsNonRunningOrTerminal ∧
-  HandleIngressRejectsNonRunningOrTerminal ∧
-  HandleEgressRejectsNonRunningOrTerminal ∧
   UnloadOutcomeLifetimeValidUnloadedIff ∧
   UnloadOutcomeLifetimeValidExact
 
@@ -101,6 +91,7 @@ def V9PauseContinueSafety : Prop :=
 theorem v9_pause_continue_safety_ok : V9PauseContinueSafety :=
   ⟨lc_g1_state_continuity_ok,
    pause_compensation_preserves_phase_and_vm_ok,
+   non_pause_compensation_revokes_and_terminates_ok,
    ordinary_failure_revokes_unregistered_capture_ok,
    ordinary_failure_preserves_registered_capture_ok,
    capture_handoff_accepted_cannot_stop_ok,
@@ -121,11 +112,6 @@ theorem v9_pause_continue_safety_ok : V9PauseContinueSafety :=
    decide_pre_freeze_drain_blocks_inflight_writer_ok,
    permits_slot_release_drain_requires_host_on_unknown_ok,
    permits_relay_spawn_rejects_revoked_or_non_running_ok,
-   handle_file_write_rejects_non_running_ok,
-   handle_file_write_rejects_wrong_generation_ok,
-   handle_exec_rejects_non_running_or_terminal_ok,
-   handle_ingress_rejects_non_running_or_terminal_ok,
-   handle_egress_rejects_non_running_or_terminal_ok,
    unload_outcome_lifetime_valid_unloaded_iff_ok,
    unload_outcome_lifetime_valid_exact_ok⟩
 

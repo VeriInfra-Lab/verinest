@@ -261,6 +261,26 @@ class PrepareCiFixturesTests(unittest.TestCase):
             make_prepared_manifest([first, changed], lock, source_kind='prepared-ci')
         self.assertEqual(json.loads(data)['fixtures'][0]['startup'], self.template['startup'])
 
+    def test_original_tb21_manifest_supports_16_templates_in_one_run(self):
+        from tools.benchmark_tasks import PIN21
+
+        tasks = []
+        items = []
+        for idx in range(16):
+            name = f'tb21-task-{idx:02d}'
+            entry = copy.deepcopy(self.entry)
+            entry.update(name=name, source_path=name, upstream_image_reference=f'public/tb21-{idx:02d}:fixed')
+            tasks.append(entry)
+            items.append(self.publish(entry=entry, dest=self.root / name))
+        lock = dict(
+            dataset='terminal-bench@2.1',
+            source=dict(repository=PIN21.repository, commit=PIN21.commit),
+            tasks=tasks,
+        )
+        manifest = make_prepared_manifest(items, lock, source_kind='prepared-original')
+        self.assertEqual(len(manifest['fixtures']), 16)
+        self.assertEqual(manifest['verifier'], 'original')
+
 
 if __name__ == '__main__':
     unittest.main()

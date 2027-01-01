@@ -3,34 +3,29 @@
 from __future__ import annotations
 
 import base64
+from collections import deque
 from dataclasses import dataclass, field
 import hashlib
+import http.client
 import json
 import math
 import random
+import ssl
 import struct
 import threading
 import time
 from typing import Any, Callable, Iterable, TypeVar
-import urllib.error
 import urllib.parse
-import urllib.request
 
 T = TypeVar("T")
 
 LIFECYCLE_PREFIX = "/sandproof/lifecycle"
 READYZ_PATH = "/sandproof/readyz"
-CHECKPOINT_PROTOCOL_VERSION = 1
 
 LIFECYCLE_VERSION_HEADER = "x-verinest-lifecycle-version"
 ACCESS_TOKEN_HEADER = "x-verinest-access-token"
 IDLE_TIMEOUT_ACTIONS = ("pause", "destroy")
 U64_MAX = (1 << 64) - 1
-
-PROMOTE_DIFF_FORMAT_VERSION = 1
-MAX_PROMOTE_DIFF_BYTES = 4 * 1024 * 1024
-MAX_PROMOTE_DIFF_ENTRIES = 4096
-PROMOTE_DIFF_HASH_DOMAIN = b"VERINEST_PROMOTE_DIFF_V1\0"
 
 # Connect streaming envelope flags
 CONNECT_FLAG_DATA = 0x00
@@ -213,9 +208,9 @@ class IdlePolicy:
 class RetryConfig:
     """Bounded exponential backoff parameters for idempotent retries."""
 
-    max_retries: int = 5
-    base_delay_s: float = 0.05
-    max_delay_s: float = 2.0
+    max_retries: int = 8
+    base_delay_s: float = 0.1
+    max_delay_s: float = 10.0
     jitter: float = 0.1
 
     def delay_for_attempt(self, attempt: int, rand: Callable[[], float] = random.random) -> float:
@@ -371,29 +366,6 @@ class ReadyStatus:
             "sandboxes": self.sandboxes.to_dict(),
         }
 
-    def has_templates(self, required: Iterable[str]) -> bool:
-        """Return True iff every required template revision is cached on a ready runtime node.
-
-        If ``required`` is empty, returns ``self.ready``.
-        For backwards compatibility with older servers that omit ``nodes[].templates``,
-        returns ``self.ready`` when no node includes a ``templates`` list.
-        """
-        req = {str(r) for r in required if r}
-        if not req:
-            return self.ready
-        if not self.ready:
-            return False
-        if not any(node.templates is not None for node in self.nodes):
-            return True
-        return any(
-            node.healthy
-            and node.role == "runtime"
-            and node.mode == "accepting"
-            and node.templates is not None
-            and req.issubset(node.templates)
-            for node in self.nodes
-        )
-
 
 @dataclass(frozen=True)
 class OperationKey:
@@ -448,6 +420,7 @@ class SessionStatus:
     phase: str
     unload_outcome: dict[str, Any] | None = None
     create_refusal: str | None = None
+    auto_resume: bool = False
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SessionStatus:
@@ -459,6 +432,7 @@ class SessionStatus:
                 phase=str(data["phase"]),
                 unload_outcome=data.get("unload_outcome"),
                 create_refusal=data.get("create_refusal"),
+                auto_resume=bool(data.get("auto_resume", False)),
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise VeriNestProtocolError(f"malformed PublicSessionView: {exc}", body=data) from exc
@@ -471,6 +445,7 @@ class SessionStatus:
             "phase": self.phase,
             "unload_outcome": self.unload_outcome,
             "create_refusal": self.create_refusal,
+            "auto_resume": self.auto_resume,
         }
 
 
@@ -503,298 +478,6 @@ def _require_bool(val: Any, name: str) -> bool:
     if not isinstance(val, bool):
         raise ValueError(f"{name} must be a boolean")
     return val
-
-
-@dataclass(frozen=True)
-class PromoteDiffOp:
-    """Single filesystem diff entry in a Mode 2 -> Mode 1 :class:`PromoteDiffManifest`."""
-
-    op: str
-    path: str
-    mode: int | None = None
-    sha256: bytes | None = None
-    bytes: bytes = b""
-
-    @classmethod
-    def upsert_file(cls, path: str, content: bytes, *, mode: int = 0o644) -> PromoteDiffOp:
-        if not isinstance(path, str):
-            raise ValueError("path must be a string")
-        raw = bytes(content)
-        return cls(
-            op="upsert_file",
-            path=path,
-            mode=_require_u32(mode, field_name="mode"),
-            sha256=hashlib.sha256(raw).digest(),
-            bytes=raw,
-        )
-
-    @classmethod
-    def create_dir(cls, path: str, *, mode: int = 0o755) -> PromoteDiffOp:
-        if not isinstance(path, str):
-            raise ValueError("path must be a string")
-        return cls(
-            op="create_dir",
-            path=path,
-            mode=_require_u32(mode, field_name="mode"),
-            sha256=None,
-            bytes=b"",
-        )
-
-    @classmethod
-    def delete_path(cls, path: str) -> PromoteDiffOp:
-        if not isinstance(path, str):
-            raise ValueError("path must be a string")
-        return cls(
-            op="delete_path",
-            path=path,
-            mode=None,
-            sha256=None,
-            bytes=b"",
-        )
-
-    def to_dict(self) -> dict[str, Any]:
-        if self.op == "upsert_file":
-            if self.mode is None or self.sha256 is None or len(self.sha256) != 32:
-                raise ValueError("upsert_file requires mode and 32-byte sha256")
-            return {
-                "op": "upsert_file",
-                "path": self.path,
-                "mode": _require_u32(self.mode, field_name="mode"),
-                "sha256": list(self.sha256),
-                "bytes": list(self.bytes),
-            }
-        if self.op == "create_dir":
-            if self.mode is None:
-                raise ValueError("create_dir requires mode")
-            return {
-                "op": "create_dir",
-                "path": self.path,
-                "mode": _require_u32(self.mode, field_name="mode"),
-            }
-        if self.op == "delete_path":
-            return {
-                "op": "delete_path",
-                "path": self.path,
-            }
-        raise ValueError(f"unknown PromoteDiffOp kind: {self.op!r}")
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> PromoteDiffOp:
-        if not isinstance(data, dict):
-            raise VeriNestProtocolError("PromoteDiffOp must be a JSON object", body=data)
-        try:
-            op = data["op"]
-            path = data["path"]
-            if not isinstance(path, str):
-                raise ValueError("path must be a string")
-            if op == "upsert_file":
-                extra = set(data.keys()) - {"op", "path", "mode", "sha256", "bytes"}
-                if extra:
-                    raise ValueError(f"unexpected fields in upsert_file: {sorted(extra)}")
-                return cls(
-                    op="upsert_file",
-                    path=path,
-                    mode=_require_u32(data["mode"], field_name="mode"),
-                    sha256=_parse_u8_array(data["sha256"], field_name="sha256", expected_len=32),
-                    bytes=_parse_u8_array(data["bytes"], field_name="bytes"),
-                )
-            if op == "create_dir":
-                extra = set(data.keys()) - {"op", "path", "mode"}
-                if extra:
-                    raise ValueError(f"unexpected fields in create_dir: {sorted(extra)}")
-                return cls(
-                    op="create_dir",
-                    path=path,
-                    mode=_require_u32(data["mode"], field_name="mode"),
-                )
-            if op == "delete_path":
-                extra = set(data.keys()) - {"op", "path"}
-                if extra:
-                    raise ValueError(f"unexpected fields in delete_path: {sorted(extra)}")
-                return cls(op="delete_path", path=path)
-            raise ValueError(f"unknown PromoteDiffOp op {op!r}")
-        except (KeyError, TypeError, ValueError) as exc:
-            raise VeriNestProtocolError(f"malformed PromoteDiffOp: {exc}", body=data) from exc
-
-
-@dataclass(frozen=True)
-class PromoteDiffManifest:
-    """Canonical workspace diff manifest matching ``sandproof_protocol::lifecycle::PromoteDiffManifest``."""
-
-    format_version: int = PROMOTE_DIFF_FORMAT_VERSION
-    ops: list[PromoteDiffOp] = field(default_factory=list)
-
-    def canonical_bytes(self) -> bytes:
-        out = bytearray(PROMOTE_DIFF_HASH_DOMAIN)
-        out.extend(struct.pack(">Q", len(self.ops)))
-        for op in self.ops:
-            path_utf8 = op.path.encode("utf-8")
-            if op.op == "upsert_file":
-                if op.mode is None or op.sha256 is None or len(op.sha256) != 32:
-                    raise ValueError("upsert_file requires mode and 32-byte sha256")
-                out.append(0x01)
-                out.extend(struct.pack(">Q", len(path_utf8)))
-                out.extend(path_utf8)
-                out.extend(struct.pack(">I", _require_u32(op.mode, field_name="mode")))
-                out.extend(op.sha256)
-                out.extend(struct.pack(">Q", len(op.bytes)))
-                out.extend(op.bytes)
-            elif op.op == "create_dir":
-                if op.mode is None:
-                    raise ValueError("create_dir requires mode")
-                out.append(0x02)
-                out.extend(struct.pack(">Q", len(path_utf8)))
-                out.extend(path_utf8)
-                out.extend(struct.pack(">I", _require_u32(op.mode, field_name="mode")))
-            elif op.op == "delete_path":
-                out.append(0x03)
-                out.extend(struct.pack(">Q", len(path_utf8)))
-                out.extend(path_utf8)
-            else:
-                raise ValueError(f"unknown PromoteDiffOp kind: {op.op!r}")
-        return bytes(out)
-
-    def diff_digest(self) -> list[int]:
-        return list(hashlib.sha256(self.canonical_bytes()).digest())
-
-    def diff_digest_hex(self) -> str:
-        return hashlib.sha256(self.canonical_bytes()).hexdigest()
-
-    def diff_bytes(self) -> int:
-        return sum(len(op.bytes) for op in self.ops if op.op == "upsert_file")
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "format_version": _require_nonneg_int(self.format_version, "format_version"),
-            "ops": [op.to_dict() for op in self.ops],
-        }
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> PromoteDiffManifest:
-        if not isinstance(data, dict):
-            raise VeriNestProtocolError("PromoteDiffManifest must be a JSON object", body=data)
-        try:
-            extra = set(data.keys()) - {"format_version", "ops"}
-            if extra:
-                raise ValueError(f"unexpected fields in PromoteDiffManifest: {sorted(extra)}")
-            fmt = _require_nonneg_int(data["format_version"], "format_version")
-            if fmt < 1 or fmt > 65535:
-                raise ValueError("format_version must be in 1..=65535")
-            raw_ops = data["ops"]
-            if not isinstance(raw_ops, list):
-                raise ValueError("ops must be a list")
-            ops = [
-                item if isinstance(item, PromoteDiffOp) else PromoteDiffOp.from_dict(item)
-                for item in raw_ops
-            ]
-            return cls(format_version=fmt, ops=ops)
-        except VeriNestProtocolError:
-            raise
-        except (KeyError, TypeError, ValueError) as exc:
-            raise VeriNestProtocolError(f"malformed PromoteDiffManifest: {exc}", body=data) from exc
-
-
-_PROMOTE_VIEW_ALLOWED_KEYS = frozenset(
-    {
-        "session",
-        "promote_key",
-        "key",
-        "state",
-        "winner_branch_id",
-        "winner_snapshot_id",
-        "mode1_commit_version",
-        "winner_pinned_mode2",
-        "mode1_durable",
-        "diff_digest",
-        "diff_bytes",
-        "diff_applied",
-    }
-)
-
-
-@dataclass(frozen=True)
-class PromoteView:
-    """Response matching Rust ``PublicPromoteView``."""
-
-    session: str
-    promote_key: str
-    key: OperationKey
-    state: str
-    winner_branch_id: int
-    winner_snapshot_id: int
-    mode1_commit_version: int
-    winner_pinned_mode2: bool
-    mode1_durable: bool
-    diff_digest: list[int] | None = None
-    diff_bytes: int = 0
-    diff_applied: bool = False
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> PromoteView:
-        if not isinstance(data, dict):
-            raise VeriNestProtocolError("PublicPromoteView must be a JSON object", body=data)
-        try:
-            extra = set(data.keys()) - _PROMOTE_VIEW_ALLOWED_KEYS
-            if extra:
-                raise ValueError(f"unexpected fields in PublicPromoteView: {sorted(extra)}")
-            raw_key = data["key"]
-            if not isinstance(raw_key, dict):
-                raise ValueError("key must be a JSON object")
-            key_extra = set(raw_key.keys()) - {"deployment", "owner", "window", "sequence"}
-            if key_extra:
-                raise ValueError(f"unexpected fields in key: {sorted(key_extra)}")
-            key = OperationKey(
-                deployment=str(raw_key["deployment"]),
-                owner=str(raw_key["owner"]),
-                window=_require_nonneg_int(raw_key["window"], "key.window"),
-                sequence=_require_nonneg_int(raw_key["sequence"], "key.sequence"),
-            )
-            raw_digest = data.get("diff_digest")
-            diff_digest = (
-                None
-                if raw_digest is None
-                else list(_parse_u8_array(raw_digest, field_name="diff_digest", expected_len=32))
-            )
-            return cls(
-                session=str(data["session"]),
-                promote_key=str(data["promote_key"]),
-                key=key,
-                state=str(data["state"]),
-                winner_branch_id=_require_nonneg_int(
-                    data["winner_branch_id"], "winner_branch_id"
-                ),
-                winner_snapshot_id=_require_nonneg_int(
-                    data["winner_snapshot_id"], "winner_snapshot_id"
-                ),
-                mode1_commit_version=_require_nonneg_int(
-                    data["mode1_commit_version"], "mode1_commit_version"
-                ),
-                winner_pinned_mode2=_require_bool(
-                    data["winner_pinned_mode2"], "winner_pinned_mode2"
-                ),
-                mode1_durable=_require_bool(data["mode1_durable"], "mode1_durable"),
-                diff_digest=diff_digest,
-                diff_bytes=_require_nonneg_int(data.get("diff_bytes", 0), "diff_bytes"),
-                diff_applied=_require_bool(data.get("diff_applied", False), "diff_applied"),
-            )
-        except (KeyError, TypeError, ValueError) as exc:
-            raise VeriNestProtocolError(f"malformed PublicPromoteView: {exc}", body=data) from exc
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "session": self.session,
-            "promote_key": self.promote_key,
-            "key": self.key.to_dict(),
-            "state": self.state,
-            "winner_branch_id": self.winner_branch_id,
-            "winner_snapshot_id": self.winner_snapshot_id,
-            "mode1_commit_version": self.mode1_commit_version,
-            "winner_pinned_mode2": self.winner_pinned_mode2,
-            "mode1_durable": self.mode1_durable,
-            "diff_digest": list(self.diff_digest) if self.diff_digest is not None else None,
-            "diff_bytes": self.diff_bytes,
-            "diff_applied": self.diff_applied,
-        }
 
 
 @dataclass(frozen=True)
@@ -1129,16 +812,22 @@ class WindowSequenceManager:
         with self._lock:
             return self._next_sequence
 
-    def set_window(self, window: int) -> int:
+    def set_window(self, window: int, next_sequence: int | None = None) -> int:
         if window <= 0:
             raise VeriNestProtocolError(f"request window must be positive, got {window}")
+        if next_sequence is not None and (
+            isinstance(next_sequence, bool) or not isinstance(next_sequence, int) or next_sequence <= 0
+        ):
+            raise VeriNestProtocolError(f"next_sequence must be positive, got {next_sequence!r}")
         with self._lock:
             observed_floor = self._observed_max.get(window, 0) + 1
+            server_floor = next_sequence if next_sequence is not None else 1
+            floor = max(1, observed_floor, server_floor)
             if self._window != window:
                 self._window = window
-                self._next_sequence = max(1, observed_floor)
-            elif self._next_sequence < observed_floor:
-                self._next_sequence = observed_floor
+                self._next_sequence = floor
+            elif self._next_sequence < floor:
+                self._next_sequence = floor
             return self._window
 
     def observe_operation(self, window: int, sequence: int) -> None:
@@ -1174,13 +863,32 @@ class WindowSequenceManager:
             return window, seq
 
     def refresh_window(self, fetch_window: Callable[[], int]) -> int:
-        """Re-query server window (resets sequence to 1 if window advanced)."""
+        """Re-query server window (resets sequence to server floor if window advanced)."""
         fetched = fetch_window()
         return self.set_window(fetched)
 
 
+def _response_requests_close(resp: http.client.HTTPResponse) -> bool:
+    conn_headers = resp.headers.get_all("Connection") if resp.headers is not None else None
+    has_close = False
+    has_keep_alive = False
+    if conn_headers:
+        for val in conn_headers:
+            for tok in str(val).split(","):
+                norm = tok.strip().lower()
+                if norm == "close":
+                    has_close = True
+                elif norm == "keep-alive":
+                    has_keep_alive = True
+    if has_close:
+        return True
+    return resp.version == 10 and not has_keep_alive
+
+
 class HttpTransport:
-    """Stdlib-only HTTP/1.1 transport with safe idempotent retry classification."""
+    """Stdlib-only HTTP/1.1 keep-alive pooled transport with safe retry classification."""
+
+    _MAX_IDLE_PER_HOST = 128
 
     def __init__(
         self,
@@ -1190,18 +898,84 @@ class HttpTransport:
         retry_config: RetryConfig | None = None,
         sleep: Callable[[float], None] = time.sleep,
         rand: Callable[[], float] = random.random,
+        max_pool_size: int = _MAX_IDLE_PER_HOST,
     ) -> None:
         normalized = base_url.rstrip("/")
         parsed = urllib.parse.urlsplit(normalized)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             raise ValueError(f"invalid VeriNest base_url: {base_url!r}")
+        if not parsed.hostname:
+            raise ValueError(f"invalid VeriNest base_url hostname: {base_url!r}")
         self.base_url = normalized
         self.timeout = timeout
         self.retry_config = retry_config or RetryConfig()
         self._sleep = sleep
         self._rand = rand
-        # Bypass ambient HTTP_PROXY/HTTPS_PROXY so local loopback deployments work cleanly.
-        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self._scheme = parsed.scheme
+        self._host = parsed.hostname
+        self._port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        self._base_path = parsed.path.rstrip("/")
+        self._max_pool_size = max(0, int(max_pool_size))
+        self._pool_lock = threading.Lock()
+        self._idle_conns: deque[http.client.HTTPConnection] = deque()
+        self._ssl_context: ssl.SSLContext | None = (
+            ssl.create_default_context() if self._scheme == "https" else None
+        )
+
+    def _checkout_conn(self, timeout: float) -> tuple[http.client.HTTPConnection, bool]:
+        with self._pool_lock:
+            if self._idle_conns:
+                conn = self._idle_conns.pop()
+                conn.timeout = timeout
+                if conn.sock is not None:
+                    try:
+                        conn.sock.settimeout(timeout)
+                    except OSError:
+                        self._close_conn(conn)
+                        return self._new_conn(timeout), False
+                return conn, True
+        return self._new_conn(timeout), False
+
+    def _new_conn(self, timeout: float) -> http.client.HTTPConnection:
+        if self._scheme == "https":
+            return http.client.HTTPSConnection(
+                self._host,
+                self._port,
+                timeout=timeout,
+                context=self._ssl_context,
+            )
+        return http.client.HTTPConnection(self._host, self._port, timeout=timeout)
+
+    def _checkin_conn(self, conn: http.client.HTTPConnection) -> None:
+        if self._max_pool_size <= 0 or conn.sock is None:
+            self._close_conn(conn)
+            return
+        with self._pool_lock:
+            if len(self._idle_conns) >= self._max_pool_size:
+                old = self._idle_conns.popleft()
+                self._close_conn(old)
+            self._idle_conns.append(conn)
+
+    @staticmethod
+    def _close_conn(conn: http.client.HTTPConnection) -> None:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        """Close all idle keep-alive connections held by this transport."""
+        with self._pool_lock:
+            conns = list(self._idle_conns)
+            self._idle_conns.clear()
+        for conn in conns:
+            self._close_conn(conn)
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def request_raw(
         self,
@@ -1214,7 +988,7 @@ class HttpTransport:
         timeout: float | None = None,
         retry_on_retry_after_503: bool = False,
     ) -> tuple[int, dict[str, str], bytes]:
-        """Execute an HTTP request with bounded retry on retryable rejections.
+        """Execute an HTTP request over a thread-safe HTTP/1.1 keep-alive pool.
 
         Retry rules:
         - HTTP ``429`` with ``reason == "request_admission_limit"`` is always safe to
@@ -1228,58 +1002,76 @@ class HttpTransport:
         - HTTP ``429`` with ``reason == "capacity_exhausted"``, ``409``, ``401``,
           ``404``, ``400``, and ``500`` are NEVER retried automatically.
         """
-        url = self.base_url + (path if path.startswith("/") else "/" + path)
+        rel_path = path if path.startswith("/") else "/" + path
+        req_path = self._base_path + rel_path
         req_headers = dict(headers or {})
         effective_timeout = self.timeout if timeout is None else timeout
 
         attempt = 0
         while True:
-            request = urllib.request.Request(
-                url,
-                data=body,
-                headers=req_headers,
-                method=method,
-            )
+            conn, reused = self._checkout_conn(effective_timeout)
+            reused_retry = False
             try:
-                with self._opener.open(request, timeout=effective_timeout) as response:
-                    status = int(response.status)
-                    resp_headers = {k.lower(): v for k, v in response.headers.items()}
-                    data = response.read()
+                conn.request(method, req_path, body=body, headers=req_headers)
+                response = conn.getresponse()
+                status = int(response.status)
+                raw_hdrs = response.getheaders()
+                resp_headers = {k.lower(): v for k, v in raw_hdrs}
+                data = response.read()
+                if not _response_requests_close(response) and not response.isclosed():
+                    self._close_conn(conn)
+                elif not _response_requests_close(response):
+                    self._checkin_conn(conn)
+                else:
+                    self._close_conn(conn)
+            except TimeoutError as exc:
+                self._close_conn(conn)
+                raise VeriNestTimeoutError(
+                    f"HTTP timeout for {method} {path} after {effective_timeout}s"
+                ) from exc
+            except (http.client.RemoteDisconnected, http.client.BadStatusLine, ConnectionResetError, BrokenPipeError) as exc:
+                self._close_conn(conn)
+                if reused and idempotent:
+                    # Stale idle keep-alive socket closed by server before replying;
+                    # transparently re-open once for idempotent calls without burning
+                    # a retry attempt. Never silently replay non-idempotent mutations.
+                    reused_retry = True
+                    error = VeriNestUnavailableError(f"connection reset for {method} {path}: {exc}")
+                else:
+                    error = VeriNestUnavailableError(f"connection error for {method} {path}: {exc}")
+            except (http.client.HTTPException, OSError) as exc:
+                self._close_conn(conn)
+                error = VeriNestUnavailableError(f"connection error for {method} {path}: {exc}")
+            else:
+                if 200 <= status < 400:
                     return status, resp_headers, data
-            except urllib.error.HTTPError as exc:
-                status = int(exc.code)
-                raw = exc.read()
                 retry_after: float | None = None
-                if status == 503 and exc.headers is not None:
+                if status == 503:
                     raw_retry = None
-                    for hdr_name, hdr_val in exc.headers.items():
+                    for hdr_name, hdr_val in raw_hdrs:
                         if str(hdr_name).lower() == "retry-after":
                             raw_retry = hdr_val
                             break
                     retry_after = _parse_retry_after(raw_retry)
                 error = classify_http_error(
                     status,
-                    raw,
+                    data,
                     method=method,
                     path=path,
                     retry_after=retry_after,
                 )
-            except TimeoutError as exc:
-                raise VeriNestTimeoutError(
-                    f"HTTP timeout for {method} {path} after {effective_timeout}s"
-                ) from exc
-            except urllib.error.URLError as exc:
-                if isinstance(exc.reason, TimeoutError):
-                    raise VeriNestTimeoutError(
-                        f"HTTP timeout for {method} {path} after {effective_timeout}s"
-                    ) from exc
-                error = VeriNestUnavailableError(
-                    f"connection error for {method} {path}: {exc.reason}"
-                )
+
+            if reused_retry:
+                continue
 
             retry_after_503 = (
                 retry_on_retry_after_503
                 and isinstance(error, VeriNestUnavailableError)
+                and error.status_code == 503
+                and error.retry_after is not None
+            )
+            has_server_retry_after = (
+                isinstance(error, VeriNestUnavailableError)
                 and error.status_code == 503
                 and error.retry_after is not None
             )
@@ -1291,7 +1083,7 @@ class HttpTransport:
             if not retryable or attempt >= self.retry_config.max_retries:
                 raise error
 
-            if retry_after_503:
+            if has_server_retry_after:
                 assert isinstance(error, VeriNestUnavailableError)
                 assert error.retry_after is not None
                 delay = (
@@ -1354,6 +1146,7 @@ def poll_until(
     timeout_s: float,
     interval_s: float = 0.1,
     max_interval_s: float = 1.0,
+    long_poll: bool = False,
     description: str = "operation",
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
@@ -1361,17 +1154,25 @@ def poll_until(
     """Poll ``step()`` until ``(True, value)`` or ``timeout_s`` elapses."""
     if timeout_s <= 0:
         raise ValueError("timeout_s must be positive")
+    base_delay = max(0.001, interval_s)
     deadline = clock() + timeout_s
-    delay = max(0.001, interval_s)
+    delay = base_delay
     while True:
+        step_start = clock() if long_poll else 0.0
+        errored = False
         try:
             done, value = step()
         except (VeriNestUnavailableError, VeriNestAdmissionLimitError):
             done, value = False, None
+            errored = True
         if done:
             return value  # type: ignore[return-value]
-        remaining = deadline - clock()
+        now = clock()
+        remaining = deadline - now
         if remaining <= 0:
             raise VeriNestTimeoutError(f"timed out waiting for {description} after {timeout_s}s")
+        if long_poll and not errored and (now - step_start) >= 0.005:
+            delay = base_delay
+            continue
         sleep(min(delay, remaining))
         delay = min(max_interval_s, delay * 1.5)

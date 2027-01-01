@@ -160,4 +160,19 @@ def MaintenanceNeverSelfWakes : Prop :=
     decide_worker_wake none short_retry_enabled retry_scheduled =
       ok WorkerWakeDecision.KeepQuiescent
 
+/-- Exhaustive 2-way classification of `decide_resume_candidate_scheduling`:
+- `DeferForCleanup` iff `cleanup_pending_for_sandbox = true` (same-sandbox background reclaim
+  or releasing-slot drain must finish before resuming that sandbox);
+- `DispatchResume` iff `cleanup_pending_for_sandbox = false` (allowing immediate dispatch of
+  resumes for distinct sandboxes on `slots >= 2` even while another sandbox drains). -/
+@[qedup.spec id := "decide_resume_candidate_scheduling_classified", root := "sandproof_host_service::driver::scheduler::decide_resume_candidate_scheduling"]
+def DecideResumeCandidateSchedulingClassified : Prop :=
+  ∀ (cleanup_pending_for_sandbox : Bool),
+    (decide_resume_candidate_scheduling cleanup_pending_for_sandbox =
+        ok ResumeSchedulingDecision.DeferForCleanup ↔
+      cleanup_pending_for_sandbox = true) ∧
+    (decide_resume_candidate_scheduling cleanup_pending_for_sandbox =
+        ok ResumeSchedulingDecision.DispatchResume ↔
+      cleanup_pending_for_sandbox = false)
+
 end Proofs.Units.HostService.Scheduler

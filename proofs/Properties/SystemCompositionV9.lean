@@ -3,10 +3,16 @@ import Proofs.Models.LifecycleKernel
 import Proofs.Properties.PauseContinueSafety
 import Proofs.Properties.ResumeLineageSafety
 import Proofs.Properties.MaterialRetentionSafety
+import Proofs.Properties.FastCommitLazyReclaim.FastCommitLazyReclaim
+import Proofs.Properties.StutteringCoalescing.StutteringCoalescing
+import Proofs.Properties.ConsolidatedPrepareIntent.ConsolidatedPrepareIntent
+import Proofs.Properties.PauseDispatchAlignment
 import Proofs.Properties.CrossServiceLiveness.CrossServiceLiveness
 import Proofs.Properties.HostRuntimeSafety
+import Proofs.Properties.ExternalBridgeEquiv
 import Proofs.Properties.Mode2BranchdIsolationSafety
 import Proofs.Properties.SystemRefinement.Contract
+import Proofs.Units.CenterCore.Leaf.Proof.Leaf
 import Proofs.Units.CenterCore.LifecycleState.Proof.LifecycleState
 import Proofs.Units.CenterCore.Proof.NextLifecycleVersion
 import Proofs.Units.CenterCore.ValidityProof.Proof.ValidityProof
@@ -14,6 +20,7 @@ import Proofs.Units.CenterService.AutoResume.Proof.AutoResume
 import Proofs.Units.CenterService.LifecycleDispatch.Proof.LifecycleDispatch
 import Proofs.Units.ControllerCore.AccessGate.Proof.AccessGate
 import Proofs.Units.ControllerCore.CoreSteps.Proof.CoreSteps
+import Proofs.Units.ControllerCore.Maintenance.Proof.SlotsFull
 import Proofs.Units.ControllerCore.NetworkPolicy.Proof.NetworkPolicy
 import Proofs.Units.ControllerCore.Promote.Proof.Promote
 import Proofs.Units.ControllerCore.StateMachine.Proof.StateMachine
@@ -22,10 +29,14 @@ import Proofs.Units.ControllerCore.WorkflowEffects.Proof.WorkflowEffects
 import Proofs.Units.ControllerService.CoordinatorFlow.Proof.CoordinatorFlow
 import Proofs.Units.ControllerService.CrashDispatch.Proof.CrashDispatch
 import Proofs.Units.ControllerService.DeltaBoxGuard.Proof.DeltaBoxGuard
+import Proofs.Units.ControllerService.FullCapture.Proof.FullCapture
 import Proofs.Units.ControllerService.LifecycleInbox.Proof.LifecycleInbox
+import Proofs.Units.ControllerService.Retirement.Proof.Retirement
 import Proofs.Units.ControllerService.StartupInventory.Proof.StartupInventory
+import Proofs.Units.GuestService.SessionAuth.Proof.SessionAuth
 import Proofs.Units.HostNode.Inventory.Proof.Inventory
 import Proofs.Units.HostNode.PrewarmPool.Proof.PrewarmPool
+import Proofs.Units.HostNode.Recovery.Proof.Recovery
 import Proofs.Units.HostService.IdlePolicy.Proof.IdlePolicy
 import Proofs.Units.HostService.Scheduler.Proof.Scheduler
 import Proofs.Units.Protocol.Lifecycle.Proof.Lifecycle
@@ -45,7 +56,10 @@ stuttering refinement verification kernel (`L3:KernelProved`, 0 unresolved inter
 across 11 verified Rust crates, partitioned cleanly into **two disjoint SOSP safety classes**
 (each verified property conjoined once):
 1. **`V9CrashSafeLifecyclePersistence`**: `LC-G1..G4`, `LC_BoundedConvergence`,
-   `SystemRefinement`, `CrossServiceLiveness`, `V9CenterValiditySafety`,
+   `SystemRefinement` (including `V9RefinementLazyReclaimConvergence`),
+   `CrossServiceLiveness` (including `CrossServiceFastCommitUnloadConvergence` and
+   `FastCommitLazyReclaimMaster`), `V9HostRuntimePersistenceSafety`,
+   `V9ExternalBridgePersistenceSafety`, `V9CenterValiditySafety`,
    `V9CenterLifecycleStateSafety`, `V9CenterServiceDispatchSafety`,
    `V9ProtocolLifecycleSafety`, `V9ControllerStateMachineSafety`,
    `V9ControllerCoreStepsSafety`, `V9ControllerWorkflowEffectsSafety`,
@@ -54,9 +68,10 @@ across 11 verified Rust crates, partitioned cleanly into **two disjoint SOSP saf
    `V9DeltaBoxAndCleanupSafety`, `V9PromoteSafety`, `V9RuntimeTemplateRestoreSafety`,
    `V9RuntimeRetirementSafety`, `V9HostSchedulerSafety`, and `V9HostPrewarmPoolSafety`;
 2. **`V9IsolationAndAccessContainment`**: multi-tenant `AccessGate` (14 unique specs) +
-   canonical `StateMachine.AuthorizedIff`, anti-SSRF `NetworkPolicy` (10), dual-layer
+   canonical `StateMachine.AuthorizedIff`, anti-SSRF `NetworkPolicy` (9), dual-layer
    `EgressFirewall` (11), non-root `JailerPolicy` (6), anti-SyncJack `PromoteDiff` (3),
-   `V9HostRuntimeSafety`, and `Mode2BranchdIsolationSafety`.
+   3 `Sr*Ipv4*` cross-crate firewall bridges, `V9HostRuntimeIsolationSafety`, and
+   `Mode2BranchdIsolationSafety`.
 
 `V9SystemCompositionMaster` is defined as
 `V9CrashSafeLifecyclePersistence ∧ V9IsolationAndAccessContainment`.
@@ -72,17 +87,24 @@ open Proofs.Models.LifecycleKernel
 open Proofs.Properties.PauseContinueSafety
 open Proofs.Properties.ResumeLineageSafety
 open Proofs.Properties.MaterialRetentionSafety
+open Proofs.Properties.FastCommitLazyReclaim
+open Proofs.Properties.StutteringCoalescing
+open Proofs.Properties.ConsolidatedPrepareIntent
+open Proofs.Properties.PauseDispatchAlignment
 open Proofs.Properties.CrossServiceLiveness
 open Proofs.Properties.HostRuntimeSafety
+open Proofs.Properties.ExternalBridgeEquiv
 open Proofs.Properties.Mode2BranchdIsolationSafety
 open Proofs.Properties.SystemRefinement
 open Proofs.Units.CenterCore
+open Proofs.Units.CenterCore.Leaf
 open Proofs.Units.CenterCore.LifecycleState
 open Proofs.Units.CenterCore.ValidityProof
 open Proofs.Units.CenterService.AutoResume
 open Proofs.Units.CenterService.LifecycleDispatch
 open Proofs.Units.ControllerCore.AccessGate
 open Proofs.Units.ControllerCore.CoreSteps
+open Proofs.Units.ControllerCore.Maintenance
 open Proofs.Units.ControllerCore.NetworkPolicy
 open Proofs.Units.ControllerCore.Promote
 open Proofs.Units.ControllerCore.StateMachine
@@ -91,10 +113,14 @@ open Proofs.Units.ControllerCore.WorkflowEffects
 open Proofs.Units.ControllerService.CoordinatorFlow
 open Proofs.Units.ControllerService.CrashDispatch
 open Proofs.Units.ControllerService.DeltaBoxGuard
+open Proofs.Units.ControllerService.FullCapture
 open Proofs.Units.ControllerService.LifecycleInbox
+open Proofs.Units.ControllerService.Retirement
 open Proofs.Units.ControllerService.StartupInventory
+open Proofs.Units.GuestService.SessionAuth
 open Proofs.Units.HostNode.Inventory
 open Proofs.Units.HostNode.PrewarmPool
+open Proofs.Units.HostNode.Recovery
 open Proofs.Units.HostService.IdlePolicy
 open Proofs.Units.HostService.Scheduler
 open Proofs.Units.Protocol.Lifecycle
@@ -301,6 +327,7 @@ and wait-loop routing invariants (`L3:KernelProved`, 0 external axioms). -/
     "unit:center_service::lifecycle_dispatch#decide_reconcile_target_routing",
     "unit:center_service::lifecycle_dispatch#decide_reconcile_unload_observation_iff",
     "unit:center_service::lifecycle_dispatch#decide_reconcile_terminal_observation_iff",
+    "unit:center_service::lifecycle_dispatch#decide_reconcile_terminal_observation_not_ready_iff",
     "unit:center_service::lifecycle_dispatch#decide_reconcile_terminal_confirm_iff",
     "unit:center_service::lifecycle_dispatch#decide_wait_running_step_iff",
     "unit:center_service::lifecycle_dispatch#decide_wait_terminal_absent_iff",
@@ -318,6 +345,7 @@ def V9CenterServiceDispatchSafety : Prop :=
   DecideReconcileTargetRouting ∧
   DecideReconcileUnloadObservationIff ∧
   DecideReconcileTerminalObservationIff ∧
+  DecideReconcileTerminalObservationNotReadyIff ∧
   DecideReconcileTerminalConfirmIff ∧
   DecideWaitRunningStepIff ∧
   DecideWaitTerminalAbsentIff ∧
@@ -335,6 +363,7 @@ theorem v9_center_service_dispatch_safety_ok : V9CenterServiceDispatchSafety :=
    decide_reconcile_target_routing_ok,
    decide_reconcile_unload_observation_iff_ok,
    decide_reconcile_terminal_observation_iff_ok,
+   decide_reconcile_terminal_observation_not_ready_iff_ok,
    decide_reconcile_terminal_confirm_iff_ok,
    decide_wait_running_step_iff_ok,
    decide_wait_terminal_absent_iff_ok,
@@ -359,7 +388,11 @@ scheduler abort-dispatch guards (`L3:KernelProved`, 0 external axioms; canonical
     "unit:controller_core::state_machine#handle_publish_failure_contract",
     "unit:controller_core::state_machine#not_current_vm_check_iff",
     "unit:controller_core::state_machine#not_current_slot_check_iff",
-    "unit:controller_core::state_machine#abort_dispatch_command_allowed_only_permits_abort_commands"
+    "unit:controller_core::state_machine#abort_dispatch_command_allowed_only_permits_abort_commands",
+    "unit:controller_core::maintenance#slots_bind_ok_iff",
+    "unit:controller_core::maintenance#slots_begin_release_ok_iff",
+    "unit:controller_core::maintenance#slots_confirm_release_ok_iff",
+    "unit:controller_core::maintenance#slots_check_occupied_ok_iff"
   ],
   stack := "pure_lean"]
 def V9ControllerStateMachineSafety : Prop :=
@@ -376,7 +409,11 @@ def V9ControllerStateMachineSafety : Prop :=
   HandlePublishFailureContract ∧
   NotCurrentVmCheckIff ∧
   NotCurrentSlotCheckIff ∧
-  AbortDispatchCommandAllowedOnlyPermitsAbortCommands
+  AbortDispatchCommandAllowedOnlyPermitsAbortCommands ∧
+  SlotsBindOkIff ∧
+  SlotsBeginReleaseOkIff ∧
+  SlotsConfirmReleaseOkIff ∧
+  SlotsCheckOccupiedOkIff
 
 @[qedup.proof of := V9ControllerStateMachineSafety]
 theorem v9_controller_state_machine_safety_ok : V9ControllerStateMachineSafety :=
@@ -393,10 +430,15 @@ theorem v9_controller_state_machine_safety_ok : V9ControllerStateMachineSafety :
    handle_publish_failure_contract_ok,
    not_current_vm_check_iff_ok,
    not_current_slot_check_iff_ok,
-   abort_dispatch_command_allowed_only_permits_abort_commands_ok⟩
+   abort_dispatch_command_allowed_only_permits_abort_commands_ok,
+   slots_bind_ok_iff_ok,
+   slots_begin_release_ok_iff_ok,
+   slots_confirm_release_ok_iff_ok,
+   slots_check_occupied_ok_iff_ok⟩
 
 /-- V6 `sandbox-runtime` physical retirement manifest, birth-identity anti-reuse, claim-dir,
-and observation completeness invariants (`L3:KernelProved`, 0 external axioms). -/
+O(1) vs `/proc` probe-mode selection, and observation completeness invariants
+(`L3:KernelProved`, 0 external axioms). -/
 @[qedup.property id := "v9_runtime_retirement_safety",
   uses := [
     "unit:sandbox_runtime::retirement_plan#claim_dir_identity_matches_iff",
@@ -411,7 +453,13 @@ and observation completeness invariants (`L3:KernelProved`, 0 external axioms). 
     "unit:sandbox_runtime::retirement_plan#permits_released_save_backing_iff",
     "unit:sandbox_runtime::retirement_plan#checked_record_read_limit_bounds",
     "unit:sandbox_runtime::retirement_plan#checked_u64_from_usize_bounds",
-    "unit:sandbox_runtime::retirement_plan#base_template_never_retired"
+    "unit:sandbox_runtime::retirement_plan#base_template_never_retired",
+    "unit:sandbox_runtime::retirement_plan#decide_retirement_probe_mode_fast_iff",
+    "unit:sandbox_runtime::retirement_plan#decide_retirement_probe_mode_legacy_iff",
+    "unit:sandbox_runtime::retirement_plan#decide_retirement_probe_mode_no_private_netns_iff",
+    "unit:sandbox_runtime::retirement_plan#decide_retirement_probe_mode_private_netns_requires_removed_iff",
+    "unit:sandbox_runtime::retirement_plan#decide_pre_delete_netns_probe_mode_fast_iff",
+    "unit:sandbox_runtime::retirement_plan#decide_pre_delete_netns_probe_mode_legacy_iff"
   ],
   stack := "pure_lean"]
 def V9RuntimeRetirementSafety : Prop :=
@@ -427,7 +475,13 @@ def V9RuntimeRetirementSafety : Prop :=
   PermitsReleasedSaveBackingIff ∧
   CheckedRecordReadLimitBounds ∧
   CheckedU64FromUsizeBounds ∧
-  BaseTemplateNeverRetired
+  BaseTemplateNeverRetired ∧
+  DecideRetirementProbeModeFastIff ∧
+  DecideRetirementProbeModeLegacyIff ∧
+  DecideRetirementProbeModeNoPrivateNetnsIff ∧
+  DecideRetirementProbeModePrivateNetnsRequiresRemovedIff ∧
+  DecidePreDeleteNetnsProbeModeFastIff ∧
+  DecidePreDeleteNetnsProbeModeLegacyIff
 
 @[qedup.proof of := V9RuntimeRetirementSafety]
 theorem v9_runtime_retirement_safety_ok : V9RuntimeRetirementSafety :=
@@ -443,7 +497,13 @@ theorem v9_runtime_retirement_safety_ok : V9RuntimeRetirementSafety :=
    permits_released_save_backing_iff_ok,
    checked_record_read_limit_bounds_ok,
    checked_u64_from_usize_bounds_ok,
-   base_template_never_retired_ok⟩
+   base_template_never_retired_ok,
+   decide_retirement_probe_mode_fast_iff_ok,
+   decide_retirement_probe_mode_legacy_iff_ok,
+   decide_retirement_probe_mode_no_private_netns_iff_ok,
+   decide_retirement_probe_mode_private_netns_requires_removed_iff_ok,
+   decide_pre_delete_netns_probe_mode_fast_iff_ok,
+   decide_pre_delete_netns_probe_mode_legacy_iff_ok⟩
 
 /-- Cross-layer Mode 2 -> Mode 1 `Promote` pure state-machine safety, deletion-order
 enforcement, exhaustive crash recovery, and zero-loss inductive invariant (`L3:KernelProved`,
@@ -571,7 +631,12 @@ and unloaded capture progression guards (`L3:KernelProved`, 0 external axioms). 
     "unit:center_core::lifecycle_state#permits_followup_operation_slot_exact",
     "unit:center_core::lifecycle_state#decide_settled_cycle_compaction_exhaustive",
     "unit:center_core::lifecycle_state#valid_compacted_version_link_exact",
-    "unit:center_core::lifecycle_state#next_capture_with_highwater_monotone"
+    "unit:center_core::lifecycle_state#next_capture_with_highwater_monotone",
+    "unit:center_core::leaf#running_incarnation_characterization",
+    "unit:center_core::leaf#sandbox_phase_of_exhaustive",
+    "unit:center_core::leaf#sandbox_phase_unload_variants",
+    "unit:center_core::lifecycle_state#permits_fork_snapshot_admission_exhaustive",
+    "unit:center_core::lifecycle_state#permits_fork_snapshot_admission_preserves_parent_unloaded"
   ],
   stack := "pure_lean"]
 def V9CenterLifecycleStateSafety : Prop :=
@@ -592,7 +657,12 @@ def V9CenterLifecycleStateSafety : Prop :=
   PermitsFollowupOperationSlotExact ∧
   DecideSettledCycleCompactionExhaustive ∧
   ValidCompactedVersionLinkExact ∧
-  NextCaptureWithHighwaterMonotone
+  NextCaptureWithHighwaterMonotone ∧
+  RunningIncarnationCharacterization ∧
+  SandboxPhaseOfExhaustive ∧
+  SandboxPhaseUnloadVariants ∧
+  PermitsForkSnapshotAdmissionExhaustive ∧
+  PermitsForkSnapshotAdmissionPreservesParentUnloaded
 
 @[qedup.proof of := V9CenterLifecycleStateSafety]
 theorem v9_center_lifecycle_state_safety_ok : V9CenterLifecycleStateSafety :=
@@ -613,7 +683,12 @@ theorem v9_center_lifecycle_state_safety_ok : V9CenterLifecycleStateSafety :=
    permits_followup_operation_slot_exact_ok,
    decide_settled_cycle_compaction_exhaustive_ok,
    valid_compacted_version_link_exact_ok,
-   next_capture_with_highwater_monotone_ok⟩
+   next_capture_with_highwater_monotone_ok,
+   running_incarnation_characterization_ok,
+   sandbox_phase_of_exhaustive_ok,
+   sandbox_phase_unload_variants_ok,
+   permits_fork_snapshot_admission_exhaustive_ok,
+   permits_fork_snapshot_admission_preserves_parent_unloaded_ok⟩
 
 /-- V5 `sandproof-controller-service` lifecycle inbox bounds, SQLite row/codec guards,
 native retirement readiness, full-capture reservation, and local access/checkpoint routing
@@ -635,7 +710,14 @@ native retirement readiness, full-capture reservation, and local access/checkpoi
     "unit:controller_service::lifecycle_inbox#decide_lifecycle_local_access_classified",
     "unit:controller_service::lifecycle_inbox#decide_checkpoint_route_classified",
     "unit:controller_service::lifecycle_inbox#decide_lifecycle_capacity_slots_exact",
-    "unit:controller_service::lifecycle_inbox#unload_completed_locally_iff"
+    "unit:controller_service::lifecycle_inbox#unload_completed_locally_iff",
+    "unit:controller_service::full_capture#unloaded_fast_commit_ready_iff",
+    "unit:controller_service::lifecycle_inbox#unload_execution_committed_locally_iff",
+    "unit:controller_service::lifecycle_inbox#permits_destroy_recording_iff",
+    "unit:controller_service::lifecycle_inbox#available_resource_exact",
+    "unit:controller_service::full_capture#permits_protected_dispatch_allows_terminal_stop",
+    "unit:controller_service::retirement#permits_parent_material_retirement_with_fork_pins_iff",
+    "unit:controller_service::retirement#permits_parent_material_retirement_blocks_nonzero_fork_pins"
   ],
   stack := "pure_lean"]
 def V9ControllerLifecycleInboxSafety : Prop :=
@@ -654,7 +736,14 @@ def V9ControllerLifecycleInboxSafety : Prop :=
   DecideLifecycleLocalAccessClassified ∧
   DecideCheckpointRouteClassified ∧
   DecideLifecycleCapacitySlotsExact ∧
-  UnloadCompletedLocallyIff
+  UnloadCompletedLocallyIff ∧
+  UnloadedFastCommitReadyIff ∧
+  UnloadExecutionCommittedLocallyIff ∧
+  PermitsDestroyRecordingIff ∧
+  AvailableResourceExact ∧
+  PermitsProtectedDispatchAllowsTerminalStop ∧
+  PermitsParentMaterialRetirementWithForkPinsIff ∧
+  PermitsParentMaterialRetirementBlocksNonzeroForkPins
 
 @[qedup.proof of := V9ControllerLifecycleInboxSafety]
 theorem v9_controller_lifecycle_inbox_safety_ok : V9ControllerLifecycleInboxSafety :=
@@ -673,7 +762,14 @@ theorem v9_controller_lifecycle_inbox_safety_ok : V9ControllerLifecycleInboxSafe
    decide_lifecycle_local_access_classified_ok,
    decide_checkpoint_route_classified_ok,
    decide_lifecycle_capacity_slots_exact_ok,
-   unload_completed_locally_iff_ok⟩
+   unload_completed_locally_iff_ok,
+   unloaded_fast_commit_ready_iff_ok,
+   unload_execution_committed_locally_iff_ok,
+   permits_destroy_recording_iff_ok,
+   available_resource_exact_ok,
+   permits_protected_dispatch_allows_terminal_stop_ok,
+   permits_parent_material_retirement_with_fork_pins_iff_ok,
+   permits_parent_material_retirement_blocks_nonzero_fork_pins_ok⟩
 
 /-- V6 `sandbox-runtime` template-snapshot restore ordering state machine (H11: intent before
 load, loaded persisted before activate, strict monotonicity) (`L3:KernelProved`, 0 external axioms). -/
@@ -717,7 +813,12 @@ and recovery identity guards (`L3:KernelProved`, 0 external axioms). -/
     "unit:controller_service::coordinator_flow#matches_reclaim_target_iff",
     "unit:controller_service::coordinator_flow#permits_workflow_resource_reclaimed_iff",
     "unit:controller_service::coordinator_flow#reconcile_dispatched_post_commit_action_exhaustive",
-    "unit:controller_service::coordinator_flow#host_slot_requires_launch_options_iff"
+    "unit:controller_service::coordinator_flow#host_slot_requires_launch_options_iff",
+    "unit:controller_service::coordinator_flow#classify_pending_workflow_cleanup_iff",
+    "unit:controller_service::coordinator_flow#classify_command_barrier_exhaustive",
+    "unit:controller_service::coordinator_flow#decide_stutter_batch_flush_iff",
+    "unit:controller_service::coordinator_flow#decide_workflow_batch_transition_exhaustive",
+    "unit:controller_service::coordinator_flow#should_poll_capture_ends_iff"
   ],
   stack := "pure_lean"]
 def V9ControllerCoordinatorFlowSafety : Prop :=
@@ -730,7 +831,12 @@ def V9ControllerCoordinatorFlowSafety : Prop :=
   MatchesReclaimTargetIff ∧
   PermitsWorkflowResourceReclaimedIff ∧
   ReconcileDispatchedPostCommitActionExhaustive ∧
-  HostSlotRequiresLaunchOptionsIff
+  HostSlotRequiresLaunchOptionsIff ∧
+  ClassifyPendingWorkflowCleanupIff ∧
+  ClassifyCommandBarrierExhaustive ∧
+  DecideStutterBatchFlushIff ∧
+  DecideWorkflowBatchTransitionExhaustive ∧
+  ShouldPollCaptureEndsIff
 
 @[qedup.proof of := V9ControllerCoordinatorFlowSafety]
 theorem v9_controller_coordinator_flow_safety_ok : V9ControllerCoordinatorFlowSafety :=
@@ -743,7 +849,12 @@ theorem v9_controller_coordinator_flow_safety_ok : V9ControllerCoordinatorFlowSa
    matches_reclaim_target_iff_ok,
    permits_workflow_resource_reclaimed_iff_ok,
    reconcile_dispatched_post_commit_action_exhaustive_ok,
-   host_slot_requires_launch_options_iff_ok⟩
+   host_slot_requires_launch_options_iff_ok,
+   classify_pending_workflow_cleanup_iff_ok,
+   classify_command_barrier_exhaustive_ok,
+   decide_stutter_batch_flush_iff_ok,
+   decide_workflow_batch_transition_exhaustive_ok,
+   should_poll_capture_ends_iff_ok⟩
 
 /-- Cold-start host-slot inventory completeness across `sandproof-controller-service`
 (`startup_inventory`) and `sandproof-node` (`linux::inventory`), proving exact admission
@@ -887,7 +998,8 @@ and maintenance non-self-wake invariants (`L3:KernelProved`, 0 external axioms).
     "unit:host_service::scheduler#scheduler_progress",
     "unit:host_service::scheduler#scheduler_drain_priority_and_non_starvation",
     "unit:host_service::scheduler#decide_worker_wake_exhaustive",
-    "unit:host_service::scheduler#maintenance_never_self_wakes"
+    "unit:host_service::scheduler#maintenance_never_self_wakes",
+    "unit:host_service::scheduler#decide_resume_candidate_scheduling_classified"
   ],
   stack := "pure_lean"]
 def V9HostSchedulerSafety : Prop :=
@@ -900,7 +1012,8 @@ def V9HostSchedulerSafety : Prop :=
   SchedulerProgress ∧
   SchedulerDrainPriorityAndNonStarvation ∧
   DecideWorkerWakeExhaustive ∧
-  MaintenanceNeverSelfWakes
+  MaintenanceNeverSelfWakes ∧
+  DecideResumeCandidateSchedulingClassified
 
 @[qedup.proof of := V9HostSchedulerSafety]
 theorem v9_host_scheduler_safety_ok : V9HostSchedulerSafety :=
@@ -913,10 +1026,12 @@ theorem v9_host_scheduler_safety_ok : V9HostSchedulerSafety :=
    scheduler_progress_ok,
    scheduler_drain_priority_and_non_starvation_ok,
    decide_worker_wake_exhaustive_ok,
-   maintenance_never_self_wakes_ok⟩
+   maintenance_never_self_wakes_ok,
+   decide_resume_candidate_scheduling_classified_ok⟩
 
-/-- `sandproof-node` fresh-empty prewarmed slot pool & template fast-create eligibility
-invariants (`L3:KernelProved`, 0 external axioms). -/
+/-- `sandproof-node` fresh-empty prewarmed slot pool, H-2 unlaunched-intent startup
+reclamation, template fast-create eligibility, and non-restore `Create` prepare-reclaim
+classification invariants (`L3:KernelProved`, 0 external axioms). -/
 @[qedup.property id := "v9_host_prewarm_pool_safety",
   uses := [
     "unit:host_node::prewarm_pool#prewarm_claim_exhaustive",
@@ -924,8 +1039,12 @@ invariants (`L3:KernelProved`, 0 external axioms). -/
     "unit:host_node::prewarm_pool#prewarm_rejects_stale_boot_or_epoch",
     "unit:host_node::prewarm_pool#prewarm_replenish_bounded_and_quiescent",
     "unit:host_node::prewarm_pool#prewarm_startup_reclaim_safety",
+    "unit:host_node::prewarm_pool#prewarm_startup_active_binding_overrides_intent",
     "unit:host_node::prewarm_pool#prewarm_and_durable_inventory_disjoint",
-    "unit:host_node::prewarm_pool#template_fast_create_eligibility_iff"
+    "unit:host_node::prewarm_pool#template_fast_create_eligibility_iff",
+    "unit:host_node::recovery#classify_create_prepare_reclaim_exhaustive",
+    "unit:host_node::recovery#classify_create_prepare_reclaim_never_stops_running_or_unknown",
+    "unit:host_node::recovery#fork_network_reclaim_state_allowed_iff"
   ],
   stack := "pure_lean"]
 def V9HostPrewarmPoolSafety : Prop :=
@@ -934,8 +1053,12 @@ def V9HostPrewarmPoolSafety : Prop :=
   PrewarmRejectsStaleBootOrEpoch ∧
   PrewarmReplenishBoundedAndQuiescent ∧
   PrewarmStartupReclaimSafety ∧
+  PrewarmStartupActiveBindingOverridesIntent ∧
   PrewarmAndDurableInventoryDisjoint ∧
-  TemplateFastCreateEligibilityIff
+  TemplateFastCreateEligibilityIff ∧
+  ClassifyCreatePrepareReclaimExhaustive ∧
+  ClassifyCreatePrepareReclaimNeverStopsRunningOrUnknown ∧
+  ForkNetworkReclaimStateAllowedIff
 
 @[qedup.proof of := V9HostPrewarmPoolSafety]
 theorem v9_host_prewarm_pool_safety_ok : V9HostPrewarmPoolSafety :=
@@ -944,8 +1067,12 @@ theorem v9_host_prewarm_pool_safety_ok : V9HostPrewarmPoolSafety :=
    prewarm_rejects_stale_boot_or_epoch_ok,
    prewarm_replenish_bounded_and_quiescent_ok,
    prewarm_startup_reclaim_safety_ok,
+   prewarm_startup_active_binding_overrides_intent_ok,
    prewarm_and_durable_inventory_disjoint_ok,
-   template_fast_create_eligibility_iff_ok⟩
+   template_fast_create_eligibility_iff_ok,
+   classify_create_prepare_reclaim_exhaustive_ok,
+   classify_create_prepare_reclaim_never_stops_running_or_unknown_ok,
+   fork_network_reclaim_state_allowed_iff_ok⟩
 
 /-- Top-level `sandbox_controller_core` dispatcher contracts (all 21 verified specs covering
 `request::handle`, `scheduler::handle_scheduler`, `effect::handle_effect`,
@@ -1025,8 +1152,8 @@ theorem v9_controller_core_steps_safety_ok : V9ControllerCoreStepsSafety :=
    handle_runtime_contract_proof⟩
 
 /-- M4 (#1351 S1+S2): Multi-tenant access & phase/capability non-interference (`AccessGate`,
-14 unique theorems + canonical `StateMachine.AuthorizedIff`) plus unbypassable
-`PLATFORM_DENY_IPV4` anti-SSRF floor (`NetworkPolicy`, 10 theorems). -/
+16 unique theorems + canonical `StateMachine.AuthorizedIff`) plus unbypassable
+`PLATFORM_DENY_IPV4` anti-SSRF floor (`NetworkPolicy`, 9 theorems). -/
 @[qedup.property id := "v9_access_gate_and_network_policy_safety",
   uses := [
     "unit:controller_core::access_gate#handle_file_write_rejects_non_running",
@@ -1043,7 +1170,9 @@ theorem v9_controller_core_steps_safety_ok : V9ControllerCoreStepsSafety :=
     "unit:controller_core::access_gate#handle_ingress_rejects_foreign_tenant",
     "unit:controller_core::access_gate#handle_exec_capability_iff",
     "unit:controller_core::access_gate#handle_ingress_capability_iff",
-    "unit:controller_core::access_gate#handle_egress_admits_iff_gate_and_policy",
+    "unit:controller_core::access_gate#handle_file_read_capability_iff",
+    "unit:controller_core::access_gate#handle_file_write_capability_iff",
+    "unit:controller_core::access_gate#egress_admission_gate_iff",
     "unit:controller_core::network_policy#ipv4_cidr_contains_invalid_prefix_false",
     "unit:controller_core::network_policy#ipv4_cidr_contains_uncanonical_network_false",
     "unit:controller_core::network_policy#ipv4_cidr_zero_prefix_matches_all",
@@ -1052,8 +1181,7 @@ theorem v9_controller_core_steps_safety_ok : V9ControllerCoreStepsSafety :=
     "unit:controller_core::network_policy#platform_protected_blocks_private_and_sibling_ranges",
     "unit:controller_core::network_policy#decide_ipv4_egress_platform_unbypassable",
     "unit:controller_core::network_policy#decide_ipv4_egress_exact_precedence",
-    "unit:controller_core::network_policy#decide_ipv4_egress_deny_all_empty",
-    "unit:controller_core::network_policy#network_policy_deny_all_always_false"
+    "unit:controller_core::network_policy#decide_ipv4_egress_deny_all_empty"
   ],
   stack := "pure_lean"]
 def V9AccessGateAndNetworkPolicySafety : Prop :=
@@ -1072,7 +1200,9 @@ def V9AccessGateAndNetworkPolicySafety : Prop :=
    HandleIngressRejectsForeignTenant ∧
    HandleExecCapabilityIff ∧
    HandleIngressCapabilityIff ∧
-   HandleEgressAdmitsIffGateAndPolicy) ∧
+   HandleFileReadCapabilityIff ∧
+   HandleFileWriteCapabilityIff ∧
+   EgressAdmissionGateIff) ∧
   -- S2: Anti-SSRF & unbypassable PLATFORM_DENY_IPV4 floor
   (Ipv4CidrContainsInvalidPrefixFalse ∧
    Ipv4CidrContainsUncanonicalNetworkFalse ∧
@@ -1082,8 +1212,7 @@ def V9AccessGateAndNetworkPolicySafety : Prop :=
    PlatformProtectedBlocksPrivateAndSiblingRanges ∧
    DecideIpv4EgressPlatformUnbypassable ∧
    DecideIpv4EgressExactPrecedence ∧
-   DecideIpv4EgressDenyAllEmpty ∧
-   NetworkPolicyDenyAllAlwaysFalse)
+   DecideIpv4EgressDenyAllEmpty)
 
 @[qedup.proof of := V9AccessGateAndNetworkPolicySafety]
 theorem v9_access_gate_and_network_policy_safety_ok : V9AccessGateAndNetworkPolicySafety :=
@@ -1101,7 +1230,9 @@ theorem v9_access_gate_and_network_policy_safety_ok : V9AccessGateAndNetworkPoli
     handle_ingress_rejects_foreign_tenant_ok,
     handle_exec_capability_iff_ok,
     handle_ingress_capability_iff_ok,
-    handle_egress_admits_iff_gate_and_policy_ok⟩,
+    handle_file_read_capability_iff_ok,
+    handle_file_write_capability_iff_ok,
+    egress_admission_gate_iff_ok⟩,
    ⟨ipv4_cidr_contains_invalid_prefix_false_ok,
     ipv4_cidr_contains_uncanonical_network_false_ok,
     ipv4_cidr_zero_prefix_matches_all_ok,
@@ -1110,8 +1241,7 @@ theorem v9_access_gate_and_network_policy_safety_ok : V9AccessGateAndNetworkPoli
     platform_protected_blocks_private_and_sibling_ranges_ok,
     decide_ipv4_egress_platform_unbypassable_ok,
     decide_ipv4_egress_exact_precedence_ok,
-    decide_ipv4_egress_deny_all_empty_ok,
-    network_policy_deny_all_always_false_ok⟩⟩
+    decide_ipv4_egress_deny_all_empty_ok⟩⟩
 
 /-- M4 (#1351 S3+S4): Dual-layer firewall IR compiler soundness / anti-IPv6-bypass / root forward
 anti-spoof / disjoint CGNAT `/30` subnets (`EgressFirewall`, 11 theorems), non-root `jailer` launch &
@@ -1139,7 +1269,12 @@ MMDS SHA-512 auth & jail witness guards (`JailerPolicy`, 6 theorems), M1 anti-Sy
     "unit:protocol::lifecycle#promote_diff_entry_exhaustive",
     "unit:protocol::lifecycle#promote_diff_forbids_symlink_escape",
     "unit:protocol::lifecycle#promote_diff_quota_monotone",
-    "prop:host_runtime_safety#v9_host_runtime_safety",
+    "prop:external_bridge_equiv#sr_ipv4_cidr_contains_bridge_equiv",
+    "prop:external_bridge_equiv#sr_platform_deny_ipv4_bridge_equiv",
+    "prop:external_bridge_equiv#sr_platform_protected_ipv4_bridge_equiv",
+    "unit:guest_service::session_auth#decide_guest_activation_identity_exhaustive",
+    "unit:guest_service::session_auth#decide_guest_activation_identity_rejects_stale_or_template_seal",
+    "prop:host_runtime_safety#v9_host_runtime_isolation_safety",
     "prop:mode2_branchd_isolation_safety#mode2_branchd_isolation_safety"
   ],
   stack := "pure_lean"]
@@ -1163,11 +1298,16 @@ def V9EgressAndJailerSafety : Prop :=
    DecideMmdsAuthConfigUnnetworkedForbidsOrphanHash ∧
    AcceptsJailWitnessForbidsRootOrGroupWorldBits ∧
    AcceptsJailWitnessRecordIff) ∧
-  -- Existing security foundations (M1 anti-SyncJack, V6 bundle/stop identity, Mode 2 isolation)
+  -- Existing security foundations (M1 anti-SyncJack, Sr*Ipv4* bridges, Guest activation auth, V6 tamper/Merkle/stop identity, Mode 2 isolation)
   (PromoteDiffEntryExhaustive ∧
    PromoteDiffForbidsSymlinkEscape ∧
    PromoteDiffQuotaMonotone ∧
-   V9HostRuntimeSafety ∧
+   SrIpv4CidrContainsBridgeEquiv ∧
+   SrPlatformDenyIpv4BridgeEquiv ∧
+   SrPlatformProtectedIpv4BridgeEquiv ∧
+   DecideGuestActivationIdentityExhaustive ∧
+   DecideGuestActivationIdentityRejectsStaleOrTemplateSeal ∧
+   V9HostRuntimeIsolationSafety ∧
    Mode2BranchdIsolationSafety)
 
 @[qedup.proof of := V9EgressAndJailerSafety]
@@ -1192,7 +1332,12 @@ theorem v9_egress_and_jailer_safety_ok : V9EgressAndJailerSafety :=
    ⟨promote_diff_entry_exhaustive_ok,
     promote_diff_forbids_symlink_escape_ok,
     promote_diff_quota_monotone_ok,
-    v9_host_runtime_safety_ok,
+    sr_ipv4_cidr_contains_bridge_equiv,
+    sr_platform_deny_ipv4_bridge_equiv,
+    sr_platform_protected_ipv4_bridge_equiv,
+    decide_guest_activation_identity_exhaustive_ok,
+    decide_guest_activation_identity_rejects_stale_or_template_seal_ok,
+    v9_host_runtime_isolation_safety_ok,
     mode2_branchd_isolation_safety_ok⟩⟩
 
 /-- M3 idle $0 safe auto-pause (`sandproof_host_service::data_gateway::activity`) and
@@ -1237,26 +1382,78 @@ theorem v9_idle_auto_pause_and_auto_resume_safety_ok : V9IdleAutoPauseAndAutoRes
    unloading_waits_before_resume_ok,
    session_phase_to_auto_resume_kind_exhaustive_ok⟩
 
+/-- Cross-crate lifecycle/protocol external bridge equivalences (5 properties in Class 1;
+the 3 `Sr*Ipv4*` firewall bridges live in Class 2 `V9EgressAndJailerSafety`). -/
+@[qedup.property id := "v9_external_bridge_persistence_safety",
+  uses := [
+    "prop:external_bridge_equiv#effect_id_command_bridge_equiv",
+    "prop:external_bridge_equiv#incarnation_id_checked_next_bridge_equiv",
+    "prop:external_bridge_equiv#capture_handoff_commit_bridge_spec",
+    "prop:external_bridge_equiv#capture_handoff_may_stop_original_bridge_spec",
+    "prop:external_bridge_equiv#unload_outcome_continued_bridge_spec"
+  ],
+  stack := "pure_lean"]
+def V9ExternalBridgePersistenceSafety : Prop :=
+  EffectIdCommandBridgeEquiv ∧
+  IncarnationIdCheckedNextBridgeEquiv ∧
+  CaptureHandoffCommitBridgeSpec ∧
+  CaptureHandoffMayStopOriginalBridgeSpec ∧
+  UnloadOutcomeContinuedBridgeSpec
+
+@[qedup.proof of := V9ExternalBridgePersistenceSafety]
+theorem v9_external_bridge_persistence_safety_ok : V9ExternalBridgePersistenceSafety :=
+  ⟨effect_id_command_bridge_equiv,
+   incarnation_id_checked_next_bridge_equiv,
+   capture_handoff_commit_bridge_spec,
+   capture_handoff_may_stop_original_bridge_spec,
+   unload_outcome_continued_bridge_spec⟩
+
+/-- PR-7 + PR-8 Phase-2 decouplings bundle uniting `StutteringCoalescingMaster` and
+`ConsolidatedPrepareIntentCleanupCompleteness` (PR-6 `FastCommitLazyReclaimMaster` is included
+once inside `CrossServiceFastCommitUnloadConvergence` in `CrossServiceLivenessMaster`).
+(`L3:KernelProved`, 0 external axioms). -/
+@[qedup.property id := "v9_phase2_decouplings_bundle",
+  uses := [
+    "prop:stuttering_coalescing::stuttering_coalescing#stuttering_coalescing_master",
+    "prop:consolidated_prepare_intent::consolidated_prepare_intent#consolidated_prepare_intent_cleanup_completeness",
+    "prop:pause_dispatch_alignment#begin_pause_enqueued_commands_covered"
+  ],
+  stack := "pure_lean"]
+def V9Phase2DecouplingsBundle : Prop :=
+  StutteringCoalescingMaster ∧
+  ConsolidatedPrepareIntentCleanupCompleteness ∧
+  BeginPauseEnqueuedCommandsCovered
+
+@[qedup.proof of := V9Phase2DecouplingsBundle]
+theorem v9_phase2_decouplings_bundle_ok : V9Phase2DecouplingsBundle :=
+  ⟨stuttering_coalescing_master_ok,
+   consolidated_prepare_intent_cleanup_completeness_ok,
+   begin_pause_enqueued_commands_covered_ok⟩
+
 /-- Safety Class 1: Crash-Safe Lifecycle Persistence (`L3:KernelProved`, 0 external axioms).
-Assembles `LifecycleKernel` (`LC-G1..G4`, bounded transition-state liveness & convergence),
-M1–M3 counterexample rejections, `SystemRefinement`, `CrossServiceLiveness`, and all
-verified center/protocol/controller/runtime/host lifecycle persistence modules (31 `uses`
-entries, within Lean 4.31's 32-element literal limit; each property conjoined once). -/
+Assembles `LifecycleKernel` (`LC-G4`, bounded transition-state liveness & convergence;
+`LC-G1..G3` live once in `V9PauseContinueSafety`, `V9ResumeLineageSafety`, and
+`V9MaterialRetentionSafety`), `SystemRefinement` (including `V9RefinementLazyReclaimConvergence`),
+`CrossServiceLiveness` (including `CrossServiceFastCommitUnloadConvergence` and
+`FastCommitLazyReclaimMaster`), `V9HostRuntimePersistenceSafety`,
+`V9ExternalBridgePersistenceSafety`, `V9Phase2DecouplingsBundle`, and all verified
+center/protocol/controller/runtime/host lifecycle persistence modules (32 `uses` entries, within
+Lean 4.31's 32-element literal limit; each property conjoined once). -/
 @[qedup.property id := "v9_crash_safe_lifecycle_persistence",
   uses := [
     "model:lifecycle_kernel#lc_bounded_convergence_step",
     "model:lifecycle_kernel#lc_bounded_convergence",
     "prop:pause_continue_safety#v9_pause_continue_safety",
-    "prop:pause_continue_safety#v9_counterexample_m1_rejected",
     "prop:resume_lineage_safety#v9_resume_lineage_safety",
-    "prop:resume_lineage_safety#v9_counterexample_m2_rejected",
     "prop:material_retention_safety#v9_material_retention_safety",
-    "prop:material_retention_safety#v9_counterexample_m3_rejected",
     "prop:material_retention_safety#v9_lc_g4_historical_unload_preserves_active_connection",
     "prop:system_refinement#v9_refinement_abstraction_sound",
     "prop:system_refinement#v9_refinement_core_step_simulates_kernel",
     "prop:system_refinement#v9_refinement_core_trace_safety",
+    "prop:system_refinement#v9_refinement_lazy_reclaim_convergence",
     "prop:cross_service_liveness::cross_service_liveness#cross_service_liveness_master",
+    "prop:host_runtime_safety#v9_host_runtime_persistence_safety",
+    "prop:system_composition_v9#v9_external_bridge_persistence_safety",
     "prop:system_composition_v9#v9_center_validity_safety",
     "prop:system_composition_v9#v9_center_lifecycle_state_safety",
     "prop:system_composition_v9#v9_center_service_dispatch_safety",
@@ -1274,25 +1471,25 @@ entries, within Lean 4.31's 32-element literal limit; each property conjoined on
     "prop:system_composition_v9#v9_runtime_retirement_safety",
     "prop:system_composition_v9#v9_host_scheduler_safety",
     "prop:system_composition_v9#v9_host_prewarm_pool_safety",
-    "prop:system_composition_v9#v9_idle_auto_pause_and_auto_resume_safety"
+    "prop:system_composition_v9#v9_idle_auto_pause_and_auto_resume_safety",
+    "prop:system_composition_v9#v9_phase2_decouplings_bundle"
   ],
   stack := "pure_lean"]
 def V9CrashSafeLifecyclePersistence : Prop :=
-  (LC_G1_StateContinuity ∧ LC_G2_UniqueExecution ∧ LC_G3_SafeMaterialRetention ∧
-   LC_G4_DestroyAbsorbingAndMonotone ∧
+  (LC_G4_DestroyAbsorbingAndMonotone ∧
    LC_Liveness_PausingExitsInOneStep ∧ LC_Liveness_PausedCanResume ∧
    LC_BoundedConvergenceStep ∧ LC_BoundedConvergence) ∧
   V9PauseContinueSafety ∧
-  V9CounterexampleM1Rejected ∧
   V9ResumeLineageSafety ∧
-  V9CounterexampleM2Rejected ∧
   V9MaterialRetentionSafety ∧
-  V9CounterexampleM3Rejected ∧
   V9LcG4HistoricalUnloadPreservesActiveConnection ∧
   V9RefinementAbstractionSound ∧
   V9RefinementCoreStepSimulatesKernel ∧
   V9RefinementCoreTraceSafety ∧
+  V9RefinementLazyReclaimConvergence ∧
   CrossServiceLivenessMaster ∧
+  V9HostRuntimePersistenceSafety ∧
+  V9ExternalBridgePersistenceSafety ∧
   V9CenterValiditySafety ∧
   V9CenterLifecycleStateSafety ∧
   V9CenterServiceDispatchSafety ∧
@@ -1310,25 +1507,25 @@ def V9CrashSafeLifecyclePersistence : Prop :=
   V9RuntimeRetirementSafety ∧
   V9HostSchedulerSafety ∧
   V9HostPrewarmPoolSafety ∧
-  V9IdleAutoPauseAndAutoResumeSafety
+  V9IdleAutoPauseAndAutoResumeSafety ∧
+  V9Phase2DecouplingsBundle
 
 @[qedup.proof of := V9CrashSafeLifecyclePersistence]
 theorem v9_crash_safe_lifecycle_persistence_ok : V9CrashSafeLifecyclePersistence :=
-  ⟨⟨lc_g1_state_continuity_ok, lc_g2_unique_execution_ok, lc_g3_safe_material_retention_ok,
-    lc_g4_destroy_absorbing_and_monotone_ok,
+  ⟨⟨lc_g4_destroy_absorbing_and_monotone_ok,
     lc_liveness_pausing_exits_in_one_step_ok, lc_liveness_paused_can_resume_ok,
     lc_bounded_convergence_step_ok, lc_bounded_convergence_ok⟩,
    v9_pause_continue_safety_ok,
-   v9_counterexample_m1_rejected_ok,
    v9_resume_lineage_safety_ok,
-   v9_counterexample_m2_rejected_ok,
    v9_material_retention_safety_ok,
-   v9_counterexample_m3_rejected_ok,
    v9_lc_g4_historical_unload_preserves_active_connection_ok,
    v9_refinement_abstraction_sound_ok,
    v9_refinement_core_step_simulates_kernel_ok,
    v9_refinement_core_trace_safety_ok,
+   v9_refinement_lazy_reclaim_convergence_ok,
    cross_service_liveness_master_ok,
+   v9_host_runtime_persistence_safety_ok,
+   v9_external_bridge_persistence_safety_ok,
    v9_center_validity_safety_ok,
    v9_center_lifecycle_state_safety_ok,
    v9_center_service_dispatch_safety_ok,
@@ -1346,13 +1543,14 @@ theorem v9_crash_safe_lifecycle_persistence_ok : V9CrashSafeLifecyclePersistence
    v9_runtime_retirement_safety_ok,
    v9_host_scheduler_safety_ok,
    v9_host_prewarm_pool_safety_ok,
-   v9_idle_auto_pause_and_auto_resume_safety_ok⟩
+   v9_idle_auto_pause_and_auto_resume_safety_ok,
+   v9_phase2_decouplings_bundle_ok⟩
 
 /-- Safety Class 2: Isolation and Access Containment (`L3:KernelProved`, 0 external axioms).
 Assembles multi-tenant `AccessGate` (14 unique specs) + canonical `StateMachine.AuthorizedIff`,
-anti-SSRF `NetworkPolicy` (10), dual-layer `EgressFirewall` (11), non-root `JailerPolicy` (6),
-anti-SyncJack `PromoteDiff` (3), `V9HostRuntimeSafety`, and `Mode2BranchdIsolationSafety`
-(each property conjoined once). -/
+anti-SSRF `NetworkPolicy` (9), dual-layer `EgressFirewall` (11), non-root `JailerPolicy` (6),
+anti-SyncJack `PromoteDiff` (3), 3 `Sr*Ipv4*` firewall bridges, `V9HostRuntimeIsolationSafety`,
+and `Mode2BranchdIsolationSafety` (each property conjoined once). -/
 @[qedup.property id := "v9_isolation_and_access_containment",
   uses := [
     "prop:system_composition_v9#v9_access_gate_and_network_policy_safety",

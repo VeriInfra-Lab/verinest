@@ -33,7 +33,7 @@ class PrewarmAndTemplateConfigTests(unittest.TestCase):
     def test_host_native_keys_include_prewarm_and_template_snapshot(self):
         self.assertIn("template_snapshot_dir", HOST_NATIVE_KEYS)
         self.assertIn("prewarm_pool_size", HOST_NATIVE_KEYS)
-        self.assertEqual(MAX_PREWARM_POOL_SIZE, 32)
+        self.assertEqual(MAX_PREWARM_POOL_SIZE, 256)
 
     def test_enable_memory_diff_and_prewarm_defaults_with_template_snapshot_dir(self):
         with tempfile.TemporaryDirectory(dir="/tmp", prefix="vn-m2-") as tmp:
@@ -161,7 +161,7 @@ class PrewarmAndTemplateConfigTests(unittest.TestCase):
         self.assertNotIn("prewarm_template", _collect_init_kwargs(args_up_default))
 
     def test_init_persists_prewarm_template_and_defaults_from_snapshot_dir(self):
-        with tempfile.TemporaryDirectory(dir="/tmp", prefix="vn-init-pw-") as tmp:
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="vnpw-") as tmp:
             tmp_path = Path(tmp)
             tpl_dir = tmp_path / "tpl"
             tpl_dir.mkdir()

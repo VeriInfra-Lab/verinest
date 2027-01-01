@@ -30,6 +30,7 @@ fn request() -> AcceptedLifecycleIntent {
             operation: LifecycleOperation::Create {
                 create: wire::binding(),
                 target_incarnation: 1.try_into().unwrap(),
+                fork_source: None,
             },
         },
     }

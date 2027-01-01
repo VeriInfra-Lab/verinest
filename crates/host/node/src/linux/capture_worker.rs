@@ -30,7 +30,7 @@ mod handshake;
 
 #[path = "capture_worker_completion.rs"]
 mod completion;
-pub(super) use completion::read_completion;
+pub(super) use completion::{read_completion, read_completion_synced};
 
 pub const CAPTURE_WORKER_INPUT_BYTES: usize = 1_048_576;
 pub const CAPTURE_WORKER_OUTPUT_BYTES: usize = 4096;
@@ -185,6 +185,16 @@ impl PreparedCaptureWorker {
 
 // Private pipe format. Its expected hash is bound to the original journal
 // before release; deserializing this object is not an execution permission.
+/// Verified read-only kernel `(FileStamp, sha256)` carried inside the
+/// digest-bound `CaptureWorkerJob` so the cold worker avoids rereading the
+/// 45 MiB kernel when `fstat` matches exactly (fail-closed fallback otherwise).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct VerifiedKernelDigest {
+    pub(super) stamp: sandbox_runtime::FileStamp,
+    pub(super) sha256: [u8; 32],
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CaptureWorkerJob {
@@ -201,6 +211,8 @@ pub(super) struct CaptureWorkerJob {
     pub(super) layout_parent: PathBuf,
     pub(super) layout_binding: ContentDigest,
     pub(super) material_project: sandbox_runtime::MaterialProjectSettings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) verified_kernel: Option<VerifiedKernelDigest>,
     #[cfg(debug_assertions)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) measurement_gate: Option<PathBuf>,
@@ -219,11 +231,25 @@ pub(super) enum CaptureWorkerOutcome {
     Failed,
 }
 
+/// Sub-step timings returned inside `CaptureWorkerReply` so the parent process
+/// can emit `SANDPROOF_TIMING_LOG=1` metrics without polluting worker `stderr`.
+#[allow(clippy::struct_field_names)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CaptureWorkerTimings {
+    pub(super) check_source_us: u64,
+    pub(super) capture_us: u64,
+    pub(super) post_check_us: u64,
+    pub(super) persist_us: u64,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CaptureWorkerSuccess {
     pub(super) manifest_digest: ContentDigest,
     pub(super) handoff: Option<Box<LiveCaptureHandoff>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) timings: Option<CaptureWorkerTimings>,
 }
 pub(super) fn api_context(
     action: &WorkAction<core::EffectId>,
@@ -345,6 +371,10 @@ impl CaptureWorkerJob {
 
     fn execute(&self, job_digest: ContentDigest) -> NodeResult<CaptureWorkerSuccess> {
         self.validate_job()?;
+        // Defer background Merkle leaf persistence to the long-lived parent
+        // process so a short-lived capture-worker never kills the writer thread
+        // mid-write or emits stderr warnings that fail strict reply checks.
+        sandbox_runtime::snapshot_store::set_merkle_leaf_persist_deferred(true);
         let provider = ProtectedHostEpochSource::at(self.bootstrap_path.clone())?;
         let inputs = crate::host_epoch::Inputs {
             namespace: &self.namespace,
@@ -375,7 +405,9 @@ impl CaptureWorkerJob {
             return Err("capture worker layout differs".into());
         }
         let original = crate::source_observation::expected_source(&self.source)?;
+        let t_check = Instant::now();
         self.check_source(&runtime, &original, &allowed)?;
+        let check_source_us = u64::try_from(t_check.elapsed().as_micros()).unwrap_or(u64::MAX);
         let paused = match runtime
             .observe_original_pause_state(self.full.pause.source_resource.id.as_str(), &original)?
         {
@@ -384,6 +416,7 @@ impl CaptureWorkerJob {
                 return Err("capture worker original source not paused".into());
             }
         };
+        let t_capture = Instant::now();
         let captured = self.capture_original(
             &runtime,
             &layout,
@@ -396,8 +429,11 @@ impl CaptureWorkerJob {
             },
             job_digest,
         )?;
+        let capture_us = u64::try_from(t_capture.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let t_post = Instant::now();
         self.check_source(&runtime, &original, &allowed)?;
         provider.observe_original(&self.source.node, &self.source.host_bootstrap, inputs)?;
+        let post_check_us = u64::try_from(t_post.elapsed().as_micros()).unwrap_or(u64::MAX);
         let manifest = ContentDigest::from_sha256(captured.stored().manifest_sha256());
         let material_bytes = captured
             .stored()
@@ -406,7 +442,9 @@ impl CaptureWorkerJob {
             .iter()
             .try_fold(0_u64, |n, f| n.checked_add(f.length))
             .ok_or("completed Full material length overflow")?;
+        let t_persist = Instant::now();
         self.persist_completion(&layout, job_digest, manifest, material_bytes)?;
+        let persist_us = u64::try_from(t_persist.elapsed().as_micros()).unwrap_or(u64::MAX);
         Ok(CaptureWorkerSuccess {
             manifest_digest: manifest,
             // A durable completion still needs to be reconciled if metadata
@@ -417,6 +455,12 @@ impl CaptureWorkerJob {
                 .live_capture_handoff()
                 .ok()
                 .map(Box::new),
+            timings: Some(CaptureWorkerTimings {
+                check_source_us,
+                capture_us,
+                post_check_us,
+                persist_us,
+            }),
         })
     }
     fn capture_original(
@@ -509,10 +553,11 @@ impl CaptureWorkerJob {
     ) -> NodeResult<()> {
         let id = self.full.pause.source_resource.id.as_str();
         runtime.verify_original_cpu_domain(id, original, allowed)?;
-        let measured = runtime.observe_original_configuration(
+        let measured = runtime.observe_original_configuration_with_kernel_hint(
             id,
             original,
             crate::source_observation::runtime_limits(&self.source.limits)?,
+            self.verified_kernel.as_ref().map(|v| (&v.stamp, &v.sha256)),
         )?;
         if measured.resource_id() != id || measured.source() != original {
             return Err("capture worker measured a different source".into());
@@ -573,6 +618,7 @@ mod tests {
             outcome: CaptureWorkerOutcome::Captured(CaptureWorkerSuccess {
                 manifest_digest: manifest,
                 handoff: None,
+                timings: None,
             }),
         };
         let output = std::process::Output {
@@ -636,6 +682,7 @@ mod tests {
             outcome: CaptureWorkerOutcome::Captured(CaptureWorkerSuccess {
                 manifest_digest: manifest,
                 handoff: Some(Box::new(handoff)),
+                timings: None,
             }),
         };
         let mut stdout = serde_json::to_vec(&reply).unwrap();
@@ -659,6 +706,7 @@ mod tests {
             outcome: CaptureWorkerOutcome::Captured(CaptureWorkerSuccess {
                 manifest_digest: ContentDigest::from_sha256([2; 32]),
                 handoff: None,
+                timings: None,
             }),
         };
         let bytes = serde_json::to_vec(&reply).unwrap();

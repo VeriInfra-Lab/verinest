@@ -177,6 +177,10 @@ fn maintenance_config() -> MaintenanceConfig {
     policy.max_tail_inputs = 8;
     policy.max_tail_bytes = 64 * 1024;
     policy.prune_batch_rows = 3;
+    if let Some(cap) = policy.capacity.as_mut() {
+        cap.max_transaction_inputs = 4;
+        cap.max_transaction_bytes = 32 * 1024;
+    }
     policy
 }
 
@@ -317,6 +321,12 @@ fn production_tick_waits_for_body_and_unknown_relay_then_removes_local_tracking(
             .unwrap();
         if unknown {
             permit.drain.mark_unknown();
+            host.sandbox(core::SandboxId(1))
+                .unwrap()
+                .0
+                .lock()
+                .unwrap()
+                .gate_observation = Some(false);
         }
         port.kill("1", &old.sandbox_id).unwrap();
         let report = port.application().maintain().unwrap();

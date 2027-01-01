@@ -3,7 +3,7 @@ use super::{
     AdmissionError, ApplicationError, BTreeSet, ConnectCommand, ControllerApplication,
     ControllerHost, CreateAdmission, CreateCommand, CreateOptions, ExpiryReport, FaultContext,
     FaultRecord, FaultStage, Inner, InstanceDetail, InstanceInfo, InstancePage, JournalError,
-    ListSelection, NeverCrash, Session, core, data_credentials, finish_accepted_kill,
+    ListSelection, Session, core, data_credentials, finish_accepted_kill,
     finish_admitted_create_timed, map_admission, map_journal, map_unknown_application,
     map_unknown_journal, next_operation, next_sandbox, recover_locked, release_reclaimed_slots,
     sandbox_id, tenant_id, token,
@@ -21,7 +21,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
     /// # Errors
     /// Shared storage, replay, or commit failures stop the scan.
     pub fn expire_due_report(&self) -> Result<ExpiryReport, ApplicationError> {
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         let now = self.clock.now_ms()?;
         let due = inner.journal.due_lifetimes(now).map_err(map_admission)?;
         let mut report = ExpiryReport::default();
@@ -34,9 +34,10 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 }
                 Err(error) => return Err(error),
             };
-            let accepted = inner
-                .journal
-                .accept_expiry(sandbox, operation, now, &mut NeverCrash);
+            let accepted =
+                inner
+                    .journal
+                    .accept_expiry(sandbox, operation, now, &mut self.crash_injector());
             if accepted.is_ok()
                 || matches!(
                     accepted,
@@ -59,7 +60,13 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 }
                 Err(error) => return Err(map_admission(error)),
             }
-            let Inner { journal, host, .. } = &mut *inner;
+            if inner.active_sandboxes.contains(&sandbox) {
+                // H-14: durable expiry intent and data revocation are persisted;
+                // never invoke host.execute concurrently with an active executor.
+                report.unresolved_sandboxes += 1;
+                continue;
+            }
+            let Inner { journal, host, .. } = &mut inner;
             match finish_accepted_kill(journal, sandbox, operation, &mut |action| {
                 host.execute(action)
             })
@@ -88,7 +95,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
 
     pub(super) fn session(
         &self,
-        inner: &Inner<H>,
+        inner: &Inner<'_, H>,
         tenant: core::TenantId,
         sandbox: core::SandboxId,
     ) -> Result<Session, ApplicationError> {
@@ -141,7 +148,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
 
     pub(super) fn info(
         &self,
-        inner: &Inner<H>,
+        inner: &Inner<'_, H>,
         tenant: core::TenantId,
         sandbox: core::SandboxId,
     ) -> Result<InstanceInfo, ApplicationError> {
@@ -187,7 +194,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
     // Shared production kill path for validation and user destruction.
     pub(super) fn kill_locked(
         &self,
-        inner: &mut Inner<H>,
+        inner: &mut Inner<'_, H>,
         tenant: core::TenantId,
         sandbox: core::SandboxId,
     ) -> Result<(), ApplicationError> {
@@ -211,6 +218,10 @@ impl<H: ControllerHost> ControllerApplication<H> {
             // Reuse the already accepted kill. Observation may complete a
             // lost receipt, but it cannot allocate a new operation or VM.
             inner.revoke_data(sandbox);
+            if inner.active_sandboxes.contains(&sandbox) {
+                // H-14: an active executor owns physical work for this sandbox.
+                return Err(ApplicationError::OutcomeUnknown);
+            }
             recover_locked(inner, Some(sandbox), self.clock.as_ref())
                 .map_err(|error| map_unknown_application(error, FaultStage::Recovery, context))?;
             let recovered = inner
@@ -245,7 +256,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 sandbox,
                 operation,
             })),
-            &mut NeverCrash,
+            &mut self.crash_injector(),
         );
         // Close only this sandbox's existing routes after durable acceptance.
         // A commit-uncertain result also closes them conservatively, without
@@ -257,6 +268,11 @@ impl<H: ControllerHost> ControllerApplication<H> {
             FaultRecord::journal(FaultStage::KillWorkflow, &error, context).emit();
             map_journal(error)
         })?;
+        if inner.active_sandboxes.contains(&sandbox) {
+            // H-14: durable Kill intent and revocation are persisted; let the
+            // active executor drive physical teardown without concurrent host.execute.
+            return Err(ApplicationError::OutcomeUnknown);
+        }
         let Inner { journal, host, .. } = &mut *inner;
         let world = journal
             .world()
@@ -281,9 +297,13 @@ impl<H: ControllerHost> ControllerApplication<H> {
         Ok(())
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "102/100 lines on Linux cfg; keeps crash-hook plumbing explicit in single-lock create path"
+    )]
     pub(super) fn create_locked(
         &self,
-        inner: &mut Inner<H>,
+        inner: &mut Inner<'_, H>,
         tenant: core::TenantId,
         options: &CreateOptions,
         policy: core::NetworkPolicy,
@@ -336,19 +356,21 @@ impl<H: ControllerHost> ControllerApplication<H> {
                     .ok_or(ApplicationError::Invalid)?
                     .compute_limits,
                 id,
-                &mut NeverCrash,
+                &mut self.crash_injector(),
             )
         } else if let Some(catalog) = &self.templates {
             inner.journal.admit_template_create(
                 create_request,
                 admission,
                 catalog.compute_limits,
-                &mut NeverCrash,
+                &mut self.crash_injector(),
             )
         } else {
-            inner
-                .journal
-                .admit_create_with_options(create_request, admission, &mut NeverCrash)
+            inner.journal.admit_create_with_options(
+                create_request,
+                admission,
+                &mut self.crash_injector(),
+            )
         }
         .map_err(map_admission)?;
         let context = FaultContext::instance(sandbox, Some(core::OperationId(1)));
@@ -369,7 +391,12 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .host
             .put_bound_launch_config(sandbox, 1, &secret, options)
             .map_err(|error| map_unknown_application(error, FaultStage::PutCredential, context))?;
-        data_credentials::register_original(&mut inner.journal, sandbox, &secret)?;
+        data_credentials::register_original(
+            &mut inner.journal,
+            sandbox,
+            &secret,
+            &mut self.crash_injector(),
+        )?;
         let Inner { journal, host, .. } = &mut *inner;
         finish_admitted_create_timed(
             journal,
@@ -414,7 +441,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         }
         let timeout =
             u64::try_from(request.timeout.unwrap_or(300)).map_err(|_| ApplicationError::Invalid)?;
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         let options = CreateOptions {
             env_vars: request.env_vars.unwrap_or_default(),
             metadata: request.metadata.unwrap_or_default(),
@@ -437,7 +464,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         request: ConnectCommand,
     ) -> Result<Session, ApplicationError> {
         let tenant = tenant_id(tenant)?;
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         let sandbox = sandbox_id(&inner.journal, external)?;
         let timeout = request
             .timeout
@@ -460,7 +487,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
     /// Invalid/unauthorized input is refused; uncertain accepted work remains unknown.
     pub fn get(&self, tenant: &str, external: &str) -> Result<InstanceDetail, ApplicationError> {
         let tenant = tenant_id(tenant)?;
-        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         let sandbox = sandbox_id(&inner.journal, external)?;
         // Authorize owner, Running state and lifetime before reading a token.
         let info = self.info(&inner, tenant, sandbox)?;
@@ -510,7 +537,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
     ) -> Result<InstancePage, ApplicationError> {
         let tenant = tenant_id(tenant)?;
         let selection = query.validate()?;
-        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         let world = inner.journal.world().map_err(map_journal)?;
         let private = inner
             .journal
@@ -538,8 +565,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
     pub fn kill(&self, tenant: &str, external: &str) -> Result<(), ApplicationError> {
         let tenant = tenant_id(tenant)?;
         let mut inner = self
-            .inner
-            .lock()
+            .lock_exclusive()
             .map_err(|_| ApplicationError::OutcomeUnknown)?;
         // A repeated request may refer to a kill that was already accepted.
         // If its durable identity/state cannot be inspected, do not return a
@@ -560,7 +586,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         seconds: i64,
     ) -> Result<(), ApplicationError> {
         let tenant = tenant_id(tenant)?;
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         let sandbox = sandbox_id(&inner.journal, external)?;
         let now = self.clock.now_ms()?;
         let updated =

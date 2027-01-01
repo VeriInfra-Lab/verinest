@@ -286,6 +286,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
+name = "fiemap"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5df22ec34db45457baae5bc0f70f622adbf7aa2408e102fc94409ac47586e7bd"
+dependencies = [
+ "bitflags",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -948,6 +957,7 @@ dependencies = [
 name = "sandbox-runtime"
 version = "0.1.0"
 dependencies = [
+ "fiemap",
  "rustix",
  "sandbox-controller-core",
  "sandproof-protocol",

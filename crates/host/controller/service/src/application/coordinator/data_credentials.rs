@@ -5,7 +5,7 @@ use super::{
     map_unknown_journal, same_secret,
 };
 use crate::application::fault::FaultKind;
-use crate::{ControllerJournal, NeverCrash};
+use crate::{ControllerJournal, CrashInjector};
 use sandbox_controller_core as core;
 use sha2::{Digest, Sha256};
 
@@ -23,6 +23,7 @@ pub(super) fn register_original(
     journal: &mut ControllerJournal,
     sandbox: core::SandboxId,
     token: &str,
+    crashes: &mut impl CrashInjector,
 ) -> Result<(), ApplicationError> {
     let context = FaultContext::instance(sandbox, Some(core::OperationId(1)));
     let generation = journal
@@ -38,13 +39,13 @@ pub(super) fn register_original(
             digest(token).map_err(|error| {
                 super::map_unknown_application(error, FaultStage::CredentialRegistration, context)
             })?,
-            &mut NeverCrash,
+            crashes,
         )
         .map_err(|error| map_unknown_journal(error, FaultStage::CredentialRegistration, context))
 }
 
 pub(super) fn verify_target<H: ControllerHost>(
-    inner: &Inner<H>,
+    inner: &Inner<'_, H>,
     sandbox: core::SandboxId,
     generation: core::Generation,
 ) -> Result<String, ApplicationError> {

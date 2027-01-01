@@ -1,4 +1,5 @@
 use super::*;
+use crate::NeverCrash;
 use crate::application::DataLease;
 use crate::application::branching::{BranchAccessSelector, BranchBatchIdentity, BranchTarget};
 use crate::application::coordinator::branching::BranchPins;
@@ -138,15 +139,13 @@ fn h1_admit_pausing_revokes_data_and_spawn_data_relay_rejects_pausing_immediatel
 
     // Block advance_current_workflow at acquire_sandbox so prepare_unload_drain does NOT run yet;
     // admit_lifecycle_frozen_full_capture alone must revoke existing permits when committing Pausing.
-    app.inner
-        .lock()
+    app.lock_exclusive()
         .unwrap()
         .active_sandboxes
         .insert(local.sandbox);
     let res = app.advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node);
     assert_eq!(res, Err(ApplicationError::Busy));
-    app.inner
-        .lock()
+    app.lock_exclusive()
         .unwrap()
         .active_sandboxes
         .remove(&local.sandbox);
@@ -188,19 +187,17 @@ fn h2_mode1_prepare_unload_drain_fails_closed_when_phase_mutates_across_host_che
         running_app_with_state(&dir.path().join("db"), Arc::clone(&state));
     let unload = prepare_unload_state(&app, &state, &create);
 
-    app.inner
-        .lock()
+    app.lock_exclusive()
         .unwrap()
         .active_sandboxes
         .insert(local.sandbox);
     let _ = app.advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node);
-    app.inner
-        .lock()
+    app.lock_exclusive()
         .unwrap()
         .active_sandboxes
         .remove(&local.sandbox);
     assert!(
-        app.inner.lock().unwrap().branch_data_pins.is_empty(),
+        app.lock_exclusive().unwrap().branch_data_pins.is_empty(),
         "Mode 1 test must have no branch_data_pins"
     );
 
@@ -208,7 +205,7 @@ fn h2_mode1_prepare_unload_drain_fails_closed_when_phase_mutates_across_host_che
     let app_hook = Arc::clone(&app_arc);
     let sandbox = local.sandbox;
     state.lock().unwrap().data_gate_drained_hook = Some(Box::new(move |_| {
-        let mut inner = app_hook.inner.lock().unwrap();
+        let mut inner = app_hook.lock_exclusive().unwrap();
         let world = inner.journal.world().unwrap();
         let next_op = world
             .sandbox_record(sandbox)
@@ -228,7 +225,7 @@ fn h2_mode1_prepare_unload_drain_fails_closed_when_phase_mutates_across_host_che
         Ok(true)
     }));
 
-    let host = { Arc::clone(&app_arc.inner.lock().unwrap().host) };
+    let host = { Arc::clone(app_arc.lock_exclusive().unwrap().host) };
     let result = app_arc.prepare_unload_drain(sandbox, host.as_ref());
     assert!(
         result.is_err(),
@@ -361,7 +358,7 @@ fn h3_observe_or_dispatch_branch_freeze_checks_host_drain_when_lease_unknown() {
         state.lock().unwrap().data_gate_drained_checks >= 1,
         "H3: observe_or_dispatch_branch_freeze must consult host.data_gate_drained when DataLease::is_unknown()"
     );
-    let world = app.inner.lock().unwrap().journal.world().unwrap();
+    let world = app.lock_exclusive().unwrap().journal.world().unwrap();
     assert_eq!(
         world.sandbox_record(local.sandbox).unwrap().phase,
         core::Phase::Running,
@@ -377,7 +374,7 @@ fn h3_data_permit_and_data_target_reject_once_unload_or_destroy_recorded() {
         running_app_with_state(&dir.path().join("db"), Arc::clone(&state));
     let context = fixture::context();
     let secret = {
-        let inner = app.inner.lock().unwrap();
+        let inner = app.lock_exclusive().unwrap();
         let world = inner.journal.world().unwrap();
         let generation = world.sandbox_record(local.sandbox).unwrap().generation;
         super::data_credentials::verify_target(&inner, local.sandbox, generation).unwrap()
@@ -447,8 +444,7 @@ fn h8_reclaimed_slot_release_propagates_save_backing_and_confirms_save_exit() {
         .unwrap();
 
     let slot = app
-        .inner
-        .lock()
+        .lock_exclusive()
         .unwrap()
         .journal
         .host_slot_context(local.sandbox)
@@ -498,7 +494,7 @@ fn h8_reclaimed_slot_release_propagates_save_backing_and_confirms_save_exit() {
         b"runtime",
     );
     {
-        let mut inner = app.inner.lock().unwrap();
+        let mut inner = app.lock_exclusive().unwrap();
         inner
             .journal
             .register_checkpoint_material_version(&material_root, &version)
@@ -523,7 +519,7 @@ fn h8_reclaimed_slot_release_propagates_save_backing_and_confirms_save_exit() {
     let (encoded, _) = material.encoding().unwrap();
     let manifest = digest(&encoded);
     {
-        let inner = app.inner.lock().unwrap();
+        let inner = app.lock_exclusive().unwrap();
         inner
             .journal
             .test_connection()
@@ -581,7 +577,7 @@ fn h9_unknown_branch_pin_cleaned_on_slot_release_and_window_closes() {
         operation: create.request.binding.key.clone(),
         branch: "branch-a".try_into().unwrap(),
     };
-    app.inner.lock().unwrap().branch_data_pins.insert(
+    app.lock_exclusive().unwrap().branch_data_pins.insert(
         local.sandbox.0,
         [("branch-a".to_owned(), BranchPins::test_unknown(selector))]
             .into_iter()
@@ -648,21 +644,19 @@ fn m5_kill_sandbox_refuses_host_slot_releasing_race() {
 
     // Advance into Phase::Pausing via production advance_recorded_lifecycle_unload (blocking
     // advance_current_workflow at active_sandboxes so we drive the Paused steps deterministically).
-    app.inner
-        .lock()
+    app.lock_exclusive()
         .unwrap()
         .active_sandboxes
         .insert(local.sandbox);
     let _ = app.advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node);
-    app.inner
-        .lock()
+    app.lock_exclusive()
         .unwrap()
         .active_sandboxes
         .remove(&local.sandbox);
 
     // Drive journal capture workflow through Paused (all VM/slot resources reclaimed, non-terminal).
     let external_id = {
-        let mut inner = app.inner.lock().unwrap();
+        let mut inner = app.lock_exclusive().unwrap();
         let record = inner
             .journal
             .lifecycle_source_work(&create.request.binding.node)
@@ -779,7 +773,7 @@ fn m9_release_reclaimed_slots_retains_live_restored_data_revocations() {
     let (app, create, local, _) =
         running_app_with_state(&dir.path().join("db"), Arc::clone(&state));
 
-    let mut inner = app.inner.lock().unwrap();
+    let mut inner = app.lock_exclusive().unwrap();
     let (tx, rx) = watch::channel(true);
     drop(rx);
     inner.data_revocations.insert(local.sandbox.0, vec![tx]);
@@ -818,14 +812,12 @@ fn h2_mode1_prepare_unload_drain_fails_closed_when_context_mutates_across_host_c
         running_app_with_state(&dir.path().join("db"), Arc::clone(&state));
     let unload = prepare_unload_state(&app, &state, &create);
 
-    app.inner
-        .lock()
+    app.lock_exclusive()
         .unwrap()
         .active_sandboxes
         .insert(local.sandbox);
     let _ = app.advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node);
-    app.inner
-        .lock()
+    app.lock_exclusive()
         .unwrap()
         .active_sandboxes
         .remove(&local.sandbox);
@@ -836,7 +828,7 @@ fn h2_mode1_prepare_unload_drain_fails_closed_when_context_mutates_across_host_c
     let app_hook = Arc::clone(&app_arc);
     let sandbox = local.sandbox;
     state.lock().unwrap().data_gate_drained_hook = Some(Box::new(move |_| {
-        let inner = app_hook.inner.lock().unwrap();
+        let inner = app_hook.lock_exclusive().unwrap();
         let slot = inner.journal.host_slot_context(sandbox).unwrap().unwrap();
         // Force slot release/context change directly on host_slots table or via journal.
         // Changing binding.generation in host_slots simulates a slot rebind/context drift.
@@ -851,7 +843,7 @@ fn h2_mode1_prepare_unload_drain_fails_closed_when_context_mutates_across_host_c
         Ok(true)
     }));
 
-    let host = { Arc::clone(&app_arc.inner.lock().unwrap().host) };
+    let host = { Arc::clone(app_arc.lock_exclusive().unwrap().host) };
     let result = app_arc.prepare_unload_drain(sandbox, host.as_ref());
     assert!(
         result.is_err(),
@@ -1986,6 +1978,7 @@ fn reconcile_dispatched_post_commit_action_exhaustive_matrix() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn mid_pause_dispatched_cleanup_vm_crash_reopens_and_completes_unload() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("controller.db");
@@ -2016,16 +2009,62 @@ fn mid_pause_dispatched_cleanup_vm_crash_reopens_and_completes_unload() {
         .unwrap();
         unload = prepare_crash_unload(&app, &base_state, &create);
 
-        // Simulate SIGKILL right after CleanupVm is claimed (Dispatched) and before
-        // jailer chroot / netns cleanup finishes.
-        let progressed = app
-            .advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
-            .unwrap();
-        assert!(!progressed, "CleanupVm crash must leave turn incomplete");
+        // Under PR-6 fast-commit, `advance_recorded_lifecycle_unload` returns `Ok(true)`
+        // once `PublicationInput::Paused` is applied; background reclaim then runs
+        // `advance_current_workflow`, where SIGKILL hits after `CleanupVm` is Dispatched.
+        let sandbox = app
+            .lifecycle_work_state(&create, &context)
+            .unwrap()
+            .local
+            .unwrap()
+            .sandbox;
         assert!(
-            !capture_state.lock().unwrap().physical_vm_cleaned,
-            "simulated crash must happen before physical VM cleanup finishes"
+            app.advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
+                .unwrap()
         );
+        // PR-9 legitimately coalesces post-Paused CleanupVm speculatively, so
+        // stage the exact PR #1333 crash state (StopVm acknowledged, CleanupVm
+        // durably Dispatched without receipt) before reopening ControllerApplication.
+        {
+            let mut inner = app.lock_exclusive().unwrap();
+            loop {
+                let world = inner.journal.world().unwrap();
+                match core::workflow::next_step(&world, sandbox) {
+                    core::workflow::WorkflowStep::Apply(input) => {
+                        inner.journal.apply(*input, &mut NeverCrash).unwrap();
+                    }
+                    core::workflow::WorkflowStep::Claim => {
+                        let claimed = inner
+                            .journal
+                            .claim_next(Some(sandbox), &mut NeverCrash)
+                            .unwrap()
+                            .expect("expected claimable action after fast-commit Paused");
+                        if matches!(claimed.command.command(), core::Command::CleanupVm { .. }) {
+                            break;
+                        }
+                        assert!(
+                            matches!(claimed.command.command(), core::Command::StopVm { .. }),
+                            "unexpected pre-CleanupVm action: {:?}",
+                            claimed.command.command()
+                        );
+                        let stop_receipt = CrashRecoveryHost::receipt(&claimed, None);
+                        inner
+                            .journal
+                            .complete(&stop_receipt, &mut NeverCrash)
+                            .unwrap();
+                    }
+                    other => panic!("unexpected workflow step staging CleanupVm: {other:?}"),
+                }
+            }
+        }
+        {
+            let mut st = capture_state.lock().unwrap();
+            assert!(
+                !st.physical_vm_cleaned,
+                "simulated crash must happen before physical VM cleanup finishes"
+            );
+            st.crash_target = None;
+        }
     }
 
     // Reopen fresh ControllerApplication from the persisted SQLite DB.
@@ -2035,8 +2074,14 @@ fn mid_pause_dispatched_cleanup_vm_crash_reopens_and_completes_unload() {
         Arc::clone(&capture_state),
         false,
     );
+    let sandbox = reopened
+        .lifecycle_work_state(&create, &context)
+        .unwrap()
+        .local
+        .unwrap()
+        .sandbox;
     {
-        let inner = reopened.inner.lock().unwrap();
+        let inner = reopened.lock_exclusive().unwrap();
         let uncertain = inner.journal.uncertain_actions().unwrap();
         assert_eq!(uncertain.len(), 1);
         assert!(matches!(
@@ -2045,9 +2090,7 @@ fn mid_pause_dispatched_cleanup_vm_crash_reopens_and_completes_unload() {
         ));
     }
 
-    let progressed = reopened
-        .advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
-        .unwrap();
+    let progressed = reopened.advance_current_workflow(sandbox).unwrap();
     assert!(
         progressed,
         "reopened host must recover dispatched CleanupVm"
@@ -2064,7 +2107,7 @@ fn mid_pause_dispatched_cleanup_vm_crash_reopens_and_completes_unload() {
         assert!(st.lifecycle_slot_released);
     }
     {
-        let inner = reopened.inner.lock().unwrap();
+        let inner = reopened.lock_exclusive().unwrap();
         assert!(
             inner.journal.uncertain_actions().unwrap().is_empty(),
             "all dispatched outbox actions must be settled after recovery"
@@ -2143,7 +2186,7 @@ fn mid_pause_dispatched_post_commit_stop_vm_crash_reopens_and_completes_unload()
         false,
     );
     {
-        let inner = reopened.inner.lock().unwrap();
+        let inner = reopened.lock_exclusive().unwrap();
         let uncertain = inner.journal.uncertain_actions().unwrap();
         assert_eq!(uncertain.len(), 1);
         assert!(matches!(
@@ -2152,12 +2195,31 @@ fn mid_pause_dispatched_post_commit_stop_vm_crash_reopens_and_completes_unload()
         ));
     }
 
+    let sandbox = reopened
+        .lifecycle_work_state(&create, &context)
+        .unwrap()
+        .local
+        .unwrap()
+        .sandbox;
     let progressed = reopened
         .advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
         .unwrap();
     assert!(
         progressed,
-        "reopened host must recover post-commit dispatched StopVm"
+        "reopened host must recover post-commit dispatched StopVm and fast-commit Paused"
+    );
+    assert!(
+        reopened
+            .observe_lifecycle_unloaded(&unload, &context)
+            .unwrap()
+            .outcome
+            .unloaded()
+            .is_some(),
+        "fast-commit Unload must already be observable right after StopVm recovery"
+    );
+    assert!(
+        reopened.advance_current_workflow(sandbox).unwrap(),
+        "background reclaim must finish CleanupVm -> CleanupSlot -> ConfirmRelease"
     );
 
     {
@@ -2179,6 +2241,7 @@ fn mid_pause_dispatched_post_commit_stop_vm_crash_reopens_and_completes_unload()
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn mid_pause_dispatched_pre_commit_freeze_vm_is_never_reexecuted_on_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("controller.db");
@@ -2212,6 +2275,44 @@ fn mid_pause_dispatched_pre_commit_freeze_vm_is_never_reexecuted_on_reopen() {
             .advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
             .unwrap();
         assert!(!progressed);
+        // At `max_transaction_inputs = 16`, `InstallFence` + `FreezeVm` coalesce
+        // in-memory before commit, so `ReplyLost` on `FreezeVm` discards the batch
+        // without persisting `Dispatched`. Stage the exact crash state (`InstallFence`
+        // acknowledged, pre-commit `FreezeVm` durably `Dispatched` without receipt)
+        // to test reopen recovery of a dispatched `FreezeVm`.
+        {
+            let mut inner = app.lock_exclusive().unwrap();
+            let sandbox = inner
+                .journal
+                .lifecycle_work_state(&create, &context)
+                .unwrap()
+                .local
+                .unwrap()
+                .sandbox;
+            loop {
+                let world = inner.journal.world().unwrap();
+                match core::workflow::next_step(&world, sandbox) {
+                    core::workflow::WorkflowStep::Apply(input) => {
+                        inner.journal.apply(*input, &mut NeverCrash).unwrap();
+                    }
+                    core::workflow::WorkflowStep::Claim => {
+                        let claimed = inner
+                            .journal
+                            .claim_next(Some(sandbox), &mut NeverCrash)
+                            .unwrap()
+                            .expect("expected claimable action before FreezeVm");
+                        if matches!(claimed.command.command(), core::Command::FreezeVm { .. }) {
+                            break;
+                        }
+                        let receipt = CrashRecoveryHost::receipt(&claimed, None);
+                        inner.journal.complete(&receipt, &mut NeverCrash).unwrap();
+                    }
+                    other => {
+                        panic!("unexpected step while staging Dispatched FreezeVm: {other:?}")
+                    }
+                }
+            }
+        }
     }
 
     capture_state
@@ -2241,8 +2342,7 @@ fn mid_pause_dispatched_pre_commit_freeze_vm_is_never_reexecuted_on_reopen() {
     );
     assert_eq!(
         reopened
-            .inner
-            .lock()
+            .lock_exclusive()
             .unwrap()
             .journal
             .uncertain_actions()
@@ -2322,7 +2422,10 @@ fn terminal_destroy_dispatched_cleanup_vm_and_cleanup_slot_reopen_and_release_sl
             assert!(st.physical_slot_closed);
             match target {
                 CrashInjectionTarget::TerminalCleanupVm => {
-                    assert!(st.reclaimed_terminal_cleanups >= 1);
+                    // Under PR-7 stuttering coalescing, CleanupVm stays 'ready' if
+                    // execution fails before batch flush, so reopen safely re-executes it
+                    // (explicitly Dispatched CleanupVm recovery is covered below).
+                    assert!(st.physical_vm_cleaned);
                 }
                 CrashInjectionTarget::TerminalCleanupSlot => {
                     assert!(st.executed_terminal_slots >= 1);
@@ -2332,8 +2435,7 @@ fn terminal_destroy_dispatched_cleanup_vm_and_cleanup_slot_reopen_and_release_sl
         }
         assert!(
             reopened
-                .inner
-                .lock()
+                .lock_exclusive()
                 .unwrap()
                 .journal
                 .host_slot_inventory()
@@ -2346,6 +2448,120 @@ fn terminal_destroy_dispatched_cleanup_vm_and_cleanup_slot_reopen_and_release_sl
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
+fn terminal_destroy_explicitly_dispatched_cleanup_vm_reclaims_on_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("controller.db");
+    let base_state = running_state();
+    let capture_state = Arc::new(Mutex::new(CrashCaptureState::default()));
+    let context = fixture::context();
+    let create = fixture::request();
+    let mut destroy = create.clone();
+    destroy.accepted_version = 2;
+    destroy.request.binding.expected = ExpectedSession::Version(1);
+    destroy.request.binding.key.sequence = 2.try_into().unwrap();
+    destroy.request.operation = LifecycleOperation::Destroy {};
+    let sandbox;
+    {
+        let app = open_crash_recovery_app(
+            &db,
+            Arc::clone(&base_state),
+            Arc::clone(&capture_state),
+            true,
+        );
+        app.record_lifecycle_intent(&create, &context).unwrap();
+        app.establish_lifecycle_host_epoch().unwrap();
+        sandbox = app
+            .advance_lifecycle_create_with_verification(
+                &create,
+                &context,
+                Some(fixture::fixture::template()),
+                fixture::fixture::compute(),
+                None,
+            )
+            .unwrap()
+            .local
+            .unwrap()
+            .sandbox;
+        app.record_lifecycle_intent(&destroy, &context).unwrap();
+        let host = Arc::clone(app.lock_exclusive().unwrap().host);
+        let mut dispatched_cleanup_vm = false;
+        for _ in 0..32 {
+            let step = {
+                let inner = app.lock_exclusive().unwrap();
+                let world = inner.journal.world().unwrap();
+                core::workflow::next_step(&world, sandbox)
+            };
+            match step {
+                core::workflow::WorkflowStep::Apply(input) => {
+                    app.lock_exclusive()
+                        .unwrap()
+                        .journal
+                        .apply(*input, &mut NeverCrash)
+                        .unwrap();
+                }
+                core::workflow::WorkflowStep::Claim => {
+                    let action = app
+                        .lock_exclusive()
+                        .unwrap()
+                        .journal
+                        .claim_next(Some(sandbox), &mut NeverCrash)
+                        .unwrap()
+                        .unwrap();
+                    if matches!(action.command.command(), core::Command::CleanupVm { .. }) {
+                        // Simulate SIGKILL immediately after CleanupVm is durably Dispatched.
+                        dispatched_cleanup_vm = true;
+                        break;
+                    }
+                    let receipt = app
+                        .execute_capture_action(host.as_ref(), &action)
+                        .unwrap()
+                        .unwrap();
+                    app.lock_exclusive()
+                        .unwrap()
+                        .journal
+                        .complete(&receipt, &mut NeverCrash)
+                        .unwrap();
+                }
+                other => panic!("unexpected step before Dispatched CleanupVm: {other:?}"),
+            }
+        }
+        assert!(dispatched_cleanup_vm, "CleanupVm must reach Dispatched");
+    }
+
+    let reopened = open_crash_recovery_app(
+        &db,
+        Arc::clone(&base_state),
+        Arc::clone(&capture_state),
+        false,
+    );
+    let progressed = reopened.advance_current_workflow(sandbox).unwrap();
+    assert!(progressed);
+    assert!(
+        reopened
+            .lifecycle_destroy_cleaned(&destroy, &context)
+            .unwrap()
+    );
+    {
+        let st = capture_state.lock().unwrap();
+        assert!(st.reclaimed_terminal_cleanups >= 1);
+        assert!(st.physical_vm_cleaned);
+        assert!(st.physical_slot_closed);
+    }
+    assert!(
+        reopened
+            .lock_exclusive()
+            .unwrap()
+            .journal
+            .host_slot_inventory()
+            .unwrap()
+            .iter()
+            .all(|(_, phase)| *phase == core::maintenance::slots::HostSlotPhase::Free)
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
 fn mid_pause_crash_between_begin_host_slot_release_and_physical_release_reopens_and_frees_slot() {
     use core::maintenance::slots::HostSlotPhase;
 
@@ -2378,11 +2594,20 @@ fn mid_pause_crash_between_begin_host_slot_release_and_physical_release_reopens_
         .unwrap();
         unload = prepare_crash_unload(&app, &base_state, &create);
 
-        // Simulate SIGKILL right after durable `begin_host_slot_release` commits
-        // `HostSlotPhase::Releasing` and before physical `release_lifecycle_host_slot` runs.
-        let err = app
-            .advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
-            .unwrap_err();
+        // Under PR-6 fast-commit, `advance_recorded_lifecycle_unload` returns `Ok(true)`
+        // once `PublicationInput::Paused` is applied; SIGKILL then hits inside background
+        // `advance_current_workflow` right after `begin_host_slot_release` commits Releasing.
+        let sandbox = app
+            .lifecycle_work_state(&create, &context)
+            .unwrap()
+            .local
+            .unwrap()
+            .sandbox;
+        assert!(
+            app.advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
+                .unwrap()
+        );
+        let err = app.advance_current_workflow(sandbox).unwrap_err();
         assert_eq!(err, ApplicationError::Busy);
         assert!(
             !capture_state.lock().unwrap().lifecycle_slot_released,
@@ -2397,8 +2622,14 @@ fn mid_pause_crash_between_begin_host_slot_release_and_physical_release_reopens_
         Arc::clone(&capture_state),
         false,
     );
+    let sandbox = reopened
+        .lifecycle_work_state(&create, &context)
+        .unwrap()
+        .local
+        .unwrap()
+        .sandbox;
     {
-        let inner = reopened.inner.lock().unwrap();
+        let inner = reopened.lock_exclusive().unwrap();
         let inventory = inner.journal.host_slot_inventory().unwrap();
         assert_eq!(inventory.len(), 1);
         assert_eq!(inventory[0].1, HostSlotPhase::Releasing);
@@ -2410,18 +2641,20 @@ fn mid_pause_crash_between_begin_host_slot_release_and_physical_release_reopens_
             "startup inventory must supply launch options for (durable=Releasing, physical=Occupied)"
         );
     }
-    assert_eq!(
+    assert!(
         reopened
             .lifecycle_pending_unloads(&unload.request.binding.node)
             .unwrap()
-            .len(),
-        1,
-        "incomplete Releasing host slot must remain pending across restart"
+            .is_empty(),
+        "fast-committed execution unload is already skipped by lifecycle_pending_unloads"
+    );
+    assert_eq!(
+        reopened.pending_workflows().unwrap(),
+        vec![(sandbox, true)],
+        "incomplete Releasing host slot must remain in cleanup pending_workflows across restart"
     );
 
-    let progressed = reopened
-        .advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
-        .unwrap();
+    let progressed = reopened.advance_current_workflow(sandbox).unwrap();
     assert!(
         progressed,
         "reopened host must complete idempotent physical release and ConfirmRelease"
@@ -2429,8 +2662,7 @@ fn mid_pause_crash_between_begin_host_slot_release_and_physical_release_reopens_
     assert!(capture_state.lock().unwrap().lifecycle_slot_released);
     assert!(
         reopened
-            .inner
-            .lock()
+            .lock_exclusive()
             .unwrap()
             .journal
             .host_slot_inventory()
@@ -3011,9 +3243,11 @@ fn b8_nonterminal_paused_pending_release_classifies_as_cleanup_workflow() {
         sandbox = state.local.unwrap().sandbox;
         unload = prepare_crash_unload(&app, &base_state, &create);
 
-        let err = app
-            .advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
-            .unwrap_err();
+        assert!(
+            app.advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
+                .unwrap()
+        );
+        let err = app.advance_current_workflow(sandbox).unwrap_err();
         assert_eq!(err, ApplicationError::Busy);
     }
 
@@ -3024,7 +3258,7 @@ fn b8_nonterminal_paused_pending_release_classifies_as_cleanup_workflow() {
         false,
     );
     {
-        let inner = reopened.inner.lock().unwrap();
+        let inner = reopened.lock_exclusive().unwrap();
         let world = inner.journal.world().unwrap();
         let record = world.sandbox_record(sandbox).unwrap();
         assert_eq!(record.phase, core::Phase::Paused);
@@ -3044,9 +3278,7 @@ fn b8_nonterminal_paused_pending_release_classifies_as_cleanup_workflow() {
 
     // Once the host slot is released to Free, an already-released idle Paused sandbox
     // MUST return empty pending_workflows (scheduler sleeps).
-    let progressed = reopened
-        .advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
-        .unwrap();
+    let progressed = reopened.advance_current_workflow(sandbox).unwrap();
     assert!(progressed);
     assert!(
         reopened.pending_workflows().unwrap().is_empty(),

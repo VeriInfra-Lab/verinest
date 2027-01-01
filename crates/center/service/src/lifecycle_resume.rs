@@ -62,6 +62,15 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         intent: &AcceptedLifecycleIntent,
         deadline: Instant,
     ) -> Result<ResumeObservation, CurrentObservationError> {
+        self.current_resume_observation_before_with_wait(intent, deadline, true)
+    }
+
+    pub(crate) fn current_resume_observation_before_with_wait(
+        &self,
+        intent: &AcceptedLifecycleIntent,
+        deadline: Instant,
+        wait_on_host: bool,
+    ) -> Result<ResumeObservation, CurrentObservationError> {
         let policy = self
             .lifecycle_observation_policy
             .ok_or(CurrentObservationError::Shared(PortError::Busy))?;
@@ -85,9 +94,14 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         }
         let before = self.now().map_err(CurrentObservationError::Shared)?;
         let budget = time_left(deadline).map_err(|_| observation_deadline())?;
+        let wait_ms = if wait_on_host {
+            policy.safe_long_poll_wait_ms(budget)
+        } else {
+            0
+        };
         let view = self
             .hosts
-            .observe_lifecycle_resume(origin, budget)
+            .observe_lifecycle_resume_with_wait(origin, budget, wait_ms)
             .map_err(CurrentObservationError::Host)?;
         let after = self.now().map_err(CurrentObservationError::Shared)?;
         if after < before {
@@ -137,7 +151,11 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                 return Err(not_running(diagnostics::Stage::ResumeObservationNotCurrent));
             }
             CurrentResumeReadiness::NotRunning => {
-                return Err(not_running(diagnostics::Stage::ResumeObservationNotRunning));
+                diagnostics::emit(
+                    diagnostics::Stage::ResumeObservationNotRunning,
+                    diagnostics::Failure::Port(PortError::Busy),
+                );
+                return Err(CurrentObservationError::Pending);
             }
             CurrentResumeReadiness::Expired => {
                 return Err(not_running(diagnostics::Stage::ResumeObservationExpired));
@@ -150,20 +168,36 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         &self,
         intent: &AcceptedLifecycleIntent,
         deadline: Instant,
+        wait_on_host: bool,
     ) -> Result<bool, PortError> {
-        let observation = match self.current_resume_observation_before(intent, deadline) {
+        let observation = match self.current_resume_observation_before_with_wait(
+            intent,
+            deadline,
+            wait_on_host,
+        ) {
             Ok(value) => value,
-            Err(CurrentObservationError::Shared(error)) => return Err(error),
-            Err(_) => return Ok(false),
+            Err(CurrentObservationError::Pending) => return Ok(false),
+            Err(CurrentObservationError::Shared(error)) => {
+                self.evict_recorded_lifecycle_intent(intent);
+                return Err(error);
+            }
+            Err(_) => {
+                self.evict_recorded_lifecycle_intent(intent);
+                return Ok(false);
+            }
         };
-        let result = self
-            .authority
-            .lock()
-            .map_err(|_| PortError::OutcomeUnknown)?
-            .accept_lifecycle_resume_observation(&observation);
+        let result = if let Some(mut shared) = self.shared_business_authority()? {
+            shared.accept_lifecycle_resume_observation(&observation)
+        } else {
+            self.authority
+                .lock()
+                .map_err(|_| PortError::OutcomeUnknown)?
+                .accept_lifecycle_resume_observation(&observation)
+        };
         match result {
             Ok(()) => {
-                self.notify_lifecycle_state_changed();
+                self.evict_recorded_lifecycle_intent(intent);
+                self.notify_session_state_changed(&intent.request.binding.session);
                 match self.confirm_pending_sdk_renewal_before(
                     &intent.request.binding.key.owner,
                     &intent.request.binding.session,
@@ -178,8 +212,14 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                 | DecisionError::Conflict
                 | DecisionError::Unavailable
                 | DecisionError::NotFound,
-            )) => Ok(false),
-            Err(error) => Err(authority_error(error)),
+            )) => {
+                self.evict_recorded_lifecycle_intent(intent);
+                Ok(false)
+            }
+            Err(error) => {
+                self.evict_recorded_lifecycle_intent(intent);
+                Err(authority_error(error))
+            }
         }
     }
 }
@@ -202,18 +242,32 @@ impl<H: HostPort, T: TemplateProvider>
         let mut authority = self
             .authority
             .lock()
+            .map(|guard| guard.clone())
             .map_err(|_| PortError::OutcomeUnknown)?;
         if let Some(observation) = observation {
             match authority.accept_lifecycle_resume_observation(&observation) {
                 Ok(()) => {
+                    self.notify_session_state_changed(session);
                     let (current, phase) = authority.public_lifecycle_intent(owner, session)?;
                     if let CurrentResumeReadiness::Observed { facts } = observation.readiness {
-                        if current != *intent
-                            || phase != SessionPhase::Running
-                            || self.now()? >= facts.end_at_ms
-                        {
+                        let intent_matches = current == *intent;
+                        let now_ms = if intent_matches && phase == SessionPhase::Running {
+                            self.now()?
+                        } else {
+                            0
+                        };
+                        if matches!(
+                            crate::lifecycle_policy::decide_query_projection_running(
+                                intent_matches,
+                                crate::lifecycle_dispatch::lifecycle_phase_kind(phase),
+                                now_ms,
+                                facts.end_at_ms,
+                            ),
+                            crate::lifecycle_policy::QueryProjectionDecision::ReturnBusy
+                        ) {
                             return Err(PortError::Busy);
                         }
+                        let auto_resume = authority.public_lifecycle_auto_resume(owner, session);
                         return Ok(sandproof_protocol::lifecycle::PublicSessionView {
                             session: session.clone(),
                             operation: current.request.binding.key,
@@ -221,6 +275,7 @@ impl<H: HostPort, T: TemplateProvider>
                             phase: sandproof_protocol::lifecycle::PublicSessionPhase::Running,
                             unload_outcome: None,
                             create_refusal: None,
+                            auto_resume,
                         });
                     }
                 }

@@ -186,7 +186,11 @@ async fn token_rotation_keeps_pid_binding_and_rejects_foreign_metadata() {
         .initialize(br#"{"accessToken":"token"}"#)
         .await
         .unwrap();
-    for (instance, template) in [("vm-2", "template-1"), ("vm-1", "template-2")] {
+    // Template mismatch and seal sentinel remain rejected at PinnedMetadata.
+    for (instance, template) in [
+        ("vm-1", "template-2"),
+        (TEMPLATE_SEAL_INSTANCE_ID, "template-1"),
+    ] {
         source.set(instance, template, "rotated");
         assert_eq!(
             session.initialize(br#"{"accessToken":"rotated"}"#).await,
@@ -198,6 +202,14 @@ async fn token_rotation_keeps_pid_binding_and_rejects_foreign_metadata() {
             Err(ServiceError::Unauthenticated)
         ));
     }
+    // Instance rotation without matching live MMDS token hash is rejected by Session.
+    source.set("vm-2", "template-1", "rotated");
+    assert_eq!(
+        session.initialize(br#"{"accessToken":"token"}"#).await,
+        Err(ServiceError::Unauthenticated)
+    );
+    drop(session.authorize(Some("token")).await.unwrap());
+    // Same-instance credential rotation continues to succeed.
     source.set("vm-1", "template-1", "rotated");
     session
         .initialize(br#"{"accessToken":"rotated"}"#)
@@ -206,6 +218,22 @@ async fn token_rotation_keeps_pid_binding_and_rejects_foreign_metadata() {
     drop(session.authorize(Some("rotated")).await.unwrap());
     assert!(matches!(
         session.authorize(Some("token")).await,
+        Err(ServiceError::Unauthenticated)
+    ));
+    // Cold-booted Mode-1 Fork child instance_id rotation with same template and
+    // matching live MMDS token hash succeeds via Session::verify_live_mmds_identity.
+    source.set("vm-fork-child", "template-1", "fork-tok");
+    assert_eq!(
+        session.initialize(br#"{"accessToken":"rotated"}"#).await,
+        Err(ServiceError::Unauthenticated)
+    );
+    session
+        .initialize(br#"{"accessToken":"fork-tok"}"#)
+        .await
+        .unwrap();
+    drop(session.authorize(Some("fork-tok")).await.unwrap());
+    assert!(matches!(
+        session.authorize(Some("rotated")).await,
         Err(ServiceError::Unauthenticated)
     ));
     assert!(claims.binding() == identity().binding());
@@ -411,15 +439,32 @@ async fn template_seal_sentinel_adopts_real_instance_once_and_pins_thereafter() 
     session.initialize(&body_2).await.unwrap();
     assert!(session.authorize(Some("tok-2")).await.is_ok());
 
-    // Switching to a SECOND real instance_id after adoption must fail closed.
+    // Under Contract D, rotating to a SECOND real instance_id requires matching
+    // live MMDS token hash and same template_id.
     source.set("sb-real-2", "sandproof-base", "tok-3");
+    assert!(matches!(
+        session.initialize(&body_2).await,
+        Err(ServiceError::Unauthenticated)
+    ));
+    source.set("sb-real-2", "other-template", "tok-3");
     let body_3 = serde_json::to_vec(&serde_json::json!({ "accessToken": "tok-3" })).unwrap();
     assert!(matches!(
         session.initialize(&body_3).await,
+        Err(ServiceError::Unavailable)
+    ));
+    source.set("sb-real-2", "sandproof-base", "tok-3");
+    session.initialize(&body_3).await.unwrap();
+    assert!(matches!(
+        session.authorize(Some("tok-2")).await,
         Err(ServiceError::Unauthenticated)
     ));
+    assert!(session.authorize(Some("tok-3")).await.is_ok());
 
-    // Normal non-seal startup continues rejecting any instance_id change immediately.
+    // Normal cold-boot startup (non-seal) delegates non-sentinel same-template
+    // instance_id rotation to Session::verify_live_mmds_identity:
+    // - wrong token is rejected (Unauthenticated)
+    // - template mismatch or seal sentinel is rejected (Unavailable)
+    // - matching live MMDS token hash with same template succeeds (Mode-1 Fork)
     let (root2, owner2) = root();
     let normal_identity = VmIdentity::new(
         "sb-fixed".into(),
@@ -429,17 +474,112 @@ async fn template_seal_sentinel_adopts_real_instance_once_and_pins_thereafter() 
     .unwrap();
     PidClaims::create(open_dir(&root2), owner2, normal_identity.binding(), 127).unwrap();
     let source2 = Source::new();
-    source2.set("sb-fixed", "sandproof-base", "tok-a");
+    source2.set("sb-fixed", "sandproof-base", "tok-parent");
     let startup2 = Startup::new(source2.clone(), limits()).unwrap();
     let (session2, _claims2) = startup2
         .open(open_dir(&root2), owner2, 127, init_limits())
         .await
         .unwrap()
         .into_parts();
-    source2.set("sb-other", "sandproof-base", "tok-a");
-    let body_a = serde_json::to_vec(&serde_json::json!({ "accessToken": "tok-a" })).unwrap();
+    let body_parent =
+        serde_json::to_vec(&serde_json::json!({ "accessToken": "tok-parent" })).unwrap();
+    session2.initialize(&body_parent).await.unwrap();
+    assert!(session2.authorize(Some("tok-parent")).await.is_ok());
+
+    source2.set("sb-other", "sandproof-base", "tok-child");
     assert!(matches!(
-        session2.initialize(&body_a).await,
+        session2.initialize(&body_parent).await,
+        Err(ServiceError::Unauthenticated)
+    ));
+    let body_child =
+        serde_json::to_vec(&serde_json::json!({ "accessToken": "tok-child" })).unwrap();
+    source2.set(TEMPLATE_SEAL_INSTANCE_ID, "sandproof-base", "tok-child");
+    assert!(matches!(
+        session2.initialize(&body_child).await,
         Err(ServiceError::Unavailable)
     ));
+    source2.set("sb-other", "other-template", "tok-child");
+    assert!(matches!(
+        session2.initialize(&body_child).await,
+        Err(ServiceError::Unavailable)
+    ));
+    source2.set("sb-other", "sandproof-base", "tok-child");
+    session2.initialize(&body_child).await.unwrap();
+    assert!(matches!(
+        session2.authorize(Some("tok-parent")).await,
+        Err(ServiceError::Unauthenticated)
+    ));
+    assert!(session2.authorize(Some("tok-child")).await.is_ok());
+}
+
+#[tokio::test]
+async fn cold_booted_fork_activate_rotates_identity_through_pinned_metadata() {
+    let (root_dir, owner) = root();
+    let parent_identity = VmIdentity::new(
+        "sb-parent".into(),
+        "sandproof-variant-b".into(),
+        limits().identity_bytes,
+    )
+    .unwrap();
+    PidClaims::create(open_dir(&root_dir), owner, parent_identity.binding(), 127).unwrap();
+
+    let source = Source::new();
+    source.set("sb-parent", "sandproof-variant-b", "tok-parent");
+    let (session, _claims) = Startup::new(source.clone(), limits())
+        .unwrap()
+        .open(open_dir(&root_dir), owner, 127, init_limits())
+        .await
+        .unwrap()
+        .into_parts();
+
+    let parent_activate = serde_json::to_vec(&serde_json::json!({
+        "activationNonce": "n-parent",
+        "accessToken": "tok-parent",
+        "envVars": { "PARENT_KEY": "keep", "SHARED": "old" }
+    }))
+    .unwrap();
+    session.activate(&parent_activate).await.unwrap();
+
+    // Simulate Mode-1 Fork child MMDS swap: same template, new instance_id + token hash.
+    source.set("sb-child", "sandproof-variant-b", "tok-child");
+    let bad_child = serde_json::to_vec(&serde_json::json!({
+        "activationNonce": "n-bad",
+        "accessToken": "tok-parent"
+    }))
+    .unwrap();
+    assert!(matches!(
+        session.activate(&bad_child).await,
+        Err(ServiceError::Unauthenticated)
+    ));
+
+    let child_activate = serde_json::to_vec(&serde_json::json!({
+        "activationNonce": "n-child",
+        "accessToken": "tok-child",
+        "envVars": { "SHARED": "new", "CHILD_KEY": "set" }
+    }))
+    .unwrap();
+    session.activate(&child_activate).await.unwrap();
+    assert!(matches!(
+        session.authorize(Some("tok-parent")).await,
+        Err(ServiceError::Unauthenticated)
+    ));
+    let permit = session.authorize(Some("tok-child")).await.unwrap();
+    let defaults = permit.defaults();
+    assert_eq!(
+        defaults.env.get("PARENT_KEY").map(String::as_str),
+        Some("keep")
+    );
+    assert_eq!(defaults.env.get("SHARED").map(String::as_str), Some("new"));
+    assert_eq!(
+        defaults.env.get("CHILD_KEY").map(String::as_str),
+        Some("set")
+    );
+    assert_eq!(
+        defaults.env.get("E2B_SANDBOX_ID").map(String::as_str),
+        Some("sb-child")
+    );
+    assert_eq!(
+        defaults.env.get("E2B_TEMPLATE_ID").map(String::as_str),
+        Some("sandproof-variant-b")
+    );
 }

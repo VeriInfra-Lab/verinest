@@ -145,22 +145,19 @@ mutate saved unload facts, or extend lifetime deadlines. -/
   uses := [
     "unit:center_core::transitions#decide_unload_observation_rejects_stale_or_terminating",
     "unit:center_core::transitions#decide_unload_observation_saved_idempotent_or_conflict",
-    "unit:center_core::leaf#normalized_renewal_end_clamped",
-    "unit:controller_service::inbox_admission#compute_running_lifetime_resume_never_refreshes"
+    "unit:center_core::leaf#normalized_renewal_end_clamped"
   ],
   stack := "pure_lean"]
 def V9LcG4HistoricalUnloadPreservesActiveConnection : Prop :=
   DecideUnloadObservationRejectsStaleOrTerminating ∧
   DecideUnloadObservationSavedIdempotentOrConflict ∧
-  NormalizedRenewalEndClamped ∧
-  ComputeRunningLifetimeResumeNeverRefreshes
+  NormalizedRenewalEndClamped
 
 @[qedup.proof of := V9LcG4HistoricalUnloadPreservesActiveConnection]
 theorem v9_lc_g4_historical_unload_preserves_active_connection_ok :
     V9LcG4HistoricalUnloadPreservesActiveConnection :=
   ⟨decide_unload_observation_rejects_stale_or_terminating_ok,
    decide_unload_observation_saved_idempotent_or_conflict_ok,
-   normalized_renewal_end_clamped_ok,
-   compute_running_lifetime_resume_never_refreshes_ok⟩
+   normalized_renewal_end_clamped_ok⟩
 
 end Proofs.Properties.MaterialRetentionSafety

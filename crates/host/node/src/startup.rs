@@ -38,6 +38,31 @@ pub(crate) fn init_payload_with_reseed(
     result
 }
 
+/// Fork activation payload per Contract C1: carries only the rotated access
+/// token, reseed fields, and optional `envVars` overrides (omitted when empty).
+/// Intentionally omits `defaultUser`, `defaultWorkdir`, and `startup.env_vars`
+/// so the parent VM's runtime defaults are never clobbered.
+pub(crate) fn fork_init_payload_with_reseed(
+    token: &str,
+    overrides: &BTreeMap<String, String>,
+    timestamp_unix_ms: Option<u64>,
+    entropy_seed_hex: Option<&str>,
+) -> serde_json::Value {
+    let mut result = serde_json::json!({
+        "accessToken": token,
+    });
+    if !overrides.is_empty() {
+        result["envVars"] = serde_json::json!(overrides);
+    }
+    if let Some(timestamp_unix_ms) = timestamp_unix_ms {
+        result["timestampUnixMs"] = serde_json::json!(timestamp_unix_ms);
+    }
+    if let Some(entropy_seed_hex) = entropy_seed_hex {
+        result["entropySeedHex"] = serde_json::json!(entropy_seed_hex);
+    }
+    result
+}
+
 pub(crate) fn start_request(startup: &TemplateStartup) -> Result<Vec<u8>, serde_json::Error> {
     let payload = serde_json::to_vec(&serde_json::json!({"process": {
         "cmd": startup.argv[0], "args": &startup.argv[1..],
@@ -112,6 +137,30 @@ impl StartupRecord {
 mod tests {
     use super::*;
     use sandproof_controller_service::templates::{ResourceShape, TemplateArtifact};
+    #[test]
+    fn fork_init_payload_omits_parent_defaults_and_empty_env_vars() {
+        let empty = BTreeMap::new();
+        let payload =
+            fork_init_payload_with_reseed("tok-fork", &empty, Some(123), Some("deadbeef"));
+        let obj = payload.as_object().unwrap();
+        assert_eq!(obj["accessToken"], "tok-fork");
+        assert_eq!(obj["timestampUnixMs"], 123);
+        assert_eq!(obj["entropySeedHex"], "deadbeef");
+        assert!(!obj.contains_key("envVars"));
+        assert!(!obj.contains_key("defaultUser"));
+        assert!(!obj.contains_key("defaultWorkdir"));
+
+        let mut overrides = BTreeMap::new();
+        overrides.insert("CHILD_ID".into(), "42".into());
+        let payload =
+            fork_init_payload_with_reseed("tok-fork-2", &overrides, Some(456), Some("cafebabe"));
+        let obj = payload.as_object().unwrap();
+        assert_eq!(obj["accessToken"], "tok-fork-2");
+        assert_eq!(obj["envVars"]["CHILD_ID"], "42");
+        assert!(!obj.contains_key("defaultUser"));
+        assert!(!obj.contains_key("defaultWorkdir"));
+    }
+
     #[test]
     fn prefix_detection_waits_for_payload_and_rejects_bad_headers_promptly() {
         for size in 0..5 {

@@ -2,17 +2,58 @@
 use super::{AuthorityError, PortError};
 use std::{
     io::Write,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 const LIMIT: usize = 64;
-static EMITTED: AtomicUsize = AtomicUsize::new(0);
+const WINDOW_SECS: u64 = 60;
+
+struct RateWindow {
+    window_epoch: AtomicU64,
+    count: AtomicUsize,
+}
+
+impl RateWindow {
+    const fn new() -> Self {
+        Self {
+            window_epoch: AtomicU64::new(0),
+            count: AtomicUsize::new(0),
+        }
+    }
+
+    fn take(&self, now_secs: u64, limit: usize) -> Option<usize> {
+        let epoch = now_secs / WINDOW_SECS;
+        let prev = self.window_epoch.load(Ordering::Acquire);
+        if prev != epoch
+            && self
+                .window_epoch
+                .compare_exchange(prev, epoch, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            self.count.store(0, Ordering::Release);
+        }
+        self.count
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                (value < limit).then(|| value + 1)
+            })
+            .ok()
+    }
+}
+
+static EMITTED: RateWindow = RateWindow::new();
 // A Create poll may exhaust its existing budget before Resume begins. Keep
 // Resume's fixed budget separate without changing any storage/HTTP decision.
-static RESUME_EMITTED: AtomicUsize = AtomicUsize::new(0);
-static RESUME_PENDING: AtomicUsize = AtomicUsize::new(0);
-static RESUME_NOT_RUNNING: AtomicUsize = AtomicUsize::new(0);
+static RESUME_EMITTED: RateWindow = RateWindow::new();
+static RESUME_PENDING: RateWindow = RateWindow::new();
+static RESUME_NOT_RUNNING: RateWindow = RateWindow::new();
 const LOADING_LIMIT: usize = 4;
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Stage {
     TemplateResolve,
@@ -70,16 +111,34 @@ pub(crate) enum Failure {
     },
 }
 
+fn record_in_window(
+    stage: Stage,
+    failure: Failure,
+    window: &RateWindow,
+    now_secs: u64,
+    output: &mut impl Write,
+) {
+    let Some(previous) = window.take(now_secs, LIMIT) else {
+        return;
+    };
+    write_record_line(stage, failure, previous, output);
+}
+
+#[cfg(test)]
 fn record(stage: Stage, failure: Failure, count: &AtomicUsize, output: &mut impl Write) {
     let Ok(previous) = count.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
         (value < LIMIT).then(|| value + 1)
     }) else {
         return;
     };
+    write_record_line(stage, failure, previous, output);
+}
+
+fn write_record_line(stage: Stage, failure: Failure, previous: usize, output: &mut impl Write) {
     // All errors are closed enums without arbitrary text or request data.
     // Match their contents explicitly so no stored payload can be introduced.
-    let unix_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .ok()
         .map(|value| value.as_millis());
     let pid = std::process::id();
@@ -135,13 +194,14 @@ fn resume_stage(stage: Stage) -> bool {
             | Stage::ResumeObservationTimeRejected
     )
 }
-fn counter(stage: Stage) -> &'static AtomicUsize {
+fn counter(stage: Stage) -> &'static RateWindow {
     if resume_stage(stage) {
         &RESUME_EMITTED
     } else {
         &EMITTED
     }
 }
+#[cfg(test)]
 fn reserve_loading(count: &AtomicUsize) -> bool {
     count
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
@@ -150,20 +210,24 @@ fn reserve_loading(count: &AtomicUsize) -> bool {
         .is_ok()
 }
 pub(crate) fn emit(stage: Stage, failure: Failure) {
+    let now_secs = current_unix_secs();
     // Normal loading must not consume every Resume diagnostic before the
-    // candidate becomes Running. These attempts still use the SAME total 64.
+    // candidate becomes Running. These attempts still use the SAME window total 64.
     let permitted = match stage {
-        Stage::ResumeObservationPending => reserve_loading(&RESUME_PENDING),
-        Stage::ResumeObservationNotRunning => reserve_loading(&RESUME_NOT_RUNNING),
+        Stage::ResumeObservationPending => RESUME_PENDING.take(now_secs, LOADING_LIMIT).is_some(),
+        Stage::ResumeObservationNotRunning => {
+            RESUME_NOT_RUNNING.take(now_secs, LOADING_LIMIT).is_some()
+        }
         _ => true,
     };
     if !permitted {
         return;
     }
-    record(
+    record_in_window(
         stage,
         failure,
         counter(stage),
+        now_secs,
         &mut std::io::stderr().lock(),
     );
 }
@@ -425,5 +489,32 @@ mod tests {
         );
         assert!(text.ends_with("remaining=0\n"));
         assert_eq!(count.load(Ordering::Relaxed), LIMIT);
+    }
+
+    #[test]
+    fn rolling_window_resumes_emission_after_60s_without_permanent_mute() {
+        let window = RateWindow::new();
+        let mut first = vec![];
+        for _ in 0..100 {
+            record_in_window(
+                Stage::AuthorityStore,
+                Failure::Port(PortError::Busy),
+                &window,
+                60,
+                &mut first,
+            );
+        }
+        assert_eq!(String::from_utf8(first).unwrap().lines().count(), LIMIT);
+        let mut second = vec![];
+        record_in_window(
+            Stage::AuthorityStore,
+            Failure::Port(PortError::Busy),
+            &window,
+            120,
+            &mut second,
+        );
+        let text = String::from_utf8(second).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        assert!(text.ends_with(&format!("remaining={}\n", LIMIT - 1)));
     }
 }

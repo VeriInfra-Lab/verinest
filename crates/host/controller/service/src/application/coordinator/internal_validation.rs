@@ -23,9 +23,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         publication: &Publication,
         context: &AuthenticatedCenterContext,
     ) -> Result<ValidationEvidence, JournalError> {
-        self.inner
-            .lock()
-            .map_err(|_| JournalError::ControllerBusy)?
+        self.lock_exclusive()?
             .journal
             .lifecycle_validation_evidence(create, terminal, revision, publication, context)
     }

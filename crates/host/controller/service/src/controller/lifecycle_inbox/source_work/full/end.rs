@@ -308,6 +308,42 @@ impl ControllerJournal {
         observation: Option<CaptureRequestEndObservation>,
         crashes: &mut impl CrashInjector,
     ) -> Result<core::capture::CaptureWorkEndReceipt, JournalError> {
+        // Fast read-only check before opening a write transaction: avoid
+        // opening and rolling back an empty write transaction when
+        // `record_lifecycle_capture_never_released` is called on a capture
+        // that is not yet `Revoked` or already settled with an identical receipt.
+        if observation.is_none() {
+            let world = self.world()?;
+            let inbox = super::super::super::codec::load(&self.journal.connection)?
+                .ok_or(JournalError::UnsupportedStore)?;
+            super::super::super::authenticated(&inbox, source.request(), context)?;
+            let sources =
+                codec::load(&self.journal.connection)?.ok_or(JournalError::UnsupportedStore)?;
+            let index = sources
+                .records
+                .iter()
+                .position(|record| record.work == *source)
+                .ok_or(JournalError::Conflict)?;
+            let mut probe = sources.records[index].clone();
+            super::validate::validate_record(&probe, &world)?;
+            let revoked = world
+                .operation_plan(key(&probe).ok_or(JournalError::CorruptStore)?)
+                .and_then(|plan| plan.capture)
+                .is_some_and(|handoff| {
+                    handoff.eligibility() == core::capture::RestoreEligibility::Revoked
+                });
+            if !revoked {
+                return Err(JournalError::UnresolvedAction);
+            }
+            if probe
+                .capture
+                .as_ref()
+                .and_then(|c| c.end.as_ref())
+                .is_some()
+            {
+                return set_end(&mut probe, None);
+            }
+        }
         let tx = crate::controller::transaction::WorldTransaction::begin(
             &mut self.journal.connection,
             &self.committed_world,
@@ -333,7 +369,15 @@ impl ControllerJournal {
         {
             return Err(JournalError::UnresolvedAction);
         }
+        let already_ended = record
+            .capture
+            .as_ref()
+            .and_then(|c| c.end.as_ref())
+            .is_some();
         let receipt = set_end(&mut sources.records[index], observation)?;
+        if already_ended {
+            return Ok(receipt);
+        }
         super::save(&tx, &sources)?;
         crashes.hit(CrashPoint::BeforeCommit)?;
         tx.commit()?;

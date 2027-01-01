@@ -99,8 +99,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
     /// # Errors
     /// Refuses a missing or changed material registration.
     pub fn upgrade_checkpoint_preparations(&self, root: &Path) -> Result<(), ApplicationError> {
-        self.inner
-            .lock()
+        self.lock_exclusive()
             .map_err(|_| ApplicationError::Busy)?
             .journal
             .upgrade_checkpoint_preparations(root)
@@ -119,8 +118,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         dispatch: &sandproof_protocol::checkpoint::restore::RestoreDispatch,
     ) -> Result<Option<sandproof_protocol::lifecycle::TerminalLifecycleObservation>, ApplicationError>
     {
-        self.inner
-            .lock()
+        self.lock_exclusive()
             .map_err(|_| ApplicationError::Busy)?
             .journal
             .restore_ended_before_prepare(root, dispatch, context)
@@ -199,7 +197,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         // Phase 1: short lock to validate carrier/plan/fences, acquire the host
         // gate + in-flight preparation guard, claim/open materials, and drop inner.
         let (carrier, process, branch, driver, generation, prepared, _prep_guard, _gate) = {
-            let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+            let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
             let carrier = inner
                 .journal
                 .require_checkpoint_reader_destination(destination, context, self.clock.now_ms()?)
@@ -261,7 +259,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 }
                 require_restore_drain(&inner, &binding, None)?;
             }
-            let driver = connect(&inner.host, &carrier, &process)?;
+            let driver = connect(inner.host, &carrier, &process)?;
             let generation = carrier.generation();
             let reader = super::checkpoint_material::verified_checkpoint_carrier_reader(
                 &inner.journal,
@@ -274,7 +272,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             )? {
                 Ok(prepared) => prepared,
                 Err(witness) => {
-                    connect(&inner.host, &carrier, &process)?;
+                    connect(inner.host, &carrier, &process)?;
                     return inner
                         .journal
                         .record_checkpoint_fork_corruption(
@@ -293,12 +291,11 @@ impl<H: ControllerHost> ControllerApplication<H> {
         };
 
         // Phase 2: unlocked heavy I/O (guest material import/observe). Only the
-        // brief one-time prepare permit re-acquires `self.inner.lock()` in SQLite.
+        // brief one-time prepare permit re-acquires `self.lock_exclusive()` in SQLite.
         let branch_scope = branch.as_ref().map(|(scope, _)| scope);
         let mut permit = |ordinal, plan: &ContentDigest| {
             let mut inner = self
-                .inner
-                .lock()
+                .lock_exclusive()
                 .map_err(|_| JournalError::UnresolvedAction)?;
             let binding = PreparationBinding {
                 branch: branch_scope,
@@ -324,7 +321,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         };
 
         // Phase 3: short lock to re-verify carrier/process/drain and record outcome.
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         let current_carrier = inner
             .journal
             .require_checkpoint_reader_destination(destination, context, self.clock.now_ms()?)
@@ -350,7 +347,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         // Transport completion alone cannot record new evidence for an exited
         // VMM or a recycled PID. The production connector verifies the same
         // process from committed Prepare/Activate both times.
-        connect(&inner.host, &carrier, &process)?;
+        connect(inner.host, &carrier, &process)?;
         record_checkpoint_preparation(&mut inner, &binding, observed)
             .map(ControlFlow::Continue)
             .map_err(map_journal)
@@ -387,7 +384,7 @@ fn validate_historical_claim(
 }
 
 fn record_checkpoint_preparation<H: ControllerHost>(
-    inner: &mut Inner<H>,
+    inner: &mut Inner<'_, H>,
     binding: &PreparationBinding<'_>,
     observed: PreparationObservation,
 ) -> Result<CheckpointPreparationStatus, JournalError> {
@@ -407,7 +404,7 @@ fn record_checkpoint_preparation<H: ControllerHost>(
 }
 
 fn prepare_checkpoint_exchange<H: ControllerHost>(
-    inner: &mut Inner<H>,
+    inner: &mut Inner<'_, H>,
     root: &Path,
     binding: &PreparationBinding<'_>,
     evidence: Option<Vec<Option<ContentDigest>>>,

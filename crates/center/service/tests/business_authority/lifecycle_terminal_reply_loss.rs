@@ -252,11 +252,11 @@ fn terminal_redis_reply_loss(boundary: Boundary) {
     let round = std::thread::spawn(move || committing.reconcile_once());
     await_observation(&observed);
     let before = durable_block(&engine);
-    proxy.lose_after(1); // Fresh reaffirmation, then the selected actual write.
+    proxy.lose_after(0); // Read-only READ_CONFIRM, then lose the selected actual write.
     release.complete();
     assert_eq!(round.join().unwrap(), Err(PortError::OutcomeUnknown));
     let after = durable_block(&engine);
-    assert_eq!(after.0, before.0 + 2);
+    assert_eq!(after.0, before.0 + 1);
     let needs_confirmation = boundary == Boundary::Cleaned;
     if needs_confirmation {
         assert_payload(&before.1, &original);

@@ -264,7 +264,11 @@ pub(in crate::controller) fn save_branch_install<E: crate::HostEvidence>(
             )?;
             claim.branch_installed = Some(observed.clone());
             branch_cleanup::fence_revocations(tx, claim)?;
-            codec::save(tx, &sources, sources.max_sessions)
+            let before_sw = tx.total_changes();
+            let ids = codec::save_returning_ids(tx, &sources, sources.max_sessions)?;
+            let delta = tx.total_changes().saturating_sub(before_sw);
+            tx.note_dirty_source_work(&ids, delta);
+            Ok(())
         }
         _ => Err(JournalError::InvalidHostEvidence),
     }
@@ -305,9 +309,9 @@ pub(in crate::controller) fn claim_activation(
     connection: &rusqlite::Connection,
     world: &core::World,
     action: &WorkAction<core::EffectId>,
-) -> Result<bool, JournalError> {
+) -> Result<Option<Vec<i64>>, JournalError> {
     let Some(mut sources) = codec::load(connection)? else {
-        return Ok(true);
+        return Ok(Some(Vec::new()));
     };
     let Some(index) = sources.records.iter().position(|record| {
         record.restore.as_ref().is_some_and(|claim| {
@@ -322,17 +326,17 @@ pub(in crate::controller) fn claim_activation(
                 })
         })
     }) else {
-        return Ok(true);
+        return Ok(Some(Vec::new()));
     };
     let record = &mut sources.records[index];
     let claim = record.restore.as_mut().ok_or(JournalError::CorruptStore)?;
     match decide_activation_claim(claim, action) {
-        ActivationClaimDecision::Reject => Ok(false),
-        ActivationClaimDecision::AllowExisting => Ok(true),
+        ActivationClaimDecision::Reject => Ok(None),
+        ActivationClaimDecision::AllowExisting => Ok(Some(Vec::new())),
         ActivationClaimDecision::RecordNew => {
             claim.activation = Some(action.clone());
-            codec::save(connection, &sources, sources.max_sessions)?;
-            Ok(true)
+            let ids = codec::save_returning_ids(connection, &sources, sources.max_sessions)?;
+            Ok(Some(ids))
         }
     }
 }
@@ -902,6 +906,21 @@ impl ControllerJournal {
         &self,
         action: &WorkAction<core::EffectId>,
     ) -> Result<Option<RestoreWorkRequest>, JournalError> {
+        self.lifecycle_restore_action_work_in_world(action, None)
+    }
+
+    /// Like [`Self::lifecycle_restore_action_work`], but resolves
+    /// `world.logical_effect(&action.command.logical)` and validates the claim
+    /// against `world_override` when supplied (for speculatively previewed
+    /// stuttering steps such as `ConfigureNetwork(DenyAll)` coalesced right
+    /// after `PrepareVm` during `Resume` before `PrepareVm` commits to `SQLite`).
+    /// # Errors
+    /// Changed action origin, corrupt claims or missing material uses refuse.
+    pub fn lifecycle_restore_action_work_in_world(
+        &self,
+        action: &WorkAction<core::EffectId>,
+        world_override: Option<&core::World>,
+    ) -> Result<Option<RestoreWorkRequest>, JournalError> {
         if !matches!(
             action.command.command(),
             core::Command::PrepareVm {
@@ -913,7 +932,13 @@ impl ControllerJournal {
         ) {
             return Ok(None);
         }
-        let world = self.world()?;
+        let owned_world;
+        let world = if let Some(sim_world) = world_override {
+            sim_world
+        } else {
+            owned_world = self.world()?;
+            &owned_world
+        };
         let tx = self.journal.connection.unchecked_transaction()?;
         self.committed_world.check_identity(&tx)?;
         let sources = codec::load(&tx)?;
@@ -934,7 +959,7 @@ impl ControllerJournal {
         });
         let result = match record {
             Some(record) => {
-                validate_record(record, &world)?;
+                validate_record(record, world)?;
                 Some(work(record)?)
             }
             None => None,
@@ -942,6 +967,55 @@ impl ControllerJournal {
         self.committed_world.check_identity(&tx)?;
         tx.commit()?;
         Ok(result)
+    }
+
+    /// Returns `Ok(true)` iff the persisted `RestoreClaim` for `action` exists,
+    /// still holds `material_use == true`, and has NOT set `MayHaveExecuted` (`activation.is_none()`).
+    pub(crate) fn lifecycle_restore_pre_activation_unmarked(
+        &self,
+        action: &WorkAction<core::EffectId>,
+    ) -> Result<bool, JournalError> {
+        if !matches!(
+            action.command.command(),
+            core::Command::PrepareVm {
+                source: Some(_),
+                ..
+            }
+        ) {
+            return Err(JournalError::UnsupportedInput);
+        }
+        let world = self.world()?;
+        let tx = self.journal.connection.unchecked_transaction()?;
+        self.committed_world.check_identity(&tx)?;
+        let sources = codec::load(&tx)?;
+        let record = sources.as_ref().and_then(|sources| {
+            sources.records.iter().find(|r| {
+                r.restore.as_ref().is_some_and(|claim| {
+                    world
+                        .logical_effect(&action.command.logical)
+                        .is_some_and(|effect| {
+                            effect.origin
+                                == core::EffectOrigin::Operation(core::OperationKey {
+                                    sandbox: claim.local.sandbox,
+                                    operation: claim.local.operation,
+                                })
+                        })
+                })
+            })
+        });
+        let unmarked = match record {
+            Some(record) => {
+                validate_record(record, &world)?;
+                record
+                    .restore
+                    .as_ref()
+                    .is_some_and(|claim| claim.material_use && claim.activation.is_none())
+            }
+            None => false,
+        };
+        self.committed_world.check_identity(&tx)?;
+        tx.commit()?;
+        Ok(unmarked)
     }
 }
 
@@ -1008,4 +1082,35 @@ pub(in crate::controller) fn permits_resume_input(
             permits_resume_claim(claim, request, row, target_snapshot)
         })
     }))
+}
+
+pub(in crate::controller) fn restore_observation_work_in_conn(
+    tx: &rusqlite::Connection,
+    world: &core::World,
+    inbox: &super::super::model::Inbox,
+    intent: &AcceptedLifecycleIntent,
+    context: &AuthenticatedCenterContext,
+    require_branch_readback: bool,
+) -> Result<RestoreWorkRequest, JournalError> {
+    super::super::authenticated(inbox, intent, context)?;
+    inbox.find(intent)?.ok_or(JournalError::Conflict)?;
+    let sources = codec::load(tx)?.ok_or(JournalError::UnsupportedStore)?;
+    let record = sources
+        .records
+        .iter()
+        .find(|r| r.restore.as_ref().is_some_and(|c| c.intent == *intent))
+        .ok_or(JournalError::UnresolvedAction)?;
+    validate_record(record, world)?;
+    let request = work(record)?;
+    let request = if !require_branch_readback
+        && record
+            .restore
+            .as_ref()
+            .is_some_and(|claim| claim.branch_receipt_at_ms.is_some())
+    {
+        request.for_parent_observation()
+    } else {
+        request
+    };
+    Ok(request)
 }

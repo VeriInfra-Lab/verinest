@@ -16,6 +16,7 @@ const RESERVE: u64 = lifecycle::CLEANUP_BYTES + 1000;
 
 fn open(path: &Path) -> ControllerJournal {
     let mut policy = lifecycle::maintenance();
+    policy.capacity.as_mut().unwrap().max_transaction_inputs = 4;
     policy.max_tail_inputs = 8;
     ControllerJournal::open_complete(
         path,

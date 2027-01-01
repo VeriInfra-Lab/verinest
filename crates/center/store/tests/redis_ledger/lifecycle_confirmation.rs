@@ -271,7 +271,7 @@ fn seven_methods_use_one_confirmation_for_noop_and_two_for_real_update() {
         let mut authority = center_authority_with_state(&fixture, fixture.address, &case.before);
         let before = revision(&fixture);
         case.update.apply(&mut authority).unwrap();
-        assert_eq!(revision(&fixture) - before, 2, "{} update", case.name);
+        assert_eq!(revision(&fixture) - before, 1, "{} update", case.name);
         assert_eq!(authority.state().unwrap(), &case.after);
         let before = revision(&fixture);
         case.replay.apply(&mut authority).unwrap();
@@ -319,14 +319,14 @@ fn seven_updates_keep_unknown_commit_and_recover_exact_original_result() {
         let proxy = ReplyLoss::new(fixture.address);
         let mut authority = center_authority_with_state(&fixture, proxy.address, &case.before);
         let before = revision(&fixture);
-        proxy.lose_after(1);
+        proxy.lose_after(0);
         assert_eq!(
             case.update.apply(&mut authority),
             Err(AuthorityError::Store(StoreError::OutcomeUnknown)),
             "{}",
             case.name
         );
-        assert_eq!(revision(&fixture) - before, 2);
+        assert_eq!(revision(&fixture) - before, 1);
         assert_eq!(
             case.replay.apply(&mut authority),
             Err(AuthorityError::RecoveryRequired)
@@ -401,7 +401,7 @@ fn already_cleaned_can_still_require_a_real_retention_update() {
     authority
         .accept_lifecycle_terminal_observation(&result, 160)
         .unwrap();
-    assert_eq!(revision(&fixture) - before, 2);
+    assert_eq!(revision(&fixture) - before, 1);
     assert_eq!(authority.state().unwrap(), &expected);
 }
 

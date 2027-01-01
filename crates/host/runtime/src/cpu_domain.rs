@@ -11,8 +11,8 @@ use std::{
 };
 
 const MAX_CPU: u32 = 8191;
-const MAX_CPUS: usize = 256;
-const MAX_THREADS: usize = 1024;
+const MAX_CPUS: usize = 2048;
+const MAX_THREADS: usize = 65_536;
 const OBSERVATION_TIME: Duration = Duration::from_secs(2);
 
 fn error(reason: &'static str) -> RuntimeError {

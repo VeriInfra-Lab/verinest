@@ -4,7 +4,7 @@ use crate::{AuthorityPort, CenterApplication, HostPort, TemplateProvider};
 use sandproof_api::PortError;
 use sandproof_internal::frozen_lifecycle::{FrozenLifecycleCall, FrozenLifecycleReply};
 use sandproof_protocol::lifecycle::{
-    AcceptedLifecycleIntent, CurrentResumeReadiness, LifecycleOperation, SessionId,
+    AcceptedLifecycleIntent, CurrentResumeReadiness, LifecycleOperation,
 };
 use sandproof_protocol::{TenantId, checkpoint::host::IsolatedSaveValidation};
 use std::time::Instant;
@@ -21,30 +21,6 @@ pub(crate) fn matches_frozen_create(
 }
 
 impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H, T> {
-    pub(super) fn uses_frozen_branch_lifecycle(
-        &self,
-        owner: &TenantId,
-        session: &SessionId,
-    ) -> Result<bool, PortError> {
-        if !self
-            .whole_machine_branch_lifecycle
-            .iter()
-            .any(|scope| owner.as_str().parse::<u64>().ok() == Some(scope.tenant.get()))
-        {
-            return Ok(false);
-        }
-        let state = self.snapshot()?;
-        let original = state
-            .lifecycle_session(owner, session)
-            .and_then(|record| record.operations().first())
-            .ok_or(PortError::NotFound)?
-            .intent();
-        Ok(self
-            .whole_machine_branch_lifecycle
-            .iter()
-            .any(|scope| matches_frozen_create(scope, owner, original)))
-    }
-
     /// None selects ordinary work. A pending protected operation never falls back.
     pub(super) fn reconcile_frozen_lifecycle(
         &self,
@@ -81,7 +57,11 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                 return Ok(Some(false));
             };
             time_left(deadline)?;
-            return pending(authority.confirm_frozen_branch_unload(node, &receipt, self.now()?));
+            let res = authority.confirm_frozen_branch_unload(node, &receipt, self.now()?);
+            if res.is_ok() {
+                self.notify_session_state_changed(&intent.request.binding.session);
+            }
+            return pending(res);
         }
         if !authority.has_frozen_resume(intent)? {
             return Ok(None);
@@ -115,7 +95,11 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                 && receipt.cleanup == work
             {
                 time_left(deadline)?;
-                pending(authority.confirm_branch_resume_cleanup(node, &receipt))?;
+                let res = authority.confirm_branch_resume_cleanup(node, &receipt);
+                if res.is_ok() {
+                    self.notify_session_state_changed(&intent.request.binding.session);
+                }
+                pending(res)?;
             }
             // Reread installation and the current selection after physical removal.
             return Ok(Some(false));
@@ -129,12 +113,16 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             _ => return Ok(Some(false)),
         }
         time_left(deadline)?;
-        pending(authority.confirm_branch_resume_selected(
+        let res = authority.confirm_branch_resume_selected(
             node,
             &receipt,
             &receipt.restored_routes,
             || self.now(),
-        ))
+        );
+        if res.is_ok() {
+            self.notify_session_state_changed(&intent.request.binding.session);
+        }
+        pending(res)
     }
 }
 

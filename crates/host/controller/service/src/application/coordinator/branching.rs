@@ -18,7 +18,7 @@ use sandproof_protocol::lifecycle::{
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
-impl<H: ControllerHost> super::Inner<H> {
+impl<H: ControllerHost> super::Inner<'_, H> {
     pub(super) fn restore_branch_pin(
         &self,
         parent: sandbox_controller_core::SandboxId,
@@ -184,7 +184,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         reserve: bool,
         prepare: impl FnOnce(&H, &HostBranchParent) -> Result<Option<B>, ApplicationError>,
     ) -> Result<Option<(HostBranchControl<B>, HostBranchBatchPhase)>, ApplicationError> {
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         let now = self.clock.now_ms()?;
         let (native, phase) = inner
             .journal
@@ -197,7 +197,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .host
             .acquire_data_gate(native.sandbox(), native.vm(), native.generation())?
             .ok_or(ApplicationError::Busy)?;
-        let Some(driver) = prepare(&inner.host, &native)? else {
+        let Some(driver) = prepare(inner.host, &native)? else {
             return if phase.is_none() {
                 Ok(None)
             } else {
@@ -234,8 +234,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         key: &HostBranchBatchKey,
         targets: &[BranchTarget],
     ) -> Result<Vec<BranchTarget>, ApplicationError> {
-        self.inner
-            .lock()
+        self.lock_exclusive()
             .map_err(|_| ApplicationError::Busy)?
             .journal
             .host_branch_effective_targets(parent, context, key, targets, self.clock.now_ms()?)
@@ -251,8 +250,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         context: &AuthenticatedCenterContext,
         key: &HostBranchBatchKey,
     ) -> Result<bool, ApplicationError> {
-        self.inner
-            .lock()
+        self.lock_exclusive()
             .map_err(|_| ApplicationError::Busy)?
             .journal
             .host_branch_release_recorded(request, context, key, self.clock.now_ms()?)
@@ -269,13 +267,13 @@ impl<H: ControllerHost> ControllerApplication<H> {
         request: &BranchControlRequest,
         context: &AuthenticatedCenterContext,
     ) -> Result<SourceProcessIdentity, ApplicationError> {
-        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         self.branch_exit_source_locked(&inner, control, request, context)
     }
 
     fn branch_exit_source_locked<B>(
         &self,
-        inner: &super::Inner<H>,
+        inner: &super::Inner<'_, H>,
         control: &HostBranchControl<B>,
         request: &BranchControlRequest,
         context: &AuthenticatedCenterContext,
@@ -314,7 +312,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         context: &AuthenticatedCenterContext,
         source: &SourceProcessIdentity,
     ) -> Result<ContentDigest, ApplicationError> {
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         if self.branch_exit_source_locked(&inner, control, request, context)? != *source {
             return Err(ApplicationError::OutcomeUnknown);
         }
@@ -337,8 +335,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         &self,
         limits: HostBranchLimits,
     ) -> Result<(), ApplicationError> {
-        self.inner
-            .lock()
+        self.lock_exclusive()
             .map_err(|_| ApplicationError::Busy)?
             .journal
             .configure_host_branching(limits)
@@ -355,7 +352,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         key: &HostBranchBatchKey,
         targets: &[BranchTarget],
     ) -> Result<HostBranchBatchPhase, ApplicationError> {
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         inner
             .journal
             .reserve_host_branch_batch(parent, context, key, targets, self.clock.now_ms()?)
@@ -372,8 +369,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         context: &AuthenticatedCenterContext,
         key: &HostBranchBatchKey,
     ) -> Result<Vec<HostGuestBranch>, ApplicationError> {
-        self.inner
-            .lock()
+        self.lock_exclusive()
             .map_err(|_| ApplicationError::Busy)?
             .journal
             .pending_host_branch_guest_plan(parent, context, key, self.clock.now_ms()?)
@@ -391,8 +387,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         key: &HostBranchBatchKey,
         ready: &[BranchTarget],
     ) -> Result<(), ApplicationError> {
-        self.inner
-            .lock()
+        self.lock_exclusive()
             .map_err(|_| ApplicationError::Busy)?
             .journal
             .publish_host_branch_batch(parent, context, key, ready, self.clock.now_ms()?)
@@ -410,7 +405,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         context: &AuthenticatedCenterContext,
         observed: &BranchTarget,
     ) -> Result<(), ApplicationError> {
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         if inner
             .journal
             .checkpoint_restore_branch_ingress_closed(&identity.selector)
@@ -473,7 +468,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         kind: DataKind,
         original: Option<&Arc<HostBranchObservation>>,
     ) -> Result<(HostBranchPermit, String), HostBranchAuthorizationError> {
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         if inner
             .journal
             .checkpoint_restore_branch_ingress_closed(&identity.selector)
@@ -489,13 +484,12 @@ impl<H: ControllerHost> ControllerApplication<H> {
             return Err(ApplicationError::NotFound.into());
         }
         if let Some(original) = original
-            && (!crate::application::branching::observation_guard::metadata_matches((
-                original.identity == *identity,
-                original.context == *context,
-                original.kind == kind,
-                original.route.parent() == route.parent(),
-                original.route.port() == route.port(),
-            )) || !same_secret(original.route.token().as_bytes(), route.token().as_bytes()))
+            && (original.identity != *identity
+                || original.context != *context
+                || original.kind != kind
+                || original.route.parent() != route.parent()
+                || original.route.port() != route.port()
+                || !same_secret(original.route.token().as_bytes(), route.token().as_bytes()))
         {
             return Err(ApplicationError::NotFound.into());
         }
@@ -552,7 +546,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         permit: &HostBranchPermit,
         launch: impl FnOnce(&H, &HostBranchRoute) -> Result<T, ApplicationError>,
     ) -> Result<T, ApplicationError> {
-        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         if inner
             .journal
             .checkpoint_restore_branch_ingress_closed(&permit.identity.selector)
@@ -576,7 +570,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         {
             return Err(ApplicationError::NotFound);
         }
-        launch(&inner.host, &current)
+        launch(inner.host, &current)
     }
 
     /// Start a tracked relay for the original already verified branch.
@@ -612,7 +606,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         key: &HostBranchBatchKey,
         close: HostBranchClose<'_>,
     ) -> Result<(), ApplicationError> {
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         let local = inner
             .journal
             .lifecycle_access_local(parent, context)

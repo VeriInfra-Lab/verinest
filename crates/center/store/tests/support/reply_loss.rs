@@ -21,10 +21,40 @@ fn set_redis_config(target: SocketAddrV4, key: &str, value: &str) {
         .unwrap();
 }
 
+fn select_fault(
+    request: &[u8],
+    armed: &AtomicU8,
+    skip_writes: &AtomicUsize,
+    read_confirms: &AtomicUsize,
+) -> u8 {
+    let is_write = request.windows(4).any(|part| part == b"HSET");
+    let is_read_confirm = !is_write && request.windows(16).any(|part| part == b"payload ~= ARGV[");
+    if is_read_confirm {
+        read_confirms.fetch_add(1, Ordering::SeqCst);
+    }
+    let current_arm = armed.load(Ordering::SeqCst);
+    let matches_arm = (is_write && matches!(current_arm, 1..=4))
+        || (is_read_confirm && matches!(current_arm, 5 | 6));
+    if !matches_arm {
+        return 0;
+    }
+    if skip_writes
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
+            value.checked_sub(1)
+        })
+        .is_ok()
+    {
+        0
+    } else {
+        armed.swap(0, Ordering::SeqCst)
+    }
+}
+
 pub(crate) struct ReplyLoss {
     pub(crate) address: SocketAddrV4,
     pub(crate) armed: Arc<AtomicU8>,
     skip_writes: Arc<AtomicUsize>,
+    read_confirms: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     timeout_release: Arc<(Mutex<bool>, Condvar)>,
     worker: Option<thread::JoinHandle<()>>,
@@ -39,6 +69,8 @@ impl ReplyLoss {
         let worker_release = Arc::clone(&timeout_release);
         let skip_writes = Arc::new(AtomicUsize::new(0));
         let worker_skip = Arc::clone(&skip_writes);
+        let read_confirms = Arc::new(AtomicUsize::new(0));
+        let worker_read_confirms = Arc::clone(&read_confirms);
         let worker_arm = Arc::clone(&armed);
         let worker_stop = Arc::clone(&stop);
         let owner = thread::current().name().unwrap_or("unnamed").to_owned();
@@ -63,20 +95,8 @@ impl ReplyLoss {
                 let mut client = BufReader::new(client);
                 let mut upstream = BufReader::new(upstream);
                 while let Ok(Some(request)) = next_request(&mut client, &worker_stop) {
-                    let fault = if request.windows(4).any(|part| part == b"HSET") {
-                        if worker_skip
-                            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
-                                value.checked_sub(1)
-                            })
-                            .is_ok()
-                        {
-                            0
-                        } else {
-                            worker_arm.swap(0, Ordering::SeqCst)
-                        }
-                    } else {
-                        0
-                    };
+                    let fault =
+                        select_fault(&request, &worker_arm, &worker_skip, &worker_read_confirms);
                     if fault == 2 {
                         // Real noeviction refusal after the adapter's health
                         // check, not a fabricated Redis error response.
@@ -100,8 +120,8 @@ impl ReplyLoss {
                         assert_eq!(reply, b":0\r\n");
                         set_redis_config(target, "appendfsync", "everysec");
                     }
-                    if fault == 3 {
-                        // The actual Redis commit has replied. Hold its reply
+                    if fault == 3 || fault == 6 {
+                        // The actual Redis command has replied. Hold its reply
                         // until the caller observes its unchanged read timeout.
                         assert_eq!(reply, b":0\r\n");
                         let (ready, changed) = &*worker_release;
@@ -115,9 +135,9 @@ impl ReplyLoss {
                         assert!(*released, "test must release the bounded timeout gate");
                         break;
                     }
-                    if fault == 1 {
+                    if fault == 1 || fault == 5 {
                         assert_eq!(reply, b":0\r\n");
-                        break; // commit acknowledged by real engine, not by caller
+                        break; // reply acknowledged by real engine, not by caller
                     }
                     if let Err(error) = client.get_mut().write_all(&reply) {
                         report(&owner, "client-reply", fault, started, &error);
@@ -130,6 +150,7 @@ impl ReplyLoss {
             address,
             armed,
             skip_writes,
+            read_confirms,
             stop,
             timeout_release,
             worker: Some(worker),
@@ -139,6 +160,15 @@ impl ReplyLoss {
         *self.timeout_release.0.lock().unwrap() = false;
         self.skip_writes.store(preceding_writes, Ordering::SeqCst);
         self.armed.store(3, Ordering::SeqCst);
+    }
+    #[allow(
+        dead_code,
+        reason = "used by center-service READ_CONFIRM timeout tests"
+    )]
+    pub(crate) fn timeout_read_confirm_after(&self, preceding_reads: usize) {
+        *self.timeout_release.0.lock().unwrap() = false;
+        self.skip_writes.store(preceding_reads, Ordering::SeqCst);
+        self.armed.store(6, Ordering::SeqCst);
     }
     pub(crate) fn release_timeout(&self) {
         *self.timeout_release.0.lock().unwrap() = true;
@@ -155,6 +185,21 @@ impl ReplyLoss {
     pub(crate) fn lose_after(&self, preceding_writes: usize) {
         self.skip_writes.store(preceding_writes, Ordering::SeqCst);
         self.armed.store(1, Ordering::SeqCst);
+    }
+    #[allow(
+        dead_code,
+        reason = "used by center-service READ_CONFIRM reply-loss tests"
+    )]
+    pub(crate) fn lose_read_confirm_after(&self, preceding_reads: usize) {
+        self.skip_writes.store(preceding_reads, Ordering::SeqCst);
+        self.armed.store(5, Ordering::SeqCst);
+    }
+    #[allow(
+        dead_code,
+        reason = "used by center-service READ_CONFIRM counting tests"
+    )]
+    pub(crate) fn read_confirm_count(&self) -> usize {
+        self.read_confirms.load(Ordering::SeqCst)
     }
     #[allow(
         dead_code,
@@ -375,5 +420,35 @@ mod tests {
             frame(&mut Cursor::new(wire)).unwrap_err().to_string(),
             "fixture aggregate bound"
         );
+    }
+
+    #[test]
+    fn select_fault_routes_write_and_read_confirm_arms_exclusively() {
+        let cas = b"EVAL ... redis.call('HSET', KEYS[1], 'revision', ARGV[4]) ...";
+        let read_confirm = b"EVAL ... if not payload or string.len(payload) == 0 or payload ~= ARGV[5] then return 3 end ...";
+        let read = b"EVAL ... return {0, revision, payload} ...";
+
+        let armed = AtomicU8::new(1);
+        let skip = AtomicUsize::new(0);
+        let rc = AtomicUsize::new(0);
+        // Write arm ignores READ and READ_CONFIRM, fires on CAS HSET.
+        assert_eq!(select_fault(read, &armed, &skip, &rc), 0);
+        assert_eq!(select_fault(read_confirm, &armed, &skip, &rc), 0);
+        assert_eq!(rc.load(Ordering::SeqCst), 1);
+        assert_eq!(armed.load(Ordering::SeqCst), 1);
+        assert_eq!(select_fault(cas, &armed, &skip, &rc), 1);
+        assert_eq!(armed.load(Ordering::SeqCst), 0);
+
+        // Read-confirm arm ignores READ and CAS HSET, skips N READ_CONFIRMs, fires on (N+1)th.
+        armed.store(5, Ordering::SeqCst);
+        skip.store(2, Ordering::SeqCst);
+        assert_eq!(select_fault(read, &armed, &skip, &rc), 0);
+        assert_eq!(select_fault(cas, &armed, &skip, &rc), 0);
+        assert_eq!(select_fault(read_confirm, &armed, &skip, &rc), 0);
+        assert_eq!(select_fault(read_confirm, &armed, &skip, &rc), 0);
+        assert_eq!(armed.load(Ordering::SeqCst), 5);
+        assert_eq!(select_fault(read_confirm, &armed, &skip, &rc), 5);
+        assert_eq!(armed.load(Ordering::SeqCst), 0);
+        assert_eq!(rc.load(Ordering::SeqCst), 4);
     }
 }

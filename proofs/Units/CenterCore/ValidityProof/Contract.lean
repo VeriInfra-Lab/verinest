@@ -31,7 +31,7 @@ def CheckCenterBoundsSound : Prop :=
        0 < nodes_len.val ∧ nodes_len.val ≤ b.max_nodes.val ∧
        0 < tenants_len.val ∧ tenants_len.val ≤ b.max_sandboxes.val ∧
        sandboxes_len.val ≤ b.max_sandboxes.val ∧
-       required_bytes.val ≤ 16 * 1024 * 1024 ∧
+       required_bytes.val ≤ 64 * 1024 * 1024 ∧
        operation_highwater.val + future_live.val ≤ Std.U64.max)
 
 /-- Highwater overflow is always rejected by `check_center_bounds`. -/

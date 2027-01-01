@@ -105,7 +105,6 @@ impl LinuxWorker {
         let path = self.slot_path(slot);
         check_trusted_path(&path)?;
         let value: SlotBinding = crate::json_file::from_reader(File::open(&path)?)?;
-        File::open(path.parent().ok_or("slot parent")?)?.sync_all()?;
         if value.slot != slot {
             return Err("slot mapping identity mismatch".into());
         }
@@ -134,7 +133,6 @@ impl LinuxWorker {
         let path = self.fence_path(sandbox);
         check_trusted_path(&path)?;
         let value = crate::json_file::from_reader(File::open(&path)?)?;
-        File::open(path.parent().ok_or("fence parent")?)?.sync_all()?;
         Ok(value)
     }
 

@@ -2,16 +2,17 @@
 //! The original reducer/admission/outbox remains the local phase authority.
 mod access;
 pub(in crate::controller) mod audit;
-mod codec;
+pub(in crate::controller) mod codec;
+pub(in crate::controller) mod fork_pins;
 pub(in crate::controller) mod native_retirement;
 mod renewal;
 mod renewal_confirmation;
 mod sha256;
 mod validation;
 mod window;
-pub use audit::{LifecycleAudit, LifecycleAuditOperation};
+pub use audit::{InternalNativeAudit, LifecycleAudit, LifecycleAuditOperation};
 mod model;
-mod pending;
+pub(in crate::controller) mod pending;
 mod readiness;
 mod recording;
 mod refusal;
@@ -21,13 +22,19 @@ pub(in crate::controller) mod source_work;
 mod tests;
 mod unload_resolution;
 
-use super::{ControllerJournal, identity, internal_inbox, transaction::WorldTransaction};
+use super::{ControllerJournal, admission, identity, transaction::WorldTransaction};
 use crate::{
     AdmissionError, CrashInjector, CrashPoint, CreateAdmission, InternalAdmission,
     InternalLocalBinding, JournalError,
 };
-pub(super) use codec::{charged_bytes, validate};
-use model::{Inbox, Owner};
+#[cfg(test)]
+pub(super) use codec::charged_bytes;
+pub(super) use codec::{
+    charged_bytes_from_sizes, validate, validate_and_load, validate_and_load_with_options,
+    validate_cached_with_options,
+};
+pub(super) use model::Inbox;
+use model::Owner;
 pub use model::{LifecycleInboxConfig, LifecycleRetentionLane, LifecycleWorkState};
 pub use readiness::{
     CreateReadiness, CreateReadinessPending, LifecycleCreateObservation, LifecycleReadyBasis,
@@ -39,7 +46,10 @@ use sandproof_protocol::lifecycle::{
     AcceptedLifecycleIntent, AuthenticatedCenterContext, LifecycleOperation,
 };
 use sha2::{Digest, Sha256};
-pub use source_work::{MaterialRetirementQuestion, SourceWork, SourceWorkRecord};
+pub use source_work::{
+    MaterialRetirementQuestion, SourceWork, SourceWorkRecord,
+    permits_parent_material_retirement_with_fork_pins,
+};
 
 #[cfg(test)]
 thread_local! {
@@ -161,7 +171,7 @@ fn save_frozen_branch_roster(
     codec::save(tx, &inbox)
 }
 
-fn authenticated(
+pub(super) fn authenticated(
     inbox: &Inbox,
     intent: &AcceptedLifecycleIntent,
     context: &AuthenticatedCenterContext,
@@ -169,6 +179,162 @@ fn authenticated(
     inbox.verify_context(context)?;
     intent.validate(context).map_err(|_| JournalError::Conflict)
 }
+
+#[cfg(test)]
+pub(in crate::controller) fn take_fail_next_work_state_read() -> bool {
+    FAIL_NEXT_WORK_STATE_READ.replace(false)
+}
+
+pub(in crate::controller) fn record_lifecycle_with_roster_in_tx(
+    tx: &mut WorldTransaction<'_>,
+    namespace: &str,
+    intent: &AcceptedLifecycleIntent,
+    context: &AuthenticatedCenterContext,
+    roster: Option<&crate::application::branching::BranchSnapshot>,
+) -> Result<(LifecycleWorkState, bool), JournalError> {
+    if let Some(roster) = roster {
+        let inbox = codec::load(tx)?.ok_or(JournalError::UnsupportedStore)?;
+        authenticated(&inbox, intent, context)?;
+        if roster.unload() != intent
+            || !matches!(intent.request.operation, LifecycleOperation::Unload { .. })
+        {
+            return Err(JournalError::Conflict);
+        }
+        if let Some((s, e)) = inbox.find(intent)?
+            && inbox.sessions[s].entries[e].branch_snapshot.as_deref() != Some(roster)
+        {
+            return Err(JournalError::Conflict);
+        }
+    }
+    recording::record_in_tx(tx, namespace, roster, intent, context)
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "atomic Create admission validates inbox, fork pins, and native create in one tx"
+)]
+pub(in crate::controller) fn admit_lifecycle_create_in_tx(
+    tx: &WorldTransaction<'_>,
+    namespace: &str,
+    active_host_epoch: Option<&crate::capture::HostEpochObservation>,
+    intent: &AcceptedLifecycleIntent,
+    context: &AuthenticatedCenterContext,
+    admission: InternalAdmission,
+) -> Result<(LifecycleWorkState, bool), AdmissionError> {
+    let inbox = codec::load(tx)?.ok_or(JournalError::UnsupportedStore)?;
+    authenticated(&inbox, intent, context)?;
+    let (s, e) = inbox.find(intent)?.ok_or(JournalError::Conflict)?;
+    let state = inbox.state(s, e);
+    let LifecycleOperation::Create {
+        create,
+        fork_source,
+        ..
+    } = &intent.request.operation
+    else {
+        return Err(JournalError::UnsupportedInput.into());
+    };
+    if !state.current || state.terminal || state.refusal.is_some() || state.local.is_some() {
+        return Ok((state, false));
+    }
+    admission::validate_binding_and_time(create, &admission)?;
+    admission::validate_owner_id(&intent.request.binding.key.owner, &admission.template)?;
+    let (mut options, policy) = admission::checked_binding_options(create)?;
+    if inbox.host_epoch_observation.is_none()
+        || active_host_epoch != inbox.host_epoch_observation.as_ref()
+    {
+        return Err(JournalError::UnsupportedStore.into());
+    }
+    let world = tx.world();
+    let owner = owner_for(&inbox, &world, &intent.request.binding.key.owner)?;
+    let InternalAdmission {
+        now_ms,
+        limits,
+        compute,
+        mut template,
+        file_policy_digest,
+    } = admission;
+    let registered_template = template.registered;
+    if template.local.owner.is_some() {
+        template.local.owner = Some(owner.0);
+    }
+    let shape = template.local.resources;
+    options.template = Some(template.local);
+    let local = InternalLocalBinding {
+        sandbox: super::allocators::next_sandbox_id_in_conn(tx)?,
+        owner,
+        operation: core::OperationId(1),
+    };
+    let sp = tx.begin_savepoint("sp_admit")?;
+    let admitted = admission::admit_with_compute_in_tx(
+        tx,
+        namespace,
+        core::CreateRequest {
+            actor: core::Actor::Tenant(owner),
+            owner,
+            sandbox: local.sandbox,
+            workspace: core::FsId(local.sandbox.0),
+            file_policy: core::FilePolicyRef {
+                digest: file_policy_digest,
+            },
+            policy,
+            operation: local.operation,
+        },
+        CreateAdmission {
+            now_ms,
+            timeout_secs: create.timeout_ms / 1000,
+            disk_bytes: shape.disk_bytes,
+            limits: crate::AdmissionLimits {
+                max_lifetime_secs: create.max_lifetime_ms / 1000,
+                ..limits
+            },
+            options,
+        },
+        Some(compute),
+        None,
+        Some(&CreateAttachment {
+            intent: intent.clone(),
+            local,
+            registered_template,
+        }),
+    );
+    match admitted {
+        Ok(_) => {
+            tx.release_savepoint("sp_admit")?;
+            let next_inbox = codec::load(tx)?.ok_or(JournalError::UnsupportedStore)?;
+            let (ns, ne) = next_inbox.find(intent)?.ok_or(JournalError::Conflict)?;
+            Ok((next_inbox.state(ns, ne), true))
+        }
+        Err(AdmissionError::QuotaExceeded) => {
+            tx.rollback_savepoint("sp_admit", sp)?;
+            refusal::refuse_lifecycle_create_capacity_in_tx(tx, intent, context)
+                .map_err(AdmissionError::from)
+        }
+        Err(AdmissionError::Journal(JournalError::Conflict))
+            if fork_source.as_ref().is_some_and(|src| {
+                fork_pins::parent_retired_or_missing(tx, intent, src).unwrap_or(false)
+            }) =>
+        {
+            tx.rollback_savepoint("sp_admit", sp)?;
+            refusal::refuse_lifecycle_create_capacity_in_tx(tx, intent, context)
+                .map_err(AdmissionError::from)
+        }
+        Err(error) => {
+            tx.rollback_savepoint("sp_admit", sp)?;
+            Err(error)
+        }
+    }
+}
+
+pub(in crate::controller) use access::{destroy_cleaned, lifecycle_launch_target_in_conn};
+pub(in crate::controller) use readiness::snapshot::{
+    ReadyCandidate, finish_lifecycle_ready_in_conn, lifecycle_ready_candidate_in_conn,
+    try_observe_non_running_from_projection,
+};
+pub(in crate::controller) use refusal::refuse_lifecycle_create_capacity_in_tx;
+pub(in crate::controller) use renewal::apply_lifecycle_renew_in_tx;
+pub(in crate::controller) use window::{
+    close_lifecycle_window_in_tx, confirm_lifecycle_terminal_in_tx,
+};
 
 impl ControllerJournal {
     #[cfg(test)]
@@ -181,6 +347,14 @@ impl ControllerJournal {
         FAIL_NEXT_WORK_STATE_READ.set(true);
     }
 
+    pub(super) fn verified_lifecycle_inbox(
+        &self,
+        world: &core::World,
+    ) -> Result<Option<Inbox>, JournalError> {
+        self.committed_world
+            .verified_inbox(&self.journal.connection, world)
+    }
+
     /// Returns `true` when `sandbox` is managed by `controller_lifecycle_inbox`
     /// and its current/terminal lifecycle state has already recorded `Unload`
     /// (without `OriginalContinued` resolution) or `Destroy`, so public data
@@ -189,14 +363,11 @@ impl ControllerJournal {
         &self,
         sandbox: core::SandboxId,
     ) -> Result<bool, JournalError> {
-        self.world()?;
-        let tx = self.journal.connection.unchecked_transaction()?;
-        self.committed_world.check_identity(&tx)?;
-        let Some(inbox) = codec::load(&tx)? else {
-            tx.commit()?;
+        let world = self.world()?;
+        let Some(inbox) = self.verified_lifecycle_inbox(&world)? else {
             return Ok(false);
         };
-        let blocked = inbox.sessions.iter().any(|session| {
+        Ok(inbox.sessions.iter().any(|session| {
             if session.local.is_none_or(|local| local.sandbox != sandbox) {
                 return false;
             }
@@ -214,9 +385,7 @@ impl ControllerJournal {
                         _ => false,
                     }
             })
-        });
-        tx.commit()?;
-        Ok(blocked)
+        }))
     }
 
     pub(crate) fn startup_epoch_ready(&self) -> Result<bool, JournalError> {
@@ -315,9 +484,7 @@ impl ControllerJournal {
             return Err(JournalError::UnsupportedStore);
         }
         let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
-        if codec::load(&tx)?.is_some()
-            || super::internal_inbox::configuration_snapshot(&tx)?.is_some()
-        {
+        if codec::load(&tx)?.is_some() {
             return Err(JournalError::UnsupportedStore);
         }
         let cap = super::capacity::config(&tx)?.ok_or(JournalError::UnsupportedStore)?;
@@ -534,15 +701,20 @@ impl ControllerJournal {
         crashes: &mut impl CrashInjector,
     ) -> Result<LifecycleWorkState, AdmissionError> {
         let state = self.lifecycle_work_state(intent, context)?;
-        let LifecycleOperation::Create { create, .. } = &intent.request.operation else {
+        let LifecycleOperation::Create {
+            create,
+            fork_source,
+            ..
+        } = &intent.request.operation
+        else {
             return Err(JournalError::UnsupportedInput.into());
         };
         if !state.current || state.terminal || state.refusal.is_some() || state.local.is_some() {
             return Ok(state);
         }
-        internal_inbox::validate_binding_and_time(create, &admission)?;
-        internal_inbox::validate_owner_id(&intent.request.binding.key.owner, &admission.template)?;
-        let (mut options, policy) = internal_inbox::checked_binding_options(create)?;
+        admission::validate_binding_and_time(create, &admission)?;
+        admission::validate_owner_id(&intent.request.binding.key.owner, &admission.template)?;
+        let (mut options, policy) = admission::checked_binding_options(create)?;
         let inbox = codec::load(&self.journal.connection)?.ok_or(JournalError::UnsupportedStore)?;
         if inbox.host_epoch_observation.is_none()
             || self.active_host_epoch.as_ref() != inbox.host_epoch_observation.as_ref()
@@ -592,13 +764,11 @@ impl ControllerJournal {
             },
             Some(compute),
             None,
-            Some(&internal_inbox::AdmissionAttachment::Lifecycle(
-                CreateAttachment {
-                    intent: intent.clone(),
-                    local,
-                    registered_template,
-                },
-            )),
+            Some(&CreateAttachment {
+                intent: intent.clone(),
+                local,
+                registered_template,
+            }),
             crashes,
         );
         match admitted {
@@ -607,6 +777,16 @@ impl ControllerJournal {
             // refusal only after rechecking the same current full Create in
             // the original writer transaction. Unknown commits never enter it.
             Err(AdmissionError::QuotaExceeded) => {
+                return self
+                    .refuse_lifecycle_create_capacity(intent, context, crashes)
+                    .map_err(AdmissionError::from);
+            }
+            Err(AdmissionError::Journal(JournalError::Conflict))
+                if fork_source.as_ref().is_some_and(|src| {
+                    fork_pins::parent_retired_or_missing(&self.journal.connection, intent, src)
+                        .unwrap_or(false)
+                }) =>
+            {
                 return self
                     .refuse_lifecycle_create_capacity(intent, context, crashes)
                     .map_err(AdmissionError::from);
@@ -876,14 +1056,18 @@ impl codec::InboxSaveEffects for StandardCreateAttachment<'_, '_> {
         bytes: &[u8],
         digest: &[u8],
     ) -> Result<usize, JournalError> {
-        codec::InboxSaveEffects::update(
+        let before = self.tx.total_changes();
+        let rows = codec::InboxSaveEffects::update(
             &mut super::checkpoint::StandardConfigRead {
                 connection: self.connection,
             },
             statement,
             bytes,
             digest,
-        )
+        )?;
+        let delta = self.tx.total_changes().saturating_sub(before);
+        self.tx.note_dirty_lifecycle_inbox(delta);
+        Ok(rows)
     }
 }
 
@@ -894,7 +1078,13 @@ impl CreateLifetimeSqlEffects for StandardCreateAttachment<'_, '_> {
         deadline: i64,
         sandbox: &str,
     ) -> Result<usize, JournalError> {
-        lifetime_sql::execute(self.connection, statement, deadline, sandbox)
+        let before = self.tx.total_changes();
+        let rows = lifetime_sql::execute(self.connection, statement, deadline, sandbox)?;
+        let delta = self.tx.total_changes().saturating_sub(before);
+        self.tx.note_touched_sandbox(sandbox);
+        self.tx.note_tracked_changes(delta);
+        self.tx.note_non_inbox_changes(delta);
+        Ok(rows)
     }
 }
 
@@ -934,7 +1124,32 @@ pub(super) fn attach_create(
         &mut StandardCreateAttachment { tx, connection },
         namespace,
         a,
-    )
+    )?;
+    if let LifecycleOperation::Create {
+        fork_source: Some(src),
+        ..
+    } = &a.intent.request.operation
+    {
+        let inbox = codec::load(tx)?.ok_or(JournalError::UnsupportedStore)?;
+        let workspace = access::create_workspace(&a.intent)?;
+        let before_pin = tx.total_changes();
+        fork_pins::acquire_for_create_tx(
+            tx,
+            &tx.world(),
+            namespace,
+            &inbox,
+            &a.intent,
+            a.local,
+            src,
+            workspace,
+        )?;
+        let pin_delta = tx.total_changes().saturating_sub(before_pin);
+        let sb_public = identity::sandbox_id(namespace, a.local.sandbox)?;
+        tx.note_touched_sandbox(sb_public.as_str());
+        tx.note_tracked_changes(pin_delta);
+        tx.note_non_inbox_changes(pin_delta);
+    }
+    Ok(())
 }
 
 fn attach_create_using<
@@ -973,10 +1188,10 @@ fn attach_create_using<
 
 pub(super) fn check_admission(
     tx: &rusqlite::Connection,
-    a: Option<&internal_inbox::AdmissionAttachment>,
+    a: Option<&CreateAttachment>,
 ) -> Result<(), JournalError> {
     if let Some(inbox) = codec::load(tx)? {
-        let Some(internal_inbox::AdmissionAttachment::Lifecycle(attachment)) = a else {
+        let Some(attachment) = a else {
             return Err(JournalError::UnsupportedInput);
         };
         let (s, e) = inbox
@@ -988,10 +1203,6 @@ pub(super) fn check_admission(
         }
     }
     Ok(())
-}
-
-pub(super) fn configured(connection: &rusqlite::Connection) -> Result<bool, JournalError> {
-    Ok(codec::load(connection)?.is_some())
 }
 
 pub(super) fn dispatch_epoch_allows(

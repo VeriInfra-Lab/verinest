@@ -3,7 +3,7 @@
     dead_code,
     reason = "shared original fixture serves several executables"
 )]
-#[path = "internal_application.rs"]
+#[path = "test_host.rs"]
 pub mod fixture;
 use fixture::{State, TestClock, TestHost, complete_fixture};
 use sandbox_controller_core as core;
@@ -92,6 +92,7 @@ pub fn request() -> AcceptedLifecycleIntent {
             operation: LifecycleOperation::Create {
                 create: fixture::request().create,
                 target_incarnation: IncarnationId::try_from(101).unwrap(),
+                fork_source: None,
             },
         },
     }

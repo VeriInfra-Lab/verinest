@@ -30,7 +30,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         cache: &PhysicalTemplateCache,
     ) -> Result<(), ApplicationError> {
         let (host, bounded, namespace) = {
-            let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+            let inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
             inner
                 .journal
                 .lifecycle_pending_creates(node)
@@ -41,7 +41,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 .map_err(map_journal)?
                 .ok_or(ApplicationError::Busy)?;
             (
-                std::sync::Arc::clone(&inner.host),
+                std::sync::Arc::clone(inner.host),
                 bounded,
                 inner.journal.deployment_namespace().to_owned(),
             )
@@ -60,7 +60,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         {
             return Err(ApplicationError::QuotaExceeded);
         }
-        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         inner
             .journal
             .lifecycle_pending_creates(node)
@@ -103,21 +103,11 @@ impl<H: ControllerHost> ControllerApplication<H> {
         compute: ComputeLimits,
     ) -> Result<(u64, Resources, u64), ApplicationError> {
         let (host, bounded, namespace) = {
-            let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
-            inner
-                .journal
+            let (_, bounded, namespace) = self
+                .readers
                 .lifecycle_capacity_slots(node)
                 .map_err(map_journal)?;
-            let bounded = inner
-                .journal
-                .bounded_host_config()
-                .map_err(map_journal)?
-                .ok_or(ApplicationError::Busy)?;
-            (
-                std::sync::Arc::clone(&inner.host),
-                bounded,
-                inner.journal.deployment_namespace().to_owned(),
-            )
+            (std::sync::Arc::clone(&self.host), bounded, namespace)
         };
         let profile = bounded
             .physical_storage
@@ -131,29 +121,19 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 .map_err(map_journal)?,
         );
         let (cpu, memory) = host.available_compute()?;
-        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
-        let capacity =
-            inner
-                .journal
-                .lifecycle_capacity_slots(node)
-                .map_err(|error| match error {
-                    JournalError::Conflict => ApplicationError::Invalid,
-                    other => map_journal(other),
-                })?;
-        if inner
-            .journal
-            .bounded_host_config()
-            .map_err(map_journal)?
-            .as_ref()
-            != Some(&bounded)
-            || inner.journal.deployment_namespace() != namespace
-        {
-            return Err(ApplicationError::OutcomeUnknown);
-        }
-        let usage = inner
-            .journal
-            .retained_resource_usage()
-            .map_err(map_admission)?;
+        let (capacity, usage) = self
+            .readers
+            .lifecycle_capacity_and_usage(node, &bounded, &namespace)
+            .map_err(|error| match error {
+                crate::controller::CapacityUsageReadError::Journal(JournalError::Conflict) => {
+                    ApplicationError::Invalid
+                }
+                crate::controller::CapacityUsageReadError::Journal(other) => map_journal(other),
+                crate::controller::CapacityUsageReadError::Admission(err) => map_admission(err),
+                crate::controller::CapacityUsageReadError::ConfigChanged => {
+                    ApplicationError::OutcomeUnknown
+                }
+            })?;
         let free = Resources {
             instances: available_resource(
                 self.config.limits.max_active_global,
@@ -188,25 +168,18 @@ impl<H: ControllerHost> ControllerApplication<H> {
         &self,
         node: &NodeIdentity,
     ) -> Result<Vec<crate::RunningIdlePolicy>, ApplicationError> {
-        self.inner
-            .lock()
-            .map_err(|_| ApplicationError::Busy)?
-            .journal
+        self.readers
             .lifecycle_running_idle_policies(node)
             .map_err(map_journal)
     }
-    /// Inspect the ORIGINAL authority under its application lock. This is not
+    /// Inspect the ORIGINAL authority from the latest verified committed
+    /// projection without taking the exclusive writer lock. This is not
     /// physical health or a check of every guest credential, and grants no
     /// permission. Unlike public error mapping it retains shared failure class.
     /// # Errors
     /// Poisoned lock, wrong registered identity or invalid original authority.
     pub fn check_internal_authority(&self, node: &NodeIdentity) -> Result<(), JournalError> {
-        self.inner
-            .lock()
-            .map_err(|_| JournalError::ControllerBusy)?
-            .journal
-            .lifecycle_pending_creates(node)
-            .map(|_| ())
+        self.readers.lifecycle_pending_creates(node).map(|_| ())
     }
 
     /// Check the complete protected current configuration without initializing
@@ -217,10 +190,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         &self,
         expected: &crate::LifecycleInboxConfig,
     ) -> Result<(), JournalError> {
-        let inner = self
-            .inner
-            .lock()
-            .map_err(|_| JournalError::ControllerBusy)?;
+        let inner = self.lock_exclusive()?;
         inner.journal.world()?;
         if inner.journal.lifecycle_inbox_configuration()?.as_ref() != Some(expected) {
             return Err(JournalError::UnsupportedStore);
@@ -234,9 +204,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         &self,
         expected: &crate::capture::SourceObservationConfig,
     ) -> Result<(), JournalError> {
-        self.inner
-            .lock()
-            .map_err(|_| JournalError::ControllerBusy)?
+        self.lock_exclusive()?
             .journal
             .check_lifecycle_source_observations(expected)
     }

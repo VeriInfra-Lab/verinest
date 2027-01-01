@@ -161,7 +161,12 @@ pub(super) fn reserve_host_slot(
             binding: context.binding,
         }),
     )?;
+    let before = tx.total_changes();
     tx.execute("INSERT INTO controller_host_slots(position,context_json) VALUES(?1,?2) ON CONFLICT(position) DO UPDATE SET context_json=excluded.context_json", params![i64::try_from(position.0).map_err(|_| JournalError::CorruptStore)?,serde_json::to_vec(&context).map_err(JournalError::Json)?])?;
+    let delta = tx.total_changes().saturating_sub(before);
+    tx.note_touched_unowned_table("controller_host_slots");
+    tx.note_tracked_changes(delta);
+    tx.note_non_inbox_changes(delta);
     Ok(())
 }
 
@@ -188,6 +193,93 @@ pub(super) fn available_positions(
             .count(),
     )
     .map_err(|_| JournalError::CorruptStore)
+}
+
+pub(super) fn host_slot_release_pinned_in_conn(
+    connection: &rusqlite::Connection,
+    world: &core::World,
+    namespace: &str,
+    sandbox: core::SandboxId,
+) -> Result<bool, JournalError> {
+    let options =
+        super::admission::read_create_options(connection, namespace, sandbox).map_err(|error| {
+            match error {
+                AdmissionError::Journal(error) => error,
+                _ => JournalError::CorruptStore,
+            }
+        })?;
+    Ok(
+        super::private_build::pinned(connection, world, namespace, sandbox, &options)?
+            || super::registry::active_template_validation_sandboxes_in_conn(connection, world)?
+                .contains(&sandbox.0),
+    )
+}
+
+pub(super) fn confirm_host_slot_release_in_tx(
+    tx: &WorldTransaction<'_>,
+    namespace: &str,
+    context: HostSlotContext,
+    backing: Option<&crate::HostSaveBacking>,
+) -> Result<bool, JournalError> {
+    let world = tx.world();
+    if host_slot_release_pinned_in_conn(tx, &world, namespace, context.binding.sandbox)? {
+        return Err(JournalError::UnresolvedAction);
+    }
+    let before = tx.effective_delta_changes();
+    transition_host_release_in_tx(tx, context, true, backing)?;
+    Ok(tx.effective_delta_changes() > before)
+}
+
+pub(super) fn begin_host_slot_release_in_tx(
+    tx: &WorldTransaction<'_>,
+    context: HostSlotContext,
+) -> Result<(), JournalError> {
+    transition_host_release_in_tx(tx, context, false, None)
+}
+
+pub(super) fn transition_host_release_in_tx(
+    tx: &WorldTransaction<'_>,
+    context: HostSlotContext,
+    confirmed: bool,
+    backing: Option<&crate::HostSaveBacking>,
+) -> Result<(), JournalError> {
+    let config = config(tx)?.ok_or(JournalError::UnsupportedInput)?;
+    let world = tx.world();
+    if !validate_contexts(tx, &world, &config)?.contains(&context) {
+        return Err(JournalError::Conflict);
+    }
+    let row = world
+        .maintenance_state()
+        .and_then(|state| state.host_slot(context.position))
+        .ok_or(JournalError::CorruptStore)?;
+    if row.phase != HostSlotPhase::Free {
+        storage::apply_maintenance(
+            tx,
+            MaintenanceInput::Slot(if confirmed {
+                SlotInput::ConfirmRelease {
+                    position: context.position,
+                    binding: context.binding,
+                }
+            } else {
+                SlotInput::BeginRelease {
+                    position: context.position,
+                    binding: context.binding,
+                }
+            }),
+        )?;
+    }
+    if confirmed {
+        super::checkpoint::record_release_witness(tx, context, row.phase != HostSlotPhase::Free)?;
+    }
+    match super::deltabox_guard::decide_bounded_save_exit_hook(confirmed, backing.is_some()) {
+        super::deltabox_guard::BoundedSaveExitHookDecision::NoOp => {}
+        super::deltabox_guard::BoundedSaveExitHookDecision::ConfirmSaveExit => {
+            if let Some(backing) = backing {
+                super::checkpoint_material::save_exit::confirm(tx, context, backing)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 impl ControllerJournal {
@@ -330,46 +422,7 @@ impl ControllerJournal {
         crashes: &mut impl CrashInjector,
     ) -> Result<(), JournalError> {
         let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
-        let config = config(&tx)?.ok_or(JournalError::UnsupportedInput)?;
-        let world = tx.world();
-        if !validate_contexts(&tx, &world, &config)?.contains(&context) {
-            return Err(JournalError::Conflict);
-        }
-        let row = world
-            .maintenance_state()
-            .and_then(|state| state.host_slot(context.position))
-            .ok_or(JournalError::CorruptStore)?;
-        if row.phase != HostSlotPhase::Free {
-            storage::apply_maintenance(
-                &tx,
-                MaintenanceInput::Slot(if confirmed {
-                    SlotInput::ConfirmRelease {
-                        position: context.position,
-                        binding: context.binding,
-                    }
-                } else {
-                    SlotInput::BeginRelease {
-                        position: context.position,
-                        binding: context.binding,
-                    }
-                }),
-            )?;
-        }
-        if confirmed {
-            super::checkpoint::record_release_witness(
-                &tx,
-                context,
-                row.phase != HostSlotPhase::Free,
-            )?;
-        }
-        match super::deltabox_guard::decide_bounded_save_exit_hook(confirmed, backing.is_some()) {
-            super::deltabox_guard::BoundedSaveExitHookDecision::NoOp => {}
-            super::deltabox_guard::BoundedSaveExitHookDecision::ConfirmSaveExit => {
-                if let Some(backing) = backing {
-                    super::checkpoint_material::save_exit::confirm(&tx, context, backing)?;
-                }
-            }
-        }
+        transition_host_release_in_tx(&tx, context, confirmed, backing)?;
         crashes.hit(CrashPoint::BeforeCommit)?;
         tx.commit()?;
         crashes.hit(CrashPoint::AfterCommit)

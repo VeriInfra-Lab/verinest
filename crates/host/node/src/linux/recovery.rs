@@ -4,7 +4,50 @@ use super::{
     TenantId, VmState, WorkAction, core, fs, require_absent,
 };
 
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CreatePrepareReclaim {
+    ReclaimUnlaunched,
+    ReclaimStopped,
+    StopAndReclaimStopped,
+    KeepForObserve,
+    PropagateError,
+}
+
+fn classify_create_prepare_reclaim(
+    observed: Result<&VmState, bool /* is_missing_record */>,
+) -> CreatePrepareReclaim {
+    match observed {
+        Err(true) => CreatePrepareReclaim::ReclaimUnlaunched,
+        Err(false) => CreatePrepareReclaim::PropagateError,
+        Ok(VmState::Stopped) => CreatePrepareReclaim::ReclaimStopped,
+        Ok(VmState::Starting) => CreatePrepareReclaim::StopAndReclaimStopped,
+        Ok(VmState::VmmRunning | VmState::ApiUnavailable) => CreatePrepareReclaim::KeepForObserve,
+    }
+}
+
+fn fork_network_reclaim_state_allowed(state: sandbox_runtime::LoadedSnapshotState) -> bool {
+    !matches!(state, sandbox_runtime::LoadedSnapshotState::Exited)
+}
+
 impl LinuxWorker {
+    /// Read-only check used by `observe_lifecycle_restore_action` after
+    /// `reclaim_incomplete_prepare` tombstones an unlaunched restore candidate.
+    pub(crate) fn is_restore_prepare_reclaimed_unlaunched(
+        &self,
+        sandbox: core::SandboxId,
+        generation: core::Generation,
+        vm: core::VmId,
+        slot: core::NetSlotId,
+    ) -> bool {
+        self.require_slot(sandbox, generation, vm, slot).is_ok()
+            && self
+                .runtime(sandbox, vm)
+                .ok()
+                .and_then(|rt| rt.was_reclaimed_unlaunched(&self.vm_name(vm)).ok())
+                .unwrap_or(false)
+    }
+
     /// Finish only an unlaunched `PrepareVm` whose slot binding has already
     /// been checked against the durable operation plan by the caller. This
     /// does not retry `PrepareVm` or infer that a live/unknown VM has stopped.
@@ -52,9 +95,13 @@ impl LinuxWorker {
     }
 
     /// Recover only an already-dispatched `PrepareVm` selected by the
-    /// controller's durable plan. This never launches or signals a VM. An
-    /// absent first slot can be tombstoned only when its claim, jail and
-    /// namespace are all absent; otherwise identity remains unknown.
+    /// controller's durable plan. This never launches a VM. For a non-restore
+    /// `Create`, it stops (via pidfd-verified `Runtime::stop`) and reclaims
+    /// only a VMM proven by `GET /` to be stuck in `VmState::Starting` before
+    /// guest execution; `VmmRunning` and `ApiUnavailable` are left for
+    /// observation. An absent first slot can be tombstoned only when its
+    /// claim, jail and namespace are all absent; otherwise identity remains
+    /// unknown.
     /// # Errors
     /// Rejects mismatched ownership or any ambiguous physical resource.
     pub fn reclaim_incomplete_prepare(
@@ -67,6 +114,7 @@ impl LinuxWorker {
             generation,
             vm,
             slot,
+            source,
             ..
         } = action.command.command()
         else {
@@ -74,16 +122,65 @@ impl LinuxWorker {
         };
         self.ensure_prepare_slot(&action.identity.owner, *sandbox, *generation, *vm, *slot)?;
         let name = self.vm_name(*vm);
-        match self.runtime(*sandbox, *vm)?.observe(&name) {
-            Err(RuntimeError::MissingRecord) => {
+        let runtime = self.runtime(*sandbox, *vm)?;
+        let is_restore_or_fork = if source.is_some() {
+            true
+        } else if self.has_secret_record(*sandbox, *generation)? {
+            self.secret(*sandbox, *generation)?.fork_target.is_some()
+        } else {
+            false
+        };
+        if is_restore_or_fork {
+            if let Some((manifest_sha256, work_sha256)) =
+                runtime.tracked_restore_intent_digests(&name)?
+            {
+                return match runtime.reset_unloaded_restore_staging(
+                    &name,
+                    manifest_sha256,
+                    work_sha256,
+                )? {
+                    sandbox_runtime::UnloadedRestoreCleanup::AlreadyLoaded => Ok(()),
+                    sandbox_runtime::UnloadedRestoreCleanup::ReadyToLoad => {
+                        self.reclaim_aborted_prepare(*sandbox, *generation, *vm, *slot)
+                    }
+                };
+            }
+            return match runtime.observe(&name) {
+                Err(RuntimeError::MissingRecord) => {
+                    self.reclaim_aborted_prepare(*sandbox, *generation, *vm, *slot)
+                }
+                Ok(Observation {
+                    state: VmState::Stopped,
+                    ..
+                }) => self.reclaim_stopped_prepare(*sandbox, *generation, *vm, *slot),
+                Ok(_) => Ok(()),
+                Err(error) => Err(error.into()),
+            };
+        }
+        let observed = runtime.observe(&name);
+        let action_kind = classify_create_prepare_reclaim(match &observed {
+            Ok(obs) => Ok(&obs.state),
+            Err(RuntimeError::MissingRecord) => Err(true),
+            Err(_) => Err(false),
+        });
+        match action_kind {
+            CreatePrepareReclaim::ReclaimUnlaunched => {
                 self.reclaim_aborted_prepare(*sandbox, *generation, *vm, *slot)
             }
-            Ok(Observation {
-                state: VmState::Stopped,
-                ..
-            }) => self.reclaim_stopped_prepare(*sandbox, *generation, *vm, *slot),
-            Ok(_) => Ok(()),
-            Err(error) => Err(error.into()),
+            CreatePrepareReclaim::ReclaimStopped => {
+                self.reclaim_stopped_prepare(*sandbox, *generation, *vm, *slot)
+            }
+            CreatePrepareReclaim::StopAndReclaimStopped => {
+                if runtime.stop(&name)?.state != VmState::Stopped {
+                    return Err("exact VM exit not observed".into());
+                }
+                self.reclaim_stopped_prepare(*sandbox, *generation, *vm, *slot)
+            }
+            CreatePrepareReclaim::KeepForObserve => Ok(()),
+            CreatePrepareReclaim::PropagateError => match observed {
+                Err(error) => Err(error.into()),
+                Ok(_) => Err("unexpected prepare observation state".into()),
+            },
         }
     }
 
@@ -124,24 +221,19 @@ impl LinuxWorker {
         let slot_path = self.slot_path(slot);
         match fs::symlink_metadata(&slot_path) {
             Ok(_) => {
-                self.sync_node_record(&slot_path)?;
+                Self::sync_node_record(&slot_path)?;
                 self.require_slot(sandbox, generation, vm, slot)?;
                 if self.slot(slot)?.owner != *owner {
                     return Err("prepare slot owner mismatch".into());
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let inventory = self.inventory()?;
-                if !inventory.unbound_claims.is_empty()
-                    || !inventory.unbound_networks.is_empty()
-                    || !inventory.unbound_cgroups.is_empty()
-                    || inventory
-                        .slots
-                        .iter()
-                        .any(|known| known.vm == vm || known.slot == slot)
-                {
-                    return Err("missing slot has an ambiguous host resource".into());
-                }
+                // Check only this (sandbox, generation, vm, slot) binding and
+                // its exact runtime paths instead of calling self.inventory(),
+                // which acquires helper gates across all unrelated occupied
+                // slots (causing DataGateBusy) and rejects concurrent in-flight
+                // peers' transient claims/netns/cgroups as HostInvariant.
+                self.require_no_conflicting_slot_for_prepare(sandbox, generation, vm, slot)?;
                 let name = self.vm_name(vm);
                 require_absent(&self.config.chroot_base.join(".claims").join(&name))?;
                 require_absent(
@@ -257,10 +349,24 @@ impl LinuxWorker {
         };
         self.require_fence(*sandbox, *epoch, false)?;
         self.require_slot(*sandbox, *generation, *vm, *slot)?;
-        self.running(*sandbox, *vm)?;
+        let secret = self.secret_for_vm(*sandbox, *vm)?;
+        let runtime = self.runtime(*sandbox, *vm)?;
+        let name = self.vm_name(*vm);
+        if let Some(fork_target) = secret.fork_target.as_ref() {
+            // A forked VM stays Paused during ConfigureNetwork until ActivateVm.
+            let observed = runtime.observe_loaded_snapshot(
+                &name,
+                *fork_target.manifest_digest.as_bytes(),
+                *fork_target.work_binding.as_bytes(),
+            )?;
+            if !fork_network_reclaim_state_allowed(observed.state) {
+                return Err("fork candidate exited during ConfigureNetwork recovery".into());
+            }
+        } else {
+            self.running(*sandbox, *vm)?;
+        }
         if matches!(policy, core::NetworkPolicy::Ipv4 { .. }) {
-            self.runtime(*sandbox, *vm)?
-                .reconcile_incomplete_ipv4_uplink(&self.vm_name(*vm), policy)?;
+            runtime.reconcile_incomplete_ipv4_uplink(&name, policy)?;
         }
         Ok(())
     }
@@ -336,5 +442,52 @@ impl LinuxWorker {
             return Err("exact VM stop not observed".into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CreatePrepareReclaim, VmState, classify_create_prepare_reclaim};
+
+    #[test]
+    fn fork_network_reclaim_allows_paused_and_running_rejects_exited() {
+        use sandbox_runtime::LoadedSnapshotState;
+        assert!(super::fork_network_reclaim_state_allowed(
+            LoadedSnapshotState::Paused
+        ));
+        assert!(super::fork_network_reclaim_state_allowed(
+            LoadedSnapshotState::Running
+        ));
+        assert!(!super::fork_network_reclaim_state_allowed(
+            LoadedSnapshotState::Exited
+        ));
+    }
+
+    #[test]
+    fn classify_create_prepare_reclaim_covers_all_five_outcomes() {
+        assert_eq!(
+            classify_create_prepare_reclaim(Err(true)),
+            CreatePrepareReclaim::ReclaimUnlaunched
+        );
+        assert_eq!(
+            classify_create_prepare_reclaim(Err(false)),
+            CreatePrepareReclaim::PropagateError
+        );
+        assert_eq!(
+            classify_create_prepare_reclaim(Ok(&VmState::Stopped)),
+            CreatePrepareReclaim::ReclaimStopped
+        );
+        assert_eq!(
+            classify_create_prepare_reclaim(Ok(&VmState::Starting)),
+            CreatePrepareReclaim::StopAndReclaimStopped
+        );
+        assert_eq!(
+            classify_create_prepare_reclaim(Ok(&VmState::VmmRunning)),
+            CreatePrepareReclaim::KeepForObserve
+        );
+        assert_eq!(
+            classify_create_prepare_reclaim(Ok(&VmState::ApiUnavailable)),
+            CreatePrepareReclaim::KeepForObserve
+        );
     }
 }

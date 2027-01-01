@@ -36,7 +36,7 @@ pub(crate) fn check_center_bounds(
         || tenants_len == 0
         || tenants_len > usize::from(b.max_sandboxes)
         || sandboxes_len > usize::from(b.max_sandboxes)
-        || required_bytes > 16 * 1024 * 1024
+        || required_bytes > 64 * 1024 * 1024
     {
         return false;
     }
@@ -167,9 +167,8 @@ impl CenterState {
                 protocol_matches,
                 accepting,
                 reserved_fits_limit,
-            ) && node
-                .free_execution_slots
-                .is_none_or(|slots| node.free.instances <= slots && slots <= node.limit.instances);
+            ) && node.free.instances <= node.free_execution_slots
+                && node.free_execution_slots <= node.limit.instances;
             index += 1;
         }
         valid

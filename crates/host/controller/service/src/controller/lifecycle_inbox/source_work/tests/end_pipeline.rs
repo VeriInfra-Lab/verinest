@@ -709,12 +709,12 @@ fn release_captured_source(
     context: crate::HostSlotContext,
 ) {
     let sandbox = before.source_sandbox();
-    assert!(
-        journal
-            .lifecycle_unloaded(before.work.request(), &v3::context(), 10)
-            .unwrap()
-            .is_none()
-    );
+    let early = journal
+        .lifecycle_unloaded(before.work.request(), &v3::context(), 10)
+        .unwrap()
+        .expect("PR-6 fast-commit must return Unloaded before release_host_slot");
+    assert_eq!(Some(early.manifest_digest), before.captured_manifest());
+    assert_eq!(Some(early.material_bytes), before.captured_material_bytes());
     journal
         .release_host_slot(
             context,
@@ -725,10 +725,17 @@ fn release_captured_source(
             &mut NeverCrash,
         )
         .unwrap();
+    assert!(
+        journal
+            .host_slot_inventory()
+            .unwrap()
+            .contains(&(context, HostSlotPhase::Free))
+    );
     let unloaded = journal
         .lifecycle_unloaded(before.work.request(), &v3::context(), 10)
         .unwrap()
         .unwrap();
+    assert_eq!(unloaded, early);
     assert_eq!(Some(unloaded.manifest_digest), before.captured_manifest());
     assert_eq!(
         Some(unloaded.material_bytes),
@@ -795,6 +802,10 @@ fn ordinary_stop_receipt_commit_unknown_after_actual_commit() {
     ordinary_stop_receipt_commit_unknown_preserves_source_and_slot(true);
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "stop receipt crash/reopen/fast-commit/release sequence"
+)]
 fn ordinary_stop_receipt_commit_unknown_preserves_source_and_slot(durable: bool) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("db");
@@ -863,12 +874,24 @@ fn ordinary_stop_receipt_commit_unknown_preserves_source_and_slot(durable: bool)
     );
     assert_exact_outbox_receipt(&journal, &stop, Some(&receipt));
     finish_full_component(&mut journal, &source);
-    assert_stop_slot_pending(&journal, &source, context, HostSlotPhase::Occupied);
+    assert_fast_committed_slot_pending(
+        &journal,
+        &source,
+        &before,
+        context,
+        HostSlotPhase::Occupied,
+    );
     lose_slot_release_reply(&mut journal, context);
     drop(journal);
 
     let mut journal = v3::open(&path);
-    assert_stop_slot_pending(&journal, &source, context, HostSlotPhase::Releasing);
+    assert_fast_committed_slot_pending(
+        &journal,
+        &source,
+        &before,
+        context,
+        HostSlotPhase::Releasing,
+    );
     release_captured_source(&mut journal, &before, context);
     drop(journal);
 
@@ -938,6 +961,30 @@ fn assert_stop_slot_pending(
             .lifecycle_unloaded(source.work.request(), &v3::context(), 10)
             .unwrap()
             .is_none()
+    );
+}
+
+fn assert_fast_committed_slot_pending(
+    journal: &ControllerJournal,
+    source: &SourceWorkRecord,
+    before: &SourceWorkRecord,
+    context: crate::HostSlotContext,
+    phase: HostSlotPhase,
+) {
+    assert!(
+        journal
+            .host_slot_inventory()
+            .unwrap()
+            .contains(&(context, phase))
+    );
+    let unloaded = journal
+        .lifecycle_unloaded(source.work.request(), &v3::context(), 10)
+        .unwrap()
+        .expect("PR-6 fast-commit must report Unloaded while physical slot reclaim is pending");
+    assert_eq!(Some(unloaded.manifest_digest), before.captured_manifest());
+    assert_eq!(
+        Some(unloaded.material_bytes),
+        before.captured_material_bytes()
     );
 }
 
@@ -1464,5 +1511,243 @@ fn pre_request_freeze_failure_can_terminate_after_restart_without_unknown_retire
             .lifecycle_destroy_cleaned(&request, &v3::context())
             .unwrap(),
         "physical material retirement is still independently required"
+    );
+}
+
+fn stop_and_publish_paused(
+    journal: &mut ControllerJournal,
+    record: &SourceWorkRecord,
+) -> crate::HostSlotContext {
+    let sandbox = record.work.anchor.local.sandbox;
+    for _ in 0..32 {
+        match workflow::next_step(&journal.world().unwrap(), sandbox) {
+            WorkflowStep::Apply(input) => {
+                journal.apply(*input, &mut NeverCrash).unwrap();
+                let world = journal.world().unwrap();
+                let row = world.sandbox_record(sandbox).unwrap();
+                if row.phase == core::Phase::Paused && row.current_vm.is_none() {
+                    return journal.host_slot_context(sandbox).unwrap().unwrap();
+                }
+            }
+            WorkflowStep::Claim => {
+                let action = journal
+                    .claim_next(Some(sandbox), &mut NeverCrash)
+                    .unwrap()
+                    .unwrap();
+                if matches!(action.command.command(), core::Command::SealSnapshot { .. }) {
+                    let worker = crate::capture::CaptureWorkerBinding::new(
+                        SourceProcessIdentity {
+                            pid: 2345,
+                            start_time_ticks: 9876,
+                            boot_id: "fixture-boot".into(),
+                        },
+                        ContentDigest::from_sha256([9; 32]),
+                    )
+                    .unwrap();
+                    journal
+                        .authorize_lifecycle_full_capture(
+                            &record.work,
+                            &v3::context(),
+                            &action,
+                            worker,
+                            10,
+                            &mut NeverCrash,
+                        )
+                        .unwrap();
+                }
+                success(journal, &action);
+                if matches!(action.command.command(), core::Command::SealSnapshot { .. }) {
+                    let ended = journal.lifecycle_capture_record(sandbox).unwrap().unwrap();
+                    journal
+                        .record_lifecycle_capture_request_end(
+                            &record.work,
+                            &v3::context(),
+                            actual_api_end(&ended),
+                            &mut NeverCrash,
+                        )
+                        .unwrap();
+                }
+            }
+            other => panic!("original pause workflow blocked before Paused publication: {other:?}"),
+        }
+    }
+    panic!("bounded pause workflow did not publish Paused")
+}
+
+#[test]
+fn fast_committed_pause_blocks_destroy_until_cleanup_and_release_confirm() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let (mut journal, _state) = ready(&path);
+    let source = observed_for_full(&mut journal);
+    let accepted = journal
+        .admit_lifecycle_full_capture::<Evidence>(
+            &source.work,
+            &v3::context(),
+            &full_request(&source),
+            10,
+            &mut NeverCrash,
+        )
+        .unwrap();
+    let sandbox = accepted.source_sandbox();
+    let context = stop_and_publish_paused(&mut journal, &accepted);
+    let before = journal.lifecycle_capture_record(sandbox).unwrap().unwrap();
+    let early = journal
+        .lifecycle_unloaded(accepted.work.request(), &v3::context(), 10)
+        .unwrap()
+        .expect("PR-6 fast-commit must return Unloaded immediately after PublicationInput::Paused");
+    assert_eq!(Some(early.manifest_digest), before.captured_manifest());
+    assert_eq!(Some(early.material_bytes), before.captured_material_bytes());
+    assert!(
+        journal
+            .lifecycle_pending_unloads(&v3::config().node)
+            .unwrap()
+            .is_empty(),
+        "fast-committed Pause must not remain in lifecycle_pending_unloads"
+    );
+    assert!(
+        journal
+            .host_slot_inventory()
+            .unwrap()
+            .contains(&(context, HostSlotPhase::Occupied))
+    );
+
+    let mut request = unload();
+    request.accepted_version = 3;
+    request.request.binding.expected = ExpectedSession::Version(2);
+    request.request.binding.key.sequence = 3.try_into().unwrap();
+    request.request.operation = LifecycleOperation::Destroy {};
+    let world_before = journal.world().unwrap();
+    let inbox_before = super::super::super::codec::load(&journal.journal.connection)
+        .unwrap()
+        .unwrap();
+
+    // Destroy while CleanupVm/CleanupSlot are still pending must return UnresolvedAction.
+    assert!(matches!(
+        journal.record_lifecycle_intent(&request, &v3::context(), &mut NeverCrash),
+        Err(JournalError::UnresolvedAction)
+    ));
+    assert_eq!(journal.world().unwrap(), world_before);
+    assert_eq!(
+        super::super::super::codec::load(&journal.journal.connection)
+            .unwrap()
+            .unwrap(),
+        inbox_before
+    );
+
+    // After CleanupVm + CleanupSlot finish, host_slot is still Occupied pending release.
+    finish_full_component(&mut journal, &accepted);
+    assert!(
+        journal
+            .host_slot_inventory()
+            .unwrap()
+            .contains(&(context, HostSlotPhase::Occupied))
+    );
+    assert!(matches!(
+        journal.record_lifecycle_intent(&request, &v3::context(), &mut NeverCrash),
+        Err(JournalError::UnresolvedAction)
+    ));
+
+    // During BeginRelease..ConfirmRelease (Releasing), Destroy still refuses cleanly.
+    journal
+        .begin_host_slot_release(context, &mut NeverCrash)
+        .unwrap();
+    assert!(matches!(
+        journal.record_lifecycle_intent(&request, &v3::context(), &mut NeverCrash),
+        Err(JournalError::UnresolvedAction)
+    ));
+
+    // Once ConfirmRelease completes (HostSlotPhase::Free), Destroy succeeds cleanly.
+    journal
+        .release_host_slot(
+            context,
+            |actual| {
+                assert_eq!(*actual, context);
+                Ok(())
+            },
+            &mut NeverCrash,
+        )
+        .unwrap();
+    assert!(
+        journal
+            .host_slot_inventory()
+            .unwrap()
+            .contains(&(context, HostSlotPhase::Free))
+    );
+    let recorded = journal
+        .record_lifecycle_intent(&request, &v3::context(), &mut NeverCrash)
+        .unwrap();
+    assert!(recorded.current && recorded.terminal);
+}
+
+#[test]
+fn fast_committed_unloaded_crash_before_cleanup_converges_to_free_slot_on_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let (mut journal, _state) = ready(&path);
+    let source = observed_for_full(&mut journal);
+    let accepted = journal
+        .admit_lifecycle_full_capture::<Evidence>(
+            &source.work,
+            &v3::context(),
+            &full_request(&source),
+            10,
+            &mut NeverCrash,
+        )
+        .unwrap();
+    let sandbox = accepted.source_sandbox();
+    let context = stop_and_publish_paused(&mut journal, &accepted);
+    let before = journal.lifecycle_capture_record(sandbox).unwrap().unwrap();
+    let charge_before = super::super::retirement::material_charge(&before).unwrap();
+    let early = journal
+        .lifecycle_unloaded(accepted.work.request(), &v3::context(), 10)
+        .unwrap()
+        .expect("PR-6 fast-commit must return Unloaded before CleanupVm/CleanupSlot");
+    assert_eq!(Some(early.manifest_digest), before.captured_manifest());
+    assert_eq!(Some(early.material_bytes), before.captured_material_bytes());
+    // Simulate immediate 0ms crash right after UnloadedFacts is returned.
+    drop(journal);
+
+    let mut journal = v3::open(&path);
+    bootstrap(&mut journal);
+    assert!(
+        journal
+            .lifecycle_pending_unloads(&v3::config().node)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        journal
+            .host_slot_inventory()
+            .unwrap()
+            .contains(&(context, HostSlotPhase::Occupied))
+    );
+    assert_eq!(
+        journal
+            .lifecycle_unloaded(accepted.work.request(), &v3::context(), 10)
+            .unwrap(),
+        Some(early.clone())
+    );
+
+    // Background reclaim drains CleanupVm -> CleanupSlot -> BeginRelease -> ConfirmRelease.
+    finish_full_component(&mut journal, &accepted);
+    release_captured_source(&mut journal, &before, context);
+    assert!(journal.uncertain_actions().unwrap().is_empty());
+    assert!(
+        journal
+            .host_slot_inventory()
+            .unwrap()
+            .contains(&(context, HostSlotPhase::Free))
+    );
+    let after = journal.lifecycle_capture_record(sandbox).unwrap().unwrap();
+    assert_eq!(
+        super::super::retirement::material_charge(&after).unwrap(),
+        charge_before
+    );
+    assert_eq!(
+        journal
+            .lifecycle_unloaded(accepted.work.request(), &v3::context(), 10)
+            .unwrap(),
+        Some(early)
     );
 }

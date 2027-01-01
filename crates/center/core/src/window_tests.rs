@@ -1,8 +1,6 @@
 //! Pure current-contract regressions, not network, durable stores or KVM retirement.
 use super::*;
-use sandproof_protocol::internal::{
-    lifecycle::RESULT_CONFIRMATION_BODY_BYTES, window::RETENTION_LANE_BYTES,
-};
+use crate::RETENTION_LANE_BYTES;
 use sandproof_protocol::lifecycle::{
     ClosedLifecycleWindow, LifecycleWindowClose, RENEWAL_CONFIRMATION_BODY_BYTES,
     TERMINAL_RESULT_BODY_BYTES,
@@ -36,21 +34,53 @@ fn retire(
 fn future_envelope_explicitly_reserves_confirmations_and_every_retention_lane() {
     let image = state();
     let b = &image.bounds;
-    let prior = usize::from(b.max_sandboxes)
-        * (usize::from(b.operations_per_sandbox) * (b.max_options_bytes as usize * 4 + 8192)
-            + 8192)
-        + usize::from(b.max_nodes) * (4096 + usize::from(b.max_templates_per_node) * 512)
-        + 8192;
-    assert_eq!(
-        b.required_block_bytes(),
-        prior
-            + usize::from(b.max_sandboxes) * usize::from(b.operations_per_sandbox) * 128
-            + usize::from(b.max_sandboxes)
-                * (RESULT_CONFIRMATION_BODY_BYTES
-                    + RENEWAL_CONFIRMATION_BODY_BYTES
-                    + TERMINAL_RESULT_BODY_BYTES
-                    + 256)
-            + usize::from(b.max_nodes) * usize::from(b.max_sandboxes) * RETENTION_LANE_BYTES
+    let expected = usize::from(b.max_sandboxes)
+        * (b.max_options_bytes as usize * 8
+            + usize::from(b.operations_per_sandbox) * (8192 + 128)
+            + 8192
+            + TERMINAL_RESULT_BODY_BYTES
+            + RENEWAL_CONFIRMATION_BODY_BYTES
+            + TERMINAL_RESULT_BODY_BYTES
+            + 512)
+        + usize::from(b.max_nodes)
+            * (4096
+                + usize::from(b.max_templates_per_node) * 512
+                + usize::from(b.max_sandboxes) * RETENTION_LANE_BYTES)
+        + image.tenants.len() * 1024
+        + 16_384;
+    assert_eq!(b.required_block_bytes(image.tenants.len()), expected);
+    assert_eq!(image.required_authority_bytes(), expected);
+
+    // Verify 64 sandboxes × 32 ops fits comfortably inside 64 MiB.
+    let scale_bounds = Bounds {
+        max_nodes: 1,
+        max_templates_per_node: 16,
+        max_sandboxes: 64,
+        operations_per_sandbox: 32,
+        max_options_bytes: 1024,
+        ..b.clone()
+    };
+    let mut scale_node = image.nodes[0].clone();
+    scale_node.retention_slots = 64;
+    scale_node.limit = Resources {
+        instances: 64,
+        cpu: 128,
+        memory_bytes: 128 * 1024 * 1024 * 1024,
+        disk_bytes: 1024 * 1024 * 1024 * 1024,
+    };
+    let scale_state = CenterState::new(
+        image.deployment.clone(),
+        scale_bounds,
+        vec![scale_node],
+        image.tenants.clone(),
+        center(),
+        request_windows(),
+    )
+    .unwrap();
+    assert_eq!(scale_state.required_authority_bytes(), 20_313_088);
+    assert!(scale_state.required_authority_bytes() < 64 * 1024 * 1024);
+    assert!(
+        serde_json::to_vec(&scale_state).unwrap().len() < scale_state.required_authority_bytes()
     );
     for slots in [0, b.max_sandboxes + 1] {
         let mut nodes = image.nodes.clone();
@@ -548,4 +578,145 @@ fn recent_stamp_global_ids_are_unique_across_retired_and_live_lanes() {
         .binding
         .key = current.request.binding.key;
     assert!(!bad.is_valid());
+}
+
+fn populate_worst_case_sandbox(
+    mut cur: CenterState,
+    owner: &TenantId,
+    sb_idx: u64,
+    max_options_len: u32,
+    ops_limit: u16,
+) -> CenterState {
+    let key = cur.next_sdk_operation_key(owner).unwrap();
+    let mut b = binding();
+    let t0 = 10 + sb_idx;
+    // Worst-case JSON array encoding: every byte is `255,` (4 bytes/byte).
+    b.options = vec![0xFF_u8; max_options_len as usize];
+    b.startup_deadline_ms = t0 + 1_000;
+    b.timeout_ms = 1_000_000;
+    b.max_lifetime_ms = 2_000_000;
+    let (next, intent) = cur
+        .accept_lifecycle(owner, &create_submission(key, b), t0)
+        .unwrap();
+    let obs = CreateObservation {
+        request: intent.clone(),
+        current_request: intent.clone(),
+        historical_create_succeeded: true,
+        readiness: CurrentCreateReadiness::Observed {
+            facts: CurrentReadyFacts {
+                started_at_ms: t0,
+                observed_at_ms: t0 + 5,
+                end_at_ms: t0 + 1_000_000,
+                max_end_at_ms: t0 + 2_000_000,
+                startup_deadline_ms: t0 + 1_000,
+            },
+        },
+    };
+    cur = next.accept_lifecycle_create_observation(&obs).unwrap();
+    // Fill remaining non-destroy operation slots with public Renew records.
+    let mut ver = intent.accepted_version;
+    for step in 1..(ops_limit - 1) {
+        let pub_win = cur.public_request_window(owner).unwrap().unwrap();
+        let pub_seq = cur.public_next_sequence(owner, pub_win).unwrap();
+        let renew_key = OperationKey {
+            deployment: cur.deployment.clone(),
+            owner: owner.clone(),
+            window: pub_win,
+            sequence: pub_seq.try_into().unwrap(),
+        };
+        let t_renew = 20 + sb_idx + u64::from(step);
+        let dur_secs = 1_000 + u64::from(step);
+        let end = t_renew + dur_secs * 1000;
+        let (next, r_intent) = cur
+            .accept_lifecycle(
+                owner,
+                &LifecycleSubmission::Renew {
+                    key: renew_key,
+                    session: intent.request.binding.session.clone(),
+                    expected_version: ver,
+                    timeout_secs: dur_secs,
+                    extend_only: true,
+                },
+                t_renew,
+            )
+            .unwrap();
+        let r_obs = CreateObservation {
+            request: intent.clone(),
+            current_request: r_intent.clone(),
+            historical_create_succeeded: true,
+            readiness: CurrentCreateReadiness::Observed {
+                facts: CurrentReadyFacts {
+                    started_at_ms: t0,
+                    observed_at_ms: t_renew + 5,
+                    end_at_ms: end,
+                    max_end_at_ms: t0 + 2_000_000,
+                    startup_deadline_ms: t0 + 1_000,
+                },
+            },
+        };
+        cur = next.accept_lifecycle_create_observation(&r_obs).unwrap();
+        ver = r_intent.accepted_version;
+    }
+    let d_key = cur.next_sdk_operation_key(owner).unwrap();
+    cur.accept_lifecycle(
+        owner,
+        &LifecycleSubmission::Destroy {
+            key: d_key,
+            session: intent.request.binding.session.clone(),
+            expected_version: ver,
+        },
+        500,
+    )
+    .unwrap()
+    .0
+}
+
+#[test]
+fn populated_worst_case_state_fits_required_authority_bytes() {
+    let base = state();
+    let max_options_len = 1024_u32;
+    let ops_limit = 8_u16;
+    let limit_4 = Resources {
+        instances: 4,
+        cpu: 16,
+        memory_bytes: 16 * 1024 * 1024 * 1024,
+        disk_bytes: 256 * 1024 * 1024 * 1024,
+    };
+    let bounds = Bounds {
+        max_nodes: 1,
+        max_templates_per_node: 4,
+        max_sandboxes: 4,
+        operations_per_sandbox: ops_limit,
+        max_options_bytes: max_options_len,
+        platform: limit_4,
+        ..base.bounds.clone()
+    };
+    let mut node = base.nodes[0].clone();
+    node.retention_slots = 4;
+    node.limit = limit_4;
+    let mut tenants = base.tenants.clone();
+    for t in &mut tenants {
+        t.limit = limit_4;
+    }
+    let mut cur = CenterState::new(
+        base.deployment.clone(),
+        bounds,
+        vec![node],
+        tenants,
+        center(),
+        request_windows(),
+    )
+    .unwrap();
+    let owner: TenantId = "1".try_into().unwrap();
+    for sb_idx in 0..4_u64 {
+        cur = populate_worst_case_sandbox(cur, &owner, sb_idx, max_options_len, ops_limit);
+    }
+    assert!(cur.is_valid());
+    let encoded = serde_json::to_vec(&cur).unwrap();
+    let limit = cur.required_authority_bytes();
+    assert!(
+        encoded.len() <= limit,
+        "worst-case populated CenterState ({} bytes) exceeded required_authority_bytes ({limit} bytes)",
+        encoded.len()
+    );
 }

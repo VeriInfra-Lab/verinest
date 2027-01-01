@@ -36,6 +36,7 @@ from verinest.ops import (  # noqa: E402
     allocate_short_alias,
     build_center_config,
     build_host_config,
+    build_redis_config,
     cleanup_short_alias,
     down_deployment,
     format_doctor_report,
@@ -81,19 +82,18 @@ class SunPathAndAliasTests(unittest.TestCase):
         self.assertFalse(utf8_budget.valid)
 
     def test_short_run_vn_alias_layout_and_cleanup(self):
-        # Verify planned /run/vn/<4-char> path fits comfortably under 108 bytes.
+        # Verify planned /run/vn/<8-char> path fits comfortably under 108 bytes.
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("VERINEST_ALIAS_ROOT", None)
-            os.environ.pop("CERTIBOX_ALIAS_ROOT", None)
             planned = allocate_short_alias(
                 "/very/long/operator/workspace/path/exceeding/sun/path/limit/host/capture",
                 materialize=False,
             )
         self.assertTrue(str(planned.alias_path).startswith("/run/vn/"))
-        self.assertEqual(len(planned.alias_path.name), 4)
+        self.assertEqual(len(planned.alias_path.name), 8)
         budget = validate_sun_path(planned.chroot_base)
         self.assertTrue(budget.valid)
-        self.assertEqual(budget.encoded_bytes, 83)  # "/run/vn/xxxx/v" (14) + 69 = 83 < 108
+        self.assertEqual(budget.encoded_bytes, 87)  # "/run/vn/xxxxxxxx/v" (18) + 69 = 87 < 108
 
         # Materialize symlink alias under a short temporary root and clean it up
         with tempfile.TemporaryDirectory(dir="/tmp", prefix="vn") as tmp:
@@ -118,7 +118,6 @@ class SunPathAndAliasTests(unittest.TestCase):
     def test_resolve_alias_root_env_and_nonroot_fallback(self):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("VERINEST_ALIAS_ROOT", None)
-            os.environ.pop("CERTIBOX_ALIAS_ROOT", None)
             # Root strictly keeps /run/vn
             self.assertEqual(resolve_alias_root(effective_euid=0), DEFAULT_ALIAS_ROOT)
             # Planning mode keeps canonical /run/vn
@@ -139,11 +138,8 @@ class SunPathAndAliasTests(unittest.TestCase):
                     DEFAULT_ALIAS_ROOT,
                 )
 
-        # VERINEST_ALIAS_ROOT overrides default and legacy CERTIBOX_ALIAS_ROOT
-        with mock.patch.dict(
-            os.environ,
-            {"VERINEST_ALIAS_ROOT": "/tmp/vn-env", "CERTIBOX_ALIAS_ROOT": "/tmp/legacy-env"},
-        ):
+        # VERINEST_ALIAS_ROOT overrides default
+        with mock.patch.dict(os.environ, {"VERINEST_ALIAS_ROOT": "/tmp/vn-env"}):
             self.assertEqual(resolve_alias_root(effective_euid=0), Path("/tmp/vn-env"))
             self.assertEqual(resolve_alias_root(effective_euid=1000), Path("/tmp/vn-env"))
             # Explicit argument still takes top precedence
@@ -152,52 +148,28 @@ class SunPathAndAliasTests(unittest.TestCase):
                 Path("/tmp/vn-arg"),
             )
 
-        # Legacy CERTIBOX_ALIAS_ROOT still works when VERINEST_ALIAS_ROOT is unset
-        with mock.patch.dict(os.environ, {"CERTIBOX_ALIAS_ROOT": "/tmp/legacy-env"}, clear=False):
-            os.environ.pop("VERINEST_ALIAS_ROOT", None)
-            self.assertEqual(resolve_alias_root(effective_euid=0), Path("/tmp/legacy-env"))
-            self.assertEqual(resolve_alias_root(effective_euid=1000), Path("/tmp/legacy-env"))
-
-    def test_legacy_env_var_fallbacks_and_precedence(self):
+    def test_env_var_precedence_no_certibox_fallback(self):
         from verinest.client import VeriNestClient
         from verinest.ops import default_state_dir
 
-        # default_state_dir: VERINEST_STATE_DIR > VERINEST_DATA_DIR > CERTIBOX_STATE_DIR > CERTIBOX_DATA_DIR
+        # default_state_dir: VERINEST_STATE_DIR > VERINEST_DATA_DIR
         with mock.patch.dict(
             os.environ,
-            {
-                "VERINEST_STATE_DIR": "/tmp/vn-state",
-                "VERINEST_DATA_DIR": "/tmp/vn-data",
-                "CERTIBOX_STATE_DIR": "/tmp/legacy-state",
-                "CERTIBOX_DATA_DIR": "/tmp/legacy-data",
-            },
+            {"VERINEST_STATE_DIR": "/tmp/vn-state", "VERINEST_DATA_DIR": "/tmp/vn-data"},
             clear=False,
         ):
             self.assertEqual(default_state_dir(), Path("/tmp/vn-state"))
 
-        with mock.patch.dict(
-            os.environ,
-            {"CERTIBOX_STATE_DIR": "/tmp/legacy-state", "CERTIBOX_DATA_DIR": "/tmp/legacy-data"},
-            clear=False,
-        ):
+        with mock.patch.dict(os.environ, {"VERINEST_DATA_DIR": "/tmp/vn-data"}, clear=False):
             os.environ.pop("VERINEST_STATE_DIR", None)
-            os.environ.pop("VERINEST_DATA_DIR", None)
-            self.assertEqual(default_state_dir(), Path("/tmp/legacy-state"))
+            self.assertEqual(default_state_dir(), Path("/tmp/vn-data"))
 
-        with mock.patch.dict(os.environ, {"CERTIBOX_DATA_DIR": "/tmp/legacy-data"}, clear=False):
-            os.environ.pop("VERINEST_STATE_DIR", None)
-            os.environ.pop("VERINEST_DATA_DIR", None)
-            os.environ.pop("CERTIBOX_STATE_DIR", None)
-            self.assertEqual(default_state_dir(), Path("/tmp/legacy-data"))
-
-        # VeriNestClient URL & API key: VERINEST_* > CERTIBOX_* > SANDPROOF_*
+        # VeriNestClient URL & API key: VERINEST_* > SANDPROOF_*
         with mock.patch.dict(
             os.environ,
             {
                 "VERINEST_URL": "http://127.0.0.1:4101",
                 "VERINEST_API_KEY": "vn-key",
-                "CERTIBOX_URL": "http://127.0.0.1:4102",
-                "CERTIBOX_API_KEY": "legacy-key",
                 "SANDPROOF_URL": "http://127.0.0.1:4103",
                 "SANDPROOF_API_KEY": "sp-key",
             },
@@ -209,32 +181,11 @@ class SunPathAndAliasTests(unittest.TestCase):
 
         with mock.patch.dict(
             os.environ,
-            {
-                "CERTIBOX_URL": "http://127.0.0.1:4102",
-                "CERTIBOX_API_KEY": "legacy-key",
-                "SANDPROOF_URL": "http://127.0.0.1:4103",
-                "SANDPROOF_API_KEY": "sp-key",
-            },
+            {"SANDPROOF_URL": "http://127.0.0.1:4103", "SANDPROOF_API_KEY": "sp-key"},
             clear=False,
         ):
             os.environ.pop("VERINEST_URL", None)
             os.environ.pop("VERINEST_API_KEY", None)
-            c_legacy = VeriNestClient()
-            self.assertEqual(c_legacy.base_url, "http://127.0.0.1:4102")
-            self.assertEqual(c_legacy.api_key, "legacy-key")
-
-        with mock.patch.dict(
-            os.environ,
-            {
-                "SANDPROOF_URL": "http://127.0.0.1:4103",
-                "SANDPROOF_API_KEY": "sp-key",
-            },
-            clear=False,
-        ):
-            os.environ.pop("VERINEST_URL", None)
-            os.environ.pop("VERINEST_API_KEY", None)
-            os.environ.pop("CERTIBOX_URL", None)
-            os.environ.pop("CERTIBOX_API_KEY", None)
             c_sp = VeriNestClient()
             self.assertEqual(c_sp.base_url, "http://127.0.0.1:4103")
             self.assertEqual(c_sp.api_key, "sp-key")
@@ -642,7 +593,8 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
                 self.assertEqual(host_cfg1["native"]["host_resources"]["memory_max_bytes"], (1024 + 256) * MIB)
                 self.assertEqual(host_cfg1["native"]["data_transfer"]["max_transfers_per_vm"], 20)
                 self.assertEqual(host_cfg1["native"]["data_transfer"]["max_transfers"], 60)
-                self.assertEqual(center_cfg1["request_admission"]["max_pending_requests"], 68)
+                self.assertEqual(center_cfg1["request_admission"]["control_reserve"], 32)
+                self.assertEqual(center_cfg1["request_admission"]["max_pending_requests"], 256)
                 self.assertEqual(center_cfg1["tls"]["max_connections"], 68)
                 self.assertEqual(host_cfg1["internal"]["max_connections"], 68)
                 self.assertEqual(host_cfg1["capture"]["material_project"]["project_id"], 63809)
@@ -891,7 +843,8 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
                 self.assertEqual(dt["max_transfers_per_vm"], 16)
                 self.assertEqual(dt["max_transfers"], 32)
                 self.assertEqual(host_cfg["internal"]["max_connections"], 40)
-                self.assertEqual(center_cfg["request_admission"]["max_pending_requests"], 40)
+                self.assertEqual(center_cfg["request_admission"]["control_reserve"], 64)
+                self.assertEqual(center_cfg["request_admission"]["max_pending_requests"], 320)
                 self.assertEqual(center_cfg["tls"]["max_connections"], 40)
 
                 maint = host_cfg["native"]["maintenance"]
@@ -1019,18 +972,41 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
                         cfg["native"]["max_disk_bytes_global"],
                     )
 
-            # Verify envelope formula for slots=32 directly (exceeds 16 MiB center budget at ops=8).
+            # With 64 MiB MAX_BLOCK_BYTES, slots=32 at ops=8 now fits; slots=64 with ops=32 exceeds 64 MiB.
             env32 = compute_host_metadata_envelope(32, 16, max_live_sandboxes=64)
-            self.assertEqual(env32["envelope_inode_count"], 13 + 95 * 32)
+            # +1 directory/inode for state_dir/.staging/ (storage_envelope.rs @w1 #129)
+            self.assertEqual(env32["envelope_inode_count"], 14 + 85 * 32)
             self.assertGreater(env32["host_metadata_inodes"], 2048)
             self.assertGreater(env32["host_metadata_bytes"], 768 * MIB)
+            cfg32 = build_host_config(
+                state_dir=root / "st-32-budget",
+                capture_layout_parent=root / "cap-32-budget",
+                deployment_id="dep-env",
+                center_id="ctr-env",
+                max_active=32,
+            )
+            self.assertEqual(cfg32["native"]["max_active_global"], 32)
+            # With Contract C3 deduplicated center_required_bytes, 64 x 32 fits inside 64 MiB;
+            # 64 x 128 exceeds the 64 MiB authority/inbox budget and fails closed.
+            cfg64 = build_host_config(
+                state_dir=root / "st-64-fit",
+                capture_layout_parent=root / "cap-64-fit",
+                deployment_id="dep-env",
+                center_id="ctr-env",
+                max_active=64,
+                retention_slots=64,
+                operations_per_sandbox=32,
+            )
+            self.assertEqual(cfg64["native"]["max_active_global"], 64)
             with self.assertRaises(OpsError):
                 build_host_config(
-                    state_dir=root / "st-32-budget",
-                    capture_layout_parent=root / "cap-32-budget",
+                    state_dir=root / "st-64-over",
+                    capture_layout_parent=root / "cap-64-over",
                     deployment_id="dep-env",
                     center_id="ctr-env",
-                    max_active=32,
+                    max_active=64,
+                    retention_slots=64,
+                    operations_per_sandbox=128,
                 )
 
             # Artificially lowering host_metadata_inodes or host_metadata_bytes must fail closed.
@@ -1055,6 +1031,165 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
             ] = 768 * MIB
             with self.assertRaises(OpsError):
                 validate_host_config(bad_bytes)
+
+    def test_host_maintenance_prune_batch_rows_bounds(self):
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="vn-prune-") as tmp:
+            tmp_path = Path(tmp)
+            state_dir = tmp_path / "state"
+            alias_root = tmp_path / "a"
+            meta = init_deployment(
+                state_dir,
+                alias_root=alias_root,
+                firecracker=Path("/usr/bin/firecracker"),
+                prefer_bind_mount=False,
+            )
+            host_cfg = json.loads(Path(meta["host_config"]).read_text(encoding="utf-8"))
+            validate_host_config(host_cfg)
+            maint = host_cfg["native"]["maintenance"]
+            prune_batch_rows = maint["prune_batch_rows"]
+            max_tail_inputs = maint["max_tail_inputs"]
+            self.assertGreaterEqual(prune_batch_rows, 250)
+            self.assertLessEqual(prune_batch_rows, max_tail_inputs)
+
+
+class DoctorLoopDirectIoTests(unittest.TestCase):
+    def test_mount_and_loop_dio_helpers_parse_proc_mounts_and_sysfs(self):
+        from verinest.ops import (
+            _best_mount_entry,
+            _extract_loop_device_name,
+            _read_loop_direct_io,
+        )
+
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="vn-mounts-") as tmp:
+            root = Path(tmp)
+            mounts_file = root / "mounts"
+            mounts_file.write_text(
+                "\n".join(
+                    [
+                        "/dev/nvme0n1p1 / ext4 rw,relatime 0 0",
+                        "/dev/loop7 /srv/verinest ext4 rw,relatime 0 0",
+                        "/dev/loop8 /srv/verinest xfs rw,relatime,prjquota 0 0",
+                        "/dev/loop12p1 /srv/part xfs rw,prjquota 0 0",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            # Deepest mount wins, and later overmount at same depth overrides earlier entry.
+            vn_entry = _best_mount_entry(Path("/srv/verinest/host/capture"), mounts_path=mounts_file)
+            self.assertEqual(vn_entry, ("/dev/loop8", "xfs", "rw,relatime,prjquota"))
+
+            part_entry = _best_mount_entry(Path("/srv/part/sub"), mounts_path=mounts_file)
+            self.assertEqual(part_entry, ("/dev/loop12p1", "xfs", "rw,prjquota"))
+
+            root_entry = _best_mount_entry(Path("/opt/other"), mounts_path=mounts_file)
+            self.assertEqual(root_entry, ("/dev/nvme0n1p1", "ext4", "rw,relatime"))
+
+            self.assertEqual(_extract_loop_device_name("/dev/loop8"), "loop8")
+            self.assertEqual(_extract_loop_device_name("/dev/loop12p1"), "loop12")
+            self.assertIsNone(_extract_loop_device_name("/dev/nvme0n1p1"))
+            self.assertIsNone(_extract_loop_device_name(None))
+
+            sys_block = root / "sys_block"
+            (sys_block / "loop8" / "loop").mkdir(parents=True)
+            (sys_block / "loop8" / "loop" / "dio").write_text("0\n", encoding="utf-8")
+            (sys_block / "loop12" / "loop").mkdir(parents=True)
+            (sys_block / "loop12" / "loop" / "dio").write_text("1\n", encoding="utf-8")
+
+            self.assertEqual(_read_loop_direct_io("loop8", sys_block_root=sys_block), "0")
+            self.assertEqual(_read_loop_direct_io("loop12", sys_block_root=sys_block), "1")
+            self.assertIsNone(_read_loop_direct_io("loop99", sys_block_root=sys_block))
+
+    def test_doctor_loop_direct_io_warns_when_zero_and_ok_when_one(self):
+        with (
+            mock.patch("verinest.ops.platform.system", return_value="Linux"),
+            mock.patch("verinest.ops.platform.release", return_value="6.8.0-test"),
+            mock.patch("verinest.ops._detect_mount_info", return_value=("xfs", "rw,relatime,prjquota")),
+            mock.patch("verinest.ops._detect_mount_source", return_value="/dev/loop8"),
+        ):
+            with mock.patch("verinest.ops._read_loop_direct_io", return_value="0"):
+                report_warn = run_doctor(chroot_base=Path("/run/vn/a1b2/v"))
+            xfs_chk = next(c for c in report_warn.checks if c.name == "xfs_prjquota")
+            self.assertEqual(xfs_chk.status, "ok")
+            dio_warn = next(c for c in report_warn.checks if c.name == "loop_direct_io")
+            self.assertEqual(dio_warn.status, "warn")
+            self.assertIn("/dev/loop8", dio_warn.detail)
+            self.assertIn("dio=0", dio_warn.detail)
+            self.assertIn("losetup --direct-io=on", dio_warn.remediation or "")
+            rendered = format_doctor_report(report_warn)
+            self.assertIn("[WARN] loop_direct_io:", rendered)
+            self.assertIn("losetup --direct-io=on", rendered)
+
+            with mock.patch("verinest.ops._read_loop_direct_io", return_value="1"):
+                report_ok = run_doctor(chroot_base=Path("/run/vn/a1b2/v"))
+            dio_ok = next(c for c in report_ok.checks if c.name == "loop_direct_io")
+            self.assertEqual(dio_ok.status, "ok")
+            self.assertIn("/dev/loop8", dio_ok.detail)
+            self.assertIn("--direct-io=on", dio_ok.detail)
+
+            with mock.patch("verinest.ops._read_loop_direct_io", return_value=None):
+                report_unreadable = run_doctor(chroot_base=Path("/run/vn/a1b2/v"))
+            dio_unreadable = next(c for c in report_unreadable.checks if c.name == "loop_direct_io")
+            self.assertEqual(dio_unreadable.status, "warn")
+            self.assertIn("losetup --direct-io=on", dio_unreadable.remediation or "")
+
+    def test_doctor_non_loop_xfs_and_non_xfs_emit_no_loop_direct_io_check(self):
+        with (
+            mock.patch("verinest.ops.platform.system", return_value="Linux"),
+            mock.patch("verinest.ops.platform.release", return_value="6.8.0-test"),
+            mock.patch("verinest.ops._detect_mount_info", return_value=("xfs", "rw,relatime,prjquota")),
+            mock.patch("verinest.ops._detect_mount_source", return_value="/dev/nvme0n1p1"),
+        ):
+            report_nvme = run_doctor(chroot_base=Path("/run/vn/a1b2/v"))
+        xfs_chk = next(c for c in report_nvme.checks if c.name == "xfs_prjquota")
+        self.assertEqual(xfs_chk.status, "ok")
+        self.assertFalse(any(c.name == "loop_direct_io" for c in report_nvme.checks))
+
+        with (
+            mock.patch("verinest.ops.platform.system", return_value="Linux"),
+            mock.patch("verinest.ops.platform.release", return_value="6.8.0-test"),
+            mock.patch("verinest.ops._detect_mount_info", return_value=("ext4", "rw,relatime")),
+            mock.patch("verinest.ops._detect_mount_source", return_value="/dev/loop8"),
+        ):
+            report_ext4 = run_doctor(chroot_base=Path("/run/vn/a1b2/v"))
+        ext4_chk = next(c for c in report_ext4.checks if c.name == "xfs_prjquota")
+        self.assertEqual(ext4_chk.status, "warn")
+        self.assertFalse(any(c.name == "loop_direct_io" for c in report_ext4.checks))
+
+    def test_redis_config_memory_bytes_matches_center_config(self):
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="vn") as tmp:
+            tmp_path = Path(tmp)
+            tpl_dir = tmp_path / "tpl"
+            tpl_dir.mkdir(mode=0o755)
+            (tpl_dir / "vmlinux").write_bytes(b"K" * 1024)
+            (tpl_dir / "rootfs.ext4").write_bytes(b"R" * 4096)
+
+            state_dir = tmp_path / "state"
+            alias_root = tmp_path / "a"
+            init_deployment(
+                state_dir,
+                template_dir=tpl_dir,
+                alias_root=alias_root,
+                firecracker=Path("/usr/bin/firecracker"),
+                prefer_bind_mount=False,
+            )
+
+            center_cfg = json.loads(
+                (state_dir / "center" / "control" / "center.json").read_text(encoding="utf-8")
+            )
+            center_mem = int(center_cfg["redis"]["memory_bytes"])
+            self.assertEqual(center_mem, 272 * MIB)
+
+            rendered_default = build_redis_config(
+                state_dir / "redis",
+                port=6379,
+                password="secret",
+            )
+            self.assertIn(f"\nmaxmemory {center_mem}\n", rendered_default)
+
+            redis_conf = (state_dir / "redis" / "redis.conf").read_text(encoding="utf-8")
+            self.assertIn(f"\nmaxmemory {center_mem}\n", redis_conf)
 
 
 if __name__ == "__main__":

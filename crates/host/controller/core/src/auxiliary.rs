@@ -242,7 +242,11 @@ pub fn handle_ingress(
     })
 }
 
-pub(crate) fn egress_admission_gate(
+/// Admit egress authority for a live, non-terminal sandbox before policy evaluation.
+///
+/// # Errors
+/// Returns sandbox, phase, or capability errors in model order.
+pub fn egress_admission_gate(
     world: &World,
     sandbox: SandboxId,
     vm: VmId,

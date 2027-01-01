@@ -45,6 +45,7 @@ pub enum LifecycleLaunchTarget {
     Unmanaged,
     Create(sandproof_protocol::checkpoint::host::InitialWorkspaceTarget),
     Resume(crate::capture::RestoreLaunchTarget),
+    Fork(Box<crate::capture::ForkLaunchTarget>),
 }
 
 /// A secret-bearing assignment for the protected native listener only.
@@ -275,6 +276,41 @@ pub trait WorkRecovery: WorkEvidence {
         _work: &crate::capture::RestoreWorkRequest,
     ) -> Option<WorkReceipt<Self::Evidence>> {
         None
+    }
+
+    /// Safely clean any verified unlaunched/unloaded partial staging and run
+    /// the exact original `PrepareVm { source: Some(_) }` load once when
+    /// `MayHaveExecuted` is still unset and the opening fence is non-terminal.
+    /// Never reloads an already-loaded, activated, or terminal candidate.
+    /// # Errors
+    /// Returns an error if the host cannot access its protected bootstrap/profile
+    /// configuration needed to validate or continue the original restore action.
+    fn continue_unlaunched_restore_prepare(
+        &self,
+        _action: &WorkAction<core::EffectId>,
+        _work: &crate::capture::RestoreWorkRequest,
+    ) -> Result<Option<WorkReceipt<Self::Evidence>>, ApplicationError> {
+        Ok(None)
+    }
+
+    /// Return `true` iff this `PrepareVm { source: None }` targets an immutable
+    /// Mode 1 fork parent (`secret.fork_target.is_some()`).
+    fn is_unlaunched_fork_prepare(&self, _action: &WorkAction<core::EffectId>) -> bool {
+        false
+    }
+
+    /// Safely clean any verified unlaunched/unloaded partial fork staging and
+    /// run the exact original `PrepareVm { source: None }` fork load once when
+    /// the sandbox is still non-terminal `Starting` and unactivated.
+    /// Never reloads an already-activated or terminal candidate.
+    /// # Errors
+    /// Returns an error if the host cannot access its protected bootstrap/profile
+    /// configuration needed to validate or continue the original fork action.
+    fn continue_unlaunched_fork_prepare(
+        &self,
+        _action: &WorkAction<core::EffectId>,
+    ) -> Result<Option<WorkReceipt<Self::Evidence>>, ApplicationError> {
+        Ok(None)
     }
 
     /// Positively observe the exact original activated candidate's exit.
@@ -552,6 +588,24 @@ pub trait DataRelay {
     fn data_gate_drained(&self, _context: &HostSlotContext) -> Result<bool, ApplicationError> {
         Ok(false)
     }
+
+    /// Optionally open a multiplexed data-relay stream for this exact target.
+    /// Returns `Ok(None)` when the host uses per-connection relay spawning.
+    /// # Errors
+    /// Refuses changed identity, closed gates, or unavailable relay-mux.
+    #[cfg(unix)]
+    fn connect_data_relay_mux(
+        &self,
+        _sandbox: core::SandboxId,
+        _vm: core::VmId,
+        _generation: core::Generation,
+        _control: bool,
+    ) -> Result<Option<std::os::unix::net::UnixStream>, ApplicationError> {
+        Ok(None)
+    }
+
+    /// Tear down any host-owned relay-mux state for `sandbox` on revocation.
+    fn teardown_data_relay_mux(&self, _sandbox: core::SandboxId) {}
 }
 
 /// Observe deployment storage and network readiness before admission.

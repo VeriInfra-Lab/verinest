@@ -54,7 +54,11 @@ impl LinuxWorker {
             cached_image_digests: Mutex::new(None),
             cached_template_bundle: sandbox_runtime::TemplateBundleDigestCache::default(),
             slot_namespace_locks: Mutex::new(BTreeMap::new()),
+            node_state_lock: std::sync::RwLock::new(()),
+            slot_position_hints: Mutex::default(),
+            relay_mux_pool: super::relay_mux::RelayMuxPool::default(),
             seal_seq: AtomicU64::new(0),
+            snapshot_layout: Mutex::new(None),
         };
         // The SAME original reader rejects Initializing and validates every
         // fixed position/gate and recognized stage, without completing it.
@@ -194,9 +198,10 @@ mod tests {
     fn readonly_initializing_mapping_and_known_stage_never_trigger_recovery() {
         let (dir, config) = fixture();
         drop(LinuxWorker::new(config.clone()).unwrap());
-        let target = config.state_dir.join("host-slots/0.json");
-        let stage = super::super::node_staging::path(&target).unwrap();
-        // A legitimately interrupted empty deterministic stage is observable
+        let pool = config.state_dir.join(".staging");
+        DirBuilder::new().mode(0o700).create(&pool).unwrap();
+        let stage = pool.join("1234-0");
+        // A legitimately interrupted empty pooled stage is observable
         // but must not be cleaned by inspect_existing, unlike activating new.
         DirBuilder::new().mode(0o700).create(&stage).unwrap();
         let before = files(dir.path());

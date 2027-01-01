@@ -1,10 +1,61 @@
 //! One original recorded Unload, shared owner lock, and lock-free host I/O.
 use super::{
-    ApplicationError, ControllerApplication, ControllerHost, JournalError, NeverCrash, core,
-    map_journal,
+    ApplicationError, ControllerApplication, ControllerHost, JournalError, core, map_journal,
 };
 use crate::SourceWorkRecord;
 use crate::capture::{CommittedCaptureExpectation, FullCaptureResult};
+
+impl<H: ControllerHost> ControllerApplication<H> {
+    /// Debug-only observation of this recorded formal Unload before data drain.
+    /// The one application lock protects the current request/native/Full reads.
+    /// This creates no capture, dispatch, exit or resource-release permission.
+    /// # Errors
+    /// Foreign, changed or unrecorded requests and storage/lock failures refuse.
+    #[cfg(debug_assertions)]
+    pub fn lifecycle_unload_is_pausing(
+        &self,
+        intent: &sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        node: &sandproof_protocol::internal::NodeIdentity,
+    ) -> Result<bool, JournalError> {
+        let inner = self.lock_exclusive()?;
+        let context = inner.journal.recorded_lifecycle_context(intent, node)?;
+        let state = inner.journal.lifecycle_work_state(intent, &context)?;
+        if !state.current
+            || state.terminal
+            || !matches!(
+                intent.request.operation,
+                sandproof_protocol::lifecycle::LifecycleOperation::Unload { .. }
+            )
+        {
+            return Ok(false);
+        }
+        let Some(local) = state.local else {
+            return Ok(false);
+        };
+        let world = inner.journal.world()?;
+        let Some(native) = world.sandbox_record(local.sandbox) else {
+            return Ok(false);
+        };
+        if native.phase != sandbox_controller_core::Phase::Pausing
+            || native.terminal
+            || native.owner != local.owner
+            || native.current_operation.map(|op| op.id) != state.local_operation
+        {
+            return Ok(false);
+        }
+        let Some(record) = inner.journal.lifecycle_capture_record(local.sandbox)? else {
+            return Ok(false);
+        };
+        Ok(record.work.request() == intent
+            && record.capture_operation() == state.local_operation
+            && record.full_capture().is_some_and(|full| {
+                record
+                    .work
+                    .pause_request()
+                    .is_ok_and(|pause| full.pause == pause)
+            }))
+    }
+}
 
 type CaptureActionContext = (SourceWorkRecord, Option<CommittedCaptureExpectation>);
 
@@ -111,8 +162,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             return Ok(false);
         };
         if self
-            .inner
-            .lock()
+            .lock_exclusive()
             .map_err(|_| ApplicationError::Busy)?
             .journal
             .lifecycle_original_continued_result(intent, &context)
@@ -180,8 +230,8 @@ impl<H: ControllerHost> ControllerApplication<H> {
         timing: &mut UnloadTiming,
     ) -> Result<Option<bool>, ApplicationError> {
         let host = {
-            let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
-            std::sync::Arc::clone(&inner.host)
+            let inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
+            std::sync::Arc::clone(inner.host)
         };
         let full = match host.propose_lifecycle_full(
             &record.work.pause_request().map_err(map_journal)?,
@@ -207,7 +257,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         } else {
             None
         };
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         let physical = Self::lifecycle_capture_admission(&inner)?;
         let now = self.clock.now_ms()?;
         let admitted = inner
@@ -217,7 +267,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 context,
                 (&full, physical, freeze.as_ref()),
                 now,
-                &mut NeverCrash,
+                &mut self.crash_injector(),
             )
             .map_err(map_journal);
         if admitted.is_ok() || matches!(admitted, Err(ApplicationError::OutcomeUnknown)) {
@@ -249,7 +299,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         ApplicationError,
     > {
         let (context, saved_roster) = {
-            let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+            let inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
             let context = inner
                 .journal
                 .recorded_lifecycle_context(intent, node)
@@ -267,7 +317,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
     }
 
     fn branch_freeze_drain_inputs(
-        inner: &mut super::Inner<H>,
+        inner: &mut super::Inner<'_, H>,
         sandbox: core::SandboxId,
     ) -> Result<(core::Phase, bool, bool, bool), ApplicationError> {
         inner.revoke_data(sandbox);
@@ -304,7 +354,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
     ) -> Result<crate::capture::BranchFreezeReceipt, ApplicationError> {
         let sandbox = record.source_sandbox();
         let (slot, known_drained) = {
-            let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+            let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
             let (phase, routes_and_pins_drained, _, known_drained) =
                 Self::branch_freeze_drain_inputs(&mut inner, sandbox)?;
             if !matches!(phase, core::Phase::Running | core::Phase::Pausing) {
@@ -329,7 +379,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             return Err(ApplicationError::Busy);
         }
         let (request, observe_only) = {
-            let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+            let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
             let (phase, routes_and_pins_drained, lease_unknown, _) =
                 Self::branch_freeze_drain_inputs(&mut inner, sandbox)?;
             match decide_branch_freeze_action(
@@ -358,7 +408,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                     context,
                     (full, roster),
                     self.clock.now_ms()?,
-                    &mut NeverCrash,
+                    &mut self.crash_injector(),
                 )
                 .map_err(map_journal)?;
             let observe_only = match decide_branch_freeze_action(
@@ -389,10 +439,20 @@ impl<H: ControllerHost> ControllerApplication<H> {
         action: &WorkAction<core::EffectId>,
     ) -> Result<Result<WorkReceipt<H::Evidence>, crate::WorkerTransportError>, ApplicationError>
     {
+        self.execute_capture_action_in_world(host, action, None)
+    }
+
+    pub(super) fn execute_capture_action_in_world(
+        &self,
+        host: &H,
+        action: &WorkAction<core::EffectId>,
+        world_override: Option<&core::World>,
+    ) -> Result<Result<WorkReceipt<H::Evidence>, crate::WorkerTransportError>, ApplicationError>
+    {
         if let Some((work, permit)) = self.original_continue_execution_context(action)? {
             return Ok(host.execute_lifecycle_original_continue(action, &work, &permit));
         }
-        if let Some((work, permit)) = self.restore_execution_context(action)? {
+        if let Some((work, permit)) = self.restore_execution_context(action, world_override)? {
             return Ok(host.execute_lifecycle_restore_action(action, &work, permit.as_ref()));
         }
         if let Some(permit) = self.unlaunched_abort_permit(action)? {
@@ -400,7 +460,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 .observe_unlaunched_abort(action, &permit)
                 .ok_or(crate::WorkerTransportError::ReplyLost));
         }
-        let Some((record, expected)) = self.capture_action_context(action)? else {
+        let Some((record, expected)) = self.capture_action_context(action, world_override)? else {
             return Ok(host.execute(action));
         };
         let full = record
@@ -410,8 +470,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             && let Some(saved) = record.branch_freeze()
         {
             let slot = self
-                .inner
-                .lock()
+                .lock_exclusive()
                 .map_err(|_| ApplicationError::Busy)?
                 .journal
                 .host_slot_context(record.source_sandbox())
@@ -432,7 +491,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 host.prepare_lifecycle_capture_worker(action, full, record.work.requirement())?;
             let binding = worker.binding();
             let permit = {
-                let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+                let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
                 let context = inner
                     .journal
                     .recorded_lifecycle_context(record.work.request(), &full.pause.node)
@@ -446,7 +505,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                         action,
                         binding,
                         now,
-                        &mut NeverCrash,
+                        &mut self.crash_injector(),
                     )
                     .map_err(map_journal)?
             };
@@ -479,7 +538,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         action: &WorkAction<core::EffectId>,
     ) -> Result<Option<WorkReceipt<H::Evidence>>, ApplicationError> {
         let continuation = {
-            let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+            let inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
             inner
                 .journal
                 .lifecycle_original_continue_action_work(action)
@@ -489,7 +548,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             return Ok(host.observe_lifecycle_original_continue(action, &work));
         }
         let restore = {
-            let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+            let inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
             inner
                 .journal
                 .lifecycle_restore_action_work(action)
@@ -501,7 +560,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         if let Some(permit) = self.unlaunched_abort_permit(action)? {
             return Ok(host.observe_unlaunched_abort(action, &permit));
         }
-        let Some((record, expected)) = self.capture_action_context(action)? else {
+        let Some((record, expected)) = self.capture_action_context(action, None)? else {
             return Ok(host.observe(action));
         };
         let full = record
@@ -524,7 +583,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         if !matches!(command, core::Command::AbortPrepare { .. }) {
             return Ok(None);
         }
-        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         let world = inner.journal.world().map_err(map_journal)?;
         let permit = inner
             .journal
@@ -546,17 +605,46 @@ impl<H: ControllerHost> ControllerApplication<H> {
     fn capture_action_context(
         &self,
         action: &WorkAction<core::EffectId>,
+        world_override: Option<&core::World>,
     ) -> Result<Option<CaptureActionContext>, ApplicationError> {
-        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
-        let Some(record) = inner
-            .journal
-            .lifecycle_capture_action_record(action)
-            .map_err(map_journal)?
-        else {
+        if !matches!(
+            action.command.command(),
+            core::Command::FreezeVm { .. }
+                | core::Command::SealSnapshot { .. }
+                | core::Command::CommitSnapshot { .. }
+                | core::Command::StopVm { .. }
+                | core::Command::CleanupVm { .. }
+                | core::Command::CleanupSlot { .. }
+        ) {
+            return Ok(None);
+        }
+        let inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
+        let record = if action.identity.logical_action.as_str() == "speculative-0"
+            && matches!(
+                action.command.command(),
+                core::Command::CleanupVm { .. } | core::Command::CleanupSlot { .. }
+            ) {
+            inner
+                .journal
+                .lifecycle_capture_record(action.command.command().sandbox())
+                .map_err(map_journal)?
+        } else {
+            inner
+                .journal
+                .lifecycle_capture_action_record(action)
+                .map_err(map_journal)?
+        };
+        let Some(record) = record else {
             return Ok(None);
         };
-        let world = inner.journal.world().map_err(map_journal)?;
-        if !capture_action_matches(&world, &record, action) {
+        let owned_world;
+        let world = if let Some(sim_world) = world_override {
+            sim_world
+        } else {
+            owned_world = inner.journal.world().map_err(map_journal)?;
+            &owned_world
+        };
+        if !capture_action_matches(world, &record, action) {
             return Ok(None);
         }
         let expected = if matches!(
@@ -588,10 +676,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         intent: &AcceptedLifecycleIntent,
         context: &AuthenticatedCenterContext,
     ) -> Result<sandproof_protocol::lifecycle::UnloadObservation, JournalError> {
-        let inner = self
-            .inner
-            .lock()
-            .map_err(|_| JournalError::ControllerBusy)?;
+        let inner = self.lock_exclusive()?;
         let now = self
             .clock
             .now_ms()
@@ -630,10 +715,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         if observation.outcome.unloaded().is_none() {
             return Ok(None);
         }
-        let inner = self
-            .inner
-            .lock()
-            .map_err(|_| JournalError::ControllerBusy)?;
+        let inner = self.lock_exclusive()?;
         let state = inner.journal.lifecycle_work_state(intent, context)?;
         if !state.current || state.terminal {
             return Ok(None);
@@ -759,8 +841,18 @@ impl<H: ControllerHost> ControllerApplication<H> {
         sandbox: core::SandboxId,
         host: &H,
     ) -> Result<(), ApplicationError> {
+        {
+            let proj = self.readers.projection().map_err(map_journal)?;
+            if proj
+                .world
+                .sandbox_record(sandbox)
+                .is_none_or(|record| record.phase != core::Phase::Pausing)
+            {
+                return Ok(());
+            }
+        }
         let (context, branches_drained) = {
-            let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+            let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
             let world = inner.journal.world().map_err(map_journal)?;
             let Some(record) = world.sandbox_record(sandbox) else {
                 return Ok(());
@@ -791,7 +883,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             (context, branches_drained)
         };
         let host_drained = host.data_gate_drained(&context)?;
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         let world = inner.journal.world().map_err(map_journal)?;
         let record = world
             .sandbox_record(sandbox)
@@ -836,13 +928,13 @@ impl<H: ControllerHost> ControllerApplication<H> {
         &self,
         node: &NodeIdentity,
     ) -> Result<Vec<AcceptedLifecycleIntent>, JournalError> {
-        let inner = self
-            .inner
+        let mut pending = self.readers.lifecycle_pending_unloads(node)?;
+        let runtime = self
+            .runtime
             .lock()
             .map_err(|_| JournalError::ControllerBusy)?;
-        let mut pending = inner.journal.lifecycle_pending_unloads(node)?;
         pending.retain(|i| {
-            !inner
+            !runtime
                 .active_sessions
                 .contains(i.request.binding.session.as_protocol_id().as_str())
         });
@@ -1021,7 +1113,7 @@ mod tests {
             .sandbox;
 
         // Simulate crash restart: in-memory data_drains has no entry for this sandbox.
-        let mut inner = app.inner.lock().unwrap();
+        let mut inner = app.lock_exclusive().unwrap();
         inner.data_drains.remove(&sandbox.0);
         let (phase, routes_and_pins_drained, lease_unknown, known_drained) =
             ControllerApplication::<fixture::fixture::TestHost>::branch_freeze_drain_inputs(

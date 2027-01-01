@@ -123,6 +123,9 @@ impl HostEvidence for IronEvidence {
 struct IronState {
     physical_sealed: bool,
     observed_slots: Vec<HostSlotPhase>,
+    defer_cleanup_vm_attempts: usize,
+    block_cleanup_vm_for: Option<core::SandboxId>,
+    cleaned_vms: std::collections::BTreeSet<core::VmId>,
 }
 
 struct IronPreparedCapture {
@@ -211,6 +214,17 @@ impl WorkExecution for IronHost {
         _worker: Option<&CaptureWorkerBinding>,
         _committed: Option<&CommittedCaptureExpectation>,
     ) -> Result<WorkReceipt<Self::Evidence>, WorkerTransportError> {
+        if let core::Command::CleanupVm { vm, .. } = action.command.command() {
+            let mut st = self.state.lock().unwrap();
+            if st.block_cleanup_vm_for == Some(action.command.command().sandbox()) {
+                return Err(WorkerTransportError::ConnectionLost);
+            }
+            if st.defer_cleanup_vm_attempts > 0 {
+                st.defer_cleanup_vm_attempts -= 1;
+                return Err(WorkerTransportError::ConnectionLost);
+            }
+            st.cleaned_vms.insert(*vm);
+        }
         Ok(Self::receipt(action, None))
     }
 
@@ -298,6 +312,15 @@ impl WorkRecovery for IronHost {
         _worker: Option<&CaptureWorkerBinding>,
         _committed: Option<&CommittedCaptureExpectation>,
     ) -> Option<WorkReceipt<Self::Evidence>> {
+        if let core::Command::CleanupVm { vm, .. } = action.command.command() {
+            let st = self.state.lock().unwrap();
+            if st.block_cleanup_vm_for == Some(action.command.command().sandbox())
+                || st.defer_cleanup_vm_attempts > 0
+                || !st.cleaned_vms.contains(vm)
+            {
+                return None;
+            }
+        }
         Some(Self::receipt(action, None))
     }
 
@@ -511,10 +534,21 @@ fn open_single_slot_app(
     iron: Arc<Mutex<IronState>>,
     provision: bool,
 ) -> Arc<ControllerApplication<IronHost>> {
+    open_app_with_slots(db, base, iron, provision, 1, 1)
+}
+
+fn open_app_with_slots(
+    db: &Path,
+    base: Arc<Mutex<State>>,
+    iron: Arc<Mutex<IronState>>,
+    provision: bool,
+    slots: u64,
+    max_sessions: u16,
+) -> Arc<ControllerApplication<IronHost>> {
     let reserve = local::CLEANUP_BYTES + 1000;
     let mut inbox = local::config();
-    inbox.max_sessions = 1;
-    let host_cfg = local::fixture::complete_fixture::host(db, NS, 1, 2 * 1024 * 1024, reserve);
+    inbox.max_sessions = max_sessions;
+    let host_cfg = local::fixture::complete_fixture::host(db, NS, slots, 2 * 1024 * 1024, reserve);
     let mut journal =
         ControllerJournal::open_complete(db, NS, host_cfg, local::maintenance(), 0).unwrap();
     if provision {
@@ -525,8 +559,8 @@ fn open_single_slot_app(
     let app_config = ApplicationConfig {
         public_ipv4_enabled: false,
         limits: sandproof_controller_service::AdmissionLimits {
-            max_active_global: 1,
-            max_active_per_tenant: 1,
+            max_active_global: slots,
+            max_active_per_tenant: slots,
             max_disk_bytes_global: reserve + 2 * 1024 * 1024,
             max_disk_bytes_per_tenant: 2 * 1024 * 1024,
             cleanup_reserve_bytes: reserve,
@@ -674,6 +708,18 @@ async fn iron_triangle_one_slot_one_retention_lane_full_create_pause_resume_dest
         "paused sandbox must not stay pending unload"
     );
 
+    // Under PR-6 fast-commit, Unloaded may return before background slot release completes.
+    for _ in 0..8 {
+        if app.pending_workflows().unwrap().is_empty() {
+            break;
+        }
+        drive_until_advanced(&host, &cfg).await;
+    }
+    assert!(
+        app.pending_workflows().unwrap().is_empty(),
+        "background reclaim must release the host slot after fast-commit Unloaded"
+    );
+
     // While paused on slots=1, retention_slots=1:
     // free.instances == 0 (all retention lanes occupied), but free_execution_slots == 1.
     let (_, free, free_exec_slots) = host
@@ -775,6 +821,17 @@ async fn iron_triangle_idle_paused_scheduler_does_not_busy_spin() {
             .unloaded()
             .is_some()
     );
+    // Under PR-6 fast-commit, drain the background reclaim (`CleanupVm -> CleanupSlot ->
+    // ConfirmRelease`) before sampling steady-state idle paused scheduler scans.
+    for _ in 0..8 {
+        if app.pending_workflows().unwrap().is_empty() {
+            break;
+        }
+        host.drive_once(cfg.clone(), Arc::new(Templates))
+            .await
+            .unwrap();
+    }
+    assert!(app.pending_workflows().unwrap().is_empty());
 
     let scans_before = host.scan_count();
     let (stop, shutdown) = tokio::sync::watch::channel(false);
@@ -932,5 +989,287 @@ async fn iron_triangle_window_rotation_reuses_single_retention_lane_across_reope
         TerminalStatus::Cleaned
     );
     drop((reopened_host, reopened_app));
+    assert_all_slots_free(&db);
+}
+
+#[tokio::test]
+async fn iron_triangle_rapid_pause_zero_ms_resume_drains_reclaim_on_single_and_four_slots() {
+    for (slots, max_sessions) in [(1_u64, 1_u16), (4_u64, 2_u16)] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("controller.db");
+        let base = base_state();
+        let iron = Arc::new(Mutex::new(IronState::default()));
+        let app = open_app_with_slots(
+            &db,
+            Arc::clone(&base),
+            Arc::clone(&iron),
+            true,
+            slots,
+            max_sessions,
+        );
+        let host = HostLifecycle::new(Arc::clone(&app));
+        let ctx = local::context();
+        let cfg = driver_config(Duration::from_millis(50));
+
+        let create = local::request();
+        host.record_lifecycle(create.clone(), ctx.clone())
+            .await
+            .unwrap();
+        drive_until_advanced(&host, &cfg).await;
+        let sandbox = app
+            .lifecycle_work_state(&create, &ctx)
+            .unwrap()
+            .local
+            .unwrap()
+            .sandbox;
+
+        // Defer first CleanupVm so fast-commit Unloaded returns while reclaim is still pending.
+        iron.lock().unwrap().defer_cleanup_vm_attempts = 1;
+        let unload = prepare_unload(&app, &base, &create);
+        drive_until_advanced(&host, &cfg).await;
+        let unloaded = app.observe_lifecycle_unloaded(&unload, &ctx).unwrap();
+        assert!(
+            unloaded.outcome.unloaded().is_some(),
+            "slots={slots}: fast-commit must report Unloaded before CleanupVm finishes"
+        );
+        assert!(
+            app.lifecycle_pending_unloads(&cfg.node).unwrap().is_empty(),
+            "slots={slots}: fast-committed Unload must not remain pending"
+        );
+
+        // Issue Resume immediately (0ms) after fast-commit Unloaded.
+        let mut resume = create;
+        resume.accepted_version = 3;
+        resume.request.binding.expected = ExpectedSession::Version(2);
+        resume.request.binding.key.sequence = 3.try_into().unwrap();
+        resume.request.operation = LifecycleOperation::Resume {
+            source_incarnation: 101.try_into().unwrap(),
+            capture: 1.try_into().unwrap(),
+            manifest_digest: ContentDigest::from_sha256(MANIFEST_DIGEST),
+            target_incarnation: 102.try_into().unwrap(),
+        };
+        host.record_lifecycle(resume, ctx.clone()).await.unwrap();
+        for _ in 0..10 {
+            if app.lifecycle_pending_resumes(&cfg.node).unwrap().is_empty() {
+                break;
+            }
+            host.drive_once(cfg.clone(), Arc::new(Templates))
+                .await
+                .unwrap();
+        }
+        assert!(
+            app.lifecycle_pending_resumes(&cfg.node).unwrap().is_empty(),
+            "slots={slots}: rapid Resume must drain reclaim and complete cleanly"
+        );
+        drop((host, app));
+
+        let reserve = local::CLEANUP_BYTES + 1000;
+        let host_cfg =
+            local::fixture::complete_fixture::host(&db, NS, slots, 2 * 1024 * 1024, reserve);
+        let journal =
+            ControllerJournal::open_complete(&db, NS, host_cfg, local::maintenance(), 0).unwrap();
+        let world = journal.world().unwrap();
+        let row = world.sandbox_record(sandbox).unwrap();
+        assert_eq!(row.phase, core::Phase::Running);
+        assert_eq!(row.generation, 2);
+        assert!(journal.uncertain_actions().unwrap().is_empty());
+        let occupied: Vec<_> = journal
+            .host_slot_inventory()
+            .unwrap()
+            .into_iter()
+            .filter(|(_, phase)| *phase != HostSlotPhase::Free)
+            .collect();
+        assert_eq!(occupied.len(), 1);
+        assert_eq!(occupied[0].0.binding.sandbox, sandbox);
+        assert_eq!(occupied[0].1, HostSlotPhase::Occupied);
+    }
+}
+
+#[tokio::test]
+async fn iron_triangle_cross_sandbox_create_not_blocked_by_pending_paused_reclaim() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("controller.db");
+    let base = base_state();
+    let iron = Arc::new(Mutex::new(IronState::default()));
+    let app = open_app_with_slots(&db, Arc::clone(&base), Arc::clone(&iron), true, 4, 2);
+    let host = HostLifecycle::new(Arc::clone(&app));
+    let ctx = local::context();
+    let cfg = driver_config(Duration::from_millis(50));
+
+    let create_a = local::request();
+    host.record_lifecycle(create_a.clone(), ctx.clone())
+        .await
+        .unwrap();
+    drive_until_advanced(&host, &cfg).await;
+    let sandbox_a = app
+        .lifecycle_work_state(&create_a, &ctx)
+        .unwrap()
+        .local
+        .unwrap()
+        .sandbox;
+
+    iron.lock().unwrap().block_cleanup_vm_for = Some(sandbox_a);
+    let unload_a = prepare_unload(&app, &base, &create_a);
+    drive_until_advanced(&host, &cfg).await;
+    assert!(
+        app.observe_lifecycle_unloaded(&unload_a, &ctx)
+            .unwrap()
+            .outcome
+            .unloaded()
+            .is_some(),
+        "sandbox A must report Unloaded while CleanupVm is still blocked"
+    );
+
+    // Create sandbox B immediately while sandbox A's physical reclaim is blocked.
+    let mut create_b = create_a;
+    create_b.request.binding.session = "session-b".try_into().unwrap();
+    create_b.request.binding.key.sequence = 3.try_into().unwrap();
+    create_b.retention.slot = 2;
+    host.record_lifecycle(create_b.clone(), ctx.clone())
+        .await
+        .unwrap();
+    for _ in 0..6 {
+        if app.lifecycle_pending_creates(&cfg.node).unwrap().is_empty() {
+            break;
+        }
+        host.drive_once(cfg.clone(), Arc::new(Templates))
+            .await
+            .unwrap();
+    }
+    assert!(
+        app.lifecycle_pending_creates(&cfg.node).unwrap().is_empty(),
+        "sandbox B Create must not be blocked by sandbox A's pending reclaim"
+    );
+    let sandbox_b = app
+        .lifecycle_work_state(&create_b, &ctx)
+        .unwrap()
+        .local
+        .unwrap()
+        .sandbox;
+
+    // Release sandbox A's blocked CleanupVm and verify A's slot frees cleanly.
+    iron.lock().unwrap().block_cleanup_vm_for = None;
+    for _ in 0..8 {
+        if app.pending_workflows().unwrap().is_empty() {
+            break;
+        }
+        host.drive_once(cfg.clone(), Arc::new(Templates))
+            .await
+            .unwrap();
+    }
+    drop((host, app));
+
+    let reserve = local::CLEANUP_BYTES + 1000;
+    let host_cfg = local::fixture::complete_fixture::host(&db, NS, 4, 2 * 1024 * 1024, reserve);
+    let journal =
+        ControllerJournal::open_complete(&db, NS, host_cfg, local::maintenance(), 0).unwrap();
+    let world = journal.world().unwrap();
+    assert_eq!(
+        world.sandbox_record(sandbox_a).unwrap().phase,
+        core::Phase::Paused
+    );
+    assert_eq!(
+        world.sandbox_record(sandbox_b).unwrap().phase,
+        core::Phase::Running
+    );
+    let inventory = journal.host_slot_inventory().unwrap();
+    assert!(
+        inventory
+            .iter()
+            .any(|(slot, phase)| slot.binding.sandbox == sandbox_a && *phase == HostSlotPhase::Free)
+    );
+    assert!(inventory.iter().any(
+        |(slot, phase)| slot.binding.sandbox == sandbox_b && *phase == HostSlotPhase::Occupied
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn iron_triangle_rapid_pause_zero_ms_destroy_waits_for_reclaim_to_reach_cleaned() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("controller.db");
+    let base = base_state();
+    let iron = Arc::new(Mutex::new(IronState::default()));
+    let app = open_single_slot_app(&db, Arc::clone(&base), Arc::clone(&iron), true);
+    let host = HostLifecycle::new(Arc::clone(&app));
+    let ctx = local::context();
+    let cfg = driver_config(Duration::from_millis(50));
+
+    let create = local::request();
+    host.record_lifecycle(create.clone(), ctx.clone())
+        .await
+        .unwrap();
+    drive_until_advanced(&host, &cfg).await;
+
+    iron.lock().unwrap().defer_cleanup_vm_attempts = 2;
+    let unload = prepare_unload(&app, &base, &create);
+    drive_until_advanced(&host, &cfg).await;
+    assert!(
+        app.observe_lifecycle_unloaded(&unload, &ctx)
+            .unwrap()
+            .outcome
+            .unloaded()
+            .is_some(),
+        "fast-commit must report Unloaded while deferred CleanupVm is still pending"
+    );
+
+    // Issue Destroy immediately (0ms) while background reclaim is still unfinished.
+    let mut destroy = create;
+    destroy.accepted_version = 3;
+    destroy.request.binding.expected = ExpectedSession::Version(2);
+    destroy.request.binding.key.sequence = 3.try_into().unwrap();
+    destroy.request.operation = LifecycleOperation::Destroy {};
+    let mut recorded = None;
+    for _ in 0..20 {
+        match host.record_lifecycle(destroy.clone(), ctx.clone()).await {
+            Ok(rec) => {
+                recorded = Some(rec);
+                break;
+            }
+            Err(sandproof_internal::ReceiveError::Unavailable) => {
+                let _ = host.drive_once(cfg.clone(), Arc::new(Templates)).await;
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            Err(other) => panic!("unexpected record_lifecycle error during reclaim: {other:?}"),
+        }
+    }
+    let recorded =
+        recorded.expect("Destroy record_lifecycle must succeed once background reclaim completes");
+    assert!(recorded.current && recorded.terminal);
+
+    let cleaned = TerminalLifecycleObservation {
+        request: destroy,
+        status: TerminalStatus::Cleaned,
+    };
+    let mut obs = host
+        .observe_terminal(cleaned.request.clone(), ctx.clone())
+        .await
+        .unwrap();
+    for _ in 0..6 {
+        if obs == cleaned {
+            break;
+        }
+        host.drive_once(cfg.clone(), Arc::new(Templates))
+            .await
+            .unwrap();
+        obs = host
+            .observe_terminal(cleaned.request.clone(), ctx.clone())
+            .await
+            .unwrap();
+    }
+    assert_eq!(obs, cleaned);
+    assert!(
+        host.confirm_terminal(cleaned.clone(), ctx.clone())
+            .await
+            .unwrap()
+            .matches(&cleaned)
+    );
+    let close = LifecycleWindowClose { terminal: cleaned };
+    assert!(
+        host.close_window(close.clone(), ctx)
+            .await
+            .unwrap()
+            .matches(&close)
+    );
+    drop((host, app));
     assert_all_slots_free(&db);
 }

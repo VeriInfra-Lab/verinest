@@ -90,6 +90,10 @@ abbrev CoreResourceIndex := Extracted.SandboxControllerCore.model.ResourceIndex
 abbrev CorePromoteRecord := Extracted.SandboxControllerCore.promote.PromoteRecord
 abbrev CorePromoteState := Extracted.SandboxControllerCore.promote.PromoteState
 abbrev CorePromoteRecoveryAction := Extracted.SandboxControllerCore.promote.PromoteRecoveryAction
+abbrev CoreHostSlotId := Extracted.SandboxControllerCore.maintenance.slots.HostSlotId
+abbrev CoreHostSlotRecord := Extracted.SandboxControllerCore.maintenance.slots.HostSlotRecord
+abbrev CoreHostSlotPhase := Extracted.SandboxControllerCore.maintenance.slots.HostSlotPhase
+abbrev CoreSlotInput := Extracted.SandboxControllerCore.maintenance.slots.SlotInput
 
 abbrev SvcSandboxRecord :=
   Extracted.SandproofControllerService.sandbox_controller_core.model.SandboxRecord
@@ -197,6 +201,7 @@ structure ConcreteWorld where
   sandboxId : CoreSandboxId
   record : CoreSandboxRecord
   handoff : Option CoreCaptureHandoff
+  hostSlot : Option CoreHostSlotRecord
   promote : CorePromoteRecord
   -- Service state (V5 / V8)
   claim : SvcRestoreClaim
@@ -260,6 +265,41 @@ def abstractState (w : ConcreteWorld) : KernelState where
   winnerPinnedMode2 := w.promote.winner_pinned_mode2
   mode1PromoteDurable := w.promote.mode1_durable
 
+/-- Predicate matching a VM entry belonging to `sb` whose status is not yet `VmStatus.Reclaimed`. -/
+def isUncleanedVmFor (sb : CoreSandboxId)
+    (entry : CoreVmId × Extracted.SandboxControllerCore.model.Vm) : Bool :=
+  decide (entry.2.sandbox = sb) &&
+    match entry.2.status with
+    | .Reclaimed => false
+    | _ => true
+
+/-- Count of VM entries in `world.vms` for `sb` with status `≠ VmStatus.Reclaimed`. -/
+def uncleanedVmsCount (world : CoreWorld) (sb : CoreSandboxId) : Nat :=
+  (world.vms.entries.val.filter (isUncleanedVmFor sb)).length
+
+/-- Predicate matching a network slot entry belonging to `sb` not yet marked `reclaimed = true`. -/
+def isUncleanedNetSlotFor (sb : CoreSandboxId)
+    (entry : CoreNetSlotId × Extracted.SandboxControllerCore.model.NetSlot) : Bool :=
+  decide (entry.2.sandbox = sb) && !entry.2.reclaimed
+
+/-- Count of network slot entries in `world.net_slots` for `sb` with `reclaimed = false`. -/
+def uncleanedNetSlotsCount (world : CoreWorld) (sb : CoreSandboxId) : Nat :=
+  (world.net_slots.entries.val.filter (isUncleanedNetSlotFor sb)).length
+
+/-- Remaining release steps for a host slot (`Occupied => 2`, `Releasing => 1`, `Free | none => 0`). -/
+def hostSlotRank : Option CoreHostSlotRecord → Nat
+  | some ⟨_, .Occupied⟩ => 2
+  | some ⟨_, .Releasing⟩ => 1
+  | some ⟨_, .Free⟩ => 0
+  | none => 0
+
+/-- Real well-founded background reclaim rank computed directly from `ConcreteWorld`
+(zero toy enums, zero ghost fields). -/
+def lazyReclaimRank (w : ConcreteWorld) : Nat :=
+  uncleanedVmsCount w.coreWorld w.sandboxId +
+  uncleanedNetSlotsCount w.coreWorld w.sandboxId +
+  hostSlotRank w.hostSlot
+
 /-! ## Cross-Module Concrete Safety Invariant -/
 
 /-- Cross-module concrete invariant binding `w.record`, `w.handoff`, `w.crashed`, and
@@ -270,6 +310,7 @@ def ConcreteInv (w : ConcreteWorld) : Prop :=
     w.coreWorld.sandboxes w.sandboxId = ok (some w.record) ∧
   StoreKeysUnique w.coreWorld.sandboxes ∧
   StoreKeysUnique w.coreWorld.vms ∧
+  StoreKeysUnique w.coreWorld.net_slots ∧
   AllSandboxVmsIndexed w.coreWorld w.sandboxId ∧
   (∀ vmId vm,
     w.record.current_vm = some vmId →

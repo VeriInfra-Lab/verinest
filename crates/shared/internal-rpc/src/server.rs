@@ -28,8 +28,7 @@ use sandproof_controller_service::application::branching::{
     BranchResumeCleanup, BranchResumeCleanupReceipt,
 };
 use sandproof_protocol::internal::{
-    DATA_IDENTITY_BYTES, DATA_IDENTITY_HEADER, DATA_PATH_PREFIX, NodeIdentity, PROBE_BODY_BYTES,
-    PROBE_PATH, ProbeRequest, ProbeResponse,
+    DATA_IDENTITY_BYTES, DATA_IDENTITY_HEADER, DATA_PATH_PREFIX, NodeIdentity,
 };
 use sandproof_protocol::lifecycle::{AuthenticatedCenterContext, LifecycleAccessIdentity};
 use std::{convert::Infallible, sync::Arc};
@@ -168,6 +167,17 @@ pub trait LifecycleReceiver: Send + Sync + 'static {
     ) -> impl std::future::Future<
         Output = Result<sandproof_protocol::lifecycle::ResumeObservation, ReceiveError>,
     > + Send;
+    /// Long-poll variant of [`Self::observe_resume`]; default delegates immediately.
+    fn observe_resume_wait(
+        &self,
+        intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+        _wait_ms: u64,
+    ) -> impl std::future::Future<
+        Output = Result<sandproof_protocol::lifecycle::ResumeObservation, ReceiveError>,
+    > + Send {
+        self.observe_resume(intent, context)
+    }
     /// Read a completed original Unload from durable host state only.
     fn observe_unload(
         &self,
@@ -177,6 +187,17 @@ pub trait LifecycleReceiver: Send + Sync + 'static {
         Output = Result<sandproof_protocol::lifecycle::UnloadObservation, ReceiveError>,
     > + Send {
         std::future::ready(Err(ReceiveError::Unavailable))
+    }
+    /// Long-poll variant of [`Self::observe_unload`]; default delegates immediately.
+    fn observe_unload_wait(
+        &self,
+        intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+        _wait_ms: u64,
+    ) -> impl std::future::Future<
+        Output = Result<sandproof_protocol::lifecycle::UnloadObservation, ReceiveError>,
+    > + Send {
+        self.observe_unload(intent, context)
     }
 
     /// Exact SDK Renew result only; unsupported receivers cannot confirm it.
@@ -218,6 +239,17 @@ pub trait LifecycleReceiver: Send + Sync + 'static {
     > + Send {
         std::future::ready(Err(ReceiveError::Unavailable))
     }
+    /// Long-poll variant of [`Self::observe_terminal`]; default delegates immediately.
+    fn observe_terminal_wait(
+        &self,
+        intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+        _wait_ms: u64,
+    ) -> impl std::future::Future<
+        Output = Result<sandproof_protocol::lifecycle::TerminalLifecycleObservation, ReceiveError>,
+    > + Send {
+        self.observe_terminal(intent, context)
+    }
     /// One original readonly Create observation; unsupported receivers refuse.
     fn observe_create(
         &self,
@@ -227,6 +259,17 @@ pub trait LifecycleReceiver: Send + Sync + 'static {
         Output = Result<sandproof_protocol::lifecycle::CreateObservation, ReceiveError>,
     > + Send {
         std::future::ready(Err(ReceiveError::Unavailable))
+    }
+    /// Long-poll variant of [`Self::observe_create`]; default delegates immediately.
+    fn observe_create_wait(
+        &self,
+        intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+        _wait_ms: u64,
+    ) -> impl std::future::Future<
+        Output = Result<sandproof_protocol::lifecycle::CreateObservation, ReceiveError>,
+    > + Send {
+        self.observe_create(intent, context)
     }
     /// Observe Create using only this published checkpoint listener.
     fn observe_checkpoint_create(
@@ -359,6 +402,7 @@ pub struct InternalServer<H> {
     node: NodeIdentity,
     limits: Limits,
     connections: Arc<Semaphore>,
+    total_connections: usize,
     handler: Arc<H>,
     lifecycle: Option<crate::lifecycle::CenterPeerRegistration>,
 }
@@ -370,6 +414,7 @@ impl<H> Clone for InternalServer<H> {
             node: self.node.clone(),
             limits: self.limits,
             connections: Arc::clone(&self.connections),
+            total_connections: self.total_connections,
             handler: Arc::clone(&self.handler),
             lifecycle: self.lifecycle.clone(),
         }
@@ -381,11 +426,19 @@ impl<H: LifecycleReceiver + DataReceiver + ValidationReceiver + CacheReceiver + 
 {
     #[must_use]
     pub fn new(tls: ServerTls, node: NodeIdentity, limits: Limits, handler: H) -> Self {
+        let total_connections = if limits.shared_single_slot() {
+            1
+        } else {
+            limits
+                .max_connections
+                .saturating_add(limits.control_connections())
+        };
         Self {
             tls,
             node,
             limits,
-            connections: Arc::new(Semaphore::new(limits.max_connections)),
+            connections: Arc::new(Semaphore::new(total_connections)),
+            total_connections,
             handler: Arc::new(handler),
             lifecycle: None,
         }
@@ -408,7 +461,8 @@ impl<H: LifecycleReceiver + DataReceiver + ValidationReceiver + CacheReceiver + 
     /// Diagnostic occupancy, not an authorization or lifecycle observation.
     #[must_use]
     pub fn active_connections(&self) -> usize {
-        self.limits.max_connections - self.connections.available_permits()
+        self.total_connections
+            .saturating_sub(self.connections.available_permits())
     }
 
     /// Accept with no waiting semaphore queue, including before TLS/header read.
@@ -464,8 +518,14 @@ impl<H: LifecycleReceiver + DataReceiver + ValidationReceiver + CacheReceiver + 
             return Ok(receive_data(request, context, prefix, &*self.handler, streaming).await);
         }
         if let Some(call) = lifecycle_call_for_path(request.uri().path()) {
-            let work =
-                lifecycle::respond(request, peer, self.lifecycle.as_ref(), &*self.handler, call);
+            let work = lifecycle::respond(
+                request,
+                peer,
+                self.lifecycle.as_ref(),
+                &*self.handler,
+                call,
+                self.limits.request_timeout,
+            );
             return Ok(timeout(self.limits.request_timeout, work)
                 .await
                 .unwrap_or_else(|_| response(StatusCode::REQUEST_TIMEOUT, Bytes::new()))
@@ -658,14 +718,10 @@ async fn management_route<
     let status_request = request.uri().path() == STATUS_PATH;
     let limit = if status_request {
         STATUS_REQUEST_BYTES
-    } else if cache {
-        CACHE_REQUEST_BYTES
     } else {
-        PROBE_BODY_BYTES
+        CACHE_REQUEST_BYTES
     };
-    let status = if (!cache && !status_request && request.uri().path() != PROBE_PATH)
-        || request.uri().query().is_some()
-    {
+    let status = if (!cache && !status_request) || request.uri().query().is_some() {
         Some(StatusCode::NOT_FOUND)
     } else if request.method() != Method::POST {
         Some(StatusCode::METHOD_NOT_ALLOWED)
@@ -701,16 +757,7 @@ async fn management_route<
     if status_request {
         return node_status(&bytes, &node, &*handler).await;
     }
-    if cache {
-        return cache_template(&bytes, &node, &*handler).await;
-    }
-    let Ok(request) = serde_json::from_slice::<ProbeRequest>(&bytes) else {
-        return response(StatusCode::BAD_REQUEST, Bytes::new());
-    };
-    let Ok(answer) = ProbeResponse::for_request(&request, &node) else {
-        return response(StatusCode::CONFLICT, Bytes::new());
-    };
-    json_response(&answer, limit)
+    cache_template(&bytes, &node, &*handler).await
 }
 async fn node_status<H: StatusReceiver>(
     bytes: &[u8],
@@ -755,42 +802,17 @@ async fn cache_template<H: CacheReceiver>(
     }
 }
 
-pub trait ProofJsonResponseBuilder {
-    type Response;
-    fn empty_error() -> Self::Response;
-    fn json_ok(encoded: Vec<u8>) -> Self::Response;
-}
-
-pub struct ProofHttpJsonResponseBuilder;
-impl ProofJsonResponseBuilder for ProofHttpJsonResponseBuilder {
-    type Response = Response<Full<Bytes>>;
-    fn empty_error() -> Self::Response {
-        response(StatusCode::INTERNAL_SERVER_ERROR, Bytes::new())
-    }
-    fn json_ok(encoded: Vec<u8>) -> Self::Response {
-        let mut answer = response(StatusCode::OK, Bytes::from(encoded));
-        answer.headers_mut().insert(
-            hyper::header::CONTENT_TYPE,
-            hyper::header::HeaderValue::from_static("application/json"),
-        );
-        answer
-    }
-}
-
 fn json_response(answer: &impl serde::Serialize, limit: usize) -> Response<Full<Bytes>> {
-    proof_json_response_result::<ProofHttpJsonResponseBuilder>(
-        sandproof_controller_service::template_registry::evidence::encode_bounded(answer, limit),
-    )
-}
-
-/// The original result-selection body, separated from the library call.
-#[must_use]
-pub fn proof_json_response_result<P: ProofJsonResponseBuilder>(
-    result: Result<Vec<u8>, sandproof_controller_service::JournalError>,
-) -> P::Response {
-    match result {
-        Ok(encoded) => P::json_ok(encoded),
-        Err(_error) => P::empty_error(),
+    match sandproof_controller_service::template_registry::evidence::encode_bounded(answer, limit) {
+        Ok(encoded) => {
+            let mut answer = response(StatusCode::OK, Bytes::from(encoded));
+            answer.headers_mut().insert(
+                hyper::header::CONTENT_TYPE,
+                hyper::header::HeaderValue::from_static("application/json"),
+            );
+            answer
+        }
+        Err(_error) => response(StatusCode::INTERNAL_SERVER_ERROR, Bytes::new()),
     }
 }
 

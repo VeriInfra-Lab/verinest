@@ -3,6 +3,7 @@ mod codec;
 pub(in crate::controller) mod full;
 pub(in crate::controller) mod restore;
 mod retirement;
+pub use retirement::permits_parent_material_retirement_with_fork_pins;
 pub(in crate::controller) use retirement::record_material_release;
 mod snapshot;
 #[cfg(test)]
@@ -24,6 +25,38 @@ use sandproof_protocol::{
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
+
+pub(in crate::controller) fn pending_material_sandboxes_in_conn(
+    connection: &rusqlite::Connection,
+    world: &sandbox_controller_core::World,
+) -> Result<Vec<sandbox_controller_core::SandboxId>, JournalError> {
+    let Some(sources) = codec::load(connection)? else {
+        return Ok(Vec::new());
+    };
+    let mut sandboxes = std::collections::BTreeSet::new();
+    for record in &sources.records {
+        let sandbox = record.source_sandbox();
+        let Some(row) = world.sandbox_record(sandbox) else {
+            continue;
+        };
+        if sandboxes.contains(&sandbox) {
+            continue;
+        }
+        let needs_capture_end =
+            record.full_capture().is_some() && (!record.capture_has_end() || row.terminal);
+        if needs_capture_end
+            || retirement::record_needs_retirement_in_conn(
+                connection,
+                world,
+                &sources.records,
+                record,
+            )?
+        {
+            sandboxes.insert(sandbox);
+        }
+    }
+    Ok(sandboxes.into_iter().collect())
+}
 
 pub(in crate::controller) fn retire_unadmitted(
     connection: &rusqlite::Connection,
@@ -184,8 +217,12 @@ pub(super) fn digest(bytes: &[u8]) -> ContentDigest {
     ContentDigest::from_sha256(super::sha256::digest(bytes))
 }
 
+#[cfg(test)]
+pub(in crate::controller) use codec::charged_bytes;
 pub(in crate::controller) use codec::remove_retired;
-pub(in crate::controller) use codec::{charged_bytes, validate};
+pub(in crate::controller) use codec::{
+    charged_bytes_from_sizes, validate, validate_dirty_records, validate_with_inbox,
+};
 pub use retirement::MaterialRetirementQuestion;
 pub(in crate::controller) fn validate_terminal_sources(
     connection: &rusqlite::Connection,
@@ -211,6 +248,18 @@ pub(in crate::controller) fn configuration_snapshot(
     Ok(codec::load(connection)?
         .ok_or(JournalError::UnsupportedStore)?
         .config)
+}
+
+impl SourceWorkRecord {
+    pub(in crate::controller) fn is_retiring_or_settled(&self) -> bool {
+        self.retirement.is_some()
+    }
+}
+
+pub(in crate::controller) fn load_records(
+    connection: &rusqlite::Connection,
+) -> Result<Option<Vec<SourceWorkRecord>>, JournalError> {
+    Ok(codec::load(connection)?.map(|sources| sources.records))
 }
 
 // Source metadata remains pinned through byte settlement. Only the original

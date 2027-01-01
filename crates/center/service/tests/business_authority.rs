@@ -249,7 +249,7 @@ fn envelope_with_owners(owners: &[&str]) -> BusinessEnvelope<RegistryMetadata> {
                 mode: NodeMode::Accepting,
                 limit: resources(2),
                 free: resources(2),
-                free_execution_slots: None,
+                free_execution_slots: 2,
                 healthy_until_ms: 2000,
                 protocol_version: 2,
                 templates: vec![],
@@ -340,8 +340,8 @@ fn actual_unknown_metadata_and_coupled_create_fence_both_adapters_then_reaffirm_
     let proxy = reply_loss::ReplyLoss::new(fixture.address);
     let business = authority(&fixture, &proxy);
     let mut lifecycle = business.clone();
-    // Lose decision commit, not the preceding fresh-view reaffirmation.
-    proxy.lose_after(1);
+    // Lose decision commit; preceding fresh-view check is read-only READ_CONFIRM.
+    proxy.lose_after(0);
     assert_eq!(
         business.begin_publication(candidate(), revision()),
         Err(PortError::OutcomeUnknown)
@@ -364,7 +364,7 @@ fn actual_unknown_metadata_and_coupled_create_fence_both_adapters_then_reaffirm_
         Err(PortError::Conflict)
     );
     cache_candidate(&business);
-    proxy.lose_after(1);
+    proxy.lose_after(0);
     assert_eq!(
         business.create_validation(&candidate().candidate_id, &lifecycle_parameters(), 0),
         Err(PortError::OutcomeUnknown)
@@ -449,7 +449,7 @@ fn local_certificate(activated: bool) -> (LocalValidationBinding, ValidationCert
         local::open_complete(root.path().join("native.db"), local::NAMESPACE).unwrap();
     local::apply(&mut journal, local::create());
     if activated {
-        sandproof_controller_service::finish_admitted_create(
+        local::finish_admitted_create(
             &mut journal,
             local::SANDBOX,
             local::CREATE_OP,
@@ -471,7 +471,7 @@ fn local_certificate(activated: bool) -> (LocalValidationBinding, ValidationCert
                 .unwrap(),
             1
         );
-        sandproof_controller_service::finish_compensating_create(
+        local::finish_compensating_create(
             &mut journal,
             local::SANDBOX,
             local::CREATE_OP,
@@ -738,7 +738,7 @@ fn settle_then_retire(
 ) {
     let mut lifecycle = business.clone();
     assert_unsettled_close_veto(business, &cleaned_observation(destroy));
-    proxy.lose_after(1);
+    proxy.lose_after(0);
     assert_eq!(
         business.settle_validation(
             &candidate().candidate_id,

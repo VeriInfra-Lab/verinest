@@ -173,4 +173,10 @@ theorem maintenance_never_self_wakes_ok : MaintenanceNeverSelfWakes := by
   · simp [classify_candidate]
   · simp [decide_worker_wake]
 
+@[qedup.proof of := DecideResumeCandidateSchedulingClassified]
+theorem decide_resume_candidate_scheduling_classified_ok :
+    DecideResumeCandidateSchedulingClassified := by
+  intro cleanup_pending_for_sandbox
+  cases cleanup_pending_for_sandbox <;> simp [decide_resume_candidate_scheduling]
+
 end Proofs.Units.HostService.Scheduler

@@ -140,17 +140,35 @@ impl Fixture {
         CenterAssemblyInputs::load(&path, self.owner)
     }
     fn with_checkpoint_save(&self) -> Value {
+        use sandproof_protocol::checkpoint::host::{WHOLE_ROOT_SCOPE, WholeRootSaveMaterial};
+        use sandproof_protocol::lifecycle::ContentDigest;
+
         let mut config = self.config.clone();
         let descriptor = &mut config["templates"]["templates"][0];
         descriptor["owner"] = json!(1);
+        descriptor["rootfs"]["sha256"] = json!("22".repeat(32));
         let descriptor: TemplateBinding = serde_json::from_value(descriptor.clone()).unwrap();
+        let digest = |byte| ContentDigest::from_sha256([byte; 32]);
+        let template_digest = descriptor.canonical_digest().unwrap();
+        let material = WholeRootSaveMaterial {
+            template: ContentDigest::from_sha256(template_digest),
+            base: digest(0x22),
+            tool: digest(3),
+            writer_runtime: digest(4),
+            mount_rules: digest(5),
+            capture_policy: digest(6),
+        };
         config["checkpoint_save"] = json!({
-            "revision": "base-r1", "scope": "workspace", "storage_bytes": 100,
+            "revision": "base-r1", "scope": WHOLE_ROOT_SCOPE, "storage_bytes": 100,
             "limits": {"max_operations": 8, "max_storage_bytes_per_owner": 100,
                 "max_executions_per_owner": 1, "default_retention_ms": 3000,
                 "max_retention_ms": 4000, "result_retention_ms": 2000},
             "isolated_validation": {"deployment": "assembly-fixture", "tenant": 1,
-                "descriptor_digest": descriptor.canonical_digest().unwrap()},
+                "descriptor_digest": template_digest},
+            "registered_whole_roots": [{
+                "revision": "base-r1",
+                "material": material,
+            }],
         });
         config
     }
@@ -545,8 +563,9 @@ fn protected_cold_carriers_keep_the_same_registration_across_writer_switches() {
     };
     let old_carrier = carrier("base-r1", old);
     let whole_carrier = carrier("whole-r2", json!(whole.template));
-    config["checkpoint_save"]["registered_whole_root"] =
-        json!({"revision":"whole-r2","material":whole});
+    let base_entry = config["checkpoint_save"]["registered_whole_roots"][0].clone();
+    let whole_entry = json!({"revision":"whole-r2","material":whole});
+    config["checkpoint_save"]["registered_whole_roots"] = json!([base_entry, whole_entry]);
     config["checkpoint_save"]["historical_fork"] = json!({
         "trust_domain":"test-cold", "cold_create":old_carrier, "retained_cold_creates":[whole_carrier]
     });
@@ -556,7 +575,6 @@ fn protected_cold_carriers_keep_the_same_registration_across_writer_switches() {
     let save = &mut upgraded["checkpoint_save"];
     save["revision"] = json!("whole-r2");
     save["scope"] = json!(WHOLE_ROOT_SCOPE);
-    save["whole_root_material"] = json!(whole);
     save["isolated_validation"]["descriptor_digest"] = json!(whole.template);
     save["historical_fork"]["cold_create"] = whole_carrier;
     save["historical_fork"]["retained_cold_creates"] = json!([old_carrier]);
@@ -575,6 +593,7 @@ fn protected_cold_carriers_keep_the_same_registration_across_writer_switches() {
 
     let mut missing = upgraded.clone();
     missing["checkpoint_save"]["historical_fork"]["retained_cold_creates"] = json!([]);
+    missing["checkpoint_save"]["registered_whole_roots"] = json!([whole_entry]);
     assert!(
         !fixture
             .load(&missing)
@@ -593,7 +612,7 @@ fn protected_cold_carriers_keep_the_same_registration_across_writer_switches() {
 }
 
 #[test]
-fn whole_root_deployment_requires_worker_evidence_and_the_fixed_memcg_template() {
+fn whole_root_deployment_requires_worker_evidence_and_matching_material() {
     use sandproof_protocol::{
         checkpoint::host::{WHOLE_ROOT_SCOPE, WholeRootSaveMaterial},
         lifecycle::ContentDigest,
@@ -601,9 +620,10 @@ fn whole_root_deployment_requires_worker_evidence_and_the_fixed_memcg_template()
 
     let fixture = Fixture::new();
     let mut config = fixture.with_checkpoint_save();
-    config["checkpoint_save"]["scope"] = json!(WHOLE_ROOT_SCOPE);
+    let mut empty_roots = config.clone();
+    empty_roots["checkpoint_save"]["registered_whole_roots"] = json!([]);
     assert!(matches!(
-        fixture.load(&config),
+        fixture.load(&empty_roots),
         Err(AssemblyError::InvalidConfiguration)
     ));
 
@@ -624,7 +644,8 @@ fn whole_root_deployment_requires_worker_evidence_and_the_fixed_memcg_template()
         mount_rules: digest(5),
         capture_policy: digest(6),
     };
-    config["checkpoint_save"]["whole_root_material"] = serde_json::to_value(material).unwrap();
+    config["checkpoint_save"]["registered_whole_roots"] =
+        json!([{"revision": "base-r1", "material": material}]);
     let assembly = fixture.load(&config).unwrap();
     assert_eq!(
         assembly.checkpoint_save.unwrap().scope.as_str(),
@@ -633,12 +654,13 @@ fn whole_root_deployment_requires_worker_evidence_and_the_fixed_memcg_template()
     for (path, replacement) in [
         ("/checkpoint_save/scope", json!("whole-root-v1")),
         ("/checkpoint_save/scope", json!("whole-root")),
+        ("/checkpoint_save/scope", json!("workspace")),
         (
-            "/checkpoint_save/whole_root_material/tool",
+            "/checkpoint_save/registered_whole_roots/0/material/tool",
             json!(digest(0)),
         ),
         (
-            "/checkpoint_save/whole_root_material/base",
+            "/checkpoint_save/registered_whole_roots/0/material/base",
             json!(digest(9)),
         ),
     ] {
@@ -743,7 +765,6 @@ fn frozen_branch_lifecycle_requires_the_original_registered_material() {
             mount_rules: digest(5),
             capture_policy: digest(6),
         });
-        save["whole_root_material"] = material.clone();
         save["registered_whole_roots"] = json!([{
             "revision":registered_revision, "material":material,
             "whole_machine_tool":pinned_tool.map(digest)
@@ -854,7 +875,7 @@ fn provisioning_requires_whole_business_future_budget_without_separate_storage_m
     let fixture = Fixture::new();
     let loaded = fixture.load(&fixture.config).unwrap();
     let required = loaded.provisioning.required_block_bytes();
-    assert!(required > loaded.provisioning.center.bounds().required_block_bytes());
+    assert!(required > loaded.provisioning.center.required_authority_bytes());
     for budget in [required - 1, 2_097_152] {
         let mut insufficient = fixture.config.clone();
         insufficient["redis"]["max_block_bytes"] = json!(budget);
@@ -1097,7 +1118,7 @@ fn cache_cutoff_crosses_256_and_respects_original_redis_budget() {
                 mode: NodeMode::Accepting,
                 limit: resources,
                 free: Resources::ZERO,
-                free_execution_slots: None,
+                free_execution_slots: 0,
                 templates,
                 protocol_version: 2,
                 healthy_until_ms: 0,
@@ -1349,7 +1370,7 @@ fn whole_root_ledger_scenario(scenario: WholeRootLedgerScenario) {
         let mut phase = config.clone();
         let save = &mut phase["checkpoint_save"];
         save["revision"] = json!(primary.template_revision);
-        save["whole_root_material"] = json!(material);
+        let _ = material;
         save["isolated_validation"]["descriptor_digest"] = json!(primary.template_digest);
         save["historical_fork"] = json!({"trust_domain":"cold-compat",
             "cold_create":primary,"retained_cold_creates":[retained]});
@@ -1392,7 +1413,7 @@ fn whole_root_ledger_scenario(scenario: WholeRootLedgerScenario) {
         ),
         (
             "/checkpoint_save/registered_whole_roots/0/material/writer_runtime",
-            json!(old_material.writer_runtime),
+            json!(digest(0)),
         ),
         ("/templates/templates/1/owner", json!(2)),
     ] {
@@ -1499,6 +1520,7 @@ fn whole_root_ledger_scenario(scenario: WholeRootLedgerScenario) {
         let LifecycleOperation::Create {
             create: binding,
             target_incarnation,
+            ..
         } = &initial.request.operation
         else {
             unreachable!()
@@ -1549,11 +1571,7 @@ fn whole_root_ledger_scenario(scenario: WholeRootLedgerScenario) {
             .as_str()
             .try_into()
             .unwrap(),
-            scope: if standard {
-                policy.scope.clone()
-            } else {
-                "workspace".try_into().unwrap()
-            },
+            scope: policy.scope.clone(),
             storage_bytes: policy.storage_bytes.get(),
         };
         let accepted = if standard {
@@ -1583,7 +1601,7 @@ fn whole_root_ledger_scenario(scenario: WholeRootLedgerScenario) {
             adoption: digest(55),
             reserved_bytes: 72.try_into().unwrap(),
             physical_parents,
-            whole_root_material: standard.then_some(material),
+            whole_root_material: Some(material),
         };
         let host = plan.host.clone();
         let wrong = if material == old_material {
@@ -1751,7 +1769,6 @@ fn whole_root_ledger_scenario(scenario: WholeRootLedgerScenario) {
     let save_policy = &mut changed_original["checkpoint_save"];
     save_policy["registered_whole_roots"][0]["material"]["writer_runtime"] =
         json!(new_material.writer_runtime);
-    save_policy["whole_root_material"]["writer_runtime"] = json!(new_material.writer_runtime);
     assert!(matches!(
         append(&changed_original),
         Err(sandproof_center_store::StoreError::Configuration)
@@ -1926,4 +1943,42 @@ fn whole_root_ledger_scenario(scenario: WholeRootLedgerScenario) {
             .unwrap(),
         old_b
     );
+}
+
+#[test]
+fn deployment_supports_16mib_config_allow_non_loopback_and_scaled_admission() {
+    assert_eq!(CONFIG_BYTES, 16 * 1024 * 1024);
+
+    let fixture = Fixture::new();
+    let mut cfg = fixture.config.clone();
+    // Default rejects non-loopback bind (both wildcard and explicit NIC IP).
+    for rejected in ["0.0.0.0:18080", "[::]:18080", "10.0.1.20:18080"] {
+        cfg["bind"] = json!(rejected);
+        assert!(
+            matches!(fixture.load(&cfg), Err(AssemblyError::InvalidConfiguration)),
+            "expected {rejected} to be rejected without allow_non_loopback_bind"
+        );
+    }
+    // Even with allow_non_loopback_bind=true, unspecified wildcard binds are rejected.
+    cfg["allow_non_loopback_bind"] = json!(true);
+    for wildcard in ["0.0.0.0:18080", "[::]:18080"] {
+        cfg["bind"] = json!(wildcard);
+        assert!(
+            matches!(fixture.load(&cfg), Err(AssemblyError::InvalidConfiguration)),
+            "expected wildcard {wildcard} to be rejected even with allow_non_loopback_bind=true"
+        );
+    }
+    // Explicit private NIC IP is permitted when allow_non_loopback_bind=true.
+    cfg["bind"] = json!("10.0.1.20:18080");
+    // Omitting request_admission derives scaled defaults from max_sandboxes.
+    cfg.as_object_mut().unwrap().remove("request_admission");
+    let loaded = fixture.load(&cfg).unwrap();
+    let max_s = loaded.provisioning.center.bounds().max_sandboxes;
+    let expected = RequestAdmissionLimits::for_max_sandboxes(max_s);
+    assert!(expected.control_reserve >= usize::from(max_s).max(32));
+    assert!(
+        expected.max_pending_requests
+            >= (4 * usize::from(max_s) + expected.control_reserve).max(256)
+    );
+    assert_eq!(loaded.bind.to_string(), "10.0.1.20:18080");
 }

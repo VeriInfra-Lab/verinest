@@ -171,32 +171,21 @@ impl ControllerJournal {
         read_complete_snapshot(path, namespace, host, maintenance, |_, _| Ok(()))
     }
 
-    /// Inspect an existing complete store without creating a database, acquiring
-    /// a writer lease, checkpointing or running application/host recovery.
-    /// `SQLite` may create/update its bounded WAL-reader coordination files; this
-    /// does not promise zero filesystem writes and never ignores a live WAL.
+    /// Best-effort idle WAL checkpoint (`RESTART`/`TRUNCATE`) for background
+    /// maintenance. Tolerates concurrent readers without returning 429.
     /// # Errors
-    /// Missing, corrupt, old, foreign or incompletely provisioned stores fail.
-    pub fn audit_complete(
-        path: impl AsRef<std::path::Path>,
-        namespace: &str,
-        host: &super::super::BoundedHostConfig,
-        maintenance: &MaintenanceConfig,
-        inbox: &crate::InternalInboxConfig,
-    ) -> Result<crate::InternalAudit, JournalError> {
-        read_complete_snapshot(
-            path.as_ref(),
-            namespace,
-            host,
-            maintenance,
-            |connection, world| {
-                let stored = super::super::internal_inbox::configuration_snapshot(connection)?;
-                if stored.as_ref() != Some(inbox) {
-                    return Err(JournalError::UnsupportedStore);
-                }
-                super::super::internal_inbox::audit_snapshot(connection, world)
-            },
+    /// Returns an error only if the `SQLite` pragma itself fails.
+    pub fn checkpoint_wal_idle(&mut self) -> Result<(), JournalError> {
+        super::super::capacity::checkpoint_wal_idle(
+            &self.journal.connection,
+            self.committed_world.wal_checkpoint_state(),
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn truncate_wal_tracked_for_test(&mut self) -> Result<(), JournalError> {
+        super::super::capacity::note_wal_hdr_restart(self.committed_world.wal_checkpoint_state());
+        super::super::capacity::truncate_wal(&self.journal.connection)
     }
 
     /// Inspect the sole current lifecycle store without a writer lease or host

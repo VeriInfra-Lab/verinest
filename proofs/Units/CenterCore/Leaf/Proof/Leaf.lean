@@ -28,6 +28,31 @@ theorem replay_operation_idempotent_ok :
       core.cmp.impls.PartialEqU64.eq,
       core.cmp.impls.PartialEqBool.eq,
       lift, bind_tc_ok]
+  case Fork =>
+    rename_i k s ev cp p
+    have hAll : ∀ l : List Std.U8,
+        List.allM (fun x : Std.U8 × Std.U8 => ok (decide (x.1.val = x.2.val)))
+          (l.zip l) = ok true := by
+      intro l
+      induction l with
+      | nil => rfl
+      | cons hd tl ih =>
+        simp [List.zip_cons_cons, ih]
+    have hEvOk : core.option.Option.Insts.CoreCmpPartialEqOption.eq core.cmp.PartialEqU64 ev ev =
+        ok true := by
+      cases ev <;>
+        simp [core.option.Option.Insts.CoreCmpPartialEqOption.eq,
+          core.cmp.impls.PartialEqU64.eq]
+    have hPOk : core.option.Option.Insts.CoreCmpPartialEqOption.eq
+        (Array.Insts.CoreCmpPartialEqArray 32#usize core.cmp.PartialEqU8) p p = ok true := by
+      cases p with
+      | none => rfl
+      | some a =>
+        simp only [core.option.Option.Insts.CoreCmpPartialEqOption.eq,
+          core.array.equality.PartialEqArray.eq, ↓reduceIte]
+        simpa [liftFun2, core.cmp.impls.PartialEqU8.ne, bind_tc_ok] using hAll a.val
+    rw [hEvOk, bind_tc_ok]
+    simp only [↓reduceIte, hPOk, bind_tc_ok, Bool.true_eq_false]
 
 @[qedup.proof of := ReplayOperationRejectsConflict]
 theorem replay_operation_rejects_conflict_ok :
@@ -38,7 +63,7 @@ theorem replay_operation_rejects_conflict_ok :
     core.cmp.PartialEq.ne.trait_default,
     core.cmp.PartialEq.ne.default]
   rcases hRec : record.submission with
-    ⟨a0, a1⟩ | ⟨a0, a1, a2⟩ | ⟨a0, a1, a2⟩ | ⟨a0, a1, a2, a3, a4⟩ | ⟨a0, a1, a2⟩ <;>
+    ⟨a0, a1⟩ | ⟨a0, a1, a2, a3, a4⟩ | ⟨a0, a1, a2⟩ | ⟨a0, a1, a2⟩ | ⟨a0, a1, a2, a3, a4⟩ | ⟨a0, a1, a2⟩ <;>
     cases submission <;>
     simp [
       LifecycleSubmission.Insts.CoreCmpPartialEqLifecycleSubmission.eq,
@@ -53,6 +78,105 @@ theorem replay_operation_rejects_conflict_ok :
     by_cases h0 : a0 = b0
     · have h1 : a1 ≠ b1 := fun heq => hNeq (by rw [hRec, h0, heq])
       simp [h0, h1]
+    · simp [h0]
+  · rename_i b0 b1 b2 b3 b4
+    have hArrEq : ∀ (l1 l2 : List Std.U8), l1.length = l2.length →
+        (List.allM (fun x : Std.U8 × Std.U8 => ok (decide (x.1.val = x.2.val)))
+          (l1.zip l2) = ok true → l1 = l2) := by
+      intro l1
+      induction l1 with
+      | nil => intro l2 hLen _; cases l2 <;> simp_all
+      | cons x xs ih =>
+        intro l2 hLen hAll
+        cases l2 with
+        | nil => simp at hLen
+        | cons y ys =>
+          simp only [List.zip_cons_cons, List.allM, bind_tc_ok] at hAll
+          by_cases hxy : x.val = y.val
+          · have hEqXY : x = y := UScalar.eq_of_val_eq hxy
+            subst hEqXY
+            simp only [decide_true] at hAll
+            exact congrArg (List.cons x) (ih ys (by simpa using hLen) hAll)
+          · simp only [hxy, decide_false] at hAll
+            cases Result.ok_injective hAll
+    have hArrTot : ∀ (l1 l2 : List Std.U8), l1.length = l2.length →
+        ∃ r : Bool,
+          List.allM (fun x : Std.U8 × Std.U8 => ok (decide (x.1.val = x.2.val)))
+            (l1.zip l2) = ok r := by
+      intro l1
+      induction l1 with
+      | nil => intro l2 hLen; cases l2 <;> [exact ⟨true, rfl⟩; simp at hLen]
+      | cons x xs ih =>
+        intro l2 hLen
+        cases l2 with
+        | nil => simp at hLen
+        | cons y ys =>
+          simp only [List.zip_cons_cons, List.allM, bind_tc_ok]
+          by_cases hxy : x.val = y.val
+          · rcases ih ys (by simpa using hLen) with ⟨r, hr⟩
+            exact ⟨r, by simp [hxy, hr]⟩
+          · exact ⟨false, by simp [hxy]; rfl⟩
+    have hOptArrNe : ∀ (x y : Option (Std.Array Std.U8 32#usize)),
+        x ≠ y →
+        core.option.Option.Insts.CoreCmpPartialEqOption.eq
+          (Array.Insts.CoreCmpPartialEqArray 32#usize core.cmp.PartialEqU8) x y = ok false := by
+      intro x y hne
+      cases x with
+      | none =>
+        cases y with
+        | none => exact absurd rfl hne
+        | some _ => rfl
+      | some ax =>
+        cases y with
+        | none => rfl
+        | some ay =>
+          simp only [core.option.Option.Insts.CoreCmpPartialEqOption.eq,
+            core.array.equality.PartialEqArray.eq]
+          have hLen : ax.val.length = ay.val.length := by rw [ax.property, ay.property]
+          rcases hArrTot ax.val ay.val hLen with ⟨r, hr⟩
+          have hr' : List.allM (fun p : Std.U8 × Std.U8 => do
+              let b ← liftFun2 core.cmp.impls.PartialEqU8.ne p.1 p.2
+              ok (decide (¬b = true))) (ax.val.zip ay.val) = ok r := by
+            simpa [liftFun2, core.cmp.impls.PartialEqU8.ne, bind_tc_ok] using hr
+          rw [hr']
+          cases r
+          · split_ifs <;> rfl
+          · exfalso
+            apply hne
+            congr 1
+            have hValEq := hArrEq ax.val ay.val hLen hr
+            exact Std.Array.ext ax ay hValEq
+    by_cases h0 : a0 = b0
+    · by_cases h1 : a1 = b1
+      · by_cases h3 : a3 = b3
+        · by_cases h2 : a2 = b2
+          · have h4 : a4 ≠ b4 := fun heq => hNeq (by rw [hRec, h0, h1, h2, h3, heq])
+            have hOptT :
+                core.option.Option.Insts.CoreCmpPartialEqOption.eq
+                  core.cmp.PartialEqU64 a2 b2 = ok true := by
+              cases a2 <;> cases b2 <;>
+                first
+                | rfl
+                | (simp at h2; done)
+                | (simp [core.option.Option.Insts.CoreCmpPartialEqOption.eq,
+                    core.cmp.impls.PartialEqU64.eq, Option.some.inj h2])
+            simp only [h0, h1, h3, decide_true, ↓reduceIte, hOptT, bind_tc_ok]
+            rw [hOptArrNe a4 b4 h4, bind_tc_ok]
+            rfl
+          · have hOptF :
+                core.option.Option.Insts.CoreCmpPartialEqOption.eq
+                  core.cmp.PartialEqU64 a2 b2 = ok false := by
+              cases a2 <;> cases b2 <;>
+                first
+                | rfl
+                | (exact absurd rfl h2)
+                | (simp [core.option.Option.Insts.CoreCmpPartialEqOption.eq,
+                    core.cmp.impls.PartialEqU64.eq]; intro hEq; exact h2 (congrArg some (UScalar.eq_of_val_eq hEq)))
+            simp [h0, h1, h3, hOptF, bind_tc_ok]
+        · cases a2 <;> cases b2 <;>
+            simp [h0, h1, h3, core.option.Option.Insts.CoreCmpPartialEqOption.eq,
+              core.cmp.impls.PartialEqU64.eq]
+      · simp [h0, h1]
     · simp [h0]
   · rename_i b0 b1 b2
     by_cases h2 : a2 = b2
@@ -131,9 +255,9 @@ theorem sandbox_phase_of_exhaustive_ok :
     exact sandbox_phase_state_lost_dominates_ok op released hLost
   · intro op released hNotLost
     refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-    · intro cb inc facts hOp hRun
+    · intro cb inc fork_source facts hOp hRun
       simp [sandbox_phase_of, core.option.Option.is_some, hNotLost, hOp, hRun]
-    · intro cb inc hOp hNoRun
+    · intro cb inc fork_source hOp hNoRun
       simp [sandbox_phase_of, core.option.Option.is_some, hNotLost, hOp, hNoRun]
     · intro inc delta flag facts hOp hRun
       simp [sandbox_phase_of, core.option.Option.is_some, hNotLost, hOp, hRun]

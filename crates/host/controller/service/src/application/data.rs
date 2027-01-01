@@ -34,4 +34,17 @@ pub trait DataAccessPort: Send + Sync + 'static {
         permit: &Self::Permit,
         control: bool,
     ) -> Result<TrackedRelayChild, ApplicationError>;
+
+    /// Optionally open a multiplexed data-relay stream for an authorized permit.
+    /// Returns `Ok(None)` when relay-mux is not configured on this port.
+    /// # Errors
+    /// Changed authority or refused connection fails closed.
+    #[cfg(unix)]
+    fn connect_data_relay_mux(
+        &self,
+        _permit: &Self::Permit,
+        _control: bool,
+    ) -> Result<Option<std::os::unix::net::UnixStream>, ApplicationError> {
+        Ok(None)
+    }
 }

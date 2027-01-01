@@ -3,14 +3,14 @@ use super::{
     LifecycleCreateObservation, LifecycleReadyBasis, LifecycleReadyObservation,
     NativeCreateSnapshot, SourceProcessIdentity, core,
 };
+#[cfg(test)]
+use crate::ControllerJournal;
 use crate::controller::lifecycle_inbox::{
     authenticated, codec,
     model::{Entry, Session},
 };
-use crate::controller::{
-    admission, allocators, capture, data_credentials, identity, internal_inbox, storage,
-};
-use crate::{ControllerJournal, CreateOptions, HostEvidence, JournalError};
+use crate::controller::{admission, allocators, capture, data_credentials, identity, storage};
+use crate::{CreateOptions, HostEvidence, JournalError};
 use rusqlite::Transaction;
 use sandproof_protocol::{
     WorkAction, WorkOutcome, WorkReceipt,
@@ -18,6 +18,44 @@ use sandproof_protocol::{
 };
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(
+    clippy::struct_field_names,
+    reason = "explicit millisecond timestamp fields match protocol ReadyFacts"
+)]
+struct ReadyFact {
+    started_at_ms: u64,
+    end_at_ms: u64,
+    max_end_at_ms: u64,
+}
+
+fn native_ready_fact(
+    tx: &Transaction<'_>,
+    namespace: &str,
+    world: &core::World,
+    local: InternalLocalBinding,
+) -> Result<Option<ReadyFact>, JournalError> {
+    let record = world
+        .sandbox_record(local.sandbox)
+        .ok_or(JournalError::CorruptStore)?;
+    if record.owner != local.owner {
+        return Err(JournalError::CorruptStore);
+    }
+    if record.phase != core::Phase::Running {
+        return Ok(None);
+    }
+    let lifetime = admission::read_lifetime(tx, namespace, local.sandbox, local.owner)
+        .map_err(|_| JournalError::CorruptStore)?
+        .ok_or(JournalError::CorruptStore)?;
+    Ok(Some(ReadyFact {
+        started_at_ms: u64::try_from(lifetime.started_at_ms.ok_or(JournalError::CorruptStore)?)
+            .map_err(|_| JournalError::CorruptStore)?,
+        end_at_ms: u64::try_from(lifetime.deadline_ms).map_err(|_| JournalError::CorruptStore)?,
+        max_end_at_ms: u64::try_from(lifetime.max_deadline_ms)
+            .map_err(|_| JournalError::CorruptStore)?,
+    }))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ReadyCandidate {
@@ -31,7 +69,7 @@ pub(crate) struct ReadyCandidate {
     source: Option<SourceProcessIdentity>,
     credential: Option<(core::Generation, [u8; 32])>,
     options: Option<CreateOptions>,
-    ready_fact: Option<sandproof_protocol::internal::lifecycle::LifecycleFact>,
+    ready_fact: Option<ReadyFact>,
 }
 impl ReadyCandidate {
     pub(crate) fn can_probe(&self) -> bool {
@@ -41,6 +79,17 @@ impl ReadyCandidate {
             && self.credential.is_some()
             && self.view.readiness
                 == CreateReadiness::Pending(CreateReadinessPending::HostUnobserved)
+    }
+
+    pub(crate) fn verified_receipt<E: HostEvidence + DeserializeOwned>(
+        &self,
+        index: usize,
+    ) -> Option<WorkReceipt<E>> {
+        let bytes = self.receipts.get(index)?;
+        let action = self.actions.get(index)?;
+        let receipt: WorkReceipt<E> = serde_json::from_slice(bytes).ok()?;
+        receipt.validate_for(action).ok()?;
+        Some(receipt)
     }
 }
 
@@ -433,7 +482,18 @@ pub(in crate::controller) fn base_snapshot(
     context: &AuthenticatedCenterContext,
 ) -> Result<ReadyCandidate, JournalError> {
     let inbox = codec::load(tx)?.ok_or(JournalError::UnsupportedStore)?;
-    authenticated(&inbox, intent, context)?;
+    base_snapshot_with_inbox(tx, namespace, world, &inbox, intent, context)
+}
+
+pub(in crate::controller) fn base_snapshot_with_inbox(
+    tx: &Transaction<'_>,
+    namespace: &str,
+    world: &core::World,
+    inbox: &crate::controller::lifecycle_inbox::model::Inbox,
+    intent: &AcceptedLifecycleIntent,
+    context: &AuthenticatedCenterContext,
+) -> Result<ReadyCandidate, JournalError> {
+    authenticated(inbox, intent, context)?;
     let (s, _) = inbox.find(intent)?.ok_or(JournalError::Conflict)?;
     match intent.request.operation {
         LifecycleOperation::Create { .. } | LifecycleOperation::Resume { .. } => {}
@@ -486,6 +546,100 @@ pub(in crate::controller) fn base_snapshot(
         options: None,
         ready_fact: None,
     })
+}
+
+/// Zero-SQL fast path serving `!Running` Create/Resume observations directly
+/// from an immutable `CommittedProjection`. Returns `Ok(None)` when the
+/// target sandbox is `Phase::Running` (and non-terminal) so the caller reads
+/// startup evidence and credentials from the `WalReadService` read pool.
+pub(in crate::controller) fn try_observe_non_running_from_projection(
+    world: &core::World,
+    inbox: &crate::controller::lifecycle_inbox::model::Inbox,
+    lifetimes: &std::collections::BTreeMap<core::SandboxId, crate::Lifetime>,
+    input_high_water: u64,
+    intent: &AcceptedLifecycleIntent,
+    context: &AuthenticatedCenterContext,
+) -> Result<Option<LifecycleCreateObservation>, JournalError> {
+    authenticated(inbox, intent, context)?;
+    let (s, _) = inbox.find(intent)?.ok_or(JournalError::Conflict)?;
+    match intent.request.operation {
+        LifecycleOperation::Create { .. } | LifecycleOperation::Resume { .. } => {}
+        _ => return Err(JournalError::UnsupportedInput),
+    }
+    let session = &inbox.sessions[s];
+    let current_entry = first_entry_at_version(&session.entries, session.current_version)
+        .ok_or(JournalError::CorruptStore)?;
+    let current_request = current_entry.intent.clone();
+    let local = session.local;
+    let native = match local {
+        Some(local) => match world.sandbox_record(local.sandbox) {
+            Some(record) => {
+                if record.owner != local.owner {
+                    return Err(JournalError::CorruptStore);
+                }
+                Some(NativeCreateSnapshot {
+                    owner: record.owner,
+                    phase: record.phase,
+                    terminal: record.terminal,
+                    epoch: record.epoch,
+                    generation: record.generation,
+                    current_vm: record.current_vm,
+                    current_operation: record.current_operation,
+                    lifetime: lifetimes.get(&local.sandbox).copied(),
+                    uncertain_actions: native_uncertain_actions(world, local),
+                })
+            }
+            None => None,
+        },
+        None => None,
+    };
+    let historical_result = local
+        .map(|local| original_result(world, local))
+        .transpose()?
+        .flatten();
+    let mut readiness =
+        base_snapshot_readiness(intent, &current_request, current_entry, session, &native);
+    let make_view = |r| LifecycleCreateObservation {
+        request: intent.clone(),
+        current_request: current_request.clone(),
+        local,
+        historical_result,
+        native_input_high_water: input_high_water,
+        native: native.clone(),
+        readiness: r,
+    };
+    if readiness == CreateReadiness::NotCurrent
+        || matches!(readiness, CreateReadiness::Refused { .. })
+    {
+        return Ok(Some(make_view(readiness)));
+    }
+    let Some(local) = local else {
+        return Ok(Some(make_view(readiness)));
+    };
+    let Some(native_ref) = native.as_ref() else {
+        return Ok(Some(make_view(CreateReadiness::NotRunning)));
+    };
+    if native_ref.terminal
+        || matches!(
+            native_ref.phase,
+            core::Phase::Pausing
+                | core::Phase::Paused
+                | core::Phase::Revoking
+                | core::Phase::Destroyed
+        )
+    {
+        return Ok(Some(make_view(CreateReadiness::NotRunning)));
+    }
+    if storage::unresolved(world, local.sandbox) {
+        return Ok(Some(make_view(CreateReadiness::Pending(
+            CreateReadinessPending::WorkUnknown,
+        ))));
+    }
+    if native_ref.phase != core::Phase::Running {
+        readiness = CreateReadiness::NotRunning;
+        return Ok(Some(make_view(readiness)));
+    }
+    Ok(None)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -612,15 +766,13 @@ fn fill_candidate<E: HostEvidence + DeserializeOwned>(
     let lifetime = native.lifetime.ok_or(JournalError::CorruptStore)?;
     candidate.ready_fact = if continued.is_some() {
         let facts = super::super::unload_resolution::ready_facts(lifetime, now_ms)?;
-        Some(
-            sandproof_protocol::internal::lifecycle::LifecycleFact::Ready {
-                started_at_ms: facts.started_at_ms,
-                end_at_ms: facts.end_at_ms,
-                max_end_at_ms: facts.max_end_at_ms,
-            },
-        )
+        Some(ReadyFact {
+            started_at_ms: facts.started_at_ms,
+            end_at_ms: facts.end_at_ms,
+            max_end_at_ms: facts.max_end_at_ms,
+        })
     } else {
-        internal_inbox::native_ready_fact(tx, namespace, world, local)?
+        native_ready_fact(tx, namespace, world, local)?
     };
     let observed = if let Some((work, action, receipt)) = continued {
         let source = work.source().source.clone();
@@ -683,6 +835,112 @@ fn fill_host_credentials(
     Ok(())
 }
 
+pub(in crate::controller) fn lifecycle_ready_candidate_in_conn<
+    E: HostEvidence + DeserializeOwned,
+>(
+    tx: &Transaction<'_>,
+    namespace: &str,
+    world: &core::World,
+    inbox: &crate::controller::lifecycle_inbox::model::Inbox,
+    intent: &AcceptedLifecycleIntent,
+    context: &AuthenticatedCenterContext,
+    now_ms: i64,
+) -> Result<ReadyCandidate, JournalError> {
+    if now_ms < 0 {
+        return Err(JournalError::UnsupportedInput);
+    }
+    let mut candidate = base_snapshot_with_inbox(tx, namespace, world, inbox, intent, context)?;
+    fill_candidate::<E>(&mut candidate, tx, namespace, world, now_ms)?;
+    Ok(candidate)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal helper operates on already-loaded read-pool snapshot and inbox without re-querying"
+)]
+pub(in crate::controller) fn finish_lifecycle_ready_in_conn<E: HostEvidence + DeserializeOwned>(
+    tx: &Transaction<'_>,
+    namespace: &str,
+    world: &core::World,
+    inbox: &crate::controller::lifecycle_inbox::model::Inbox,
+    before: &ReadyCandidate,
+    context: &AuthenticatedCenterContext,
+    probes: &[Option<WorkReceipt<E>>],
+    credential_matches: bool,
+    now_ms: i64,
+) -> Result<LifecycleCreateObservation, JournalError> {
+    let mut after = lifecycle_ready_candidate_in_conn::<E>(
+        tx,
+        namespace,
+        world,
+        inbox,
+        &before.view.request,
+        context,
+        now_ms,
+    )?;
+    if !after.can_probe() {
+        return Ok(after.view);
+    }
+    let mut comparable = after.clone();
+    comparable.view.native_input_high_water = before.view.native_input_high_water;
+    if after.view.native_input_high_water < before.view.native_input_high_water
+        || comparable != *before
+    {
+        after.view.readiness = CreateReadiness::Pending(CreateReadinessPending::SnapshotChanged);
+        return Ok(after.view);
+    }
+    if !credential_matches {
+        after.view.readiness =
+            CreateReadiness::Pending(CreateReadinessPending::CredentialUnobserved);
+        return Ok(after.view);
+    }
+    if probes.len() != after.actions.len() || !probes_match(&after, probes)? {
+        return Ok(after.view);
+    }
+    let Some(ReadyFact {
+        started_at_ms,
+        end_at_ms,
+        max_end_at_ms,
+    }) = after.ready_fact
+    else {
+        return Err(JournalError::CorruptStore);
+    };
+    let lifetime = after
+        .view
+        .native
+        .as_ref()
+        .and_then(|native| native.lifetime)
+        .ok_or(JournalError::CorruptStore)?;
+    after.view.readiness = CreateReadiness::Observed(LifecycleReadyObservation {
+        started_at_ms,
+        end_at_ms,
+        max_end_at_ms,
+        startup_deadline_ms: u64::try_from(lifetime.startup_deadline_ms)
+            .map_err(|_| JournalError::CorruptStore)?,
+        observed_at_ms: u64::try_from(now_ms).map_err(|_| JournalError::UnsupportedInput)?,
+        source: after.source.ok_or(JournalError::CorruptStore)?,
+        basis: LifecycleReadyBasis {
+            native_input_high_water: after.view.native_input_high_water,
+            original_startup_actions: after
+                .actions
+                .into_iter()
+                .map(|action| action.identity)
+                .collect(),
+            original_startup_receipts: after
+                .receipts
+                .iter()
+                .map(|bytes| {
+                    sandproof_protocol::lifecycle::ContentDigest::from_sha256(
+                        Sha256::digest(bytes).into(),
+                    )
+                })
+                .collect(),
+        },
+    });
+    Ok(after.view)
+}
+
+#[cfg(test)]
 impl ControllerJournal {
     pub(crate) fn lifecycle_ready_candidate<E: HostEvidence + DeserializeOwned>(
         &self,
@@ -737,7 +995,7 @@ impl ControllerJournal {
         if probes.len() != after.actions.len() || !probes_match(&after, probes)? {
             return Ok(after.view);
         }
-        let Some(sandproof_protocol::internal::lifecycle::LifecycleFact::Ready {
+        let Some(ReadyFact {
             started_at_ms,
             end_at_ms,
             max_end_at_ms,

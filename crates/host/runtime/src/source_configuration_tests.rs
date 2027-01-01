@@ -201,3 +201,290 @@ fn held_kernel_descriptor_cannot_certify_a_replacement_or_symlink() {
     symlink("old", &path).unwrap();
     assert!(matches_entry(&directory, OsStr::new("kernel"), &held).is_err());
 }
+
+#[test]
+fn readonly_root_cache_eligibility_matches_mode_and_owner_rules() {
+    assert!(is_cache_eligible(0, 0o100_755, true));
+    assert!(!is_cache_eligible(0, 0o100_755, false));
+    assert!(!is_cache_eligible(0, 0o100_775, true));
+    assert!(!is_cache_eligible(0, 0o100_757, true));
+    assert!(is_cache_eligible(0, 0o100_555, false));
+    assert!(is_cache_eligible(0, 0o100_555, true));
+    assert!(is_cache_eligible(0, 0o100_440, false));
+    assert!(!is_cache_eligible(0, 0o100_440, true));
+    assert!(!is_cache_eligible(0, 0o100_644, false));
+    assert!(!is_cache_eligible(1000, 0o100_755, true));
+    assert!(!is_cache_eligible(1000, 0o100_440, false));
+}
+
+#[test]
+fn executable_cache_hits_only_when_allowed_and_invalidates_on_change() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("firecracker");
+    let initial = b"original executable bytes";
+    let expected = <[u8; 32]>::from(Sha256::digest(initial));
+    {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o755)
+            .open(&path)
+            .unwrap();
+        file.write_all(initial).unwrap();
+        file.sync_all().unwrap();
+    }
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    let owner = path.metadata().unwrap().uid();
+    let cache = Mutex::new(BoundedDigestCache::new(SOURCE_DIGEST_CACHE_CAPACITY));
+
+    // Disallowing owner-write skips caching on 0o755.
+    let (digest, _) =
+        measure_cached_in(&mut File::open(&path).unwrap(), 1024, false, owner, &cache).unwrap();
+    assert_eq!(digest, expected);
+    assert!(cache.lock().unwrap().is_empty());
+
+    // Wrong required owner never caches even when allow_owner_write_executable is true.
+    let (digest, _) = measure_cached_in(
+        &mut File::open(&path).unwrap(),
+        1024,
+        true,
+        owner.wrapping_add(1),
+        &cache,
+    )
+    .unwrap();
+    assert_eq!(digest, expected);
+    assert!(cache.lock().unwrap().is_empty());
+
+    // Allowing owner-write on 0o755 populates and serves the cache.
+    let (digest, stamp1) =
+        measure_cached_in(&mut File::open(&path).unwrap(), 1024, true, owner, &cache).unwrap();
+    assert_eq!(digest, expected);
+    assert_eq!(
+        cache.lock().unwrap().get(&stamp1.immutable_key()),
+        Some(expected)
+    );
+
+    let sentinel = [0xAA_u8; 32];
+    cache
+        .lock()
+        .unwrap()
+        .insert(stamp1.immutable_key(), sentinel);
+    let (hit, hit_stamp) =
+        measure_cached_in(&mut File::open(&path).unwrap(), 1024, true, owner, &cache).unwrap();
+    assert_eq!(hit, sentinel);
+    assert_eq!(hit_stamp, stamp1);
+
+    // Calling with allow_owner_write_executable = false bypasses the cached entry.
+    let (bypass, _) =
+        measure_cached_in(&mut File::open(&path).unwrap(), 1024, false, owner, &cache).unwrap();
+    assert_eq!(bypass, expected);
+
+    // Modifying the file invalidates the stamp and computes/caches the new digest.
+    let updated = b"modified executable bytes v2";
+    let expected_updated = <[u8; 32]>::from(Sha256::digest(updated));
+    {
+        let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.write_all(updated).unwrap();
+        file.set_len(updated.len() as u64).unwrap();
+        file.sync_all().unwrap();
+        file.set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(2))
+            .unwrap();
+    }
+    let (after, stamp2) =
+        measure_cached_in(&mut File::open(&path).unwrap(), 1024, true, owner, &cache).unwrap();
+    assert_ne!(stamp2, stamp1);
+    assert_eq!(after, expected_updated);
+    assert_eq!(
+        cache.lock().unwrap().get(&stamp2.immutable_key()),
+        Some(expected_updated)
+    );
+}
+
+#[test]
+fn readonly_0440_caches_while_owner_writable_0644_does_not_when_strict() {
+    let root = tempfile::tempdir().unwrap();
+    let ro_path = root.path().join("vmlinux");
+    let ro_bytes = b"readonly kernel bytes";
+    let ro_expected = <[u8; 32]>::from(Sha256::digest(ro_bytes));
+    {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o440)
+            .open(&ro_path)
+            .unwrap();
+        file.write_all(ro_bytes).unwrap();
+    }
+    fs::set_permissions(&ro_path, fs::Permissions::from_mode(0o440)).unwrap();
+    let owner = ro_path.metadata().unwrap().uid();
+    let cache = Mutex::new(BoundedDigestCache::new(SOURCE_DIGEST_CACHE_CAPACITY));
+
+    let (digest, stamp) = measure_cached_in(
+        &mut File::open(&ro_path).unwrap(),
+        1024,
+        false,
+        owner,
+        &cache,
+    )
+    .unwrap();
+    assert_eq!(digest, ro_expected);
+    assert_eq!(
+        cache.lock().unwrap().get(&stamp.immutable_key()),
+        Some(ro_expected)
+    );
+
+    let sentinel = [0x55_u8; 32];
+    cache
+        .lock()
+        .unwrap()
+        .insert(stamp.immutable_key(), sentinel);
+    let (hit, _) = measure_cached_in(
+        &mut File::open(&ro_path).unwrap(),
+        1024,
+        false,
+        owner,
+        &cache,
+    )
+    .unwrap();
+    assert_eq!(hit, sentinel);
+
+    let rw_path = root.path().join("owner-writable");
+    let writable_bytes = b"writable bytes";
+    let writable_expected = <[u8; 32]>::from(Sha256::digest(writable_bytes));
+    {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(&rw_path)
+            .unwrap();
+        file.write_all(writable_bytes).unwrap();
+    }
+    fs::set_permissions(&rw_path, fs::Permissions::from_mode(0o644)).unwrap();
+    let rw_cache = Mutex::new(BoundedDigestCache::new(SOURCE_DIGEST_CACHE_CAPACITY));
+    let (rw_digest, _) = measure_cached_in(
+        &mut File::open(&rw_path).unwrap(),
+        1024,
+        false,
+        owner,
+        &rw_cache,
+    )
+    .unwrap();
+    assert_eq!(rw_digest, writable_expected);
+    assert!(rw_cache.lock().unwrap().is_empty());
+}
+
+#[test]
+fn digest_reads_file_larger_than_buffer_cap_accurately() {
+    let root = tempfile::tempdir().unwrap();
+    let data: Vec<u8> = (0_u32..(1024 * 1024 + 4097))
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect();
+    let path = write_file(root.path(), &data);
+    let (digest, stamp) = measure(&mut File::open(&path).unwrap(), data.len() as u64).unwrap();
+    assert_eq!(digest, <[u8; 32]>::from(Sha256::digest(&data)));
+    assert_eq!(stamp, FileStamp::from_metadata(&path.metadata().unwrap()));
+}
+
+#[test]
+fn hardlinked_readonly_kernel_allows_0440_and_0444_ignores_nlink_ctime_and_fails_closed() {
+    let root = tempfile::tempdir().unwrap();
+    for mode in [0o440_u32, 0o444_u32] {
+        let src = root.path().join(format!("vmlinux-base-{mode:o}"));
+        let link = root.path().join(format!("vmlinux-linked-{mode:o}"));
+        let extra = root.path().join(format!("vmlinux-extra-{mode:o}"));
+        let payload = format!("vmlinux-hardlink-shared-{mode:o}");
+        let expected = <[u8; 32]>::from(Sha256::digest(payload.as_bytes()));
+        {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(mode)
+                .open(&src)
+                .unwrap();
+            f.write_all(payload.as_bytes()).unwrap();
+        }
+        fs::set_permissions(&src, fs::Permissions::from_mode(mode)).unwrap();
+        fs::hard_link(&src, &link).unwrap();
+        let meta = link.metadata().unwrap();
+        assert_eq!(meta.nlink(), 2);
+        let owner = meta.uid();
+        assert!(kernel_nlink_allowed(&meta, owner));
+
+        // Cache accepts hardlinked 0o440 / 0o444 read-only files.
+        let cache = Mutex::new(BoundedDigestCache::new(SOURCE_DIGEST_CACHE_CAPACITY));
+        let (digest, stamp_before) =
+            measure_cached_in(&mut File::open(&link).unwrap(), 1024, false, owner, &cache).unwrap();
+        assert_eq!(digest, expected);
+        assert_eq!(
+            cache.lock().unwrap().get(&stamp_before.immutable_key()),
+            Some(expected)
+        );
+
+        // Concurrent link(2) changes st_nlink (2 -> 3) and st_ctime, but
+        // immutable content identity MUST stay equal so hint reuse still hits!
+        fs::hard_link(&src, &extra).unwrap();
+        let stamp_after = FileStamp::from_metadata(&link.metadata().unwrap());
+        assert_ne!(stamp_after, stamp_before, "link(2) mutates nlink/ctime");
+        assert!(stamp_after.matches_immutable_content(&stamp_before));
+
+        // Hint hit runs unconditionally on both root and non-root hosts.
+        let sentinel = [0x44; 32];
+        let mut f_hit = File::open(&link).unwrap();
+        let (reused, _) = measure_cached_readonly_kernel_with_hint_for_owner(
+            &mut f_hit,
+            1024,
+            owner,
+            Some((&stamp_before, &sentinel)),
+            &Mutex::new(BoundedDigestCache::new(SOURCE_DIGEST_CACHE_CAPACITY)),
+        )
+        .unwrap();
+        assert_eq!(reused, sentinel);
+
+        // Mismatched immutable stamp hint ALWAYS fails closed and re-hashes full bytes.
+        let other_dir = root.path().join(format!("other-{mode:o}"));
+        fs::create_dir(&other_dir).unwrap();
+        let other_path = write_file(&other_dir, format!("different kernel {mode:o}").as_bytes());
+        let other_stamp = FileStamp::from_metadata(&other_path.metadata().unwrap());
+        assert!(!other_stamp.matches_immutable_content(&stamp_after));
+        let mut f_miss = File::open(&link).unwrap();
+        let (recomputed, _) = measure_cached_readonly_kernel_with_hint_for_owner(
+            &mut f_miss,
+            1024,
+            owner,
+            Some((&other_stamp, &[0x99; 32])),
+            &Mutex::new(BoundedDigestCache::new(SOURCE_DIGEST_CACHE_CAPACITY)),
+        )
+        .unwrap();
+        assert_eq!(recomputed, expected);
+
+        if owner == 0 {
+            assert!(private_metadata(&meta, 0, meta.gid(), mode, 1024).is_ok());
+        }
+    }
+
+    // Non-0440/0444 file with nlink == 2 is still rejected.
+    let rw_src = root.path().join("rw-base");
+    let rw_link = root.path().join("rw-link");
+    fs::write(&rw_src, b"rw").unwrap();
+    fs::set_permissions(&rw_src, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::hard_link(&rw_src, &rw_link).unwrap();
+    let rw_meta = rw_link.metadata().unwrap();
+    assert!(!kernel_nlink_allowed(&rw_meta, rw_meta.uid()));
+}
+
+#[test]
+fn bounded_digest_cache_evicts_lru_instead_of_clearing_all() {
+    let mut cache = BoundedDigestCache::new(2);
+    let key = |ino: u64| -> ImmutableFileKey { (1, ino, 0, 0, 0o400, 100, (1, 0)) };
+    cache.insert(key(1), [1; 32]);
+    cache.insert(key(2), [2; 32]);
+    // Touch key(1) so key(2) becomes the least-recently-used entry.
+    assert_eq!(cache.get(&key(1)), Some([1; 32]));
+    cache.insert(key(3), [3; 32]);
+    assert_eq!(cache.len(), 2);
+    assert_eq!(cache.get(&key(1)), Some([1; 32]));
+    assert_eq!(cache.get(&key(2)), None);
+    assert_eq!(cache.get(&key(3)), Some([3; 32]));
+}

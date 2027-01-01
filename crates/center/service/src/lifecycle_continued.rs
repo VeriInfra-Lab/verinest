@@ -21,15 +21,32 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         intent: &AcceptedLifecycleIntent,
         deadline: std::time::Instant,
     ) -> Result<CurrentReadyFacts, PortError> {
+        self.observe_continued_create_before_with_wait(origin, intent, deadline, true)
+    }
+
+    pub(crate) fn observe_continued_create_before_with_wait(
+        &self,
+        origin: &AcceptedLifecycleIntent,
+        intent: &AcceptedLifecycleIntent,
+        deadline: std::time::Instant,
+        wait_on_host: bool,
+    ) -> Result<CurrentReadyFacts, PortError> {
         let policy = self.lifecycle_observation_policy.ok_or(PortError::Busy)?;
         if !matches!(origin.request.operation, LifecycleOperation::Create { .. }) {
             return Err(PortError::Busy);
         }
         let before = self.now()?;
         let budget = time_left(deadline)?;
+        let wait_ms = if wait_on_host {
+            policy.safe_long_poll_wait_ms(budget)
+        } else {
+            0
+        };
         // The existing authenticated origin observation independently verifies
         // its retained failed Unload and the actual same candidate on the host.
-        let view = self.hosts.observe_lifecycle_create(origin, budget)?;
+        let view = self
+            .hosts
+            .observe_lifecycle_create_with_wait(origin, budget, wait_ms)?;
         let after = self.now()?;
         let deadline_ok = time_left(deadline).is_ok();
         match decide_create_observation_readiness(
@@ -116,6 +133,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         authority
             .accept_lifecycle_resume_observation(observation)
             .map_err(authority_error)?;
+        self.notify_session_state_changed(session);
         let state = AuthorityPort::snapshot(&mut *authority).map_err(authority_error)?;
         let current = state
             .lifecycle_session(owner, session)
@@ -138,6 +156,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         &self,
         intent: &AcceptedLifecycleIntent,
         deadline: std::time::Instant,
+        wait_on_host: bool,
     ) -> Result<bool, PortError> {
         let state = self.snapshot()?;
         let Some(record) = state.lifecycle_session(
@@ -161,7 +180,11 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         {
             return Ok(false);
         }
-        let observation = match self.current_resume_observation_before(intent, deadline) {
+        let observation = match self.current_resume_observation_before_with_wait(
+            intent,
+            deadline,
+            wait_on_host,
+        ) {
             Ok(view) if view.readiness == CurrentResumeReadiness::StateLost => view,
             Err(CurrentObservationError::Shared(error)) => return Err(error),
             Ok(_) | Err(_) => return Ok(false),
@@ -267,6 +290,7 @@ impl<H: HostPort, T: TemplateProvider>
         {
             return Err(PortError::Busy);
         }
+        let auto_resume = authority.public_lifecycle_auto_resume(owner, session);
         time_left(deadline)?;
         Ok(PublicSessionView {
             session: session.clone(),
@@ -275,6 +299,7 @@ impl<H: HostPort, T: TemplateProvider>
             phase: PublicSessionPhase::Running,
             unload_outcome: Some(saved.outcome),
             create_refusal: None,
+            auto_resume,
         })
     }
 }

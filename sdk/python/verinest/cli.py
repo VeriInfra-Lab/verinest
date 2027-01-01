@@ -13,22 +13,29 @@ from typing import Any
 from .client import VeriNestClient
 from .mcp_server import VeriNestMcpServer
 from .ops import (
+    DEFAULT_MAX_TEMPLATE_SIZE_GIB,
+    DEFAULT_MAX_TIMEOUT_SECS,
     DEFAULT_MAX_TRANSFERS_PER_VM,
     DEFAULT_NAMESPACE,
+    DEFAULT_OPERATIONS_PER_SANDBOX,
     DEFAULT_PROJECT_ID,
+    DEFAULT_RESULT_RETENTION_MS,
     DEFAULT_TLS_DAYS,
+    MAX_MAX_TEMPLATES,
+    MIN_MAX_TEMPLATES,
     OpsError,
     default_state_dir,
     deployment_status,
     down_deployment,
     format_doctor_report,
+    import_template_tar,
     init_deployment,
     read_logs,
     renew_tls_material,
     run_doctor,
     up_deployment,
 )
-from .protocol import PromoteDiffManifest, VeriNestError
+from .protocol import IdlePolicy, VeriNestError
 
 
 def _parse_kv_pairs(items: list[str] | None, *, flag: str) -> dict[str, str]:
@@ -51,13 +58,11 @@ def _resolve_client(args: argparse.Namespace) -> VeriNestClient:
     url = (
         getattr(args, "url", None)
         or os.environ.get("VERINEST_URL")
-        or os.environ.get("CERTIBOX_URL")
         or os.environ.get("SANDPROOF_URL")
     )
     api_key = (
         getattr(args, "api_key", None)
         or os.environ.get("VERINEST_API_KEY")
-        or os.environ.get("CERTIBOX_API_KEY")
         or os.environ.get("SANDPROOF_API_KEY")
     )
     state_dir = _effective_state_dir(args)
@@ -117,19 +122,79 @@ def _add_deployment_init_args(subparser: argparse.ArgumentParser) -> None:
         "--inbox-sessions",
         type=int,
         default=None,
-        help="Retained session inbox capacity (default: max(slots, 4))",
+        help="Retained session inbox capacity (default: max(slots*4, 64), clamped to 64 MiB budget)",
     )
     subparser.add_argument(
         "--operations-per-sandbox",
         type=int,
         default=None,
-        help="Maximum retained lifecycle operations per sandbox (8..=128, default: 8)",
+        help=f"Maximum retained lifecycle operations per sandbox (8..=128, default: {DEFAULT_OPERATIONS_PER_SANDBOX})",
     )
     subparser.add_argument(
         "--max-transfers-per-vm",
         type=int,
         default=None,
         help=f"Maximum concurrent data transfers per VM (>= 2, default: {DEFAULT_MAX_TRANSFERS_PER_VM})",
+    )
+    subparser.add_argument(
+        "--result-retention-ms",
+        type=int,
+        default=None,
+        help=f"Terminal result retention duration in milliseconds (default: {DEFAULT_RESULT_RETENTION_MS})",
+    )
+    subparser.add_argument(
+        "--max-options-bytes",
+        type=int,
+        default=None,
+        help="Maximum create options payload bytes (1..=65536, default: 4096 or 1024 when inbox_sessions > 64)",
+    )
+    subparser.add_argument(
+        "--max-templates",
+        type=int,
+        default=None,
+        help=f"Maximum template cache & registry capacity ({MIN_MAX_TEMPLATES}..={MAX_MAX_TEMPLATES}, default: 2)",
+    )
+    subparser.add_argument(
+        "--max-template-size-gib",
+        type=int,
+        default=None,
+        help=f"Maximum single template artifact size in GiB (default: {DEFAULT_MAX_TEMPLATE_SIZE_GIB})",
+    )
+    subparser.add_argument(
+        "--max-vm-memory-mib",
+        type=int,
+        default=None,
+        help="Maximum VM memory ceiling in MiB for heterogeneous templates (default: --memory-mib)",
+    )
+    subparser.add_argument(
+        "--max-vm-vcpu",
+        type=int,
+        default=None,
+        help="Maximum VM vCPU ceiling for heterogeneous multi-core templates",
+    )
+    subparser.add_argument(
+        "--max-vm-disk-gib",
+        type=int,
+        default=None,
+        help="Maximum VM disk ceiling in GiB for heterogeneous templates",
+    )
+    subparser.add_argument(
+        "--rootfs-budget-gib",
+        type=int,
+        default=None,
+        help="Explicit host rootfs budget in GiB",
+    )
+    subparser.add_argument(
+        "--material-quota-gib",
+        type=int,
+        default=None,
+        help="Explicit snapshot material XFS project quota in GiB",
+    )
+    subparser.add_argument(
+        "--max-timeout-secs",
+        type=int,
+        default=None,
+        help=f"Maximum sandbox timeout in seconds (>= 300, default: {DEFAULT_MAX_TIMEOUT_SECS})",
     )
     subparser.add_argument("--vcpu", type=int, default=None, help="vCPU count per VM (default: 1)")
     subparser.add_argument("--memory-mib", type=int, default=None, help="Guest RAM in MiB (default: 512)")
@@ -190,6 +255,26 @@ def _collect_init_kwargs(args: argparse.Namespace) -> dict[str, Any]:
         kwargs["operations_per_sandbox"] = args.operations_per_sandbox
     if args.max_transfers_per_vm is not None:
         kwargs["max_transfers_per_vm"] = args.max_transfers_per_vm
+    if args.result_retention_ms is not None:
+        kwargs["result_retention_ms"] = args.result_retention_ms
+    if args.max_options_bytes is not None:
+        kwargs["max_options_bytes"] = args.max_options_bytes
+    if args.max_templates is not None:
+        kwargs["max_templates"] = args.max_templates
+    if args.max_template_size_gib is not None:
+        kwargs["max_template_size_gib"] = args.max_template_size_gib
+    if args.max_vm_memory_mib is not None:
+        kwargs["max_vm_memory_mib"] = args.max_vm_memory_mib
+    if args.max_vm_vcpu is not None:
+        kwargs["max_vm_vcpu"] = args.max_vm_vcpu
+    if args.max_vm_disk_gib is not None:
+        kwargs["max_vm_disk_gib"] = args.max_vm_disk_gib
+    if args.rootfs_budget_gib is not None:
+        kwargs["rootfs_budget_gib"] = args.rootfs_budget_gib
+    if args.material_quota_gib is not None:
+        kwargs["material_quota_gib"] = args.material_quota_gib
+    if args.max_timeout_secs is not None:
+        kwargs["max_timeout_secs"] = args.max_timeout_secs
     if args.vcpu is not None:
         kwargs["vcpu_count"] = args.vcpu
     if args.memory_mib is not None:
@@ -291,6 +376,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_tls_renew.add_argument("--rotate-ca", action="store_true", help="Also regenerate local CA")
     p_tls_renew.add_argument("--json", action="store_true", dest="cmd_json")
 
+    p_tpl = sub.add_parser("template", help="Manage local template archives and imports")
+    tpl_sub = p_tpl.add_subparsers(dest="template_command", required=True)
+    p_tpl_import = tpl_sub.add_parser(
+        "import",
+        help="Import an offline Docker save tar or OCI image layout tar",
+    )
+    p_tpl_import.add_argument("source", help="Path to Docker/OCI tar archive (or URL with --allow-remote-url)")
+    p_tpl_import.add_argument("--output", "-o", type=Path, required=True, help="Output template directory")
+    p_tpl_import.add_argument("--name", default=None, help="Logical template name")
+    p_tpl_import.add_argument("--kernel", type=Path, default=None, help="Optional Linux kernel image to bundle")
+    p_tpl_import.add_argument(
+        "--allow-remote-url",
+        action="store_true",
+        default=False,
+        help="Allow importing from HTTP/HTTPS URL instead of a local archive file",
+    )
+    p_tpl_import.add_argument("--json", action="store_true", dest="cmd_json")
+
     # --- Sandbox Mode 1 subcommands ---
     p_create = sub.add_parser("create", help="Create a new sandbox")
     p_create.add_argument("--template", default="base")
@@ -353,6 +456,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_resume.add_argument("--timeout", type=float, default=120.0)
     p_resume.add_argument("--json", action="store_true", dest="cmd_json")
 
+    p_fork = sub.add_parser("fork", help="Fork a committed, unloaded sandbox into a fresh sandbox")
+    p_fork.add_argument("parent_id")
+    p_fork.add_argument("--expected-parent-version", type=int, default=None)
+    p_fork.add_argument("--timeout", type=int, default=None, help="Child idle timeout in seconds")
+    p_fork.add_argument("--max-lifetime", type=int, default=None, help="Child max lifetime in seconds")
+    p_fork.add_argument("--startup-timeout", type=int, default=None, help="Child startup timeout in seconds")
+    p_fork.add_argument("--env", action="append", default=[], help="Environment variable override KEY=VALUE")
+    p_fork.add_argument("--meta", action="append", default=[], help="Metadata override KEY=VALUE")
+    p_fork.add_argument("--idle-timeout-s", type=int, default=None, help="Child idle policy timeout in seconds")
+    p_fork.add_argument("--on-timeout", choices=("pause", "destroy"), default=None)
+    p_fork.add_argument("--auto-resume", action=argparse.BooleanOptionalAction, default=None)
+    p_fork.add_argument("--no-wait", action="store_true")
+    p_fork.add_argument("--poll-timeout", type=float, default=120.0)
+    p_fork.add_argument("--json", action="store_true", dest="cmd_json")
+
     p_destroy = sub.add_parser("destroy", help="Destroy a sandbox or branch")
     p_destroy.add_argument("sandbox_id")
     p_destroy.add_argument("--no-wait", action="store_true")
@@ -366,16 +484,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_ls.add_argument("--template", default=None)
     p_ls.add_argument("--order", choices=("asc", "desc"), default=None)
     p_ls.add_argument("--json", action="store_true", dest="cmd_json")
-
-    p_promote = sub.add_parser("promote", help="Promote a Mode 2 branch/snapshot into a Mode 1 sandbox")
-    p_promote.add_argument("sandbox_id")
-    p_promote.add_argument("--winner-branch-id", type=int, required=True)
-    p_promote.add_argument("--winner-snapshot-id", type=int, required=True)
-    p_promote.add_argument("--expected-version", type=int, default=None)
-    p_promote.add_argument("--diff-file", type=Path, default=None, help="JSON file containing a PromoteDiffManifest")
-    p_promote.add_argument("--window", type=int, default=None)
-    p_promote.add_argument("--sequence", type=int, default=None)
-    p_promote.add_argument("--json", action="store_true", dest="cmd_json")
 
     # --- MCP server subcommand ---
     p_mcp = sub.add_parser("mcp", help="Run native JSON-RPC 2.0 stdio MCP server")
@@ -470,6 +578,18 @@ def main(argv: list[str] | None = None) -> int:
                     rotate_ca=args.rotate_ca,
                 )
                 _emit(bundle.to_dict(), as_json=as_json)
+                return 0
+
+        if cmd == "template":
+            if args.template_command == "import":
+                imported = import_template_tar(
+                    args.source,
+                    args.output,
+                    name=args.name,
+                    kernel=args.kernel,
+                    allow_remote_url=bool(args.allow_remote_url),
+                )
+                _emit(imported, as_json=as_json)
                 return 0
 
         if cmd == "mcp":
@@ -572,6 +692,36 @@ def main(argv: list[str] | None = None) -> int:
             _emit(sb.to_dict(), as_json=as_json)
             return 0
 
+        if cmd == "fork":
+            envs = _parse_kv_pairs(args.env, flag="--env") or None
+            meta = _parse_kv_pairs(args.meta, flag="--meta") or None
+            idle_policy: IdlePolicy | None = None
+            if args.idle_timeout_s is not None:
+                idle_policy = IdlePolicy.from_seconds(
+                    args.idle_timeout_s,
+                    on_timeout="pause" if args.on_timeout is None else args.on_timeout,
+                    auto_resume=True if args.auto_resume is None else args.auto_resume,
+                )
+            elif args.on_timeout is not None or args.auto_resume is not None:
+                raise ValueError("--on-timeout and --auto-resume require --idle-timeout-s")
+            sb = client.fork(
+                args.parent_id,
+                expected_parent_version=args.expected_parent_version,
+                timeout=args.timeout,
+                max_lifetime=args.max_lifetime,
+                startup_timeout=args.startup_timeout,
+                env_vars=envs,
+                metadata=meta,
+                idle_policy=idle_policy,
+                wait=not args.no_wait,
+                poll_timeout=args.poll_timeout,
+            )
+            if as_json:
+                print(json.dumps(sb.to_dict(), indent=2))
+            else:
+                print(sb.sandbox_id)
+            return 0
+
         if cmd == "destroy":
             res = client.destroy(
                 args.sandbox_id,
@@ -612,33 +762,6 @@ def main(argv: list[str] | None = None) -> int:
                             f"{item.sandbox_id}\t{item.state}\t{item.template_id}\t"
                             f"{item.cpu_count}c/{item.memory_mb}MiB\tstarted={item.started_at}"
                         )
-            return 0
-
-        if cmd == "promote":
-            diff_manifest: PromoteDiffManifest | None = None
-            if args.diff_file is not None:
-                raw_manifest = json.loads(args.diff_file.read_text(encoding="utf-8"))
-                diff_manifest = PromoteDiffManifest.from_dict(raw_manifest)
-            deployment: str | None = None
-            owner: str | None = None
-            expected_version = args.expected_version
-            if expected_version is None:
-                status_view = client.status(args.sandbox_id)
-                expected_version = status_view.current_version
-                deployment = status_view.operation.deployment
-                owner = status_view.operation.owner
-            view = client.promote(
-                args.sandbox_id,
-                winner_branch_id=args.winner_branch_id,
-                winner_snapshot_id=args.winner_snapshot_id,
-                expected_accepted_version=expected_version,
-                diff_manifest=diff_manifest,
-                window=args.window,
-                sequence=args.sequence,
-                deployment=deployment,
-                owner=owner,
-            )
-            _emit(view.to_dict(), as_json=as_json)
             return 0
 
         parser.error(f"unhandled command: {cmd}")

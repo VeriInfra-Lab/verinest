@@ -205,6 +205,7 @@ impl Listener for GatewayListener {
     type Addr = SocketAddr;
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         let (stream, address) = Listener::accept(&mut self.listener).await;
+        let _ = stream.set_nodelay(true);
         (WriteIdle::new(stream, self.idle), address)
     }
     fn local_addr(&self) -> io::Result<Self::Addr> {
@@ -282,5 +283,16 @@ mod tests {
         }
         tokio::time::sleep(Duration::from_secs(6)).await;
         waiter.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn gateway_listener_enables_tcp_nodelay() {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let mut listener = GatewayListener::new(tcp, None);
+        let client = tokio::spawn(async move { TcpStream::connect(addr).await.unwrap() });
+        let (accepted_io, _) = Listener::accept(&mut listener).await;
+        assert!(accepted_io.inner.nodelay().unwrap());
+        let _ = client.await.unwrap();
     }
 }

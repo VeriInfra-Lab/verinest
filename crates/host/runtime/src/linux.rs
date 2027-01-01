@@ -26,20 +26,23 @@ mod api_response;
 mod boot_plan;
 #[path = "cgroup.rs"]
 mod cgroup;
+pub use cgroup::clear_in_process_drained_cgroups_for_test;
 #[path = "cpu_domain.rs"]
 mod cpu_domain;
 use crate::child_process;
-use crate::snapshot_store::{
-    FileStamp, clone_template_file, matches_entry, require_same_xfs_mount,
-};
+use crate::snapshot_store::{clone_template_file, matches_entry, require_same_xfs_mount};
 #[path = "helper_gate.rs"]
 pub(crate) mod helper_gate;
 #[path = "jail.rs"]
 mod jail;
+#[path = "netns_retire.rs"]
+mod netns_retire;
 #[path = "observation.rs"]
 mod observation;
 #[path = "original_stop.rs"]
 mod original_stop;
+#[path = "prepare_intent.rs"]
+pub(crate) mod prepare_intent;
 #[path = "retirement.rs"]
 mod retirement;
 #[path = "save_backing.rs"]
@@ -48,17 +51,26 @@ mod save_backing;
 mod snapshot;
 #[path = "snapshot_restore.rs"]
 mod snapshot_restore;
+pub use crate::child_process::{
+    DEFAULT_MIN_HELPERS, configure_reaper_capacity_for_slots, derive_max_helpers,
+};
+pub use crate::snapshot_store::{
+    FileStamp, configure_bundle_cache_capacity_for_retention,
+    configure_merkle_leaf_queue_capacity_for_slots, derive_bundle_cache_capacity,
+    derive_merkle_leaf_queue_capacity,
+};
 pub use snapshot_restore::template_create::{
-    TEMPLATE_MANIFEST_FILE, TEMPLATE_SEAL_INSTANCE_ID, TEMPLATE_SEAL_ZERO_HASH,
-    TemplateBundleDigestCache, TemplateBundleInspection, TemplateSnapshotManifest,
-    VerifiedTemplateBundle, inspect_template_snapshot_bundle,
+    TEMPLATE_BUNDLE_CACHE_CAPACITY, TEMPLATE_MANIFEST_FILE, TEMPLATE_SEAL_INSTANCE_ID,
+    TEMPLATE_SEAL_ZERO_HASH, TemplateBundleDigestCache, TemplateBundleInspection,
+    TemplateSnapshotManifest, VerifiedTemplateBundle, inspect_template_snapshot_bundle,
     open_and_inspect_template_snapshot_bundle, open_and_inspect_template_snapshot_bundle_cached,
+    resolve_template_snapshot_dir, template_snapshot_cache_key,
 };
 pub use snapshot_restore::{
-    LoadedSnapshotObservation, LoadedSnapshotState, SnapshotRestoreOptions,
+    DEFAULT_RESTORE_PREFETCH_DISK_BYTES, DEFAULT_RESTORE_PREFETCH_MEMORY_BYTES,
+    LoadedSnapshotObservation, LoadedSnapshotState, SnapshotRestoreOptions, UnloadedRestoreCleanup,
+    configure_restore_prefetch_bytes, restore_prefetch_bytes,
 };
-#[cfg(feature = "experimental-uffd-balloon")]
-pub use snapshot_restore::{balloon, uffd};
 #[path = "snapshot_layout.rs"]
 mod snapshot_layout;
 pub use snapshot_layout::{FullMaterialRetirement, SnapshotLayout};
@@ -76,6 +88,7 @@ pub use helper_gate::{
 };
 pub use jail::{JailObservation, accepts_jail_witness_record};
 pub use observation::{RuntimeObservationConfig, RuntimePhysicalObserver};
+pub use prepare_intent::read_unlaunched_prepare_intent_prewarm_shell_id;
 pub use retirement::RetirementManifest;
 pub use snapshot::{
     CapturedFullSnapshot, FullCaptureApiContext, FullCaptureLimits, FullCaptureRequestEnd,
@@ -92,6 +105,9 @@ pub(crate) static PROCESS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::ne
 
 const HOT_FANOUT_VSOCK: &str = "fanout.vsock";
 const API_SOCKET: &str = "api.socket";
+/// Fixed host-side TAP MAC address mirroring guest `eth0` (`06:00:ac:10:00:02`).
+/// Safe because every VM runs inside its own private network namespace.
+pub const HOST_TAP_MAC: &str = "06:00:ac:10:00:01";
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const LAUNCH_GATE_SCRIPT: &str =
@@ -400,6 +416,32 @@ pub(crate) struct ProcessRecord {
     start_time_ticks: u64,
     boot_id: String,
     launch_cpu_domain: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    jail: Option<jail::JailRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cgroup: Option<cgroup::Record>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    network: Option<NetworkRecord>,
+}
+
+pub(in crate::linux) struct PreparedResources {
+    pub(in crate::linux) jail: jail::JailRecord,
+    pub(in crate::linux) cgroup: Option<cgroup::Record>,
+    pub(in crate::linux) network: Option<NetworkRecord>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::linux) struct AbortedRecord {
+    pub(in crate::linux) resource_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::linux) jail: Option<jail::JailRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::linux) unlaunched_jail: Option<jail::UnlaunchedJailRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::linux) cgroup: Option<cgroup::Record>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::linux) network: Option<NetworkRecord>,
 }
 
 impl ProcessRecord {
@@ -457,19 +499,13 @@ pub(crate) fn log_timing(phase: &str, id: &str, elapsed: Duration) {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct NetworkRecord {
-    resource_id: String,
-    namespace_inode: u64,
+pub(super) struct NetworkRecord {
+    pub(super) resource_id: String,
+    pub(super) namespace_inode: u64,
     #[serde(default)]
-    namespace_device: Option<u64>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ResourceMarker {
-    resource_id: String,
+    pub(super) namespace_device: Option<u64>,
 }
 
 pub struct Runtime {
@@ -737,6 +773,34 @@ impl Runtime {
         Ok(observation)
     }
 
+    pub(in crate::linux) fn build_prepare_intent(
+        &self,
+        id: &str,
+        owner: u32,
+        prewarm_shell_id: Option<String>,
+        restore: Option<snapshot_restore::RestoreIntent>,
+    ) -> Result<prepare_intent::PrepareIntent, RuntimeError> {
+        let jail = self.build_jail_intent(id, owner)?;
+        let cgroup = if let Some(settings) = &self.config.host_resources {
+            settings.validate(self.config.memory_mib)?;
+            Some(self.cgroup_intent(id, settings)?)
+        } else {
+            None
+        };
+        let intent = prepare_intent::PrepareIntent {
+            version: prepare_intent::PREPARE_INTENT_VERSION,
+            resource_id: id.to_owned(),
+            host_slot: self.jail_slot(),
+            jail,
+            cgroup,
+            private_netns: self.config.private_netns.is_some(),
+            prewarm_shell_id,
+            restore,
+        };
+        intent.validate_for_claim(id, self.jail_slot(), self.config.private_netns.is_some())?;
+        Ok(intent)
+    }
+
     pub(crate) fn claim_and_spawn(&self, id: &str) -> Result<ProcessRecord, RuntimeError> {
         validate_id(id)?;
         self.validate_network_id(id)?;
@@ -745,12 +809,27 @@ impl Runtime {
         // otherwise leaves a live VM whose API cannot be observed or booted.
         validate_socket_path(&self.socket_path(id))?;
         let claim = self.claim_resource(id)?;
-        self.reserve_jail(id, 0)?;
-        self.prepare_cgroup(id)?;
-        if self.config.private_netns.is_some() {
-            self.prepare_private_network(id, &claim)?;
-        }
-        let record = self.spawn_jailer(id, &claim)?;
+        let prepare_intent = self.build_prepare_intent(id, 0, None, None)?;
+        self.write_new_record(
+            &claim.join(prepare_intent::PREPARE_INTENT_FILE),
+            &prepare_intent,
+        )?;
+        let jail = self.reserve_jail(id, 0, &prepare_intent.jail)?;
+        let cgroup = self.prepare_cgroup(id, prepare_intent.cgroup.as_ref())?;
+        let network = if self.config.private_netns.is_some() {
+            Some(self.prepare_private_network(id, &claim)?)
+        } else {
+            None
+        };
+        let record = self.spawn_jailer(
+            id,
+            &claim,
+            PreparedResources {
+                jail,
+                cgroup,
+                network,
+            },
+        )?;
         Ok(record)
     }
 
@@ -790,7 +869,13 @@ impl Runtime {
         Ok(claim)
     }
 
-    fn spawn_jailer(&self, id: &str, claim: &Path) -> Result<ProcessRecord, RuntimeError> {
+    fn spawn_jailer(
+        &self,
+        id: &str,
+        claim: &Path,
+        prepared: PreparedResources,
+    ) -> Result<ProcessRecord, RuntimeError> {
+        self.clear_in_process_cgroup_drained_witness_for_slot();
         let (output, stderr) = console_output(claim, self.config.console_policy)?;
         // The shell cannot exec jailer until the exact process identity has
         // been durably recorded. If this process dies before releasing stdin,
@@ -839,6 +924,9 @@ impl Runtime {
                 start_time_ticks,
                 boot_id: identity.boot_id,
                 launch_cpu_domain,
+                jail: Some(prepared.jail),
+                cgroup: prepared.cgroup,
+                network: prepared.network,
             };
             self.write_new_record(&claim.join("record.json"), &record)?;
             // Directory authority must already be durable and still match
@@ -944,7 +1032,11 @@ impl Runtime {
         )
     }
 
-    fn configure_access_metadata(&self, id: &str) -> Result<(), RuntimeError> {
+    /// Configure the VM's MMDS access metadata before resuming.
+    ///
+    /// # Errors
+    /// Returns an error if the Firecracker MMDS request fails.
+    pub fn configure_access_metadata(&self, id: &str) -> Result<(), RuntimeError> {
         if let Some(hash) = &self.config.access_token_hash {
             self.put(
                 id,
@@ -986,17 +1078,32 @@ impl Runtime {
         let record = self.read_record(id)?;
         let state = if let Some(_pidfd) = verified_process(&record)? {
             self.require_launch_jail(id, 0)?;
-            self.verify_cgroup(id, Some(record.pid))?;
-            match self.api(id, "GET", "/", None) {
-                Ok(body) => {
-                    let status: serde_json::Value = serde_json::from_slice(&body)?;
-                    if status.get("state").and_then(serde_json::Value::as_str) == Some("Running") {
-                        VmState::VmmRunning
+            match self.verify_cgroup(id, Some(record.pid)) {
+                Ok(()) => match self.api(id, "GET", "/", None) {
+                    Ok(body) => {
+                        let status: serde_json::Value = serde_json::from_slice(&body)?;
+                        if status.get("state").and_then(serde_json::Value::as_str)
+                            == Some("Running")
+                        {
+                            VmState::VmmRunning
+                        } else {
+                            VmState::Starting
+                        }
+                    }
+                    Err(_) => VmState::ApiUnavailable,
+                },
+                Err(RuntimeError::Io(io_err))
+                    if io_err.kind() == io::ErrorKind::NotFound
+                        || io_err.raw_os_error()
+                            == Some(rustix::io::Errno::SRCH.raw_os_error()) =>
+                {
+                    if verified_process(&record)?.is_none() {
+                        VmState::Stopped
                     } else {
-                        VmState::Starting
+                        return Err(RuntimeError::Io(io_err));
                     }
                 }
-                Err(_) => VmState::ApiUnavailable,
+                Err(error) => return Err(error),
             }
         } else {
             VmState::Stopped
@@ -1074,11 +1181,11 @@ impl Runtime {
         // A foreign jail must not authorize other cleanup, and the original
         // group must be verified empty before deleting any backing disk.
         self.observe_cleanup_jail(id, owner)?;
-        self.cleanup_cgroup(id, false)?;
+        let cgroup_witness = self.kill_and_cleanup_cgroup(id, STOP_TIMEOUT)?;
         let backing = self.open_tracked_save_backing(id, owner);
         self.cleanup_jail(id, owner, false)?;
         if self.config.private_netns.is_some() {
-            self.cleanup_private_network_with_gate(id, gate)?;
+            self.cleanup_private_network_with_gate(id, gate, cgroup_witness.as_ref())?;
         }
         if let Some(backing) = backing {
             self.record_save_backing_removed(id, backing)?;
@@ -1086,12 +1193,13 @@ impl Runtime {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn adopt_prewarmed_network(
         &self,
         id: &str,
         claim: &Path,
         handoff: &PrewarmedNetworkHandoff,
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<NetworkRecord, RuntimeError> {
         let namespace =
             self.config
                 .private_netns
@@ -1115,6 +1223,7 @@ impl Runtime {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn adopt_prewarmed_network_with(
         &self,
@@ -1127,8 +1236,7 @@ impl Runtime {
         check_path: fn(&Path) -> Result<(), RuntimeError>,
         mount_bind: fn(&Path, &Path) -> Result<(), RuntimeError>,
         umount: fn(&Path) -> Result<(), RuntimeError>,
-    ) -> Result<(), RuntimeError> {
-        let timing_start = timing_log_enabled().then(Instant::now);
+    ) -> Result<NetworkRecord, RuntimeError> {
         validate_id(id)?;
         handoff.validate()?;
         self.validate_network_id(id)?;
@@ -1137,13 +1245,36 @@ impl Runtime {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        // Persist network-intent.json BEFORE mutating /run/netns/.
-        self.write_new_record(
-            &claim.join("network-intent.json"),
-            &ResourceMarker {
-                resource_id: id.to_owned(),
-            },
-        )?;
+        if !path_present(&claim.join(prepare_intent::PREPARE_INTENT_FILE))? {
+            return Err(RuntimeError::IdentityMismatch(
+                "network adoption requires durable prepare-intent.json",
+            ));
+        }
+        self.adopt_prewarmed_network_after_intent_with(
+            netns_root,
+            namespace,
+            id,
+            handoff,
+            expected_uid,
+            check_path,
+            mount_bind,
+            umount,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn adopt_prewarmed_network_after_intent_with(
+        &self,
+        netns_root: &Path,
+        namespace: &Path,
+        id: &str,
+        handoff: &PrewarmedNetworkHandoff,
+        expected_uid: u32,
+        check_path: fn(&Path) -> Result<(), RuntimeError>,
+        mount_bind: fn(&Path, &Path) -> Result<(), RuntimeError>,
+        umount: fn(&Path) -> Result<(), RuntimeError>,
+    ) -> Result<NetworkRecord, RuntimeError> {
+        let timing_start = timing_log_enabled().then(Instant::now);
         let source_path = netns_root.join(&handoff.source_netns);
         check_path(&source_path)?;
         verify_netns_handle(
@@ -1195,6 +1326,26 @@ impl Runtime {
             return Err(err);
         }
 
+        // Remove the .prewarm/<shell_id> marker immediately once the source
+        // netns handle is unmounted/unlinked, BEFORE returning NetworkRecord
+        // to embed in record.json, minimizing the Claimed marker window.
+        let prewarm_root = self.config.chroot_base.join(".prewarm");
+        let prewarm_dir = prewarm_root.join(&handoff.source_netns);
+        if let Ok(meta) = fs::symlink_metadata(&prewarm_dir)
+            && meta.is_dir()
+            && !meta.file_type().is_symlink()
+            && meta.uid() == expected_uid
+            && meta.mode().trailing_zeros() >= 6
+        {
+            match fs::remove_dir_all(&prewarm_dir) {
+                Ok(()) => {
+                    File::open(&prewarm_root)?.sync_all()?;
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+
         let final_meta = verify_netns_handle(
             namespace,
             expected_uid,
@@ -1208,14 +1359,75 @@ impl Runtime {
             namespace_inode: final_meta.ino(),
             namespace_device: Some(final_meta.dev()),
         };
-        self.write_new_record(&claim.join("network.json"), &network)?;
         if let Some(start) = timing_start {
             log_timing("netns_adopt", id, start.elapsed());
         }
-        Ok(())
+        Ok(network)
     }
 
-    fn prepare_private_network(&self, id: &str, claim: &Path) -> Result<(), RuntimeError> {
+    pub(crate) fn prepare_network_with_lazy_handoff_released(
+        &self,
+        id: &str,
+        claim: &Path,
+        claim_prewarm: impl FnOnce() -> Option<PrewarmedNetworkHandoff>,
+        release_prewarm: impl FnOnce(),
+    ) -> Result<Option<NetworkRecord>, RuntimeError> {
+        let Some(namespace) = self.config.private_netns.as_ref() else {
+            return Ok(None);
+        };
+        validate_id(id)?;
+        self.validate_network_id(id)?;
+        match fs::symlink_metadata(namespace) {
+            Ok(_) => return Err(RuntimeError::AlreadyClaimed),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        // `prepare-intent.json` (with `private_netns: true`) must already be
+        // durable before claiming a prewarmed shell.
+        if !path_present(&claim.join(prepare_intent::PREPARE_INTENT_FILE))? {
+            return Err(RuntimeError::IdentityMismatch(
+                "private network preparation requires durable prepare-intent.json",
+            ));
+        }
+        if let Some(handoff) = claim_prewarm() {
+            let adopt_result = (|| -> Result<NetworkRecord, RuntimeError> {
+                handoff.validate()?;
+                check_trusted_path(Path::new("/run/netns"))?;
+                check_trusted_path(Path::new("/usr/bin/mount"))?;
+                check_trusted_path(Path::new("/usr/bin/umount"))?;
+                self.adopt_prewarmed_network_after_intent_with(
+                    Path::new("/run/netns"),
+                    namespace,
+                    id,
+                    &handoff,
+                    0,
+                    check_trusted_path,
+                    run_mount_bind,
+                    run_umount,
+                )
+            })();
+            // Drop ClaimedPrewarmShellGuard immediately after bind+umount+unlink
+            // and .prewarm/<shell_id> cleanup — NEVER hold it across spawn_jailer
+            // or /snapshot/load.
+            release_prewarm();
+            adopt_or_fallback_private_network(
+                adopt_result,
+                || path_present(namespace),
+                || self.prepare_private_network_after_intent(id, namespace),
+            )
+            .map(Some)
+        } else {
+            release_prewarm();
+            self.prepare_private_network_after_intent(id, namespace)
+                .map(Some)
+        }
+    }
+
+    fn prepare_private_network(
+        &self,
+        id: &str,
+        claim: &Path,
+    ) -> Result<NetworkRecord, RuntimeError> {
         let namespace =
             self.config
                 .private_netns
@@ -1228,15 +1440,19 @@ impl Runtime {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        // This durable intent precedes the first host-side network effect.
-        // A crash after `netns add` can then be tied to this never-reused
-        // claim, even if the inode record was not yet committed.
-        self.write_new_record(
-            &claim.join("network-intent.json"),
-            &ResourceMarker {
-                resource_id: id.to_owned(),
-            },
-        )?;
+        if !path_present(&claim.join(prepare_intent::PREPARE_INTENT_FILE))? {
+            return Err(RuntimeError::IdentityMismatch(
+                "private network preparation requires durable prepare-intent.json",
+            ));
+        }
+        self.prepare_private_network_after_intent(id, namespace)
+    }
+
+    fn prepare_private_network_after_intent(
+        &self,
+        id: &str,
+        namespace: &Path,
+    ) -> Result<NetworkRecord, RuntimeError> {
         self.run_ip("create namespace", &["netns", "add", id])?;
         check_trusted_path(namespace)?;
         let metadata = fs::symlink_metadata(namespace)?;
@@ -1250,7 +1466,6 @@ impl Runtime {
             namespace_inode: metadata.ino(),
             namespace_device: Some(metadata.dev()),
         };
-        self.write_new_record(&claim.join("network.json"), &network)?;
 
         // Install an atomic, default-deny guard before creating the TAP or
         // starting the VM. Host-initiated envd replies remain established;
@@ -1291,26 +1506,15 @@ impl Runtime {
                 "tap0",
             ],
         )?;
-        self.run_ip(
-            "raise TAP",
-            &[
-                "netns",
-                "exec",
-                id,
-                "/usr/bin/ip",
-                "link",
-                "set",
-                "tap0",
-                "up",
-            ],
-        )?;
-        Ok(())
+        self.run_ip("raise TAP", &raise_tap_args(id))?;
+        Ok(network)
     }
 
     fn cleanup_private_network_with_gate(
         &self,
         id: &str,
         gate: Option<&RuntimeHelperGuard>,
+        cgroup_witness: Option<&cgroup::CgroupDrainedWitness>,
     ) -> Result<(), RuntimeError> {
         let namespace =
             self.config
@@ -1319,13 +1523,10 @@ impl Runtime {
                 .ok_or(RuntimeError::InvalidConfiguration(
                     "private network not configured",
                 ))?;
-        let path = self
-            .config
-            .chroot_base
-            .join(".claims")
-            .join(id)
-            .join("network.json");
-        let network: NetworkRecord = read_trusted_record(&path)?;
+        let record = self.read_record(id)?;
+        let network = record.network.ok_or(RuntimeError::IdentityMismatch(
+            "network record missing from record.json",
+        ))?;
         if network.resource_id != id || network.namespace_inode == 0 {
             return Err(RuntimeError::IdentityMismatch("network record fields"));
         }
@@ -1345,7 +1546,7 @@ impl Runtime {
         {
             return Err(RuntimeError::IdentityMismatch("network namespace handle"));
         }
-        self.require_netns_empty(id, &metadata, gate)?;
+        self.require_netns_empty(id, &metadata, gate, cgroup_witness)?;
         if let Some(held) = gate {
             helper_gate::helper_output(
                 Some(held),
@@ -1361,12 +1562,62 @@ impl Runtime {
         self.cleanup_uplink_after_namespace_with_gate(id, gate)
     }
 
+    fn netns_empty_via_o1_cgroup_guard(
+        &self,
+        id: &str,
+        gate: Option<&RuntimeHelperGuard>,
+        cgroup_witness: Option<&cgroup::CgroupDrainedWitness>,
+    ) -> Result<bool, RuntimeError> {
+        let has_exclusive_vm_uid = self.config.host_slot.is_some();
+        let exclusive_helper_gate_held = matches!(
+            (gate, self.config.host_slot.as_ref()),
+            (Some(held), Some(slot)) if held.require_exclusive_context(slot).is_ok()
+        );
+        let cgroup_parent = self
+            .config
+            .host_resources
+            .as_ref()
+            .map(|settings| settings.cgroup_parent.as_path());
+        let has_cgroup_v2_leaf = uid_retirement::supports_o1_uid_retirement_probe(
+            cgroup_parent,
+            has_exclusive_vm_uid,
+            self.config.vm_uid,
+        );
+        let cgroup_drained_witness = if has_cgroup_v2_leaf {
+            self.cgroup_leaf_proven_empty_and_removed(id, cgroup_witness)?
+        } else {
+            false
+        };
+        let all_tracked_helpers_reaped = match self.config.host_slot.as_ref() {
+            Some(slot) if exclusive_helper_gate_held => {
+                slot.helper_gate
+                    .tracked_children_reaped_and_closed(slot)?
+                    .all_tracked_reaped_and_closed
+            }
+            _ => false,
+        };
+        match retirement::decide_pre_delete_netns_probe_mode(
+            has_cgroup_v2_leaf,
+            cgroup_drained_witness,
+            has_exclusive_vm_uid,
+            all_tracked_helpers_reaped,
+            exclusive_helper_gate_held,
+        ) {
+            retirement::RetirementProbeMode::FastCgroupAndTrackedHelpers => Ok(true),
+            retirement::RetirementProbeMode::LegacyProcScan => Ok(false),
+        }
+    }
+
     fn require_netns_empty(
         &self,
         id: &str,
         namespace_metadata: &fs::Metadata,
         gate: Option<&RuntimeHelperGuard>,
+        cgroup_witness: Option<&cgroup::CgroupDrainedWitness>,
     ) -> Result<(), RuntimeError> {
+        if self.netns_empty_via_o1_cgroup_guard(id, gate, cgroup_witness)? {
+            return Ok(());
+        }
         if let Some(has_processes) =
             netns_has_processes_via_proc(namespace_metadata.dev(), namespace_metadata.ino())
         {
@@ -1417,13 +1668,12 @@ impl Runtime {
                 ))?;
         check_trusted_path(namespace)?;
         let metadata = fs::symlink_metadata(namespace)?;
-        let record_path = self
-            .config
-            .chroot_base
-            .join(".claims")
-            .join(id)
-            .join("network.json");
-        let record: NetworkRecord = read_trusted_record(&record_path)?;
+        let record = self
+            .read_record(id)?
+            .network
+            .ok_or(RuntimeError::IdentityMismatch(
+                "network record missing from record.json",
+            ))?;
         if !metadata.is_file()
             || metadata.uid() != 0
             || record.resource_id != id
@@ -1522,62 +1772,116 @@ impl Runtime {
                 "claim directory permissions",
             ));
         }
+        // Only `record.json` authorizes LAUNCH_GATE_SCRIPT to exec jailer;
+        // `.staging-record.json` alone means the launch gate was never released.
         if path_present(&claim.join("record.json"))? {
             return Err(RuntimeError::InvalidConfiguration(
                 "launch has a process record; use exact process reconciliation",
             ));
         }
-        self.cleanup_jail(id, 0, true)?;
-        self.reclaim_unlaunched_network(id, &claim)?;
-        self.cleanup_cgroup(id, true)?;
         let marker = claim.join("aborted.json");
         if path_present(&marker)? {
-            let stored: ResourceMarker = read_trusted_record(&marker)?;
+            let stored: AbortedRecord = read_trusted_record(&marker)?;
             if stored.resource_id != id {
                 return Err(RuntimeError::IdentityMismatch("abort marker resource ID"));
             }
         } else {
+            let (jail, unlaunched_jail) = self.capture_unlaunched_jail(id, 0)?;
+            let network = self.capture_unlaunched_network(id, &claim)?;
+            let cgroup = self.capture_unlaunched_cgroup(id)?;
             self.write_new_record(
                 &marker,
-                &ResourceMarker {
+                &AbortedRecord {
                     resource_id: id.to_owned(),
+                    jail,
+                    unlaunched_jail,
+                    cgroup,
+                    network,
                 },
             )?;
+        }
+        self.cleanup_jail(id, 0, true)?;
+        self.reclaim_unlaunched_network(id, &claim)?;
+        self.cleanup_cgroup(id, true)?;
+        // Idempotently remove any stale `.staging-record.json` left by a crash
+        // before `record.json` rename/gate-release.
+        let staging_record = claim.join(".staging-record.json");
+        match fs::symlink_metadata(&staging_record) {
+            Ok(meta) if meta.is_file() => match fs::remove_file(&staging_record) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            },
+            Ok(_) => {
+                return Err(RuntimeError::IdentityMismatch(
+                    "staging record is not a regular file",
+                ));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
         }
         Ok(())
     }
 
-    fn reclaim_unlaunched_network(&self, id: &str, claim: &Path) -> Result<(), RuntimeError> {
+    fn capture_unlaunched_network(
+        &self,
+        id: &str,
+        claim: &Path,
+    ) -> Result<Option<NetworkRecord>, RuntimeError> {
         let Some(namespace) = &self.config.private_netns else {
-            return Ok(());
+            return Ok(None);
         };
-        let intent_path = claim.join("network-intent.json");
-        let intent: ResourceMarker = if path_present(&intent_path)? {
-            read_trusted_record(&intent_path)?
-        } else {
-            if path_present(namespace)? {
-                return Err(RuntimeError::IdentityMismatch(
-                    "namespace exists without durable network intent",
-                ));
-            }
-            ResourceMarker {
-                resource_id: id.to_owned(),
-            }
-        };
-        if intent.resource_id != id {
-            return Err(RuntimeError::IdentityMismatch("network intent resource ID"));
-        }
+        let has_intent = read_prepare_intent_private_netns(id, claim)?;
         if !path_present(namespace)? {
-            return self.cleanup_uplink_after_namespace(id);
+            return Ok(None);
+        }
+        if !has_intent {
+            return Err(RuntimeError::IdentityMismatch(
+                "namespace exists without durable network intent",
+            ));
         }
         check_trusted_path(namespace)?;
         let metadata = fs::symlink_metadata(namespace)?;
         if !metadata.is_file() || metadata.uid() != 0 {
             return Err(RuntimeError::IdentityMismatch("namespace handle type"));
         }
-        let record_path = claim.join("network.json");
-        if path_present(&record_path)? {
-            let record: NetworkRecord = read_trusted_record(&record_path)?;
+        self.require_netns_empty(id, &metadata, None, None)?;
+        Ok(Some(NetworkRecord {
+            resource_id: id.to_owned(),
+            namespace_inode: metadata.ino(),
+            namespace_device: Some(metadata.dev()),
+        }))
+    }
+
+    fn reclaim_unlaunched_network(&self, id: &str, claim: &Path) -> Result<(), RuntimeError> {
+        let Some(namespace) = &self.config.private_netns else {
+            return Ok(());
+        };
+        let has_intent = read_prepare_intent_private_netns(id, claim)?;
+        let aborted_path = claim.join("aborted.json");
+        let aborted_network = if path_present(&aborted_path)? {
+            let aborted: AbortedRecord = read_trusted_record(&aborted_path)?;
+            if aborted.resource_id != id {
+                return Err(RuntimeError::IdentityMismatch("abort marker resource ID"));
+            }
+            (true, aborted.network)
+        } else {
+            (false, None)
+        };
+        if !path_present(namespace)? {
+            return self.cleanup_uplink_after_namespace(id);
+        }
+        if !has_intent {
+            return Err(RuntimeError::IdentityMismatch(
+                "namespace exists without durable network intent",
+            ));
+        }
+        check_trusted_path(namespace)?;
+        let metadata = fs::symlink_metadata(namespace)?;
+        if !metadata.is_file() || metadata.uid() != 0 {
+            return Err(RuntimeError::IdentityMismatch("namespace handle type"));
+        }
+        if let Some(record) = aborted_network.1 {
             if record.resource_id != id
                 || record.namespace_inode != metadata.ino()
                 || record
@@ -1586,19 +1890,12 @@ impl Runtime {
             {
                 return Err(RuntimeError::IdentityMismatch("namespace inode record"));
             }
-        } else {
-            // Preserve the namespace identity before unlinking its only named
-            // handle, including the crash-before-original-inode-record case.
-            self.write_new_record(
-                &record_path,
-                &NetworkRecord {
-                    resource_id: id.to_owned(),
-                    namespace_inode: metadata.ino(),
-                    namespace_device: Some(metadata.dev()),
-                },
-            )?;
+        } else if aborted_network.0 {
+            return Err(RuntimeError::IdentityMismatch(
+                "namespace exists but was not recorded in aborted.json",
+            ));
         }
-        self.require_netns_empty(id, &metadata, None)?;
+        self.require_netns_empty(id, &metadata, None, None)?;
         self.run_ip("delete aborted namespace", &["netns", "delete", id])?;
         self.cleanup_uplink_after_namespace(id)
     }
@@ -1617,7 +1914,7 @@ impl Runtime {
         if !path_present(&path)? {
             return Ok(false);
         }
-        let marker: ResourceMarker = read_trusted_record(&path)?;
+        let marker: AbortedRecord = read_trusted_record(&path)?;
         if marker.resource_id != id {
             return Err(RuntimeError::IdentityMismatch("abort marker resource ID"));
         }
@@ -1730,30 +2027,6 @@ impl Runtime {
             validate_namespace_id(namespace, id)?;
         }
         Ok(())
-    }
-
-    /// Discover claimed IDs without treating directory names as proof that a
-    /// VM is running. Each result must still be checked with `observe`.
-    ///
-    /// # Errors
-    /// Rejects invalid claim names and filesystem errors.
-    pub fn discover_ids(&self) -> Result<Vec<String>, RuntimeError> {
-        let mut ids = Vec::new();
-        let claims = self.config.chroot_base.join(".claims");
-        for entry in fs::read_dir(claims)? {
-            let entry = entry?;
-            if !entry.file_type()?.is_dir() {
-                return Err(RuntimeError::InvalidConfiguration("unexpected claim entry"));
-            }
-            let id = entry
-                .file_name()
-                .into_string()
-                .map_err(|_| RuntimeError::InvalidId)?;
-            validate_id(&id)?;
-            ids.push(id);
-        }
-        ids.sort();
-        Ok(ids)
     }
 
     fn read_record(&self, id: &str) -> Result<ProcessRecord, RuntimeError> {
@@ -1906,29 +2179,6 @@ impl Runtime {
     ) -> Result<Vec<u8>, RuntimeError> {
         let _gate = self.acquire_helper_gate()?;
         self.exchange_hot_fanout_control(id, expected, request, Duration::from_secs(2))
-    }
-
-    /// Connect to the protected control socket of this exact opted-in VMM.
-    ///
-    /// The caller holds the original runtime's helper gate and accepted work.
-    /// The returned stream still needs the Firecracker CONNECT handshake.
-    /// # Errors
-    /// Rejects an ordinary or replaced runtime, mismatched socket peer, or
-    /// indeterminate Firecracker configuration.
-    pub fn connect_hot_fanout_control(
-        &self,
-        id: &str,
-        expected: &RuntimeProcessIdentity,
-        timeout: Duration,
-    ) -> Result<UnixStream, RuntimeError> {
-        let deadline =
-            Instant::now()
-                .checked_add(timeout)
-                .ok_or(RuntimeError::InvalidConfiguration(
-                    "hot fan-out deadline overflow",
-                ))?;
-        let (_, _, stream) = self.connect_hot_fanout_before(id, expected, deadline)?;
-        Ok(stream)
     }
 
     /// Start a raw checkpoint exchange on the original verified VMM socket.
@@ -2137,6 +2387,18 @@ fn host_command_error(operation: &'static str, stderr: &[u8]) -> RuntimeError {
     }
 }
 
+fn read_prepare_intent_private_netns(id: &str, claim: &Path) -> Result<bool, RuntimeError> {
+    let intent_path = claim.join(prepare_intent::PREPARE_INTENT_FILE);
+    if !path_present(&intent_path)? {
+        return Ok(false);
+    }
+    let intent: prepare_intent::PrepareIntent = read_trusted_record(&intent_path)?;
+    if intent.version != prepare_intent::PREPARE_INTENT_VERSION || intent.resource_id != id {
+        return Err(RuntimeError::IdentityMismatch("prepare intent resource ID"));
+    }
+    Ok(intent.private_netns)
+}
+
 fn validate_namespace_id(namespace: &Path, id: &str) -> Result<(), RuntimeError> {
     if namespace.file_name().and_then(std::ffi::OsStr::to_str) != Some(id) {
         return Err(RuntimeError::InvalidConfiguration(
@@ -2188,11 +2450,98 @@ fn check_kvm(path: &Path) -> Result<(), RuntimeError> {
         .map_err(RuntimeError::KvmUnavailable)
 }
 
+fn try_ficlone_same_xfs_with(
+    input: &File,
+    output: &File,
+    check_same_xfs: impl FnOnce(&File, &File) -> Result<(), RuntimeError>,
+    ficlone: impl FnOnce(&File, &File) -> Result<(), rustix::io::Errno>,
+) -> Result<bool, RuntimeError> {
+    if check_same_xfs(input, output).is_err() {
+        return Ok(false);
+    }
+    match ficlone(output, input) {
+        Ok(()) => Ok(true),
+        Err(
+            rustix::io::Errno::XDEV
+            | rustix::io::Errno::OPNOTSUPP
+            | rustix::io::Errno::INVAL
+            | rustix::io::Errno::NOSYS,
+        ) => Ok(false),
+        Err(error) => Err(errno_to_io(error).into()),
+    }
+}
+
 fn copy_private_kernel(
     source: &Path,
     destination: &Path,
     user_id: u32,
     group_id: u32,
+) -> Result<File, RuntimeError> {
+    copy_private_kernel_with(
+        source,
+        destination,
+        user_id,
+        group_id,
+        require_same_xfs_mount,
+        |output, input| rustix::fs::ioctl_ficlone(output, input),
+    )
+}
+
+fn try_hardlink_shared_readonly_kernel(
+    source: &Path,
+    destination: &Path,
+    original: &fs::Metadata,
+    user_id: u32,
+    group_id: u32,
+) -> Result<Option<File>, RuntimeError> {
+    let source_mode = original.mode() & 0o7777;
+    let shareable_readonly = original.uid() == 0
+        && ((original.gid() == 0 && source_mode == 0o444)
+            || (original.gid() == group_id && source_mode == 0o440));
+    if rustix::process::geteuid().as_raw() != 0
+        || user_id == 0
+        || !shareable_readonly
+        || fs::hard_link(source, destination).is_err()
+    {
+        return Ok(None);
+    }
+    let linked = File::from(
+        rustix::fs::open(
+            destination,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::CLOEXEC
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(errno_to_io)?,
+    );
+    let linked_meta = linked.metadata()?;
+    let current = fs::symlink_metadata(destination)?;
+    if !current.is_file()
+        || !linked_meta.is_file()
+        || current.dev() != original.dev()
+        || current.ino() != original.ino()
+        || linked_meta.dev() != original.dev()
+        || linked_meta.ino() != original.ino()
+        || current.len() != original.len()
+        || current.uid() != 0
+        || current.gid() != original.gid()
+        || current.mode() & 0o7777 != source_mode
+    {
+        return Err(RuntimeError::IdentityMismatch("hardlinked kernel replaced"));
+    }
+    File::open(destination.parent().ok_or(RuntimeError::InvalidId)?)?.sync_all()?;
+    Ok(Some(linked))
+}
+
+fn copy_private_kernel_with(
+    source: &Path,
+    destination: &Path,
+    user_id: u32,
+    group_id: u32,
+    check_same_xfs: impl FnOnce(&File, &File) -> Result<(), RuntimeError>,
+    ficlone: impl FnOnce(&File, &File) -> Result<(), rustix::io::Errno>,
 ) -> Result<File, RuntimeError> {
     let mut input = File::from(
         rustix::fs::open(
@@ -2209,6 +2558,11 @@ fn copy_private_kernel(
     if !original.is_file() {
         return Err(RuntimeError::InvalidConfiguration("kernel is not a file"));
     }
+    if let Some(linked) =
+        try_hardlink_shared_readonly_kernel(source, destination, &original, user_id, group_id)?
+    {
+        return Ok(linked);
+    }
     // The cached template remains untouched. A fresh inode avoids following or
     // overwriting a same-name file/link left by interrupted preparation.
     let mut output = OpenOptions::new()
@@ -2218,47 +2572,50 @@ fn copy_private_kernel(
         .mode(0o600)
         .open(destination)?;
     let cloned = if original.len() > 0 {
-        match rustix::fs::ioctl_ficlone(&output, &input) {
-            Ok(()) => true,
-            Err(
-                rustix::io::Errno::XDEV
-                | rustix::io::Errno::OPNOTSUPP
-                | rustix::io::Errno::INVAL
-                | rustix::io::Errno::NOSYS,
-            ) => false,
-            Err(error) => return Err(errno_to_io(error).into()),
-        }
+        try_ficlone_same_xfs_with(&input, &output, check_same_xfs, ficlone)?
     } else {
         false
     };
     if cloned {
-        if output.metadata()?.len() != original.len()
-            || FileStamp::from_metadata(&original) != FileStamp::from_metadata(&input.metadata()?)
-        {
+        if output.metadata()?.len() != original.len() {
             return Err(RuntimeError::IdentityMismatch("kernel length changed"));
         }
     } else if io::copy(&mut input, &mut output)? != original.len() {
         return Err(RuntimeError::IdentityMismatch("kernel length changed"));
     }
-    // Jailer has already dropped Firecracker's credentials. Do not inherit the
-    // root-owned cache's 0400 mode; only this instance may read its kernel copy.
+    if FileStamp::from_metadata(&original) != FileStamp::from_metadata(&input.metadata()?) {
+        return Err(RuntimeError::IdentityMismatch("kernel length changed"));
+    }
+    // When running as root for a non-root jail, keep the kernel copy owned by
+    // `root:vm_gid` mode `0o440` so Firecracker can read it while `Pause` can
+    // safely reuse the `FileStamp`-keyed SHA-256 cache (non-writable by guest).
+    // Unprivileged unit tests and `uid == 0` fixtures keep `user_id:group_id 0o400`.
+    let (target_uid, target_mode) = if rustix::process::geteuid().as_raw() == 0 && user_id != 0 {
+        (0, 0o440)
+    } else {
+        (user_id, 0o400)
+    };
     rustix::fs::fchown(
         &output,
-        Some(Uid::from_raw(user_id)),
+        Some(Uid::from_raw(target_uid)),
         Some(Gid::from_raw(group_id)),
     )
     .map_err(errno_to_io)?;
-    output.set_permissions(fs::Permissions::from_mode(0o400))?;
+    output.set_permissions(fs::Permissions::from_mode(target_mode))?;
     output.sync_all()?;
     let copied = output.metadata()?;
     let current = fs::symlink_metadata(destination)?;
     if !current.is_file()
+        || !copied.is_file()
         || current.dev() != copied.dev()
         || current.ino() != copied.ino()
         || current.nlink() != 1
-        || current.uid() != user_id
+        || copied.nlink() != 1
+        || current.len() != original.len()
+        || copied.len() != original.len()
+        || current.uid() != target_uid
         || current.gid() != group_id
-        || current.mode() & 0o7777 != 0o400
+        || current.mode() & 0o7777 != target_mode
     {
         return Err(RuntimeError::IdentityMismatch("private kernel replaced"));
     }
@@ -2866,15 +3223,31 @@ mod tests {
                 access_token_hash: None,
             },
         };
-        write_new_record(
-            &claim.join("network-intent.json"),
-            &ResourceMarker {
+        let prepare = prepare_intent::PrepareIntent {
+            version: prepare_intent::PREPARE_INTENT_VERSION,
+            resource_id: id.clone(),
+            host_slot: None,
+            jail: jail::JailIntent {
+                version: 1,
                 resource_id: id.clone(),
+                vm_uid: 10001,
+                vm_gid: 10001,
+                host_slot: None,
+                parent: jail::DirectoryIdentity {
+                    device: 1,
+                    inode: 1,
+                    birth_seconds: 0,
+                    birth_nanoseconds: 0,
+                },
             },
-        )
-        .unwrap();
+            cgroup: None,
+            private_netns: true,
+            prewarm_shell_id: None,
+            restore: None,
+        };
+        write_new_record(&claim.join(prepare_intent::PREPARE_INTENT_FILE), &prepare).unwrap();
         run_ip("test namespace add", &["netns", "add", &id]).unwrap();
-        assert!(!claim.join("network.json").exists());
+        assert!(!claim.join("record.json").exists());
         assert!(runtime.reclaim_unlaunched(&id).is_ok());
         assert!(!Path::new(&format!("/run/netns/{id}")).exists());
         assert!(runtime.was_reclaimed_unlaunched(&id).unwrap());
@@ -2921,27 +3294,23 @@ mod tests {
                 access_token_hash: None,
             },
         };
-        runtime.reserve_jail(&id, 0).unwrap();
+        let intent = runtime.build_jail_intent(&id, 0).unwrap();
+        let prepare = prepare_intent::PrepareIntent {
+            version: prepare_intent::PREPARE_INTENT_VERSION,
+            resource_id: id.clone(),
+            host_slot: None,
+            jail: intent.clone(),
+            cgroup: None,
+            private_netns: true,
+            prewarm_shell_id: None,
+            restore: None,
+        };
+        write_new_record(&claim.join(prepare_intent::PREPARE_INTENT_FILE), &prepare).unwrap();
+        let jail_record = runtime.reserve_jail(&id, 0, &intent).unwrap();
         let jail = base.path().join("firecracker").join(&id);
         fs::write(jail.join("root/rootfs.ext4"), b"private disk").unwrap();
-        write_new_record(
-            &claim.join("network-intent.json"),
-            &ResourceMarker {
-                resource_id: id.clone(),
-            },
-        )
-        .unwrap();
         run_ip("test namespace add", &["netns", "add", &id]).unwrap();
         let network = fs::symlink_metadata(format!("/run/netns/{id}")).unwrap();
-        write_new_record(
-            &claim.join("network.json"),
-            &NetworkRecord {
-                namespace_device: None,
-                resource_id: id.clone(),
-                namespace_inode: network.ino(),
-            },
-        )
-        .unwrap();
         write_new_record(
             &claim.join("record.json"),
             &ProcessRecord {
@@ -2950,6 +3319,13 @@ mod tests {
                 start_time_ticks: 1,
                 boot_id: "01234567-89ab-cdef-0123-456789abcdef".into(),
                 launch_cpu_domain: vec![0],
+                jail: Some(jail_record),
+                cgroup: None,
+                network: Some(NetworkRecord {
+                    namespace_device: None,
+                    resource_id: id.clone(),
+                    namespace_inode: network.ino(),
+                }),
             },
         )
         .unwrap();
@@ -3003,11 +3379,20 @@ mod tests {
         run_ip("test namespace add", &["netns", "add", &id]).unwrap();
         let namespace = fs::symlink_metadata(format!("/run/netns/{id}")).unwrap();
         write_new_record(
-            &claim.join("network.json"),
-            &NetworkRecord {
-                namespace_device: None,
+            &claim.join("record.json"),
+            &ProcessRecord {
                 resource_id: id.clone(),
-                namespace_inode: namespace.ino(),
+                pid: i32::MAX as u32,
+                start_time_ticks: 1,
+                boot_id: "01234567-89ab-cdef-0123-456789abcdef".into(),
+                launch_cpu_domain: vec![0],
+                jail: None,
+                cgroup: None,
+                network: Some(NetworkRecord {
+                    namespace_device: None,
+                    resource_id: id.clone(),
+                    namespace_inode: namespace.ino(),
+                }),
             },
         )
         .unwrap();
@@ -3031,7 +3416,7 @@ mod tests {
             Err(RuntimeError::IdentityMismatch("guest guard rules"))
         ));
         runtime
-            .cleanup_private_network_with_gate(&id, None)
+            .cleanup_private_network_with_gate(&id, None, None)
             .unwrap();
     }
 
@@ -3234,6 +3619,153 @@ mod tests {
     }
 
     #[test]
+    fn private_kernel_ficlone_same_xfs_post_clone_and_cross_volume_fallback() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("template");
+        let payload = b"vmlinux-reflink-kernel-image";
+        fs::write(&source, payload).unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o400)).unwrap();
+        let original = fs::metadata(&source).unwrap();
+        let uid = rustix::process::geteuid().as_raw();
+        let gid = rustix::process::getegid().as_raw();
+
+        // 1. Same-XFS mount check passes and ficlone succeeds -> skips io::copy and enforces 0400/ownership/integrity.
+        let cloned_dest = directory.path().join("vmlinux-cloned");
+        let cloned_file = copy_private_kernel_with(
+            &source,
+            &cloned_dest,
+            uid,
+            gid,
+            |_, _| Ok(()),
+            |output, input| {
+                let mut src = input.try_clone().map_err(|_| Errno::IO)?;
+                let mut dst = output.try_clone().map_err(|_| Errno::IO)?;
+                io::copy(&mut src, &mut dst).map_err(|_| Errno::IO)?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        let cloned_meta = cloned_file.metadata().unwrap();
+        let disk_meta = fs::symlink_metadata(&cloned_dest).unwrap();
+        assert_eq!(cloned_meta.mode() & 0o7777, 0o400);
+        assert_eq!(disk_meta.mode() & 0o7777, 0o400);
+        assert_eq!((disk_meta.uid(), disk_meta.gid()), (uid, gid));
+        assert_eq!(disk_meta.nlink(), 1);
+        assert_eq!(disk_meta.len(), original.len());
+        assert_eq!(
+            (disk_meta.dev(), disk_meta.ino()),
+            (cloned_meta.dev(), cloned_meta.ino())
+        );
+        assert_ne!(
+            (disk_meta.dev(), disk_meta.ino()),
+            (original.dev(), original.ino())
+        );
+        assert_eq!(fs::read(&cloned_dest).unwrap(), payload);
+
+        // 2. Cross-mount / non-XFS check fails -> skips ficlone and falls back to io::copy.
+        let cross_mount_dest = directory.path().join("vmlinux-cross-mount");
+        copy_private_kernel_with(
+            &source,
+            &cross_mount_dest,
+            uid,
+            gid,
+            |_, _| Err(RuntimeError::IdentityMismatch("different mount")),
+            |_, _| panic!("ficlone must not be called when same-XFS mount check fails"),
+        )
+        .unwrap();
+        let cross_meta = fs::symlink_metadata(&cross_mount_dest).unwrap();
+        assert_eq!(cross_meta.mode() & 0o7777, 0o400);
+        assert_eq!((cross_meta.uid(), cross_meta.gid()), (uid, gid));
+        assert_eq!(cross_meta.nlink(), 1);
+        assert_eq!(fs::read(&cross_mount_dest).unwrap(), payload);
+
+        // 3. Same-XFS mount check passes, but ioctl_ficlone returns XDEV/OPNOTSUPP/INVAL/NOSYS -> falls back to io::copy.
+        for (idx, errno) in [Errno::XDEV, Errno::OPNOTSUPP, Errno::INVAL, Errno::NOSYS]
+            .into_iter()
+            .enumerate()
+        {
+            let fallback_dest = directory.path().join(format!("vmlinux-fallback-{idx}"));
+            copy_private_kernel_with(
+                &source,
+                &fallback_dest,
+                uid,
+                gid,
+                |_, _| Ok(()),
+                |_, _| Err(errno),
+            )
+            .unwrap();
+            let fb_meta = fs::symlink_metadata(&fallback_dest).unwrap();
+            assert_eq!(fb_meta.mode() & 0o7777, 0o400);
+            assert_eq!((fb_meta.uid(), fb_meta.gid()), (uid, gid));
+            assert_eq!(fb_meta.nlink(), 1);
+            assert_eq!(fs::read(&fallback_dest).unwrap(), payload);
+        }
+    }
+
+    #[test]
+    fn private_kernel_ficlone_rejects_non_fallback_errors_and_integrity_drift() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("template");
+        let payload = b"vmlinux-reflink-kernel-image";
+        fs::write(&source, payload).unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o400)).unwrap();
+        let uid = rustix::process::geteuid().as_raw();
+        let gid = rustix::process::getegid().as_raw();
+
+        // 1. Non-fallback ficlone error (e.g. ENOSPC) fails closed without io::copy fallback.
+        let nospc_dest = directory.path().join("vmlinux-nospc");
+        assert!(matches!(
+            copy_private_kernel_with(
+                &source,
+                &nospc_dest,
+                uid,
+                gid,
+                |_, _| Ok(()),
+                |_, _| Err(Errno::NOSPC),
+            ),
+            Err(RuntimeError::Io(_))
+        ));
+
+        // 2. Post-clone length mismatch is rejected by integrity verification.
+        let truncated_dest = directory.path().join("vmlinux-truncated");
+        assert!(matches!(
+            copy_private_kernel_with(
+                &source,
+                &truncated_dest,
+                uid,
+                gid,
+                |_, _| Ok(()),
+                |output, _| {
+                    let mut dst = output.try_clone().map_err(|_| Errno::IO)?;
+                    dst.write_all(b"short").map_err(|_| Errno::IO)?;
+                    Ok(())
+                },
+            ),
+            Err(RuntimeError::IdentityMismatch("kernel length changed"))
+        ));
+
+        // 3. Source FileStamp change during fallback io::copy is rejected by integrity verification.
+        let mutable_source = directory.path().join("mutable-template");
+        fs::write(&mutable_source, payload).unwrap();
+        let mutated_dest = directory.path().join("vmlinux-mutated-source");
+        assert!(matches!(
+            copy_private_kernel_with(
+                &mutable_source,
+                &mutated_dest,
+                uid,
+                gid,
+                |_, _| Ok(()),
+                |_, _| {
+                    fs::set_permissions(&mutable_source, fs::Permissions::from_mode(0o444))
+                        .map_err(|_| Errno::IO)?;
+                    Err(Errno::XDEV)
+                },
+            ),
+            Err(RuntimeError::IdentityMismatch("kernel length changed"))
+        ));
+    }
+
+    #[test]
     fn cold_disk_clones_keep_template_and_sibling_writes_independent() {
         use std::io::{Seek, SeekFrom};
         use std::os::unix::fs::FileExt;
@@ -3388,6 +3920,9 @@ mod p3_cleanup_tests {
             start_time_ticks: 67890,
             boot_id: "11111111-2222-4333-8444-555555555555".into(),
             launch_cpu_domain: vec![0],
+            jail: None,
+            cgroup: None,
+            network: None,
         };
         write_new_record(&claim.join("record.json"), &record).unwrap();
 
@@ -3464,6 +3999,9 @@ mod p3_cleanup_tests {
             start_time_ticks: 67890,
             boot_id: "11111111-2222-4333-8444-555555555555".into(),
             launch_cpu_domain: vec![0],
+            jail: None,
+            cgroup: None,
+            network: None,
         };
         fs::OpenOptions::new()
             .write(true)
@@ -3580,6 +4118,9 @@ mod p3_cleanup_tests {
             start_time_ticks: 77,
             boot_id: "11111111-2222-4333-8444-555555555555".into(),
             launch_cpu_domain: vec![0],
+            jail: None,
+            cgroup: None,
+            network: None,
         };
         assert!(proc_entry_gone(&io::Error::from_raw_os_error(
             rustix::io::Errno::SRCH.raw_os_error(),
@@ -3739,7 +4280,37 @@ mod p3_cleanup_tests {
             })
         };
 
-        // 1. Bad handoff rejected before network-intent.json.
+        let write_prepare_intent = |claim_dir: &Path| {
+            let prepare = prepare_intent::PrepareIntent {
+                version: prepare_intent::PREPARE_INTENT_VERSION,
+                resource_id: id.into(),
+                host_slot: None,
+                jail: jail::JailIntent {
+                    version: 1,
+                    resource_id: id.into(),
+                    vm_uid: 10001,
+                    vm_gid: 10001,
+                    host_slot: None,
+                    parent: jail::DirectoryIdentity {
+                        device: 1,
+                        inode: 1,
+                        birth_seconds: 0,
+                        birth_nanoseconds: 0,
+                    },
+                },
+                cgroup: None,
+                private_netns: true,
+                prewarm_shell_id: None,
+                restore: None,
+            };
+            write_new_record(
+                &claim_dir.join(prepare_intent::PREPARE_INTENT_FILE),
+                &prepare,
+            )
+            .unwrap();
+        };
+
+        // 1. Bad handoff rejected before anything runs.
         let bad_handoff = PrewarmedNetworkHandoff {
             source_netns: "bad-prefix".into(),
             expected_inode: 1,
@@ -3750,7 +4321,6 @@ mod p3_cleanup_tests {
                 .adopt_prewarmed_network(id, &claim, &bad_handoff)
                 .is_err()
         );
-        assert!(!claim.join("network-intent.json").exists());
 
         // 2. Already-existing target netns returns AlreadyClaimed.
         fs::write(&target_ns, b"existing").unwrap();
@@ -3775,9 +4345,30 @@ mod p3_cleanup_tests {
         ));
         fs::remove_file(&target_ns).unwrap();
 
-        // 3. Missing source netns fails after persisting network-intent.json, without creating target.
+        // 3. Missing prepare-intent.json fails without creating target.
+        let claim_no_intent = dir.path().join("claim-no-intent");
+        fs::create_dir_all(&claim_no_intent).unwrap();
+        assert!(
+            runtime
+                .adopt_prewarmed_network_with(
+                    &netns_root,
+                    &target_ns,
+                    id,
+                    &claim_no_intent,
+                    &valid_handoff,
+                    uid,
+                    allow_path,
+                    noop_bind,
+                    noop_ok,
+                )
+                .is_err()
+        );
+        assert!(!target_ns.exists());
+
+        // 3b. Missing source netns fails without creating target.
         let claim_missing = dir.path().join("claim-missing");
         fs::create_dir_all(&claim_missing).unwrap();
+        write_prepare_intent(&claim_missing);
         assert!(
             runtime
                 .adopt_prewarmed_network_with(
@@ -3793,10 +4384,9 @@ mod p3_cleanup_tests {
                 )
                 .is_err()
         );
-        assert!(claim_missing.join("network-intent.json").exists());
         assert!(!target_ns.exists());
 
-        // 4. Bound inode mismatch triggers rollback of target_ns and writes no network.json.
+        // 4. Bound inode mismatch triggers rollback of target_ns and returns Err.
         let source_ns = netns_root.join("sp-prewarm-slot-1");
         fs::write(&source_ns, b"ns").unwrap();
         let source_meta = fs::symlink_metadata(&source_ns).unwrap();
@@ -3807,6 +4397,7 @@ mod p3_cleanup_tests {
         };
         let claim_mismatch = dir.path().join("claim-mismatch");
         fs::create_dir_all(&claim_mismatch).unwrap();
+        write_prepare_intent(&claim_mismatch);
         assert!(matches!(
             runtime.adopt_prewarmed_network_with(
                 &netns_root,
@@ -3824,9 +4415,8 @@ mod p3_cleanup_tests {
             ))
         ));
         assert!(!target_ns.exists(), "rollback must unlink target_ns");
-        assert!(!claim_mismatch.join("network.json").exists());
 
-        // 5. Failing umount(source_path) rolls back target_ns and writes no network.json.
+        // 5. Failing umount(source_path) rolls back target_ns and returns Err.
         // Simulate bind mounting by cloning source inode onto target_ns via hard link.
         let link_bind = |src: &Path, dst: &Path| -> Result<(), RuntimeError> {
             fs::remove_file(dst)?;
@@ -3835,6 +4425,7 @@ mod p3_cleanup_tests {
         };
         let claim_umount = dir.path().join("claim-umount");
         fs::create_dir_all(&claim_umount).unwrap();
+        write_prepare_intent(&claim_umount);
         assert!(matches!(
             runtime.adopt_prewarmed_network_with(
                 &netns_root,
@@ -3856,8 +4447,158 @@ mod p3_cleanup_tests {
             !target_ns.exists(),
             "rollback must unlink target_ns on umount failure"
         );
-        assert!(!claim_umount.join("network.json").exists());
+
+        // 6. Successful adoption returns NetworkRecord and removes <chroot_base>/.prewarm/<source_netns> immediately.
+        let prewarm_dir = dir.path().join(".prewarm").join("sp-prewarm-slot-1");
+        fs::create_dir_all(&prewarm_dir).unwrap();
+        fs::set_permissions(&prewarm_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(prewarm_dir.join("meta.json"), b"{}").unwrap();
+        let claim_ok = dir.path().join("claim-ok");
+        fs::create_dir_all(&claim_ok).unwrap();
+        write_prepare_intent(&claim_ok);
+        let net_record = runtime
+            .adopt_prewarmed_network_with(
+                &netns_root,
+                &target_ns,
+                id,
+                &claim_ok,
+                &handoff,
+                uid,
+                allow_path,
+                link_bind,
+                noop_ok,
+            )
+            .unwrap();
+        assert_eq!(net_record.resource_id, id);
+        assert_eq!(net_record.namespace_inode, source_meta.ino());
+        assert_eq!(net_record.namespace_device, Some(source_meta.dev()));
+        assert!(!source_ns.exists());
+        assert!(
+            !prewarm_dir.exists(),
+            "adopted prewarm shell directory must be removed immediately"
+        );
     }
+
+    #[test]
+    fn netns_empty_via_o1_cgroup_guard_falls_back_without_gate_or_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Runtime {
+            config: RuntimeConfig {
+                workcheckpoint_legacy_mmio: false,
+                workcheckpoint_kernel: None,
+                guest_instance_id: "guest-instance".into(),
+                console_policy: None,
+                host_slot: None,
+                jailer: PathBuf::from("/usr/bin/true"),
+                firecracker: PathBuf::from("/usr/bin/firecracker"),
+                chroot_base: dir.path().to_path_buf(),
+                kernel: PathBuf::new(),
+                rootfs: PathBuf::new(),
+                vm_uid: 10001,
+                vm_gid: 10001,
+                vcpu_count: 1,
+                memory_mib: 128,
+                host_resources: None,
+                private_netns: None,
+                access_token_hash: None,
+            },
+        };
+        assert!(
+            !runtime
+                .netns_empty_via_o1_cgroup_guard("vm-test-1", None, None)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn raise_tap_args_sets_fixed_host_mac_atomically_with_up() {
+        assert_eq!(HOST_TAP_MAC, "06:00:ac:10:00:01");
+        assert_eq!(
+            raise_tap_args("vm-test-1"),
+            [
+                "netns",
+                "exec",
+                "vm-test-1",
+                "/usr/bin/ip",
+                "link",
+                "set",
+                "dev",
+                "tap0",
+                "address",
+                "06:00:ac:10:00:01",
+                "up",
+            ]
+        );
+    }
+
+    #[test]
+    fn adopt_or_fallback_private_network_only_falls_back_on_clean_rollback() {
+        let mut fallback_called = false;
+        let record = adopt_or_fallback_private_network(
+            Err(RuntimeError::IdentityMismatch("stale prewarm")),
+            || Ok(false),
+            || {
+                fallback_called = true;
+                Ok(NetworkRecord {
+                    resource_id: "vm-fb-1".into(),
+                    namespace_inode: 42,
+                    namespace_device: Some(7),
+                })
+            },
+        )
+        .unwrap();
+        assert!(fallback_called);
+        assert_eq!(record.resource_id, "vm-fb-1");
+
+        let mut dirty_fallback_called = false;
+        let err = adopt_or_fallback_private_network(
+            Err(RuntimeError::IdentityMismatch("dirty prewarm")),
+            || Ok(true),
+            || {
+                dirty_fallback_called = true;
+                Err(RuntimeError::AlreadyClaimed)
+            },
+        )
+        .unwrap_err();
+        assert!(!dirty_fallback_called);
+        assert!(matches!(
+            err,
+            RuntimeError::IdentityMismatch("dirty prewarm")
+        ));
+    }
+}
+
+fn adopt_or_fallback_private_network(
+    adopt_result: Result<NetworkRecord, RuntimeError>,
+    namespace_present: impl FnOnce() -> Result<bool, RuntimeError>,
+    fallback: impl FnOnce() -> Result<NetworkRecord, RuntimeError>,
+) -> Result<NetworkRecord, RuntimeError> {
+    match adopt_result {
+        Ok(record) => Ok(record),
+        Err(adopt_err) => {
+            if namespace_present()? {
+                Err(adopt_err)
+            } else {
+                fallback()
+            }
+        }
+    }
+}
+
+fn raise_tap_args(id: &str) -> [&str; 11] {
+    [
+        "netns",
+        "exec",
+        id,
+        "/usr/bin/ip",
+        "link",
+        "set",
+        "dev",
+        "tap0",
+        "address",
+        HOST_TAP_MAC,
+        "up",
+    ]
 }
 
 #[cfg(test)]

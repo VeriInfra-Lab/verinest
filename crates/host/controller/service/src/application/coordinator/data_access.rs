@@ -17,7 +17,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         context: &sandproof_protocol::lifecycle::AuthenticatedCenterContext,
         kind: DataKind,
     ) -> Result<(DataPermit, String), ApplicationError> {
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let mut inner = self.lock_exclusive().map_err(map_journal)?;
         let local = inner
             .journal
             .lifecycle_access_local(identity, context)
@@ -30,30 +30,17 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .sandbox_record(local.sandbox)
             .ok_or(ApplicationError::NotFound)?;
         let secret = data_credentials::verify_target(&inner, local.sandbox, record.generation)?;
-        let (sandbox, target) = self.data_target(&inner, &secret, kind)?;
-        if sandbox != local.sandbox {
-            return Err(ApplicationError::Busy);
-        }
-        let mut permit = Self::register_data_permit(&mut inner, sandbox, target, kind)?;
+        let target = self.authorize_verified_local_target(
+            &inner,
+            &world,
+            local.sandbox,
+            record,
+            record.generation,
+            kind,
+        )?;
+        let mut permit = Self::register_data_permit(&mut inner, local.sandbox, target, kind)?;
         permit.lifecycle = Some((identity.clone(), context.clone()));
         Ok((permit, secret))
-    }
-    /// Resolve the current running `VmId` for a host-local external sandbox ID
-    /// (`sb-<namespace>-<id>`) so host-side cleaners can locate its jail socket.
-    ///
-    /// # Errors
-    /// Rejects unknown, non-running, terminal, or locked-out sandboxes.
-    pub fn session_current_vm(&self, external: &str) -> Result<core::VmId, ApplicationError> {
-        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
-        let sandbox = super::sandbox_id(&inner.journal, external)?;
-        let world = inner.journal.world().map_err(map_journal)?;
-        let record = world
-            .sandbox_record(sandbox)
-            .ok_or(ApplicationError::NotFound)?;
-        if record.phase != core::Phase::Running || record.terminal {
-            return Err(ApplicationError::NotFound);
-        }
-        record.current_vm.ok_or(ApplicationError::NotFound)
     }
 
     /// Resolve the current running `VmId` for a Center `SessionId` via the
@@ -65,14 +52,14 @@ impl<H: ControllerHost> ControllerApplication<H> {
         &self,
         session: &sandproof_protocol::lifecycle::SessionId,
     ) -> Result<core::VmId, ApplicationError> {
-        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
-        let sandbox = inner
-            .journal
+        let proj = self.readers.projection().map_err(map_journal)?;
+        let sandbox = self
+            .readers
             .lifecycle_session_local_sandbox(session)
             .map_err(map_journal)?
             .ok_or(ApplicationError::NotFound)?;
-        let world = inner.journal.world().map_err(map_journal)?;
-        let record = world
+        let record = proj
+            .world
             .sandbox_record(sandbox)
             .ok_or(ApplicationError::NotFound)?;
         if record.phase != core::Phase::Running || record.terminal {
@@ -88,7 +75,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         supplied: &str,
         kind: DataKind,
     ) -> Result<DataTarget, ApplicationError> {
-        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let inner = self.lock_exclusive().map_err(map_journal)?;
         self.data_target(&inner, supplied, kind)
             .map(|(_, target)| target)
     }
@@ -102,84 +89,15 @@ impl<H: ControllerHost> ControllerApplication<H> {
         supplied: &str,
         kind: DataKind,
     ) -> Result<DataPermit, ApplicationError> {
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let mut inner = self.lock_exclusive().map_err(map_journal)?;
         let (sandbox, target) = self.data_target(&inner, supplied, kind)?;
         Self::register_data_permit(&mut inner, sandbox, target, kind)
-    }
-
-    /// Internal mTLS assembly supplies the center-authorized full global
-    /// binding. A valid peer alone is NOT permission to access a local VM.
-    /// No public API key/token, host path or numeric VM target is accepted.
-    /// # Errors
-    /// Unknown, superseded, terminating, mismatched or expired responsibility
-    /// refuses the route. Native authority is rechecked again at relay launch.
-    pub fn internal_data_permit(
-        &self,
-        identity: &sandproof_protocol::internal::ControlIdentity,
-        kind: DataKind,
-    ) -> Result<DataPermit, ApplicationError> {
-        self.internal_data_authorization(identity, kind)
-            .map(|(permit, _)| permit)
-    }
-
-    /// Bind the permit and the ORIGINAL guest credential under one authority
-    /// lock. Only trusted host transport may use the returned secret, never a
-    /// public response, center request, JSON DTO, log or credential fallback.
-    /// Relay dispatch still rechecks the native authority before physical exec.
-    /// # Errors
-    /// Same exact identity, lifecycle, lifetime and permission checks as the
-    /// internal permit path; a local credential fault is not global authority.
-    pub fn internal_data_authorization(
-        &self,
-        identity: &sandproof_protocol::internal::ControlIdentity,
-        kind: DataKind,
-    ) -> Result<(DataPermit, String), ApplicationError> {
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
-        let request = inner
-            .journal
-            .internal_request(identity)
-            .map_err(map_journal)?;
-        let state = inner
-            .journal
-            .internal_work_state(&request)
-            .map_err(map_journal)?;
-        if !state.current
-            || request.intent == sandproof_protocol::internal::lifecycle::Intent::Destroy
-        {
-            return Err(ApplicationError::NotFound);
-        }
-        let local = state.local.ok_or(ApplicationError::NotFound)?;
-        let world = inner.journal.world().map_err(map_journal)?;
-        let record = world
-            .sandbox_record(local.sandbox)
-            .ok_or(ApplicationError::NotFound)?;
-        if record.owner != local.owner {
-            return Err(ApplicationError::Busy);
-        }
-        if record.phase != core::Phase::Running || record.current_vm.is_none() {
-            return Err(ApplicationError::NotFound);
-        }
-        inner
-            .journal
-            .live_lifetime(
-                &core::Actor::Tenant(local.owner),
-                local.sandbox,
-                self.clock.now_ms()?,
-            )
-            .map_err(map_admission)?;
-        let secret = data_credentials::verify_target(&inner, local.sandbox, record.generation)?;
-        let (sandbox, target) = self.data_target(&inner, &secret, kind)?;
-        if sandbox != local.sandbox {
-            return Err(ApplicationError::Busy);
-        }
-        let permit = Self::register_data_permit(&mut inner, sandbox, target, kind)?;
-        Ok((permit, secret))
     }
 
     // A single original registration algorithm for local component and
     // authenticated internal callers; both keep the application lock held.
     fn register_data_permit(
-        inner: &mut Inner<H>,
+        inner: &mut Inner<'_, H>,
         sandbox: core::SandboxId,
         target: DataTarget,
         kind: DataKind,
@@ -204,8 +122,9 @@ impl<H: ControllerHost> ControllerApplication<H> {
             signals.push(watch::channel(false).0);
         }
         let revocation = signals.last().ok_or(ApplicationError::Busy)?.subscribe();
-        let aggregate = inner.data_drains.entry(sandbox.0).or_default();
-        let drain = inner
+        let rt = &mut *inner.runtime;
+        let aggregate = rt.data_drains.entry(sandbox.0).or_default();
+        let drain = rt
             .original_data_drains
             .entry(sandbox.0)
             .or_default()
@@ -245,39 +164,12 @@ pub(crate) fn permits_relay_spawn(
     }
 }
 
-fn verify_egress_allowlist(
-    world: &core::World,
-    sandbox: core::SandboxId,
-    vm: core::VmId,
-    slot: core::NetSlotId,
-    endpoints: &[core::Endpoint],
-) -> Result<(), ApplicationError> {
-    for endpoint in endpoints {
-        core::handle_controller(
-            world,
-            core::ControllerInput::Access(core::AccessInput::Egress(
-                sandbox,
-                vm,
-                slot,
-                endpoint.clone(),
-            )),
-        )
-        .map_err(|_| ApplicationError::NotFound)?;
-    }
-    Ok(())
-}
-
 impl<H: ControllerHost> ControllerApplication<H> {
-    /// Recheck authority at the exact durable relay-launch boundary. The
-    /// process remains gated until its host route-cell identity is committed.
-    /// # Errors
-    /// Revoked, expired or changed permits cannot spawn a relay.
-    pub fn spawn_data_relay(
+    fn verify_relay_permit_authority(
         &self,
+        inner: &Inner<'_, H>,
         permit: &DataPermit,
-        control: bool,
-    ) -> Result<TrackedRelayChild, ApplicationError> {
-        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+    ) -> Result<(), ApplicationError> {
         let revoked = *permit.revocation.borrow();
         if revoked {
             return Err(ApplicationError::NotFound);
@@ -328,7 +220,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         ) {
             return Err(ApplicationError::NotFound);
         }
-        data_credentials::verify_target(&inner, permit.sandbox, permit.target.generation)?;
+        data_credentials::verify_target(inner, permit.sandbox, permit.target.generation)?;
         let actor = core::Actor::Tenant(record.owner);
         inner
             .journal
@@ -360,9 +252,22 @@ impl<H: ControllerHost> ControllerApplication<H> {
             )),
         )
         .map_err(|_| ApplicationError::NotFound)?;
-        if let core::NetworkPolicy::StaticAllowlist(endpoints) = &record.policy {
-            verify_egress_allowlist(&world, permit.sandbox, permit.target.vm, slot, endpoints)?;
-        }
+        core::egress_admission_gate(&world, permit.sandbox, permit.target.vm, slot)
+            .map_err(|_| ApplicationError::NotFound)?;
+        Ok(())
+    }
+
+    /// Recheck authority at the exact durable relay-launch boundary. The
+    /// process remains gated until its host route-cell identity is committed.
+    /// # Errors
+    /// Revoked, expired or changed permits cannot spawn a relay.
+    pub fn spawn_data_relay(
+        &self,
+        permit: &DataPermit,
+        control: bool,
+    ) -> Result<TrackedRelayChild, ApplicationError> {
+        let inner = self.lock_exclusive().map_err(map_journal)?;
+        self.verify_relay_permit_authority(&inner, permit)?;
         let reaper = RelayReaper::new()?;
         inner
             .host
@@ -375,9 +280,81 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .map(|child| reaper.attach(child))
     }
 
+    /// Recheck the exact same authority as `spawn_data_relay` before delegating
+    /// to an optional host-side multiplexed relay socket.
+    /// # Errors
+    /// Revoked, expired or changed permits cannot open a relay-mux stream.
+    #[cfg(unix)]
+    pub fn connect_data_relay_mux(
+        &self,
+        permit: &DataPermit,
+        control: bool,
+    ) -> Result<Option<std::os::unix::net::UnixStream>, ApplicationError> {
+        let inner = self.lock_exclusive().map_err(map_journal)?;
+        self.verify_relay_permit_authority(&inner, permit)?;
+        inner.host.connect_data_relay_mux(
+            permit.sandbox,
+            permit.target.vm,
+            permit.target.generation,
+            control,
+        )
+    }
+
+    fn authorize_verified_local_target(
+        &self,
+        inner: &Inner<'_, H>,
+        world: &core::World,
+        sandbox: core::SandboxId,
+        record: &core::SandboxRecord,
+        generation: core::Generation,
+        kind: DataKind,
+    ) -> Result<DataTarget, ApplicationError> {
+        if record.phase != core::Phase::Running || record.generation != generation {
+            return Err(ApplicationError::NotFound);
+        }
+        #[cfg(unix)]
+        if inner
+            .journal
+            .checkpoint_restore_ingress_closed(sandbox, generation)
+            .map_err(map_journal)?
+        {
+            return Err(ApplicationError::NotFound);
+        }
+        let options = inner
+            .journal
+            .create_options(sandbox)
+            .map_err(map_admission)?;
+        if !inner
+            .host
+            .has_bound_launch_config(sandbox, generation, &options)?
+        {
+            return Err(ApplicationError::Busy);
+        }
+        let actor = core::Actor::Tenant(record.owner);
+        inner
+            .journal
+            .live_lifetime(&actor, sandbox, self.clock.now_ms()?)
+            .map_err(map_admission)?;
+        let vm = record.current_vm.ok_or(ApplicationError::NotFound)?;
+        let input = match kind {
+            DataKind::Exec => core::AccessInput::Exec(actor, sandbox, vm),
+            DataKind::FileRead => core::AccessInput::FileRead(actor, sandbox, record.generation),
+            DataKind::FileWrite => core::AccessInput::FileWrite(actor, sandbox, record.generation),
+        };
+        let decision = core::handle_controller(world, core::ControllerInput::Access(input))
+            .map_err(|error| map_journal(super::JournalError::ControllerRejected(error)))?;
+        if decision.next != *world {
+            return Err(map_journal(super::JournalError::UnsupportedInput));
+        }
+        Ok(DataTarget {
+            vm,
+            generation: record.generation,
+        })
+    }
+
     fn data_target(
         &self,
-        inner: &Inner<H>,
+        inner: &Inner<'_, H>,
         supplied: &str,
         kind: DataKind,
     ) -> Result<(core::SandboxId, DataTarget), ApplicationError> {
@@ -416,38 +393,9 @@ impl<H: ControllerHost> ControllerApplication<H> {
         if !same_secret(supplied.as_bytes(), token.as_bytes()) {
             return Err(ApplicationError::NotFound);
         }
-        let options = inner
-            .journal
-            .create_options(sandbox)
-            .map_err(map_admission)?;
-        if !inner
-            .host
-            .has_bound_launch_config(sandbox, generation, &options)?
-        {
-            return Err(ApplicationError::Busy);
-        }
-        let actor = core::Actor::Tenant(record.owner);
-        inner
-            .journal
-            .live_lifetime(&actor, sandbox, self.clock.now_ms()?)
-            .map_err(map_admission)?;
-        let vm = record.current_vm.ok_or(ApplicationError::NotFound)?;
-        let input = match kind {
-            DataKind::Exec => core::AccessInput::Exec(actor, sandbox, vm),
-            DataKind::FileRead => core::AccessInput::FileRead(actor, sandbox, record.generation),
-            DataKind::FileWrite => core::AccessInput::FileWrite(actor, sandbox, record.generation),
-        };
-        inner
-            .journal
-            .check(core::ControllerInput::Access(input))
-            .map_err(map_journal)?;
-        Ok((
-            sandbox,
-            DataTarget {
-                vm,
-                generation: record.generation,
-            },
-        ))
+        let target =
+            self.authorize_verified_local_target(inner, &world, sandbox, record, generation, kind)?;
+        Ok((sandbox, target))
     }
 }
 
@@ -474,5 +422,13 @@ impl<H: ControllerHost> DataAccessPort for ControllerApplication<H> {
         control: bool,
     ) -> Result<TrackedRelayChild, ApplicationError> {
         Self::spawn_data_relay(self, permit, control)
+    }
+    #[cfg(unix)]
+    fn connect_data_relay_mux(
+        &self,
+        permit: &DataPermit,
+        control: bool,
+    ) -> Result<Option<std::os::unix::net::UnixStream>, ApplicationError> {
+        Self::connect_data_relay_mux(self, permit, control)
     }
 }

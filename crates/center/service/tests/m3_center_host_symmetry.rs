@@ -413,8 +413,17 @@ impl SymmetryHost {
             .unwrap()
             .executed
             .iter()
-            .find(|(a, _)| a == action)
-            .map(|(a, src)| Self::make_receipt(a, src.clone()))
+            .find(|(a, _)| {
+                a == action
+                    || (a.identity.logical_action.as_str() == "speculative-0"
+                        && a.command == action.command
+                        && a.identity.sandbox == action.identity.sandbox
+                        && a.identity.operation == action.identity.operation
+                        && a.identity.epoch == action.identity.epoch
+                        && a.identity.generation == action.identity.generation
+                        && a.identity.resource == action.identity.resource)
+            })
+            .map(|(_, src)| Self::make_receipt(action, src.clone()))
     }
 
     fn next_source(&self) -> SourceProcessIdentity {
@@ -884,7 +893,7 @@ fn center_state(ops: u16, retention_slots: u16) -> CenterState {
             mode: NodeMode::Accepting,
             healthy_until_ms: 10_000_000,
             free: limit,
-            free_execution_slots: Some(2),
+            free_execution_slots: 2,
             templates: vec![AvailableTemplate {
                 revision: tpl.revision,
                 digest: tpl.digest,
@@ -1044,10 +1053,11 @@ fn step_unload_both(
             now_ms,
         )
         .unwrap();
-    harness
+    let work = harness
         .app
         .record_lifecycle_intent(&unload_intent, harness.ctx)
         .unwrap();
+    let sandbox = work.local.unwrap().sandbox;
     let node = unload_intent.request.binding.node.clone();
     assert!(
         harness
@@ -1064,6 +1074,9 @@ fn step_unload_both(
         .observe_lifecycle_unloaded(&unload_intent, harness.ctx)
         .unwrap();
     assert!(matches!(obs.outcome, UnloadOutcome::Unloaded { .. }));
+    // Drain PR-6 post-commit lazy reclaim so the host slot is released and
+    // subsequent Create/Destroy steps proceed just as under scheduler.rs.
+    let _ = harness.app.advance_current_workflow(sandbox);
     let unloaded = unloading
         .accept_lifecycle_unload_observation(&obs, now_ms + 5)
         .unwrap();

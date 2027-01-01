@@ -155,6 +155,20 @@ fn open_directory_at(parent: &File, name: &str) -> Result<File, RuntimeError> {
     ))
 }
 
+fn verify_diff_parent_backing(
+    diff: &diff::DiffTarget,
+    memory_bytes: u64,
+) -> Result<(), RuntimeError> {
+    let (backing_file, backing_stamp) = diff.parent_backing();
+    let backing_meta = backing_file.metadata()?;
+    if crate::snapshot_store::FileStamp::from_metadata(&backing_meta) != *backing_stamp
+        || backing_meta.len() != memory_bytes
+    {
+        return Err(error("dirty capture parent changed"));
+    }
+    Ok(())
+}
+
 fn source_at(parent: &File, name: &str, owner: u32) -> Result<File, RuntimeError> {
     let file = File::from(
         fs::openat(
@@ -305,20 +319,6 @@ impl Runtime {
         self.capture_full_cloning(paused, layout, directory_key, limits, None, None)
     }
 
-    /// Capture full snapshot using an explicit [`DigestScheme`] (such as [`DigestScheme::Merkle4M`]).
-    /// # Errors
-    /// Preserves the original VMM and every partial source/store directory.
-    pub fn capture_full_into_with_scheme(
-        &self,
-        paused: &PausedOriginalVm,
-        layout: &SnapshotLayout,
-        directory_key: [u8; 32],
-        limits: FullCaptureLimits,
-        scheme: DigestScheme,
-    ) -> Result<CapturedFullSnapshot, RuntimeError> {
-        self.capture_full_cloning(paused, layout, directory_key, limits, Some(scheme), None)
-    }
-
     /// Observe clone/target-measurement/sync boundaries in controlled debug builds.
     /// Measurement is full logical content read progress, not physical writes. The
     /// original Full request, identity checks, files and publication are shared.
@@ -336,53 +336,12 @@ impl Runtime {
         self.capture_full_cloning(paused, layout, directory_key, limits, None, Some(observe))
     }
 
-    /// Observe clone/target-measurement/sync boundaries with an explicit [`DigestScheme`].
-    /// # Errors
-    /// An observation failure preserves the same original/partial materials.
-    #[cfg(debug_assertions)]
-    pub fn capture_full_into_observed_with_scheme(
+    fn prepare_capture_directory_and_diff(
         &self,
         paused: &PausedOriginalVm,
         layout: &SnapshotLayout,
         directory_key: [u8; 32],
-        limits: FullCaptureLimits,
-        scheme: DigestScheme,
-        observe: &mut impl FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>,
-    ) -> Result<CapturedFullSnapshot, RuntimeError> {
-        self.capture_full_cloning(
-            paused,
-            layout,
-            directory_key,
-            limits,
-            Some(scheme),
-            Some(observe),
-        )
-    }
-
-    fn capture_full_cloning(
-        &self,
-        paused: &PausedOriginalVm,
-        layout: &SnapshotLayout,
-        directory_key: [u8; 32],
-        limits: FullCaptureLimits,
-        scheme: Option<DigestScheme>,
-        observe: Option<
-            &mut dyn FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>,
-        >,
-    ) -> Result<CapturedFullSnapshot, RuntimeError> {
-        if limits.state_bytes == 0
-            || limits.disk_bytes == 0
-            || limits.api_timeout < Duration::from_secs(1)
-            || limits.api_timeout > Duration::from_mins(5)
-        {
-            return Err(error("full capture budgets or timeout"));
-        }
-        let mut store = layout.store_for_runtime(&self.config.chroot_base)?;
-        if let Some(explicit) = scheme {
-            store = store.with_digest_scheme(explicit);
-        }
-        self.verify_original_capture(paused, true)?;
-        let mut stage = store.begin(directory_key)?;
+    ) -> Result<(File, Option<diff::DiffTarget>, request_end::CaptureKind), RuntimeError> {
         let mut capture_name = "full-".to_owned();
         for byte in directory_key {
             write!(&mut capture_name, "{byte:02x}")
@@ -421,6 +380,36 @@ impl Runtime {
         if let Some(diff) = &diff {
             diff.require_unchanged_lineage(&paused.original.root, &directory)?;
         }
+        Ok((directory, diff, kind))
+    }
+
+    fn capture_full_cloning(
+        &self,
+        paused: &PausedOriginalVm,
+        layout: &SnapshotLayout,
+        directory_key: [u8; 32],
+        limits: FullCaptureLimits,
+        scheme: Option<DigestScheme>,
+        observe: Option<
+            &mut dyn FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>,
+        >,
+    ) -> Result<CapturedFullSnapshot, RuntimeError> {
+        if limits.state_bytes == 0
+            || limits.disk_bytes == 0
+            || limits.api_timeout < Duration::from_secs(1)
+            || limits.api_timeout > Duration::from_mins(5)
+        {
+            return Err(error("full capture budgets or timeout"));
+        }
+        let mut store = layout.store_for_runtime(&self.config.chroot_base)?;
+        if let Some(explicit) = scheme {
+            store = store.with_digest_scheme(explicit);
+        }
+        self.verify_original_capture(paused, true)?;
+        let mut stage = store.begin(directory_key)?;
+        let (directory, diff, kind) =
+            self.prepare_capture_directory_and_diff(paused, layout, directory_key)?;
+        let timing_on = super::timing_log_enabled();
         let api_t0 = timing_on.then(std::time::Instant::now);
         self.send_snapshot_request(paused, layout, directory_key, limits, kind)?;
         if let Some(t0) = api_t0 {
@@ -442,25 +431,37 @@ impl Runtime {
         // This profile is exactly the drive configured by stage_and_boot, never
         // a guest-supplied path. Later profiles must enumerate every drive.
         let mut disk = source_at(&paused.original.root, "rootfs.ext4", self.config.vm_uid)?;
-        stage.copy_artifacts_observing(
+        if let Some(diff) = &diff {
+            verify_diff_parent_backing(diff, memory_bytes)?;
+        }
+        let parent_hints = self.load_merkle_parent_hints(
+            &store,
+            &paused.original.resource_id,
+            memory_bytes,
+            limits.disk_bytes,
+        );
+        stage.copy_artifacts_observing_with_parents(
             &mut [
                 (
                     &mut state_file,
                     self.config.vm_uid,
                     SnapshotArtifact::State,
                     limits.state_bytes,
+                    None,
                 ),
                 (
                     &mut memory,
                     self.config.vm_uid,
                     SnapshotArtifact::Memory,
                     memory_bytes,
+                    parent_hints.memory,
                 ),
                 (
                     &mut disk,
                     self.config.vm_uid,
                     SnapshotArtifact::Disk(0),
                     limits.disk_bytes,
+                    parent_hints.disk0,
                 ),
             ],
             observe,
@@ -474,6 +475,31 @@ impl Runtime {
             stage,
             source: paused.original.identity.clone(),
         })
+    }
+
+    fn load_merkle_parent_hints(
+        &self,
+        store: &crate::snapshot_store::SnapshotStore,
+        resource_id: &str,
+        memory_bytes: u64,
+        disk_bytes: u64,
+    ) -> crate::snapshot_store::ParentArtifacts {
+        if store.digest_scheme() != DigestScheme::Merkle4M {
+            return crate::snapshot_store::ParentArtifacts::default();
+        }
+        super::snapshot_restore::template_create::read_restore_intent_parent_key(
+            &self.config.chroot_base,
+            resource_id,
+        )
+        .map(|key| match key {
+            super::snapshot_restore::template_create::RestoreParentKey::Bundle(parent_key) => {
+                store.load_parent_artifacts_for_merkle(parent_key, false, memory_bytes, disk_bytes)
+            }
+            super::snapshot_restore::template_create::RestoreParentKey::Template(binding_key) => {
+                store.load_parent_artifacts_for_merkle(binding_key, true, memory_bytes, disk_bytes)
+            }
+        })
+        .unwrap_or_default()
     }
 
     fn send_snapshot_request(
@@ -526,3 +552,4 @@ pub use source_configuration::{OriginalConfigurationObservation, SourceConfigura
 #[path = "paused_observation.rs"]
 mod paused_observation;
 pub use paused_observation::OriginalPauseObservation;
+pub(crate) use paused_observation::RestoreStartupProcessState;

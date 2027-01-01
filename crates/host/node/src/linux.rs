@@ -17,7 +17,7 @@ use sandproof_protocol::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Error;
 use std::fs::{self, DirBuilder, File};
 use std::io::{Read, Seek};
@@ -63,10 +63,12 @@ pub use prewarm_pool::{
     ClaimedPrewarmShell, MAX_PREWARM_POOL_SIZE, PREWARM_PREFIX, PrewarmClaimDecision, PrewarmPool,
     PrewarmPoolSnapshot, PrewarmReplenishDecision, PrewarmSlotState, PrewarmStartupAction,
     TemplateCreateEligibility, decide_prewarm_claim, decide_prewarm_replenish,
-    decide_prewarm_startup_action, decide_template_fast_create_eligibility,
+    decide_prewarm_startup_action, decide_prewarm_startup_action_with_intent,
+    decide_template_fast_create_eligibility,
 };
 mod readonly;
 mod recovery;
+mod relay_mux;
 mod restore;
 mod source_observation;
 mod source_process;
@@ -267,6 +269,8 @@ struct GuestSecret {
     workspace: Option<sandproof_protocol::checkpoint::host::InitialWorkspaceTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     restore_target: Option<sandproof_controller_service::capture::RestoreLaunchTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fork_target: Option<sandproof_controller_service::capture::ForkLaunchTarget>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -426,7 +430,16 @@ pub struct LinuxWorker {
     cached_image_digests: Mutex<Option<CachedImageDigests>>,
     cached_template_bundle: sandbox_runtime::TemplateBundleDigestCache,
     slot_namespace_locks: Mutex<BTreeMap<u64, Arc<guest_transport::SlotNamespaceLock>>>,
+    /// Serializes `node_staging` writes/cleanups (`.write()`) against
+    /// `read_host_positions`/fast-path reads (`.read()`), eliminating Bug A's
+    /// concurrent `.stage/` dir `Io(NotFound)` races under `K=64` fork.
+    /// Lock depth is strictly 1 (never acquire recursively).
+    node_state_lock: std::sync::RwLock<()>,
+    slot_position_hints:
+        Mutex<HashMap<(u64, core::Generation), core::maintenance::slots::HostSlotId>>,
+    relay_mux_pool: relay_mux::RelayMuxPool,
     seal_seq: AtomicU64,
+    snapshot_layout: Mutex<Option<Arc<sandbox_runtime::SnapshotLayout>>>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -619,6 +632,12 @@ impl LinuxWorker {
                 return Err("node state subdirectory must be root-only".into());
             }
         }
+        let max_slots =
+            usize::try_from(config.bounded_host.maintenance.max_host_slots).unwrap_or(usize::MAX);
+        sandbox_runtime::configure_reaper_capacity_for_slots(max_slots);
+        let bundle_cache_capacity =
+            sandbox_runtime::configure_bundle_cache_capacity_for_retention(max_slots);
+        sandbox_runtime::configure_merkle_leaf_queue_capacity_for_slots(max_slots);
         let host_boot_id = prewarm_pool::read_host_boot_id()?;
         let pool_epoch = generate_pool_epoch();
         let prewarm_pool = prewarm_pool::PrewarmPool::new(
@@ -635,12 +654,31 @@ impl LinuxWorker {
             validated_artifacts: Mutex::new(BTreeMap::new()),
             prewarm_pool,
             cached_image_digests: Mutex::new(None),
-            cached_template_bundle: sandbox_runtime::TemplateBundleDigestCache::default(),
+            cached_template_bundle: sandbox_runtime::TemplateBundleDigestCache::with_capacity(
+                bundle_cache_capacity,
+            ),
             slot_namespace_locks: Mutex::new(BTreeMap::new()),
+            node_state_lock: std::sync::RwLock::new(()),
+            slot_position_hints: Mutex::new(HashMap::new()),
+            relay_mux_pool: relay_mux::RelayMuxPool::default(),
             seal_seq: AtomicU64::new(0),
+            snapshot_layout: Mutex::new(None),
         };
         worker.initialize_host_slots()?;
         Ok(worker)
+    }
+
+    pub(crate) fn set_snapshot_layout(&self, layout: Arc<sandbox_runtime::SnapshotLayout>) {
+        if let Ok(mut guard) = self.snapshot_layout.lock() {
+            *guard = Some(layout);
+        }
+    }
+
+    pub(crate) fn snapshot_layout(&self) -> Option<Arc<sandbox_runtime::SnapshotLayout>> {
+        self.snapshot_layout
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(Arc::clone))
     }
 
     /// Snapshot of the prewarmed network shell pool state.
@@ -663,6 +701,19 @@ impl LinuxWorker {
     /// Fails closed if the candidate shell was bound to a tenant or cannot be removed.
     pub fn trim_excess_prewarm_shell(&self) -> NodeResult<bool> {
         self.prewarm_pool.trim_excess_prewarm_shell()
+    }
+
+    /// Collect physical `(dev, ino)` identities for every active bound VM
+    /// network namespace, excluding half-handed-off prewarm slots.
+    ///
+    /// # Errors
+    /// Fails closed if any active VM netns entry is untrusted or unreadable.
+    pub fn collect_active_bound_netns_ids(
+        &self,
+        active_bound_names: &std::collections::BTreeSet<String>,
+    ) -> NodeResult<std::collections::BTreeSet<(u64, u64)>> {
+        self.prewarm_pool
+            .collect_active_bound_netns_ids(active_bound_names)
     }
 
     /// Reclaim all unbound `sp-prewarm-<ns>-*` network namespaces and directories.
@@ -808,18 +859,29 @@ impl LinuxWorker {
         source.registration(node, self.host_bootstrap_inputs())
     }
 
-    fn sync_node_record(&self, path: &Path) -> NodeResult<()> {
-        node_staging::cleanup(&self.config, path)?;
+    fn sync_node_record(path: &Path) -> NodeResult<()> {
         File::open(path.parent().ok_or("node record parent")?)?.sync_all()?;
         Ok(())
     }
 
     fn write_node_json<T: Serialize>(&self, path: &Path, value: &T) -> NodeResult<()> {
-        node_staging::write(&self.config, path, &serde_json::to_vec(value)?, false)
+        node_staging::write_with_lock(
+            &self.config,
+            path,
+            &serde_json::to_vec(value)?,
+            false,
+            Some(&self.node_state_lock),
+        )
     }
 
     fn replace_node_json<T: Serialize>(&self, path: &Path, value: &T) -> NodeResult<()> {
-        node_staging::write(&self.config, path, &serde_json::to_vec(value)?, true)
+        node_staging::write_with_lock(
+            &self.config,
+            path,
+            &serde_json::to_vec(value)?,
+            true,
+            Some(&self.node_state_lock),
+        )
     }
 }
 
@@ -1244,6 +1306,25 @@ mod tests {
         config.prewarm_pool_size = super::MAX_PREWARM_POOL_SIZE + 1;
         let err = config.validate_deployment().unwrap_err();
         assert!(err.to_string().contains("MAX_PREWARM_POOL_SIZE"));
+    }
+
+    #[test]
+    fn template_bundle_cache_and_merkle_queue_scale_with_slots() {
+        let cap_small = sandbox_runtime::derive_bundle_cache_capacity(8);
+        assert_eq!(cap_small, sandbox_runtime::TEMPLATE_BUNDLE_CACHE_CAPACITY);
+        assert_eq!(
+            sandbox_runtime::TemplateBundleDigestCache::with_capacity(cap_small).capacity(),
+            64
+        );
+
+        let cap_large = sandbox_runtime::derive_bundle_cache_capacity(128);
+        assert_eq!(cap_large, 256);
+        assert_eq!(
+            sandbox_runtime::TemplateBundleDigestCache::with_capacity(cap_large).capacity(),
+            256
+        );
+        assert_eq!(sandbox_runtime::derive_merkle_leaf_queue_capacity(8), 64);
+        assert_eq!(sandbox_runtime::derive_merkle_leaf_queue_capacity(128), 256);
     }
 }
 

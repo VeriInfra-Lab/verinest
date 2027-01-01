@@ -14,6 +14,7 @@ mod branch_cleanup;
 mod continue_application;
 mod continued_exit;
 mod end_pipeline;
+mod fork_pins;
 mod material_quota;
 mod material_retirement;
 mod original_continue;
@@ -230,19 +231,19 @@ fn source_and_inbox_initialize_atomically_with_exact_immutable_limits() {
         journal.initialize_lifecycle_inbox(v3::config(), config(), &mut NeverCrash),
         Err(JournalError::UnsupportedStore)
     ));
-    let reserve: i64 = journal
+    // Lazy insertion: `initialize_lifecycle_inbox` stores only the metadata row
+    // and pre-validates the full envelope without inserting empty placeholder rows.
+    let (count, reserve): (i64, i64) = journal
         .journal
         .connection
         .query_row(
-            "SELECT 8192+sum(reserve_bytes) FROM controller_source_work_records",
+            "SELECT (SELECT count(*) FROM controller_source_work_records), reserve_bytes FROM controller_source_work WHERE id=1",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
-    assert_eq!(
-        u64::try_from(reserve).unwrap(),
-        8192 + 2 * (8 - 2) * config().required_bytes(1)
-    );
+    assert_eq!(count, 0);
+    assert_eq!(u64::try_from(reserve).unwrap(), 8192);
     drop(journal);
     v3::open(&path)
         .check_lifecycle_source_observations(&config())
@@ -283,13 +284,18 @@ fn per_work_reservation_cannot_shrink_below_its_declared_envelope() {
         .initialize_lifecycle_inbox(v3::config(), config(), &mut NeverCrash)
         .unwrap();
     // Leave the original canonical source bytes and checksum unchanged. A
-    // smaller reserve must not silently authorize its original work row.
+    // smaller reserve on any materialized row must fail closed with CorruptStore.
+    let empty = b"null";
     journal
         .journal
         .connection
         .execute(
-            "UPDATE controller_source_work_records SET reserve_bytes=?1 WHERE id=1",
-            [i64::try_from(config().required_bytes(1) - 1).unwrap()],
+            "INSERT INTO controller_source_work_records(id,state_json,sha256,reserve_bytes,work_key) VALUES(1,?1,?2,?3,NULL)",
+            rusqlite::params![
+                empty.as_slice(),
+                sha2::Sha256::digest(empty).as_slice(),
+                i64::try_from(config().required_bytes(1) - 1).unwrap()
+            ],
         )
         .unwrap();
     assert!(matches!(
@@ -1187,15 +1193,27 @@ fn full_unloaded_survives_slot_reuse_before_first_center_result_and_manager_rest
     finish_full_component(&mut journal, &accepted);
     let local = source.work.anchor.local;
     let released = journal.host_slot_context(local.sandbox).unwrap().unwrap();
-    assert!(
-        journal
-            .lifecycle_unloaded(&unload(), &v3::context(), 10)
-            .unwrap()
-            .is_none()
-    );
+    let saved = journal
+        .lifecycle_capture_record(local.sandbox)
+        .unwrap()
+        .unwrap();
+    assert!(journal.host_slot_inventory().unwrap().contains(&(
+        released,
+        sandbox_controller_core::maintenance::slots::HostSlotPhase::Occupied
+    )));
+    let early = journal
+        .lifecycle_unloaded(&unload(), &v3::context(), 10)
+        .unwrap()
+        .expect("PR-6 fast-commit must return Unloaded before release_host_slot");
+    assert_eq!(Some(early.manifest_digest), saved.captured_manifest());
+    assert_eq!(Some(early.material_bytes), saved.captured_material_bytes());
     journal
         .release_host_slot(released, |_| Ok(()), &mut NeverCrash)
         .unwrap();
+    assert!(journal.host_slot_inventory().unwrap().contains(&(
+        released,
+        sandbox_controller_core::maintenance::slots::HostSlotPhase::Free
+    )));
     let usage = journal.retained_resource_usage().unwrap();
     assert_eq!((usage.instances, usage.cpu, usage.memory_bytes), (0, 0, 0));
     assert_eq!(usage.disk_bytes, 4096);
@@ -1203,6 +1221,7 @@ fn full_unloaded_survives_slot_reuse_before_first_center_result_and_manager_rest
         .lifecycle_unloaded(&unload(), &v3::context(), 10)
         .unwrap()
         .unwrap();
+    assert_eq!(original, early);
     drop(journal);
     let host = v3::fixture::complete_fixture::host(
         &path,
@@ -2463,16 +2482,20 @@ fn source_gc_plan_budget_is_reserved_per_work_for_six_sessions_without_a_global_
         &journal.world().unwrap(),
     )
     .unwrap();
-    assert_eq!(after.0 - before.0, rows + 2);
-    assert_eq!(
-        after.1 - before.1,
-        inbox_bytes + 48 + 8192 + 48 + rows * (per_row + 80)
-    );
-    let (actual,sum,small,large):(i64,i64,i64,i64)=journal.journal.connection.query_row("SELECT count(*),sum(reserve_bytes),min(reserve_bytes),max(reserve_bytes) FROM controller_source_work_records",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
-    assert_eq!(u64::try_from(actual).unwrap(), rows);
-    assert_eq!(u64::try_from(sum).unwrap(), rows * per_row);
-    assert_eq!(u64::try_from(small).unwrap(), per_row);
-    assert_eq!(small, large);
+    // Lazy insertion: only the inbox row and source metadata row are created at
+    // startup; `rows` empty placeholder rows are NOT pre-inserted.
+    assert_eq!(after.0 - before.0, 2);
+    assert_eq!(after.1 - before.1, inbox_bytes + 48 + 8192 + 48);
+    let actual: i64 = journal
+        .journal
+        .connection
+        .query_row(
+            "SELECT count(*) FROM controller_source_work_records",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(actual, 0);
     let max_plan = vec![255_u8; crate::capture::MATERIAL_RETIREMENT_PLAN_MAX_BYTES];
     assert_eq!(serde_json::to_vec(&max_plan).unwrap().len(), 65_537);
     assert!(
@@ -2522,12 +2545,27 @@ fn source_work_rows_reject_missing_slots_hash_changes_and_single_row_overflow() 
         journal
             .initialize_lifecycle_inbox(inbox, source, &mut NeverCrash)
             .unwrap();
+        let empty = b"null";
+        let empty_sha = Sha256::digest(empty);
+        journal
+            .journal
+            .connection
+            .execute(
+                "INSERT INTO controller_source_work_records(id,state_json,sha256,reserve_bytes,work_key) VALUES(1,?1,?2,?3,NULL)",
+                rusqlite::params![empty.as_slice(), empty_sha.as_slice(), i64::try_from(per_row).unwrap()],
+            )
+            .unwrap();
         match mode {
             0 => {
+                // Out-of-bounds id above `max_rows` must fail closed.
+                let over_id = i64::from(6) * (8 - 2) + 1;
                 journal
                     .journal
                     .connection
-                    .execute("DELETE FROM controller_source_work_records WHERE id=2", [])
+                    .execute(
+                        "UPDATE controller_source_work_records SET id=?1 WHERE id=1",
+                        [over_id],
+                    )
                     .unwrap();
             }
             1 => {
@@ -2568,7 +2606,9 @@ fn original_work_key_and_payload_are_already_charged_before_source_admission() {
         &journal.world().unwrap(),
     )
     .unwrap();
-    assert_eq!((after.0, after.1), (before.0, before.1));
+    // Lazy insertion allocates exactly one row on demand when source work is admitted.
+    assert_eq!(after.0, before.0 + 1);
+    assert!(after.1 > before.1);
     let key: Vec<u8> = journal
         .journal
         .connection
@@ -3179,4 +3219,59 @@ fn late_checkpoint_restore_start_loses_the_original_destination_after_durable_de
         journal.require_checkpoint_reader_destination(&identity, &context, 100),
         Err(JournalError::Conflict)
     ));
+}
+
+#[test]
+fn lifecycle_unloaded_stays_none_for_genuine_blockers() {
+    // Blocker 1: missing snapshot / before CommitSnapshot / before StopVm.
+    let dir_sealed = tempfile::tempdir().unwrap();
+    let (journal_sealed, _state, sealed_source) = sealed_before_end(&dir_sealed.path().join("db"));
+    assert!(
+        journal_sealed
+            .lifecycle_unloaded(sealed_source.work.request(), &v3::context(), 10)
+            .unwrap()
+            .is_none(),
+        "before CommitSnapshot and StopVm must return None"
+    );
+    drop(journal_sealed);
+
+    // Blocker 2 & 3: wrong/expired lifetime deadline and terminal sandbox.
+    let dir_paused = tempfile::tempdir().unwrap();
+    let (mut journal, source) = unloaded_resume_source(&dir_paused.path().join("db"));
+    let deadline = source.work.anchor.native.lifetime.unwrap().deadline_ms;
+    assert!(
+        journal
+            .lifecycle_unloaded(source.work.request(), &v3::context(), 10)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        journal
+            .lifecycle_unloaded(source.work.request(), &v3::context(), deadline)
+            .unwrap()
+            .is_none(),
+        "expired lifetime deadline must return None"
+    );
+    assert!(
+        journal
+            .lifecycle_unloaded(source.work.request(), &v3::context(), -1)
+            .unwrap()
+            .is_none(),
+        "negative timestamp must return None"
+    );
+    let mut destroy = unload();
+    destroy.accepted_version = 3;
+    destroy.request.binding.expected = ExpectedSession::Version(2);
+    destroy.request.binding.key.sequence = 3.try_into().unwrap();
+    destroy.request.operation = LifecycleOperation::Destroy {};
+    journal
+        .record_lifecycle_intent(&destroy, &v3::context(), &mut NeverCrash)
+        .unwrap();
+    assert!(
+        journal
+            .lifecycle_unloaded(source.work.request(), &v3::context(), 10)
+            .unwrap()
+            .is_none(),
+        "terminal sandbox must return None"
+    );
 }

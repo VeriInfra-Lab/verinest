@@ -277,4 +277,71 @@ theorem merkle_chunk_span_in_bounds_ok : MerkleChunkSpanInBounds := by
           simp only [bind_tc_ok]
           split_ifs <;> simp only [ok.injEq, reduceCtorEq, false_iff] <;> scalar_tac
 
+@[qedup.proof of := DecideFiemapChunkReuseIff]
+theorem decide_fiemap_chunk_reuse_iff_ok : DecideFiemapChunkReuseIff := by
+  intro fiemap_supported parent_sidecar_verified parent_stamp_unchanged
+    parent_sealed_0o400 chunk_extents_clean child_length parent_length chunk_end
+  unfold decide_fiemap_chunk_reuse
+  cases fiemap_supported <;> cases parent_sidecar_verified <;>
+    cases parent_stamp_unchanged <;> cases parent_sealed_0o400 <;>
+    cases chunk_extents_clean
+  all_goals
+    try (simp; done)
+  by_cases hlen : child_length = parent_length
+  · simp only [hlen, ↓reduceIte, true_and]
+    by_cases hle : chunk_end ≤ parent_length
+    · simp only [hle, ↓reduceIte, true_iff]
+      scalar_tac
+    · simp only [hle, ↓reduceIte, ok.injEq, reduceCtorEq, false_iff]
+      intro hval
+      apply hle
+      scalar_tac
+  · simp [hlen]
+
+@[qedup.proof of := DecideFiemapChunkRehashIff]
+theorem decide_fiemap_chunk_rehash_iff_ok : DecideFiemapChunkRehashIff := by
+  intro fiemap_supported parent_sidecar_verified parent_stamp_unchanged
+    parent_sealed_0o400 chunk_extents_clean child_length parent_length chunk_end
+  unfold decide_fiemap_chunk_reuse
+  cases fiemap_supported <;> cases parent_sidecar_verified <;>
+    cases parent_stamp_unchanged <;> cases parent_sealed_0o400 <;>
+    cases chunk_extents_clean
+  all_goals
+    try (simp; done)
+  by_cases hlen : child_length = parent_length
+  · simp only [hlen, ↓reduceIte, ne_eq, not_true_eq_false, Bool.true_eq_false, false_or]
+    by_cases hle : chunk_end ≤ parent_length
+    · simp only [hle, ↓reduceIte, ok.injEq, reduceCtorEq, false_iff]
+      intro hlt
+      have hle' : chunk_end.val ≤ parent_length.val := by scalar_tac
+      exact Nat.not_lt.mpr hle' hlt
+    · simp only [hle, ↓reduceIte, true_iff]
+      by_contra hnot
+      apply hle
+      scalar_tac
+  · simp [hlen]
+
+@[qedup.proof of := DecideFiemapChunkRequiresSyncedAndVerifiedIff]
+theorem decide_fiemap_chunk_requires_synced_and_verified_iff_ok :
+    DecideFiemapChunkRequiresSyncedAndVerifiedIff := by
+  constructor
+  · intro fiemap_supported parent_sidecar_verified parent_stamp_unchanged
+      parent_sealed_0o400 chunk_extents_clean child_length parent_length chunk_end hfail
+    unfold decide_fiemap_chunk_reuse
+    rcases hfail with rfl | rfl
+    · simp
+    · cases fiemap_supported <;> simp
+  · intro fiemap_supported parent_sidecar_verified parent_length chunk_end hle
+    have hle' : chunk_end ≤ parent_length := by scalar_tac
+    unfold decide_fiemap_chunk_reuse
+    cases fiemap_supported <;> cases parent_sidecar_verified <;> simp [hle']
+
+@[qedup.proof of := DecideFiemapChunkRequiresImmutable0o400AndBoundsIff]
+theorem decide_fiemap_chunk_requires_immutable_0o400_and_bounds_iff_ok :
+    DecideFiemapChunkRequiresImmutable0o400AndBoundsIff := by
+  intro parent_stamp_unchanged parent_sealed_0o400 chunk_extents_clean
+    child_length parent_length chunk_end
+  simpa using decide_fiemap_chunk_reuse_iff_ok true true parent_stamp_unchanged
+    parent_sealed_0o400 chunk_extents_clean child_length parent_length chunk_end
+
 end Proofs.Units.SandboxRuntime.BundleIntegrity

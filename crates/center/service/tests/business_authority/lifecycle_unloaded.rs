@@ -174,7 +174,7 @@ fn raced_unload_with_deadline(
             .clone(),
     );
     if fence_after_winner {
-        proxy.armed.store(1, Ordering::SeqCst);
+        proxy.lose_read_confirm_after(0);
         assert!(matches!(
             authority.snapshot(),
             Err(PortError::OutcomeUnknown)
@@ -367,8 +367,8 @@ async fn assert_unloaded_query_fault(lost_reply: bool) {
         serde_json::to_value(&observation.outcome).unwrap()
     );
     if lost_reply {
-        // Deliver the real reaffirm CAS, then lose only its original reply.
-        proxy.lose_after(0);
+        // Deliver the real READ_CONFIRM, then lose only its original reply.
+        proxy.lose_read_confirm_after(0);
     } else {
         // A known configuration mismatch precedes any reaffirm CAS.
         let _: () = redis::cmd("CONFIG")
@@ -511,10 +511,10 @@ async fn original_background_round_and_public_queries_keep_unloaded_without_stor
     let revision_after: u64 = fixture.revision().parse().unwrap();
     let revision_cost = revision_after.checked_sub(revision_before).unwrap();
     eprintln!("unloaded_query_reaffirm_revision_delta={revision_cost}");
-    // Measure the real original Redis CAS path without injecting any fault.
+    // Measure the real original Redis READ_CONFIRM path without injecting any fault.
     assert_eq!(
-        revision_cost, 1,
-        "one current confirmation supplies the view"
+        revision_cost, 0,
+        "read-only READ_CONFIRM supplies the view without writing"
     );
     assert_eq!(completed.0, 200);
     let completed: sandproof_protocol::lifecycle::PublicSessionView =
@@ -642,7 +642,11 @@ async fn assert_timeout_recovered_by_original_round(expire: bool) {
         expected.1 = serde_json::to_value(view).unwrap();
         clock.0.store(end_at_ms, Ordering::SeqCst);
     }
-    proxy.timeout_after(usize::from(expire));
+    if expire {
+        proxy.timeout_after(0);
+    } else {
+        proxy.timeout_read_confirm_after(0);
+    }
     let failed = public_query(&router, &session).await;
     proxy.release_timeout();
     assert_eq!(
@@ -1102,18 +1106,24 @@ async fn transitional_lifecycle_write_and_query_trigger_nonblocking_wakeup() {
         .await
         .expect("unload acceptance should wake lifecycle loop");
 
-    // Querying while still Unloading triggers a non-blocking wakeup.
+    // Querying while still Unloading triggers a non-blocking observer wakeup.
     let pending = app.query_lifecycle("8", &session).unwrap();
     assert_eq!(pending.phase, PublicSessionPhase::Unloading);
-    tokio::time::timeout(Duration::from_millis(50), app.lifecycle_wakeup().notified())
+    tokio::time::timeout(Duration::from_millis(50), app.observer_wakeup().notified())
         .await
-        .expect("transitional Unloading query should wake lifecycle loop");
+        .expect("transitional Unloading query should wake observer loop");
 
     // Once settled to Unloaded, querying no longer triggers spurious wakeups.
     *host.unloaded.lock().unwrap() = Some(observation);
     app.reconcile_once().unwrap();
     let settled = app.query_lifecycle("8", &session).unwrap();
     assert_eq!(settled.phase, PublicSessionPhase::Unloaded);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(15), app.observer_wakeup().notified())
+            .await
+            .is_err(),
+        "settled Unloaded query must not wake observer loop"
+    );
     assert!(
         tokio::time::timeout(Duration::from_millis(15), app.lifecycle_wakeup().notified())
             .await

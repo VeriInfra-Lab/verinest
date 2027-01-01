@@ -208,20 +208,18 @@ fn prepared_unload_busy_confirmation_unknown_stops_before_second_call() {
         .arg(engine::KEY)
         .query(&mut engine)
         .unwrap();
-    let revision = std::str::from_utf8(&record["revision"])
-        .unwrap()
-        .parse::<u64>()
-        .unwrap();
-    // Six real reaffirmations precede the helper's post-Busy snapshot:
-    // its initial snapshot, then the public call's initial replay, current
-    // intent, execution origin, Create source and final confirmed absence.
-    // Lose only that seventh actual Redis reply, not the Busy call's replay.
-    proxy.lose_after(6);
+    let rc_before = proxy.read_confirm_count();
+    // Five real READ_CONFIRMs precede the helper's post-Busy snapshot:
+    // its initial snapshot (1), the public call's initial replay (2),
+    // collapsed unload observation lookup (3), Create source lookup (4),
+    // and post-Busy replay check (5). Lose only that sixth READ_CONFIRM reply.
+    proxy.lose_read_confirm_after(5);
     assert_eq!(
         accept(&app, &session, &request()),
         Err(PortError::OutcomeUnknown)
     );
     assert_eq!(proxy.armed.load(Ordering::SeqCst), 0);
+    assert_eq!(proxy.read_confirm_count() - rc_before, 6);
     assert_eq!(host.observation_budgets.lock().unwrap().len(), 1);
     let original = before
         .lifecycle_session(&"8".try_into().unwrap(), &session)
@@ -233,14 +231,11 @@ fn prepared_unload_busy_confirmation_unknown_stops_before_second_call() {
         std::slice::from_ref(original)
     );
     assert_eq!(app.snapshot(), Err(PortError::OutcomeUnknown));
-    // The exact +7 distinguishes a lost confirmation from a fault during
-    // the first public call. Every other durable byte remains unchanged.
-    let mut after: std::collections::BTreeMap<String, Vec<u8>> = redis::cmd("HGETALL")
+    // Read-only READ_CONFIRM leaves every durable Redis byte and revision unchanged.
+    let after: std::collections::BTreeMap<String, Vec<u8>> = redis::cmd("HGETALL")
         .arg(engine::KEY)
         .query(&mut engine)
         .unwrap();
-    assert_eq!(after["revision"], (revision + 7).to_string().as_bytes());
-    after.insert("revision".into(), record["revision"].clone());
     assert_eq!(after, record);
     app.recover_authority().unwrap();
     assert_eq!(app.snapshot().unwrap(), before);

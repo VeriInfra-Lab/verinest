@@ -87,7 +87,7 @@ class SospEvalReportTests(unittest.TestCase):
         self.assertAlmostEqual(rc.per_instance_rss_mib or 0.0, 70.0, places=2)
         self.assertAlmostEqual(rc.disk_delta_mib or 0.0, 68.0, places=2)
 
-    def test_ingests_mode1_diff_workload_btrfs_and_branchd_schemas(self) -> None:
+    def test_ingests_mode1_diff_workload_and_btrfs_schemas(self) -> None:
         # Mode 1 lifecycle_unload_scenario.py style
         lifecycle_json = {
             "known_session": "sbx-1",
@@ -127,30 +127,15 @@ class SospEvalReportTests(unittest.TestCase):
             "crash_recovery_loss_bytes": 0,
             "passed": True,
         }
-        # sandproof-branchd density N=4/16/64
-        branchd_rows = [
-            {
-                "system": "sandproof-branchd",
-                "n_branches": n,
-                "fork_p50_ms": 1.2 + 0.1 * n,
-                "fork_p95_ms": 2.4 + 0.2 * n,
-                "branchd_rss_bytes": (18 + 3 * n) * 1024 * 1024,
-                "disk_delta_bytes": n * 1024 * 1024,
-                "passed": True,
-            }
-            for n in (4, 16, 64)
-        ]
-
         rows = []
-        for payload in (lifecycle_json, diff_stage_json, btrfs_json, *branchd_rows):
+        for payload in (lifecycle_json, diff_stage_json, btrfs_json):
             rows.extend(parse_result_payload(payload))
-        self.assertEqual(len(rows), 6)
+        self.assertEqual(len(rows), 3)
         self.assertAlmostEqual(rows[0].create_p50_ms or 0.0, 310.0, places=2)
         self.assertAlmostEqual(rows[1].pause_save_p50_ms or 0.0, 94.2, places=2)
         self.assertEqual(rows[1].crash_recovery_loss_bytes, 0)
         self.assertAlmostEqual(rows[2].pause_save_p50_ms or 0.0, 22.0, places=2)
         self.assertIn("delta_ratio=", rows[2].notes)
-        self.assertEqual([r.n_instances for r in rows[3:]], [4, 16, 64])
 
     def test_markdown_csv_latex_generation_and_competitor_runner(self) -> None:
         e2b_res = run_benchmark(

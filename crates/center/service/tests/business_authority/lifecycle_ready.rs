@@ -489,7 +489,7 @@ fn lost_actual_ready_cas_reply_fences_query_and_recovers_same_original_operation
     let session = accepted.session.clone();
     let query = std::thread::spawn(move || query_app.query_lifecycle("8", &session));
     await_observation(&entered);
-    proxy.lose_after(1); // Reaffirm succeeds; drop the actual subsequent Ready CAS reply.
+    proxy.lose_after(0); // Read-only READ_CONFIRM succeeds; drop the actual Ready CAS reply.
     release.complete();
     assert_eq!(query.join().unwrap(), Err(PortError::OutcomeUnknown));
     assert_eq!(

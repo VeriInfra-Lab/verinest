@@ -6,7 +6,7 @@ use sandbox_runtime::SnapshotLayout;
 use sandproof_controller_service::capture::{HostEpochRequirement, SourceObservationRequirement};
 use sandproof_protocol::lifecycle::ContentDigest;
 use serde::{Deserialize, Serialize};
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 /// Inputs from the same protected server configuration as the original node.
 /// This type is never a field accepted from an HTTP/work request. The runtime
@@ -51,7 +51,7 @@ impl ProtectedCaptureSettings {
 // No Deserialize/public fields or external constructor. A work DTO cannot
 // manufacture this profile or choose a different path/epoch for one operation.
 pub(crate) struct ProtectedCaptureProfile {
-    pub(super) layout: SnapshotLayout,
+    pub(super) layout: Arc<SnapshotLayout>,
     pub(super) layout_parent: PathBuf,
     pub(super) layout_binding: ContentDigest,
     pub(super) epoch: HostEpochRequirement,
@@ -72,9 +72,10 @@ impl ProtectedCaptureProfile {
         settings.validate()?;
         worker.host_lease.validate()?;
         provider.observe(epoch, worker.host_bootstrap_inputs())?;
-        let layout =
+        let layout = Arc::new(
             SnapshotLayout::reopen(&settings.layout_parent, *settings.layout_binding.as_bytes())?
-                .with_material_project(settings.material_project.clone())?;
+                .with_material_project(settings.material_project.clone())?,
+        );
         if layout.runtime_root() != worker.config.chroot_base {
             return Err("protected Full layout differs from original runtime root".into());
         }
@@ -90,6 +91,9 @@ impl ProtectedCaptureProfile {
             worker_timeout: Duration::from_millis(settings.worker_timeout_ms),
             material_project: settings.material_project.clone(),
         })
+    }
+    pub(crate) fn layout(&self) -> Arc<SnapshotLayout> {
+        Arc::clone(&self.layout)
     }
     pub(super) fn require_original_source(
         &self,

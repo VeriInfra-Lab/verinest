@@ -77,7 +77,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         if node != context.expected_node() || node.deployment_id != context.center().deployment {
             return Err(ApplicationError::Conflict);
         }
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         if !inner.journal.checkpoint_material_node_is_current(node) {
             return Err(ApplicationError::Conflict);
         }
@@ -93,8 +93,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         root: &Path,
         limits: HostCheckpointMaterialLimits,
     ) -> Result<(), ApplicationError> {
-        self.inner
-            .lock()
+        self.lock_exclusive()
             .map_err(|_| ApplicationError::Busy)?
             .journal
             .configure_checkpoint_materials(root, limits)
@@ -126,7 +125,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
     /// capture driver. The caller holds the original VM/worker gate and a
     /// finite I/O deadline until all reads and syncs finish.
     ///
-    /// Releases `self.inner.lock()` across multi-GB vsock streaming, SHA-256
+    /// Releases `self.lock_exclusive()` across multi-GB vsock streaming, SHA-256
     /// hashing, disk writes, and `sync_all()` so other sandboxes are not stalled.
     ///
     /// # Errors
@@ -146,7 +145,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         }
         // Phase 1: short lock to validate parent/plan and register in-flight stage guard.
         let (digest, _stage_guard) = {
-            let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+            let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
             if !inner
                 .journal
                 .checkpoint_material_node_is_current(&plan.source.node)
@@ -177,7 +176,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             ControllerJournal::stage_checkpoint_material_files(root, digest, &plan.files, connect);
 
         // Phase 3: short lock to re-validate, commit seal, and adopt materials.
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         if !inner
             .journal
             .checkpoint_material_node_is_current(&plan.source.node)
@@ -408,7 +407,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         if !dispatch.valid() || dispatch.parent.validate(context).is_err() {
             return Err(ApplicationError::Conflict);
         }
-        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         if !inner
             .journal
             .checkpoint_material_node_is_current(&dispatch.intent.node)
@@ -447,7 +446,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .host
             .acquire_checkpoint_gate(native.sandbox(), native.vm(), native.generation())?
             .ok_or(ApplicationError::Busy)?;
-        let driver = prepare(&inner.host, &native)?;
+        let driver = prepare(inner.host, &native)?;
         let source = inner
             .journal
             .source_for_capture::<H::Evidence>(native.sandbox())
@@ -481,7 +480,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         if !dispatch.valid() {
             return Err(ApplicationError::Conflict);
         }
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         let native = inner
             .journal
             .current_branch_parent(&dispatch.parent, context, self.clock.now_ms()?)
@@ -529,7 +528,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 )
                 .map_err(map_journal)?;
         }
-        let (driver, version) = prepare(&inner.host, &native)?;
+        let (driver, version) = prepare(inner.host, &native)?;
         let backing = if observe {
             None
         } else {
@@ -628,7 +627,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         if !dispatch.valid() {
             return Err(ApplicationError::Conflict);
         }
-        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         let native = inner
             .journal
             .current_branch_parent(&dispatch.parent, context, self.clock.now_ms()?)
@@ -653,7 +652,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .host
             .acquire_checkpoint_gate(native.sandbox(), native.vm(), native.generation())?
             .ok_or(ApplicationError::Busy)?;
-        let driver = prepare(&inner.host, &native)?;
+        let driver = prepare(inner.host, &native)?;
         Ok((
             CheckpointCaptureGate {
                 driver,
@@ -774,8 +773,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         root: &Path,
         descriptor: &crate::CheckpointMaterialVersion,
     ) -> Result<(), ApplicationError> {
-        self.inner
-            .lock()
+        self.lock_exclusive()
             .map_err(|_| ApplicationError::Busy)?
             .journal
             .register_checkpoint_material_version(root, descriptor)
@@ -822,8 +820,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         root: &Path,
         key: &crate::CheckpointMaterialVersionKey,
     ) -> Result<(), ApplicationError> {
-        self.inner
-            .lock()
+        self.lock_exclusive()
             .map_err(|_| ApplicationError::Busy)?
             .journal
             .retire_checkpoint_material_version(root, key)
@@ -840,8 +837,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         root: &Path,
         dependency: &sandproof_protocol::lifecycle::ContentDigest,
     ) -> Result<(), ApplicationError> {
-        self.inner
-            .lock()
+        self.lock_exclusive()
             .map_err(|_| ApplicationError::Busy)?
             .journal
             .claim_checkpoint_material_dependency_retirement(root, dependency)
@@ -857,8 +853,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         root: &Path,
         item: &crate::CheckpointDependencyRelease,
     ) -> Result<crate::CheckpointDependencyReleaseState, ApplicationError> {
-        self.inner
-            .lock()
+        self.lock_exclusive()
             .map_err(|_| ApplicationError::Busy)?
             .journal
             .begin_checkpoint_dependency_release(root, item)
@@ -874,8 +869,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         root: &Path,
         item: &crate::CheckpointDependencyRelease,
     ) -> Result<crate::CheckpointDependencyReleaseState, ApplicationError> {
-        self.inner
-            .lock()
+        self.lock_exclusive()
             .map_err(|_| ApplicationError::Busy)?
             .journal
             .complete_checkpoint_dependency_release(root, item)
@@ -907,7 +901,7 @@ pub(super) fn verified_checkpoint_carrier_reader(
 }
 
 fn original_save_backing<H: ControllerHost>(
-    inner: &super::Inner<H>,
+    inner: &super::Inner<'_, H>,
     native: &crate::application::HostBranchParent,
     dispatch: &SaveDispatch,
 ) -> Result<Option<crate::HostSaveBacking>, ApplicationError> {
@@ -966,7 +960,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                     terminal,
                     context,
                     project,
-                    &mut crate::NeverCrash,
+                    &mut self.crash_injector(),
                 )
                 .map_err(map_journal)
         })
@@ -996,7 +990,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                     observation,
                     context,
                     project,
-                    &mut crate::NeverCrash,
+                    &mut self.crash_injector(),
                 )
                 .map_err(map_journal)
         })

@@ -26,6 +26,7 @@ impl LifecyclePort for Port {
         self.2.lock().unwrap().push(owner.to_owned());
         Ok(PublicRequestWindow {
             window: Some(7.try_into().unwrap()),
+            next_sequence: Some(1),
         })
     }
     fn destroy_lifecycle(
@@ -725,5 +726,252 @@ async fn query_promote_validates_auth_session_and_canonical_promote_key() {
             "original-session".try_into().unwrap(),
             "original-session:1:4".to_owned()
         )]
+    );
+}
+
+struct TransitionalPort {
+    queries: std::sync::atomic::AtomicUsize,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl LifecyclePort for TransitionalPort {
+    fn request_window(&self, _owner: &str) -> Result<PublicRequestWindow, PortError> {
+        Ok(PublicRequestWindow {
+            window: Some(1.try_into().unwrap()),
+            next_sequence: Some(1),
+        })
+    }
+    fn destroy_lifecycle(
+        &self,
+        _owner: &str,
+        _session: SessionId,
+        _request: PublicDestroyRequest,
+    ) -> Result<PublicAcceptance, PortError> {
+        Err(PortError::NotFound)
+    }
+    fn create_lifecycle(
+        &self,
+        _owner: &str,
+        _request: PublicCreateRequest,
+    ) -> Result<PublicAcceptance, PortError> {
+        Err(PortError::NotFound)
+    }
+    fn unload_lifecycle(
+        &self,
+        _owner: &str,
+        _session: SessionId,
+        _request: PublicUnloadRequest,
+    ) -> Result<PublicAcceptance, PortError> {
+        Err(PortError::NotFound)
+    }
+    fn resume_lifecycle(
+        &self,
+        _owner: &str,
+        _session: SessionId,
+        _request: PublicResumeRequest,
+    ) -> Result<PublicAcceptance, PortError> {
+        Err(PortError::NotFound)
+    }
+    fn query_lifecycle(
+        &self,
+        _owner: &str,
+        session: SessionId,
+    ) -> Result<PublicSessionView, PortError> {
+        self.queries
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(PublicSessionView {
+            session,
+            operation: OperationKey {
+                deployment: "dep-1".try_into().unwrap(),
+                owner: "8".try_into().unwrap(),
+                window: 1.try_into().unwrap(),
+                sequence: 1.try_into().unwrap(),
+            },
+            current_version: 1,
+            phase: PublicSessionPhase::Creating,
+            unload_outcome: None,
+            create_refusal: None,
+            auto_resume: false,
+        })
+    }
+    fn lifecycle_session_notify(&self, _session: &SessionId) -> Option<Arc<tokio::sync::Notify>> {
+        Some(Arc::clone(&self.notify))
+    }
+}
+
+#[tokio::test]
+async fn long_poll_transitional_phase_has_bounded_queries_without_self_wakeup() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let port = Arc::new(TransitionalPort {
+        queries: AtomicUsize::new(0),
+        notify: Arc::new(tokio::sync::Notify::new()),
+    });
+    let router = router_with_admission(
+        Arc::clone(&port),
+        vec![ApiCredential {
+            tenant: "8".into(),
+            secret: SECRET.into(),
+        }],
+        Arc::new(RequestAdmission::default()),
+    )
+    .unwrap();
+    let req = Request::builder()
+        .uri("/sandproof/lifecycle/sessions/s-wait?wait_ms=150&while_phase=creating")
+        .header("x-api-key", SECRET)
+        .body(Body::empty())
+        .unwrap();
+    let start = std::time::Instant::now();
+    let response = router.oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        start.elapsed() >= std::time::Duration::from_millis(120),
+        "long-poll should wait instead of spinning in 0us loop"
+    );
+    let query_count = port.queries.load(Ordering::SeqCst);
+    assert!(
+        query_count <= 3,
+        "expected bounded query count during transitional wait, got {query_count}"
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn fork_route_accepts_public_fork_request_and_maps_errors() {
+    use sandproof_protocol::lifecycle::{OperationKey, PublicForkRequest};
+
+    struct ForkPort {
+        seen: Mutex<Vec<(String, SessionId, PublicForkRequest)>>,
+        error: Mutex<Option<PortError>>,
+    }
+
+    impl LifecyclePort for ForkPort {
+        fn request_window(&self, _owner: &str) -> Result<PublicRequestWindow, PortError> {
+            Ok(PublicRequestWindow {
+                window: Some(1.try_into().unwrap()),
+                next_sequence: Some(1),
+            })
+        }
+        fn destroy_lifecycle(
+            &self,
+            _owner: &str,
+            _session: SessionId,
+            _request: PublicDestroyRequest,
+        ) -> Result<PublicAcceptance, PortError> {
+            Err(PortError::NotFound)
+        }
+        fn create_lifecycle(
+            &self,
+            _owner: &str,
+            _request: PublicCreateRequest,
+        ) -> Result<PublicAcceptance, PortError> {
+            Err(PortError::NotFound)
+        }
+        fn fork_lifecycle(
+            &self,
+            owner: &str,
+            parent_session: SessionId,
+            request: PublicForkRequest,
+        ) -> Result<PublicAcceptance, PortError> {
+            if let Some(err) = *self.error.lock().unwrap() {
+                return Err(err);
+            }
+            self.seen
+                .lock()
+                .unwrap()
+                .push((owner.to_owned(), parent_session, request.clone()));
+            Ok(PublicAcceptance {
+                session: "sandbox-child".try_into().unwrap(),
+                key: OperationKey {
+                    deployment: "dep-1".try_into().unwrap(),
+                    owner: owner.try_into().unwrap(),
+                    window: request.window,
+                    sequence: request.sequence,
+                },
+                accepted_version: 1,
+            })
+        }
+        fn unload_lifecycle(
+            &self,
+            _owner: &str,
+            _session: SessionId,
+            _request: PublicUnloadRequest,
+        ) -> Result<PublicAcceptance, PortError> {
+            Err(PortError::NotFound)
+        }
+        fn resume_lifecycle(
+            &self,
+            _owner: &str,
+            _session: SessionId,
+            _request: PublicResumeRequest,
+        ) -> Result<PublicAcceptance, PortError> {
+            Err(PortError::NotFound)
+        }
+        fn query_lifecycle(
+            &self,
+            _owner: &str,
+            _session: SessionId,
+        ) -> Result<PublicSessionView, PortError> {
+            Err(PortError::NotFound)
+        }
+    }
+
+    let port = Arc::new(ForkPort {
+        seen: Mutex::new(Vec::new()),
+        error: Mutex::new(None),
+    });
+    let router = router_with_admission(
+        Arc::clone(&port),
+        vec![ApiCredential {
+            tenant: "8".into(),
+            secret: SECRET.into(),
+        }],
+        Arc::new(RequestAdmission::default()),
+    )
+    .unwrap();
+
+    let body = serde_json::json!({
+        "window": 7,
+        "sequence": 3,
+        "expected_parent_version": 2,
+        "timeout_ms": 60000,
+        "env_vars": { "ROLE": "child" },
+        "metadata": { "tag": "forked" }
+    });
+    let req = Request::builder()
+        .method("POST")
+        .uri("/sandproof/lifecycle/sessions/sandbox-1/fork")
+        .header("x-api-key", SECRET)
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+        .unwrap();
+    let resp = router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let bytes = axum::body::to_bytes(resp.into_body(), MAX_JSON_BYTES)
+        .await
+        .unwrap();
+    let acc: PublicAcceptance = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(acc.session.as_protocol_id().as_str(), "sandbox-child");
+    assert_eq!(acc.accepted_version, 1);
+    {
+        let seen = port.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, "8");
+        assert_eq!(seen[0].1.as_protocol_id().as_str(), "sandbox-1");
+        assert_eq!(seen[0].2.expected_parent_version, Some(2));
+        assert_eq!(seen[0].2.timeout_ms, Some(60000));
+    }
+
+    *port.error.lock().unwrap() = Some(PortError::Conflict);
+    let conflict_req = Request::builder()
+        .method("POST")
+        .uri("/sandproof/lifecycle/sessions/sandbox-1/fork")
+        .header("x-api-key", SECRET)
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+        .unwrap();
+    assert_eq!(
+        router.oneshot(conflict_req).await.unwrap().status(),
+        StatusCode::CONFLICT
     );
 }

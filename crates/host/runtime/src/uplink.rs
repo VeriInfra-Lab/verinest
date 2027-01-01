@@ -208,6 +208,8 @@ impl UplinkPlan {
     pub fn root_firewall_script(&self) -> String {
         let mut script = format!(
             "add table inet {filter}\n\
+             add chain inet {filter} prerouting {{ type filter hook prerouting priority -150; policy accept; }}\n\
+             add rule inet {filter} prerouting iifname \"{iface}\" fib daddr type local drop\n\
              add chain inet {filter} input {{ type filter hook input priority -10; policy accept; }}\n\
              add chain inet {filter} forward {{ type filter hook forward priority -10; policy accept; }}\n\
              add rule inet {filter} input iifname \"{iface}\" drop\n",
@@ -483,7 +485,355 @@ fn exact_namespace_default(
         && routes[0]["dev"] == "uplink0")
 }
 
+const NLMSG_HDRLEN: usize = 16;
+const NLA_HDRLEN: usize = 4;
+const NFGENMSG_LEN: usize = 4;
+
+const NLMSG_NOOP: u16 = 1;
+const NLMSG_ERROR: u16 = 2;
+const NLMSG_DONE: u16 = 3;
+
+const NLM_F_REQUEST: u16 = 0x0001;
+const NLM_F_DUMP_INTR: u16 = 0x0010;
+const NLM_F_DUMP: u16 = 0x0300;
+
+const NLA_TYPE_MASK: u16 = 0x3fff;
+
+const NFT_MSG_NEWTABLE: u16 = 10 << 8;
+const NFT_MSG_GETTABLE: u16 = (10 << 8) | 1;
+const NFTA_TABLE_NAME: u16 = 1;
+
+const IPCTNL_MSG_CT_NEW: u16 = 1 << 8;
+const IPCTNL_MSG_CT_GET: u16 = (1 << 8) | 1;
+const CTA_TUPLE_ORIG: u16 = 1;
+const CTA_TUPLE_REPLY: u16 = 2;
+const CTA_TUPLE_IP: u16 = 1;
+const CTA_IP_V4_SRC: u16 = 1;
+const CTA_IP_V4_DST: u16 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NetlinkControl {
+    Continue,
+    Done,
+}
+
+fn align4(len: usize) -> Result<usize, RuntimeError> {
+    len.checked_add(3)
+        .map(|aligned| aligned & !3)
+        .ok_or(RuntimeError::Protocol("netlink length overflow"))
+}
+
+fn build_nfnetlink_dump_request(msg_type: u16, family: u8, seq: u32) -> [u8; 20] {
+    let mut buf = [0u8; 20];
+    buf[0..4].copy_from_slice(&20u32.to_ne_bytes());
+    buf[4..6].copy_from_slice(&msg_type.to_ne_bytes());
+    buf[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_DUMP).to_ne_bytes());
+    buf[8..12].copy_from_slice(&seq.to_ne_bytes());
+    buf[12..16].copy_from_slice(&0u32.to_ne_bytes());
+    buf[16] = family;
+    buf[17] = 0;
+    buf[18..20].copy_from_slice(&0u16.to_ne_bytes());
+    buf
+}
+
+fn parse_nlmsg_batch(
+    frame: &[u8],
+    expected_msg_type: u16,
+    mut on_message: impl FnMut(&[u8]) -> Result<bool, RuntimeError>,
+) -> Result<(NetlinkControl, bool), RuntimeError> {
+    if frame.is_empty() {
+        return Err(RuntimeError::Protocol("empty netlink frame"));
+    }
+    let mut offset = 0usize;
+    while offset < frame.len() {
+        let rest = &frame[offset..];
+        if rest.len() < NLMSG_HDRLEN {
+            return Err(RuntimeError::Protocol("truncated netlink header"));
+        }
+        let nlmsg_len = usize::try_from(u32::from_ne_bytes([rest[0], rest[1], rest[2], rest[3]]))
+            .map_err(|_| RuntimeError::Protocol("netlink message length"))?;
+        let nlmsg_type = u16::from_ne_bytes([rest[4], rest[5]]);
+        let nlmsg_flags = u16::from_ne_bytes([rest[6], rest[7]]);
+        if nlmsg_flags & NLM_F_DUMP_INTR != 0 {
+            return Err(RuntimeError::Protocol("netlink dump interrupted"));
+        }
+        if nlmsg_len < NLMSG_HDRLEN || nlmsg_len > rest.len() {
+            return Err(RuntimeError::Protocol("malformed netlink message length"));
+        }
+        let payload = &rest[NLMSG_HDRLEN..nlmsg_len];
+        match nlmsg_type {
+            NLMSG_NOOP => {}
+            NLMSG_ERROR => {
+                if payload.len() < 4 {
+                    return Err(RuntimeError::Protocol("truncated netlink error"));
+                }
+                let err = i32::from_ne_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                if err != 0 {
+                    return Err(RuntimeError::Protocol("netlink error response"));
+                }
+            }
+            NLMSG_DONE => {
+                if !payload.is_empty() {
+                    if payload.len() < 4 {
+                        return Err(RuntimeError::Protocol("truncated netlink done"));
+                    }
+                    let err = i32::from_ne_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                    if err != 0 {
+                        return Err(RuntimeError::Protocol("netlink dump error"));
+                    }
+                }
+                return Ok((NetlinkControl::Done, false));
+            }
+            msg_type if msg_type == expected_msg_type && on_message(payload)? => {
+                return Ok((NetlinkControl::Done, true));
+            }
+            _ => {}
+        }
+        let step = align4(nlmsg_len)?;
+        offset = offset.saturating_add(step);
+    }
+    Ok((NetlinkControl::Continue, false))
+}
+
+fn walk_nlattrs<'a>(
+    attrs: &'a [u8],
+    mut visitor: impl FnMut(u16, &'a [u8]) -> Result<bool, RuntimeError>,
+) -> Result<bool, RuntimeError> {
+    let mut offset = 0usize;
+    while offset < attrs.len() {
+        let rest = &attrs[offset..];
+        if rest.len() < NLA_HDRLEN {
+            return Err(RuntimeError::Protocol("truncated netlink attribute header"));
+        }
+        let nla_len = usize::from(u16::from_ne_bytes([rest[0], rest[1]]));
+        let nla_type = u16::from_ne_bytes([rest[2], rest[3]]) & NLA_TYPE_MASK;
+        if nla_len < NLA_HDRLEN || nla_len > rest.len() {
+            return Err(RuntimeError::Protocol("malformed netlink attribute length"));
+        }
+        let value = &rest[NLA_HDRLEN..nla_len];
+        if visitor(nla_type, value)? {
+            return Ok(true);
+        }
+        let step = align4(nla_len)?;
+        offset = offset.saturating_add(step);
+    }
+    Ok(false)
+}
+
+fn nfproto_name(family: u8) -> Option<&'static str> {
+    match family {
+        1 => Some("inet"),
+        2 => Some("ip"),
+        3 => Some("arp"),
+        7 => Some("bridge"),
+        10 => Some("ip6"),
+        _ => None,
+    }
+}
+
+fn parse_nft_tables_frame(
+    frame: &[u8],
+    targets: &[(&str, &str)],
+    matched: &mut [bool],
+) -> Result<NetlinkControl, RuntimeError> {
+    let (control, _) = parse_nlmsg_batch(frame, NFT_MSG_NEWTABLE, |payload| {
+        if payload.len() < NFGENMSG_LEN {
+            return Err(RuntimeError::Protocol("truncated nft nfgenmsg"));
+        }
+        let family = nfproto_name(payload[0]);
+        let mut table_name: Option<&str> = None;
+        walk_nlattrs(&payload[NFGENMSG_LEN..], |attr_type, value| {
+            if attr_type == NFTA_TABLE_NAME {
+                let raw = std::str::from_utf8(value)
+                    .map_err(|_| RuntimeError::Protocol("non-utf8 nft table name"))?
+                    .trim_end_matches('\0');
+                if raw.is_empty() || raw.contains('\0') {
+                    return Err(RuntimeError::Protocol("invalid nft table name"));
+                }
+                table_name = Some(raw);
+            }
+            Ok(false)
+        })?;
+        let table_name =
+            table_name.ok_or(RuntimeError::Protocol("missing nft table name attribute"))?;
+        if let Some(family_name) = family {
+            for (idx, &(target_family, target_table)) in targets.iter().enumerate() {
+                if target_family == family_name && target_table == table_name {
+                    matched[idx] = true;
+                }
+            }
+        }
+        Ok(false)
+    })?;
+    Ok(control)
+}
+
+fn parse_conntrack_frame(
+    frame: &[u8],
+    targets: &[Ipv4Addr],
+) -> Result<(NetlinkControl, bool), RuntimeError> {
+    parse_nlmsg_batch(frame, IPCTNL_MSG_CT_NEW, |payload| {
+        if payload.len() < NFGENMSG_LEN {
+            return Err(RuntimeError::Protocol("truncated conntrack nfgenmsg"));
+        }
+        let mut found = false;
+        walk_nlattrs(&payload[NFGENMSG_LEN..], |top_type, top_value| {
+            if top_type == CTA_TUPLE_ORIG || top_type == CTA_TUPLE_REPLY {
+                let hit = walk_nlattrs(top_value, |tuple_type, tuple_value| {
+                    if tuple_type == CTA_TUPLE_IP {
+                        return walk_nlattrs(tuple_value, |ip_type, ip_value| {
+                            if ip_type == CTA_IP_V4_SRC || ip_type == CTA_IP_V4_DST {
+                                let octets: [u8; 4] = ip_value.try_into().map_err(|_| {
+                                    RuntimeError::Protocol("invalid conntrack ipv4 attr")
+                                })?;
+                                let addr = Ipv4Addr::from(octets);
+                                if targets.contains(&addr) {
+                                    return Ok(true);
+                                }
+                            }
+                            Ok(false)
+                        });
+                    }
+                    Ok(false)
+                })?;
+                if hit {
+                    found = true;
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })?;
+        Ok(found)
+    })
+}
+
+fn disable_netns_interface_ipv6(netns_id: &str, iface: &str) -> Result<(), RuntimeError> {
+    let netns_path = format!("/run/netns/{netns_id}");
+    let sysctl_path = format!("/proc/sys/net/ipv6/conf/{iface}/disable_ipv6");
+    let netns_file = std::fs::File::open(&netns_path)?;
+    let handle = std::thread::Builder::new()
+        .name("netns-ipv6-disable".to_owned())
+        .spawn(move || -> Result<(), RuntimeError> {
+            use rustix::fd::AsFd as _;
+            rustix::thread::move_into_link_name_space(
+                netns_file.as_fd(),
+                Some(rustix::thread::LinkNameSpaceType::Network),
+            )
+            .map_err(std::io::Error::from)?;
+            match std::fs::write(&sysctl_path, b"1\n") {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(err) => return Err(RuntimeError::Io(err)),
+            }
+            let readback = std::fs::read_to_string(&sysctl_path)?;
+            if readback.trim() != "1" {
+                return Err(RuntimeError::Protocol(
+                    "failed to verify disable_ipv6=1 inside network namespace",
+                ));
+            }
+            Ok(())
+        })?;
+    handle
+        .join()
+        .map_err(|_| RuntimeError::Protocol("netns disable_ipv6 worker panicked"))?
+}
+
+fn netlink_netfilter_dump(
+    request: &[u8; 20],
+    recv_buf_size: Option<usize>,
+    mut on_frame: impl FnMut(&[u8]) -> Result<NetlinkControl, RuntimeError>,
+) -> Result<(), RuntimeError> {
+    let sock = rustix::net::socket_with(
+        rustix::net::AddressFamily::NETLINK,
+        rustix::net::SocketType::RAW,
+        rustix::net::SocketFlags::CLOEXEC,
+        Some(rustix::net::netlink::NETFILTER),
+    )
+    .map_err(std::io::Error::from)?;
+    if let Some(size) = recv_buf_size {
+        let _ = rustix::net::sockopt::set_socket_recv_buffer_size(&sock, size);
+    }
+    rustix::net::sockopt::set_socket_timeout(
+        &sock,
+        rustix::net::sockopt::Timeout::Recv,
+        Some(Duration::from_secs(5)),
+    )
+    .map_err(std::io::Error::from)?;
+    rustix::net::bind(&sock, &rustix::net::netlink::SocketAddrNetlink::new(0, 0))
+        .map_err(std::io::Error::from)?;
+    let sent = loop {
+        match rustix::net::send(&sock, request, rustix::net::SendFlags::empty()) {
+            Ok(sent) => break sent,
+            Err(rustix::io::Errno::INTR) => {}
+            Err(err) => return Err(std::io::Error::from(err).into()),
+        }
+    };
+    if sent != request.len() {
+        return Err(RuntimeError::Protocol("short netlink request send"));
+    }
+    let mut buf = vec![0u8; 32 * 1024];
+    loop {
+        let (read_len, wire_len) =
+            match rustix::net::recv(&sock, &mut buf, rustix::net::RecvFlags::TRUNC) {
+                Ok(lengths) => lengths,
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(err) => return Err(std::io::Error::from(err).into()),
+            };
+        if read_len == 0 || wire_len > buf.len() {
+            return Err(RuntimeError::Protocol("netlink recv truncated or empty"));
+        }
+        match on_frame(&buf[..read_len])? {
+            NetlinkControl::Continue => {}
+            NetlinkControl::Done => return Ok(()),
+        }
+    }
+}
+
+fn present_root_tables_netlink<'a>(
+    targets: &[(&'a str, &'a str)],
+) -> Result<Vec<(&'a str, &'a str)>, RuntimeError> {
+    let request = build_nfnetlink_dump_request(NFT_MSG_GETTABLE, 0, 1);
+    let mut matched = vec![false; targets.len()];
+    netlink_netfilter_dump(&request, None, |frame| {
+        parse_nft_tables_frame(frame, targets, &mut matched)
+    })?;
+    Ok(targets
+        .iter()
+        .copied()
+        .zip(matched)
+        .filter_map(|(target, hit)| hit.then_some(target))
+        .collect())
+}
+
+fn netlink_conntrack_contains_any(targets: &[Ipv4Addr]) -> Result<bool, RuntimeError> {
+    let request = build_nfnetlink_dump_request(IPCTNL_MSG_CT_GET, 2, 1);
+    let mut found = false;
+    netlink_netfilter_dump(&request, Some(1 << 20), |frame| {
+        let (control, hit) = parse_conntrack_frame(frame, targets)?;
+        if hit {
+            found = true;
+        }
+        Ok(control)
+    })?;
+    Ok(found)
+}
+
+fn is_safe_sysfs_net_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.is_ascii()
+        && !name.contains('/')
+        && !name.contains('.')
+        && !name.contains('\0')
+}
+
 fn root_link_exists(name: &str) -> Result<bool, RuntimeError> {
+    if is_safe_sysfs_net_name(name) && std::path::Path::new("/sys/class/net").is_dir() {
+        match fs::symlink_metadata(std::path::Path::new("/sys/class/net").join(name)) {
+            Ok(_) => return Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(_) => {}
+        }
+    }
     let bytes = output("list root links", "/usr/bin/ip", &["-j", "link", "show"])?;
     let links: Value = serde_json::from_slice(&bytes)?;
     Ok(links
@@ -496,6 +846,9 @@ fn root_link_exists(name: &str) -> Result<bool, RuntimeError> {
 fn present_root_tables<'a>(
     targets: &[(&'a str, &'a str)],
 ) -> Result<Vec<(&'a str, &'a str)>, RuntimeError> {
+    if let Ok(found) = present_root_tables_netlink(targets) {
+        return Ok(found);
+    }
     let bytes = output(
         "list root nft tables",
         "/usr/sbin/nft",
@@ -806,6 +1159,35 @@ fn require_empty_conntrack_pool(
     Ok(())
 }
 
+fn conntrack_text_contains_any(flows: &[u8], targets: &[Ipv4Addr]) -> Result<bool, RuntimeError> {
+    let text = std::str::from_utf8(flows)
+        .map_err(|_| RuntimeError::Protocol("conntrack inventory encoding"))?;
+    let mut found = false;
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let mut addresses = 0;
+        for token in line.split_whitespace() {
+            if let Some(address) = token
+                .strip_prefix("src=")
+                .or_else(|| token.strip_prefix("dst="))
+            {
+                let address = address
+                    .parse::<Ipv4Addr>()
+                    .map_err(|_| RuntimeError::Protocol("conntrack IPv4 tuple"))?;
+                if targets.contains(&address) {
+                    found = true;
+                }
+                addresses += 1;
+            }
+        }
+        if addresses != 4 {
+            return Err(RuntimeError::Protocol(
+                "conntrack original/reply tuple missing",
+            ));
+        }
+    }
+    Ok(found)
+}
+
 impl Runtime {
     /// Validate an explicitly enabled deployment before accepting any reusable
     /// position. Inventories are read-only and unknown output fails closed.
@@ -874,12 +1256,26 @@ impl Runtime {
 
     pub(crate) fn require_retired_conntrack_absent(&self, id: &str) -> Result<(), RuntimeError> {
         let plan = self.uplink_plan(id)?;
-        for (field, address) in conntrack_filters(&plan) {
-            if !conntrack_matching(field, &address)?.is_empty() {
+        let targets = [plan.root_address, plan.namespace_address];
+        match netlink_conntrack_contains_any(&targets) {
+            Ok(true) => {
                 return Err(RuntimeError::IdentityMismatch(
                     "retired physical address still has conntrack state",
                 ));
             }
+            Ok(false) => return Ok(()),
+            Err(_) => {}
+        }
+        crate::linux::check_trusted_path(std::path::Path::new("/usr/sbin/conntrack"))?;
+        let flows = output(
+            "observe retired conntrack",
+            "/usr/sbin/conntrack",
+            &conntrack_dump_args(None),
+        )?;
+        if conntrack_text_contains_any(&flows, &targets)? {
+            return Err(RuntimeError::IdentityMismatch(
+                "retired physical address still has conntrack state",
+            ));
         }
         Ok(())
     }
@@ -1312,6 +1708,15 @@ impl Runtime {
             "raise root uplink",
             &["link", "set", &plan.root_interface, "up"],
         )?;
+        let disable_ipv6_path = format!(
+            "/proc/sys/net/ipv6/conf/{}/disable_ipv6",
+            plan.root_interface
+        );
+        if let Err(err) = std::fs::write(&disable_ipv6_path, b"1\n")
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(RuntimeError::Io(err));
+        }
         self.run_ip(
             "assign namespace uplink address",
             &[
@@ -1339,6 +1744,7 @@ impl Runtime {
                 "up",
             ],
         )?;
+        disable_netns_interface_ipv6(id, "uplink0")?;
         self.run_ip(
             "route namespace egress",
             &[
@@ -1638,6 +2044,8 @@ mod tests {
         let script = plan.root_firewall_script();
         let mut expected = format!(
             "add table inet {filter}\n\
+             add chain inet {filter} prerouting {{ type filter hook prerouting priority -150; policy accept; }}\n\
+             add rule inet {filter} prerouting iifname \"{iface}\" fib daddr type local drop\n\
              add chain inet {filter} input {{ type filter hook input priority -10; policy accept; }}\n\
              add chain inet {filter} forward {{ type filter hook forward priority -10; policy accept; }}\n\
              add rule inet {filter} input iifname \"{iface}\" drop\n\
@@ -1859,8 +2267,15 @@ mod tests {
             .unwrap()
             .ino();
         write_new_record(
-            &claim.join("network.json"),
-            &serde_json::json!({"resource_id": id, "namespace_inode": inode}),
+            &claim.join("record.json"),
+            &serde_json::json!({
+                "resource_id": id,
+                "pid": i32::MAX as u32,
+                "start_time_ticks": 1,
+                "boot_id": "01234567-89ab-cdef-0123-456789abcdef",
+                "launch_cpu_domain": [0],
+                "network": {"resource_id": id, "namespace_inode": inode}
+            }),
         )
         .unwrap();
         let guard = EgressPolicy::DenyAll.guest_guard_script(&[]).unwrap();
@@ -2222,8 +2637,15 @@ mod tests {
             .unwrap()
             .ino();
         write_new_record(
-            &partial_claim.join("network.json"),
-            &serde_json::json!({"resource_id": partial_id, "namespace_inode": partial_inode}),
+            &partial_claim.join("record.json"),
+            &serde_json::json!({
+                "resource_id": partial_id,
+                "pid": i32::MAX as u32,
+                "start_time_ticks": 1,
+                "boot_id": "01234567-89ab-cdef-0123-456789abcdef",
+                "launch_cpu_domain": [0],
+                "network": {"resource_id": partial_id, "namespace_inode": partial_inode}
+            }),
         )
         .unwrap();
         run_nft_in_namespace(
@@ -2292,5 +2714,237 @@ mod tests {
                 .uplink_resources_absent(&partial_id)
                 .unwrap()
         );
+    }
+
+    fn push_nlmsg(out: &mut Vec<u8>, msg_type: u16, flags: u16, seq: u32, payload: &[u8]) {
+        let len = NLMSG_HDRLEN + payload.len();
+        let aligned = align4(len).unwrap();
+        out.extend_from_slice(&u32::try_from(len).unwrap().to_ne_bytes());
+        out.extend_from_slice(&msg_type.to_ne_bytes());
+        out.extend_from_slice(&flags.to_ne_bytes());
+        out.extend_from_slice(&seq.to_ne_bytes());
+        out.extend_from_slice(&0u32.to_ne_bytes());
+        out.extend_from_slice(payload);
+        out.resize(out.len() + (aligned - len), 0);
+    }
+
+    fn push_nlattr(out: &mut Vec<u8>, attr_type: u16, payload: &[u8]) {
+        let len = NLA_HDRLEN + payload.len();
+        let aligned = align4(len).unwrap();
+        out.extend_from_slice(&u16::try_from(len).unwrap().to_ne_bytes());
+        out.extend_from_slice(&attr_type.to_ne_bytes());
+        out.extend_from_slice(payload);
+        out.resize(out.len() + (aligned - len), 0);
+    }
+
+    fn build_nft_newtable_msg(family: u8, name: &[u8]) -> Vec<u8> {
+        let mut payload = vec![family, 0, 0, 0];
+        push_nlattr(&mut payload, NFTA_TABLE_NAME, name);
+        let mut msg = Vec::new();
+        push_nlmsg(&mut msg, NFT_MSG_NEWTABLE, 0, 1, &payload);
+        msg
+    }
+
+    fn build_conntrack_new_msg(
+        orig: Option<(Ipv4Addr, Ipv4Addr)>,
+        reply: Option<(Ipv4Addr, Ipv4Addr)>,
+    ) -> Vec<u8> {
+        let mut payload = vec![2, 0, 0, 0]; // AF_INET
+        for (tuple_attr, pair) in [(CTA_TUPLE_ORIG, orig), (CTA_TUPLE_REPLY, reply)] {
+            if let Some((src, dst)) = pair {
+                let mut ip_attrs = Vec::new();
+                push_nlattr(&mut ip_attrs, CTA_IP_V4_SRC, &src.octets());
+                push_nlattr(&mut ip_attrs, CTA_IP_V4_DST, &dst.octets());
+                let mut tuple_attrs = Vec::new();
+                push_nlattr(&mut tuple_attrs, CTA_TUPLE_IP | 0x8000, &ip_attrs);
+                push_nlattr(&mut payload, tuple_attr | 0x8000, &tuple_attrs);
+            }
+        }
+        let mut msg = Vec::new();
+        push_nlmsg(&mut msg, IPCTNL_MSG_CT_NEW, 0, 1, &payload);
+        msg
+    }
+
+    #[test]
+    fn sysfs_net_name_validator_rejects_traversal_and_special_names() {
+        assert!(is_safe_sysfs_net_name("sp012345000000"));
+        assert!(is_safe_sysfs_net_name("lo"));
+        assert!(!is_safe_sysfs_net_name(""));
+        assert!(!is_safe_sysfs_net_name("."));
+        assert!(!is_safe_sysfs_net_name(".."));
+        assert!(!is_safe_sysfs_net_name("a/b"));
+        assert!(!is_safe_sysfs_net_name("/lo"));
+        assert!(!is_safe_sysfs_net_name("eth0.10"));
+        assert!(!is_safe_sysfs_net_name("sp\0bad"));
+        assert!(!is_safe_sysfs_net_name("sp\u{00e9}"));
+    }
+
+    #[test]
+    fn netlink_request_builder_encodes_nfnetlink_dump_headers() {
+        let nft_req = build_nfnetlink_dump_request(NFT_MSG_GETTABLE, 0, 1);
+        assert_eq!(u32::from_ne_bytes(nft_req[0..4].try_into().unwrap()), 20);
+        assert_eq!(
+            u16::from_ne_bytes(nft_req[4..6].try_into().unwrap()),
+            (10 << 8) | 1
+        );
+        assert_eq!(
+            u16::from_ne_bytes(nft_req[6..8].try_into().unwrap()),
+            0x0301
+        );
+        assert_eq!(nft_req[16], 0);
+        assert_eq!(nft_req[17], 0);
+        assert_eq!(u16::from_ne_bytes(nft_req[18..20].try_into().unwrap()), 0);
+
+        let ct_req = build_nfnetlink_dump_request(IPCTNL_MSG_CT_GET, 2, 1);
+        assert_eq!(u32::from_ne_bytes(ct_req[0..4].try_into().unwrap()), 20);
+        assert_eq!(
+            u16::from_ne_bytes(ct_req[4..6].try_into().unwrap()),
+            (1 << 8) | 1
+        );
+        assert_eq!(u16::from_ne_bytes(ct_req[6..8].try_into().unwrap()), 0x0301);
+        assert_eq!(ct_req[16], 2);
+        assert_eq!(ct_req[17], 0);
+        assert_eq!(u16::from_ne_bytes(ct_req[18..20].try_into().unwrap()), 0);
+    }
+
+    #[test]
+    fn netlink_nft_gettable_parser_matches_targets_and_rejects_errors() {
+        let targets = [
+            ("inet", "spf0123456789abcdef000001"),
+            ("ip", "spn0123456789abcdef000001"),
+        ];
+        let mut frame1 = Vec::new();
+        // Unrelated table and wrong-family same-name table must not match.
+        frame1.extend_from_slice(&build_nft_newtable_msg(1, b"other\0"));
+        frame1.extend_from_slice(&build_nft_newtable_msg(2, b"spf0123456789abcdef000001\0"));
+        frame1.extend_from_slice(&build_nft_newtable_msg(10, b"ip6_only\0"));
+        frame1.extend_from_slice(&build_nft_newtable_msg(5, b"netdev_ignored\0"));
+        frame1.extend_from_slice(&build_nft_newtable_msg(1, b"spf0123456789abcdef000001\0"));
+
+        let mut matched = [false; 2];
+        assert_eq!(
+            parse_nft_tables_frame(&frame1, &targets, &mut matched).unwrap(),
+            NetlinkControl::Continue
+        );
+        assert_eq!(matched, [true, false]);
+
+        let mut frame2 = Vec::new();
+        // Zero NLMSG_ERROR ACK should be ignored before matching and NLMSG_DONE.
+        push_nlmsg(&mut frame2, NLMSG_ERROR, 0, 1, &0i32.to_ne_bytes());
+        frame2.extend_from_slice(&build_nft_newtable_msg(2, b"spn0123456789abcdef000001\0"));
+        push_nlmsg(&mut frame2, NLMSG_DONE, 0, 1, &0i32.to_ne_bytes());
+
+        assert_eq!(
+            parse_nft_tables_frame(&frame2, &targets, &mut matched).unwrap(),
+            NetlinkControl::Done
+        );
+        assert_eq!(matched, [true, true]);
+
+        // Non-zero NLMSG_ERROR fails closed.
+        let mut err_frame = Vec::new();
+        push_nlmsg(&mut err_frame, NLMSG_ERROR, 0, 1, &(-1i32).to_ne_bytes());
+        assert!(parse_nft_tables_frame(&err_frame, &targets, &mut [false; 2]).is_err());
+
+        // Non-zero NLMSG_DONE error fails closed.
+        let mut done_err = Vec::new();
+        push_nlmsg(&mut done_err, NLMSG_DONE, 0, 1, &(-12i32).to_ne_bytes());
+        assert!(parse_nft_tables_frame(&done_err, &targets, &mut [false; 2]).is_err());
+
+        // Interrupted dump fails closed.
+        let mut intr_frame = Vec::new();
+        push_nlmsg(&mut intr_frame, NLMSG_DONE, NLM_F_DUMP_INTR, 1, &[]);
+        assert!(parse_nft_tables_frame(&intr_frame, &targets, &mut [false; 2]).is_err());
+
+        // Truncated frames and invalid table names fail closed.
+        assert!(parse_nft_tables_frame(&[], &targets, &mut [false; 2]).is_err());
+        assert!(parse_nft_tables_frame(&frame1[..12], &targets, &mut [false; 2]).is_err());
+        let bad_utf8 = build_nft_newtable_msg(1, &[0xff, 0xfe, 0]);
+        assert!(parse_nft_tables_frame(&bad_utf8, &targets, &mut [false; 2]).is_err());
+        let mut missing_name = Vec::new();
+        push_nlmsg(&mut missing_name, NFT_MSG_NEWTABLE, 0, 1, &[1, 0, 0, 0]);
+        assert!(parse_nft_tables_frame(&missing_name, &targets, &mut [false; 2]).is_err());
+    }
+
+    #[test]
+    fn netlink_conntrack_parser_detects_all_four_tuple_positions_and_errors() {
+        let root = Ipv4Addr::new(100, 64, 0, 5);
+        let ns = Ipv4Addr::new(100, 64, 0, 6);
+        let other_a = Ipv4Addr::new(192, 0, 2, 10);
+        let other_b = Ipv4Addr::new(198, 51, 100, 20);
+        let targets = [root, ns];
+
+        for (orig, reply) in [
+            (Some((ns, other_b)), Some((other_b, other_a))),
+            (Some((other_a, ns)), Some((other_b, other_a))),
+            (Some((other_a, other_b)), Some((root, other_a))),
+            (Some((other_a, other_b)), Some((other_b, root))),
+        ] {
+            let mut frame = build_conntrack_new_msg(orig, reply);
+            push_nlmsg(&mut frame, NLMSG_DONE, 0, 1, &[]);
+            assert_eq!(
+                parse_conntrack_frame(&frame, &targets).unwrap(),
+                (NetlinkControl::Done, true)
+            );
+        }
+
+        // Unrelated entries + NLMSG_DONE return false.
+        let mut absent = build_conntrack_new_msg(
+            Some((other_a, other_b)),
+            Some((other_b, Ipv4Addr::new(203, 0, 113, 1))),
+        );
+        push_nlmsg(&mut absent, NLMSG_DONE, 0, 1, &0i32.to_ne_bytes());
+        assert_eq!(
+            parse_conntrack_frame(&absent, &targets).unwrap(),
+            (NetlinkControl::Done, false)
+        );
+
+        // Multi-packet frame without NLMSG_DONE returns Continue.
+        let partial = build_conntrack_new_msg(Some((other_a, other_b)), Some((other_b, other_a)));
+        assert_eq!(
+            parse_conntrack_frame(&partial, &targets).unwrap(),
+            (NetlinkControl::Continue, false)
+        );
+
+        // Truncated frame, malformed IPv4 attr, and non-zero NLMSG_ERROR fail closed.
+        assert!(parse_conntrack_frame(&absent[..10], &targets).is_err());
+        let mut err_frame = Vec::new();
+        push_nlmsg(&mut err_frame, NLMSG_ERROR, 0, 1, &(-1i32).to_ne_bytes());
+        assert!(parse_conntrack_frame(&err_frame, &targets).is_err());
+
+        let mut bad_ip = Vec::new();
+        push_nlattr(&mut bad_ip, CTA_IP_V4_SRC, &[100, 64, 0]);
+        let mut bad_tuple = Vec::new();
+        push_nlattr(&mut bad_tuple, CTA_TUPLE_IP | 0x8000, &bad_ip);
+        let mut bad_payload = vec![2, 0, 0, 0];
+        push_nlattr(&mut bad_payload, CTA_TUPLE_ORIG | 0x8000, &bad_tuple);
+        let mut bad_msg = Vec::new();
+        push_nlmsg(&mut bad_msg, IPCTNL_MSG_CT_NEW, 0, 1, &bad_payload);
+        assert!(parse_conntrack_frame(&bad_msg, &targets).is_err());
+    }
+
+    #[test]
+    fn conntrack_text_contains_any_checks_all_tuple_positions_and_fails_closed() {
+        let targets = [Ipv4Addr::new(100, 64, 0, 5), Ipv4Addr::new(100, 64, 0, 6)];
+        for line in [
+            b"tcp 6 10 ESTABLISHED src=100.64.0.6 dst=8.8.8.8 sport=1000 dport=443 src=8.8.8.8 dst=192.0.2.1 sport=443 dport=1000 [ASSURED]\n".as_slice(),
+            b"tcp 6 10 ESTABLISHED src=8.8.8.8 dst=100.64.0.6 sport=1000 dport=443 src=192.0.2.1 dst=8.8.8.8 sport=443 dport=1000 [ASSURED]\n".as_slice(),
+            b"tcp 6 10 ESTABLISHED src=8.8.8.8 dst=1.1.1.1 sport=1000 dport=443 src=100.64.0.5 dst=8.8.8.8 sport=443 dport=1000 [ASSURED]\n".as_slice(),
+            b"tcp 6 10 ESTABLISHED src=8.8.8.8 dst=1.1.1.1 sport=1000 dport=443 src=1.1.1.1 dst=100.64.0.5 sport=443 dport=1000 [ASSURED]\n".as_slice(),
+        ] {
+            assert!(conntrack_text_contains_any(line, &targets).unwrap());
+        }
+
+        let unrelated = b"tcp 6 10 ESTABLISHED src=192.0.2.1 dst=8.8.8.8 sport=1000 dport=443 src=8.8.8.8 dst=192.0.2.2 sport=443 dport=1000 [ASSURED]\n";
+        assert!(!conntrack_text_contains_any(unrelated, &targets).unwrap());
+        assert!(!conntrack_text_contains_any(b"", &targets).unwrap());
+        assert!(!conntrack_text_contains_any(b"  \n\n", &targets).unwrap());
+
+        assert!(conntrack_text_contains_any(&[0xff, 0xfe], &targets).is_err());
+        assert!(conntrack_text_contains_any(b"invalid line\n", &targets).is_err());
+        assert!(
+            conntrack_text_contains_any(b"src=bad dst=1.1.1.1 src=1.1.1.1 dst=2.2.2.2\n", &targets)
+                .is_err()
+        );
+        assert!(conntrack_text_contains_any(b"src=100.64.0.6 dst=1.1.1.1\n", &targets).is_err());
     }
 }

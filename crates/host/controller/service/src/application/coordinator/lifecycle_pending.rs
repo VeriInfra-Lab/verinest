@@ -11,11 +11,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         &self,
         node: &NodeIdentity,
     ) -> Result<Vec<AcceptedLifecycleIntent>, JournalError> {
-        self.inner
-            .lock()
-            .map_err(|_| JournalError::ControllerBusy)?
-            .journal
-            .lifecycle_pending_renewals(node)
+        self.readers.lifecycle_pending_renewals(node)
     }
 
     /// Resume only an original full renewal already saved by the receiver.
@@ -27,10 +23,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         node: &NodeIdentity,
     ) -> Result<(crate::LifecycleWorkState, i64), ApplicationError> {
         let context = self
-            .inner
-            .lock()
-            .map_err(|_| ApplicationError::Busy)?
-            .journal
+            .readers
             .recorded_lifecycle_context(intent, node)
             .map_err(map_journal)?;
         self.apply_lifecycle_renew(intent, &context)
@@ -44,13 +37,11 @@ impl<H: ControllerHost> ControllerApplication<H> {
         intent: &AcceptedLifecycleIntent,
         node: &NodeIdentity,
     ) -> Result<crate::LifecycleWorkState, ApplicationError> {
-        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
-        let context = inner
-            .journal
+        let context = self
+            .readers
             .recorded_lifecycle_context(intent, node)
             .map_err(map_journal)?;
-        inner
-            .journal
+        self.readers
             .lifecycle_work_state(intent, &context)
             .map_err(map_journal)
     }
@@ -68,13 +59,10 @@ impl<H: ControllerHost> ControllerApplication<H> {
         compute: ComputeLimits,
         verification: Option<&CandidateVerification>,
     ) -> Result<crate::LifecycleWorkState, ApplicationError> {
-        let context = {
-            let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
-            inner
-                .journal
-                .recorded_lifecycle_context(intent, node)
-                .map_err(map_journal)?
-        };
+        let context = self
+            .readers
+            .recorded_lifecycle_context(intent, node)
+            .map_err(map_journal)?;
         self.advance_lifecycle_create_with_verification(
             intent,
             &context,
@@ -94,16 +82,28 @@ impl<H: ControllerHost> ControllerApplication<H> {
         &self,
         node: &NodeIdentity,
     ) -> Result<Vec<AcceptedLifecycleIntent>, JournalError> {
-        let inner = self
-            .inner
+        let mut pending = self.readers.lifecycle_pending_creates(node)?;
+        let runtime = self
+            .runtime
             .lock()
             .map_err(|_| JournalError::ControllerBusy)?;
-        let mut pending = inner.journal.lifecycle_pending_creates(node)?;
         pending.retain(|intent| {
-            !inner
+            !runtime
                 .active_sessions
                 .contains(intent.request.binding.session.as_protocol_id().as_str())
         });
         Ok(pending)
+    }
+
+    /// Read-only lookup of the lifecycle session ID mapped to `sandbox`, if any,
+    /// used to wake targeted long-poll observers immediately when a native
+    /// workflow advances (`PublishRunning`, `PublishPaused`, `PublishDestroyed`).
+    /// # Errors
+    /// Poisoned lock or corrupt inbox authority fails closed.
+    pub fn lifecycle_session_for_sandbox(
+        &self,
+        sandbox: sandbox_controller_core::SandboxId,
+    ) -> Result<Option<String>, JournalError> {
+        self.readers.lifecycle_session_for_sandbox(sandbox)
     }
 }

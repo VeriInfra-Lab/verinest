@@ -201,6 +201,66 @@ pub(in crate::controller) fn withdraw_for_resume(
     Ok(())
 }
 
+pub(in crate::controller) enum RegisterInTxOutcome {
+    Inserted,
+    Idempotent,
+    NeedsPoison,
+}
+
+pub(in crate::controller) fn register_in_tx(
+    tx: &WorldTransaction<'_>,
+    namespace: &str,
+    sandbox: core::SandboxId,
+    generation: core::Generation,
+    digest: [u8; 32],
+) -> Result<RegisterInTxOutcome, JournalError> {
+    require_healthy(tx)?;
+    let world = tx.world();
+    let record = world
+        .sandbox_record(sandbox)
+        .ok_or(JournalError::Conflict)?;
+    let original = checkpoint::original_binding(&world, sandbox)?.ok_or(JournalError::Conflict)?;
+    if record.terminal
+        || !matches!(record.phase, core::Phase::Starting | core::Phase::Running)
+        || record.generation != generation
+        || original.generation != generation
+    {
+        return Err(JournalError::Conflict);
+    }
+    let public = identity::sandbox_id(namespace, sandbox)?;
+    let existing: Option<(String, String)> = tx
+        .query_row(
+            "SELECT sandbox_id,generation FROM controller_data_credentials WHERE digest=?1",
+            [digest.as_slice()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((other, other_generation)) = existing {
+        if other == public.as_str() && other_generation == generation.to_string() {
+            return Ok(RegisterInTxOutcome::Idempotent);
+        }
+        return Ok(RegisterInTxOutcome::NeedsPoison);
+    }
+    let registered: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM controller_data_credentials WHERE sandbox_id=?1)",
+        [public.as_str()],
+        |row| row.get(0),
+    )?;
+    if registered {
+        return Ok(RegisterInTxOutcome::NeedsPoison);
+    }
+    let before = tx.total_changes();
+    tx.execute(
+        "INSERT INTO controller_data_credentials VALUES(?1,?2,?3)",
+        params![public.as_str(), generation.to_string(), digest.as_slice()],
+    )?;
+    let delta = tx.total_changes().saturating_sub(before);
+    tx.note_touched_sandbox(public.as_str());
+    tx.note_tracked_changes(delta);
+    tx.note_non_inbox_changes(delta);
+    Ok(RegisterInTxOutcome::Inserted)
+}
+
 impl ControllerJournal {
     /// Register one trusted token digest for the original admitted generation.
     /// The identical tuple is idempotent; another digest never replaces it.
@@ -216,46 +276,11 @@ impl ControllerJournal {
         crashes: &mut impl CrashInjector,
     ) -> Result<(), JournalError> {
         let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
-        require_healthy(&tx)?;
-        let world = tx.world();
-        let record = world
-            .sandbox_record(sandbox)
-            .ok_or(JournalError::Conflict)?;
-        let original =
-            checkpoint::original_binding(&world, sandbox)?.ok_or(JournalError::Conflict)?;
-        if record.terminal
-            || !matches!(record.phase, core::Phase::Starting | core::Phase::Running)
-            || record.generation != generation
-            || original.generation != generation
-        {
-            return Err(JournalError::Conflict);
+        match register_in_tx(&tx, &self.namespace, sandbox, generation, digest)? {
+            RegisterInTxOutcome::Idempotent => return Ok(()),
+            RegisterInTxOutcome::NeedsPoison => return poison(tx, crashes),
+            RegisterInTxOutcome::Inserted => {}
         }
-        let public = identity::sandbox_id(&self.namespace, sandbox)?;
-        let existing: Option<(String, String)> = tx
-            .query_row(
-                "SELECT sandbox_id,generation FROM controller_data_credentials WHERE digest=?1",
-                [digest.as_slice()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        if let Some((other, other_generation)) = existing {
-            if other == public.as_str() && other_generation == generation.to_string() {
-                return Ok(());
-            }
-            return poison(tx, crashes);
-        }
-        let registered: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM controller_data_credentials WHERE sandbox_id=?1)",
-            [public.as_str()],
-            |row| row.get(0),
-        )?;
-        if registered {
-            return poison(tx, crashes);
-        }
-        tx.execute(
-            "INSERT INTO controller_data_credentials VALUES(?1,?2,?3)",
-            params![public.as_str(), generation.to_string(), digest.as_slice()],
-        )?;
         crashes.hit(CrashPoint::BeforeCommit)?;
         tx.commit()?;
         crashes.hit(CrashPoint::AfterCommit)

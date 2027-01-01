@@ -21,8 +21,6 @@ pub mod lifecycle_renewal;
 pub use application::BuildWindow;
 #[cfg(feature = "durable")]
 mod controller;
-#[cfg(feature = "durable")]
-mod dispatch;
 mod host_contract;
 #[cfg(feature = "durable")]
 mod journal;
@@ -39,10 +37,6 @@ pub use host_contract::{
     HostEvidence, HostSaveBacking, HostSlotContext, RunningIdlePolicy, WorkerTransportError,
 };
 
-// Original inbox remains only while its assertions move to the current path.
-// It must not inherit the serving format from the shared compatibility report.
-pub const INTERNAL_INBOX_FORMAT_VERSION: i64 = 16;
-
 // Only the current fully initialized lifecycle store may serve requests.
 #[cfg(feature = "durable")]
 pub(crate) const LIFECYCLE_STORE_FORMAT_VERSION: i64 =
@@ -52,13 +46,12 @@ pub(crate) const LIFECYCLE_STORE_FORMAT_VERSION: i64 =
 pub use controller::{
     BuildAnchor, BuildRetryConfig, CapacityConfig, CheckpointInfo, CheckpointProgress,
     ControllerJournal, CreateAdmission, CreateReadiness, CreateReadinessPending,
-    HostReleaseWitness, InternalAdmission, InternalAudit, InternalAuditOperation,
-    InternalCreateResult, InternalInboxConfig, InternalLocalBinding, InternalNativeAudit,
-    InternalRetentionLane, InternalTemplate, InternalWorkState, LifecycleAudit,
-    LifecycleAuditOperation, LifecycleCreateObservation, LifecycleInboxConfig, LifecycleReadyBasis,
-    LifecycleReadyObservation, LifecycleRetentionLane, LifecycleWorkState, Lifetime,
-    MaintenanceConfig, MaterialRetirementQuestion, NativeCreateSnapshot, PromoteBindingMetadata,
-    RetirementCandidate, SourceWork, SourceWorkRecord,
+    HostReleaseWitness, InternalAdmission, InternalLocalBinding, InternalNativeAudit,
+    InternalTemplate, LifecycleAudit, LifecycleAuditOperation, LifecycleCreateObservation,
+    LifecycleInboxConfig, LifecycleReadyBasis, LifecycleReadyObservation, LifecycleRetentionLane,
+    LifecycleWorkState, Lifetime, MaintenanceConfig, MaterialRetirementQuestion,
+    NativeCreateSnapshot, PromoteBindingMetadata, RetirementCandidate, SourceWork,
+    SourceWorkRecord, permits_parent_material_retirement_with_fork_pins,
 };
 
 #[cfg(all(feature = "durable", unix))]
@@ -70,17 +63,9 @@ pub use controller::{
     HostCheckpointMaterialStatus,
 };
 #[cfg(feature = "durable")]
-pub use dispatch::DispatchResult;
+pub use journal::{AcceptedWrite, DispatchResult, Journal};
 #[cfg(feature = "durable")]
-pub use journal::{
-    AcceptedWrite, DispatchState, Journal, RecordedReceipt, StorageSettings, StoredOperation,
-    StoredSandbox,
-};
-#[cfg(feature = "durable")]
-pub use workflow::{
-    finish_accepted_kill, finish_admitted_create, finish_admitted_create_timed,
-    finish_compensating_create, kill,
-};
+pub use workflow::{finish_accepted_kill, finish_admitted_create_timed};
 
 #[cfg(feature = "durable")]
 use rusqlite::Error as SqliteError;
@@ -162,6 +147,21 @@ impl JournalError {
                 | Self::InvalidHostEvidence
                 | Self::ObsoleteReceipt
         )
+    }
+
+    /// Returns true only for strictly transient lock contention (`SQLITE_BUSY`
+    /// or `SQLITE_LOCKED`) where a bounded retry/wait is safe. Storage
+    /// corruption, unsupported schema, conflicts, and poisoned locks return false.
+    #[must_use]
+    pub fn is_transient_busy(&self) -> bool {
+        #[cfg(feature = "durable")]
+        if let Self::Sqlite(rusqlite::Error::SqliteFailure(code, _)) = self {
+            return matches!(
+                code.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            );
+        }
+        false
     }
 }
 

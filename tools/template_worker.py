@@ -42,7 +42,7 @@ $B mount -t sysfs sysfs /sys
 if ! $B grep -q ' /dev devtmpfs ' /proc/mounts; then $B mount -t devtmpfs devtmpfs /dev; fi
 $B mkdir -p /dev/pts /dev/shm /run /tmp
 $B mount -t devpts devpts /dev/pts
-$B mount -t tmpfs -o nosuid,nodev,noexec,mode=1777,size=64m tmpfs /dev/shm
+$B mount -t tmpfs -o nosuid,nodev,noexec,mode=1777 tmpfs /dev/shm
 $B mount -t tmpfs -o mode=755 tmpfs /run
 $B mkdir -p /run/lock
 $B chmod 1777 /run/lock
@@ -80,12 +80,15 @@ exec /opt/sandproof/envd -verbose -no-cgroups
 class LogBudget:
     def __init__(self, remaining):
         self.remaining = remaining
+        self.truncated = False
         self.lock = threading.Lock()
 
     def take(self, size):
         with self.lock:
             accepted = min(size, self.remaining)
             self.remaining -= accepted
+            if accepted < size:
+                self.truncated = True
             return accepted
 
 
@@ -111,10 +114,9 @@ class Commands:
                 "elapsed_seconds": round(time.monotonic() - started, 6),
             }, separators=(",", ":")) + "\n").encode()
             accepted = self.budget.take(len(data))
-            self.log.write(data[:accepted])
-            self.log.flush()
-            if accepted < len(data):
-                raise InvalidTemplate("build log limit")
+            if accepted:
+                self.log.write(data[:accepted])
+                self.log.flush()
 
         event("started")
         try:
@@ -167,10 +169,9 @@ class Commands:
                         ready.unregister(key.fileobj)
                     else:
                         accepted = self.budget.take(len(data))
-                        self.log.write(data[:accepted])
-                        self.log.flush()
-                        if accepted < len(data):
-                            raise InvalidTemplate("build log limit")
+                        if accepted:
+                            self.log.write(data[:accepted])
+                            self.log.flush()
 
 
 def terminate(child):
@@ -220,13 +221,26 @@ def guest_path(root, name):
 
 def install_platform(root, envd, busybox, dns_servers=None, *, rust_guest=None, commands=None):
     release = guest_path(root, "/etc/os-release")
+    if not release.exists():
+        release = guest_path(root, "/usr/lib/os-release")
     if release.stat().st_size > 8192:
         raise InvalidTemplate("os-release limit")
-    os_id = next((line[3:].strip('"') for line in release.read_text().splitlines() if line.startswith("ID=")), "")
-    if os_id not in ("debian", "ubuntu"):
-        raise InvalidTemplate("only Debian/Ubuntu compatible payloads supported")
+    os_id = next(
+        (line[3:].strip().strip('"\'') for line in release.read_text().splitlines() if line.startswith("ID=")),
+        "",
+    )
+    if not os_id:
+        raise InvalidTemplate("os-release missing ID field")
     passwd = guest_path(root, "/etc/passwd")
-    if passwd.stat().st_size > MIB or not any(line.startswith("root:x:0:0:") for line in passwd.read_text().splitlines()):
+    if passwd.stat().st_size > MIB:
+        raise InvalidTemplate("passwd limit")
+    has_root = False
+    for line in passwd.read_text().splitlines():
+        fields = line.split(":")
+        if len(fields) == 7 and fields[0] == "root" and fields[2] == "0" and fields[3] == "0":
+            has_root = True
+            break
+    if not has_root:
         raise InvalidTemplate("image needs a normal root account")
     platform = guest_path(root, PLATFORM)
     if platform != root / "opt/sandproof" or platform.exists():
@@ -588,6 +602,7 @@ def build(work, source, request, profile, *, guest_boot_id, rust_guest_profile=N
         raise InvalidTemplate("build disk budget unavailable")
     work.mkdir(mode=0o700)  # exact identity is new; never reuse another job/cache
     daemon = None
+    commands = None
     state = {"state": "building", "ready": False}
     input_digest = sha256(source)
     filesystem_tools = {name: sha256(Path(name)) for name in (
@@ -704,6 +719,8 @@ def build(work, source, request, profile, *, guest_boot_id, rust_guest_profile=N
         raise
     finally:
         terminate(daemon)
+        if commands is not None and commands.budget.truncated:
+            state["log_truncated"] = True
         (work / "status.json").write_text(json.dumps(state, indent=2))
     return state
 

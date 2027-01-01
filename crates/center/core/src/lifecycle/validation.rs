@@ -206,7 +206,75 @@ impl CenterState {
             }
             index += 1;
         }
-        valid
+        valid && self.valid_fork_snapshot_pins()
+    }
+    fn valid_fork_snapshot_pins(&self) -> bool {
+        let mut seen_children = BTreeSet::new();
+        for pin in &self.fork_snapshot_pins {
+            if pin.parent_session == pin.child_session
+                || !seen_children.insert(pin.child_session.as_protocol_id().as_str())
+            {
+                return false;
+            }
+            let Some(child) = self
+                .sandboxes
+                .iter()
+                .find(|s| s.original_sandbox() == Some(pin.child_session.as_protocol_id()))
+            else {
+                return false;
+            };
+            let Some(parent) = self
+                .sandboxes
+                .iter()
+                .find(|s| s.original_sandbox() == Some(pin.parent_session.as_protocol_id()))
+            else {
+                return false;
+            };
+            let Some(child_first) = child.operations.first() else {
+                return false;
+            };
+            let Some(parent_first) = parent.operations.first() else {
+                return false;
+            };
+            if child_first.intent.request.binding.key.owner
+                != parent_first.intent.request.binding.key.owner
+            {
+                return false;
+            }
+            if matches!(
+                child.phase(),
+                super::SessionPhase::Running | super::SessionPhase::Cleaned
+            ) || child_first.create_refusal.is_some()
+                || parent.phase() == super::SessionPhase::Cleaned
+            {
+                return false;
+            }
+            let LifecycleOperation::Create {
+                fork_source: Some(src),
+                ..
+            } = &child_first.intent.request.operation
+            else {
+                return false;
+            };
+            if src.parent_session != pin.parent_session
+                || src.parent_incarnation != pin.parent_incarnation
+                || src.capture != pin.capture
+            {
+                return false;
+            }
+            let parent_has_snapshot = parent.operations.iter().any(|op| {
+                op.unloaded
+                    .as_ref()
+                    .and_then(|obs| obs.outcome.unloaded())
+                    .is_some_and(|u| {
+                        u.source_incarnation == pin.parent_incarnation && u.capture == pin.capture
+                    })
+            });
+            if !parent_has_snapshot {
+                return false;
+            }
+        }
+        true
     }
     fn valid_lifecycle_windows(&self, p: &LifecycleProfile) -> bool {
         let mut index = 0;
@@ -659,15 +727,37 @@ impl CenterState {
         let Some(accepted_at_ms) = op.acceptance_time.sampled_at_ms() else {
             return false;
         };
-        let LifecycleSubmission::Create { parameters, .. } = &op.submission else {
-            return false;
-        };
         let LifecycleOperation::Create {
             create,
             target_incarnation,
+            fork_source,
         } = &request.operation
         else {
             return false;
+        };
+        let parameters = match &op.submission {
+            LifecycleSubmission::Create { parameters, .. } => {
+                if fork_source.is_some() {
+                    return false;
+                }
+                parameters
+            }
+            LifecycleSubmission::Fork {
+                parent_session,
+                parameters,
+                ..
+            } => {
+                let Some(src) = fork_source.as_ref() else {
+                    return false;
+                };
+                if src.parent_session != *parent_session
+                    || src.parent_session == request.binding.session
+                {
+                    return false;
+                }
+                parameters
+            }
+            _ => return false,
         };
         let parameters_match = parameters.template_revision == create.template_revision
             && parameters.template_digest == create.template_digest

@@ -34,6 +34,39 @@ verinest doctor --chroot-base /var/lib/sandproof-host/capture/v
 
 当工作目录较深导致最长路径 `<chroot_base>/firecracker/vm-<16hex>-18446744073709551615/root/api.socket` 达到或超过 `108` 字节（Linux `sockaddr_un.sun_path` 上限含尾部 NUL）时，`verinest init` 会自动分配短路径别名 `/run/vn/<4-char>`（root Linux 下优先 `mount --bind`，否则使用符号链接），确保套接字路径预算静态通过。
 
+### 存储后端最佳实践：原生 NVMe XFS 与 `ext4` 回环 XFS
+
+`sandproof-host` 依赖 XFS `prjquota`（工程配额）与 `reflink` 克隆。不同底层存储拓扑的配置建议如下：
+
+1. **原生 NVMe / 块设备 XFS（推荐生产部署）**
+   直接将独立分区或 NVMe 块设备格式化为 XFS 并带 `prjquota` 挂载，可获得单层页缓存、原生 `reflink` 克隆与最低 `fsync` 延迟：
+
+   ```sh
+   sudo mkfs.xfs /dev/nvme0n1p1
+   sudo mkdir -p /var/lib/verinest
+   sudo mount -o prjquota /dev/nvme0n1p1 /var/lib/verinest
+   ```
+
+2. **`ext4` 宿主机上的回环（Loopback）XFS（必须开启 `losetup --direct-io=on`）**
+   若宿主机根文件系统为 `ext4` 等非 XFS 文件系统、需通过磁盘镜像挂载回环 XFS，创建或关联 `/dev/loopN` 时**必须开启 `--direct-io=on`** 并带 `-o prjquota` 挂载 XFS。否则 loop 设备会经过“XFS 页缓存 + 底层 `ext4` 页缓存”双重缓冲，显著增加内存占用并在快照/落盘密集时引发 `fsync` 长尾卡顿：
+
+   ```sh
+   # 创建稀疏镜像并格式化为 XFS
+   truncate -s 64G /var/lib/verinest-xfs.img
+   mkfs.xfs /var/lib/verinest-xfs.img
+
+   # 关联 loop 设备时显式启用 --direct-io=on，再以 prjquota 挂载
+   LOOP_DEV=$(sudo losetup -f --show --direct-io=on /var/lib/verinest-xfs.img)
+   sudo mkdir -p /var/lib/verinest
+   sudo mount -o prjquota "$LOOP_DEV" /var/lib/verinest
+
+   # 若 /dev/loopN 已挂载但未开启 direct-io，可直接在线开启：
+   sudo losetup --direct-io=on /dev/loopN
+   ```
+
+3. **使用 `verinest doctor` 核验**
+   运行 `verinest doctor --data-dir /var/lib/verinest`（或指定状态目录）会同时检查 `xfs_prjquota` 与 `loop_direct_io`：当检测到 XFS 位于 `/dev/loopN` 上时，自动读取 `/sys/block/loopN/loop/dio`——值为 `1` 时报告 `[PASS]`，为 `0` 或不可读时报告 `[WARN]` 并提示 `losetup --direct-io=on` 修复命令。
+
 ## 3. 初始化与启动（`verinest init` / `verinest up`）
 
 在具备 Linux/KVM、Firecracker、Jailer、Redis 以及已编译 `sandproof-center` / `sandproof-host` 二进制的宿主机上，可使用一条命令完成初始化与启动（`--data-dir` 与 `--state-dir` 等价，且同时支持放在子命令之前或之后）：

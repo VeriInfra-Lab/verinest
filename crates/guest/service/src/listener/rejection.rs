@@ -22,16 +22,40 @@ use tokio::{
 pub(super) struct ObservedBody {
     inner: Incoming,
     abandoned: Arc<AtomicBool>,
+    open_bodies: Arc<std::sync::atomic::AtomicUsize>,
+    changed: Arc<tokio::sync::Notify>,
     ended: bool,
+    counted: bool,
 }
 
 impl ObservedBody {
-    pub(super) fn new(inner: Incoming, abandoned: Arc<AtomicBool>) -> Self {
+    pub(super) fn new(
+        inner: Incoming,
+        abandoned: Arc<AtomicBool>,
+        open_bodies: Arc<std::sync::atomic::AtomicUsize>,
+        changed: Arc<tokio::sync::Notify>,
+    ) -> Self {
         let ended = inner.is_end_stream();
+        let counted = !ended;
+        if counted {
+            open_bodies.fetch_add(1, Ordering::AcqRel);
+            changed.notify_one();
+        }
         Self {
             inner,
             abandoned,
+            open_bodies,
+            changed,
             ended,
+            counted,
+        }
+    }
+
+    fn finish_open_body(&mut self) {
+        if self.counted {
+            self.counted = false;
+            self.open_bodies.fetch_sub(1, Ordering::AcqRel);
+            self.changed.notify_one();
         }
     }
 }
@@ -47,6 +71,7 @@ impl Body for ObservedBody {
         let result = Pin::new(&mut self.inner).poll_frame(cx);
         if matches!(result, Poll::Ready(None | Some(Err(_)))) || self.inner.is_end_stream() {
             self.ended = true;
+            self.finish_open_body();
         }
         result
     }
@@ -64,6 +89,7 @@ impl Drop for ObservedBody {
         if !self.ended {
             self.abandoned.store(true, Ordering::Release);
         }
+        self.finish_open_body();
     }
 }
 
@@ -72,7 +98,7 @@ pub(super) struct ClosingIo<I> {
     abandoned: Arc<AtomicBool>,
     remaining: usize,
     grace: std::time::Duration,
-    deadline: Instant,
+    idle_rx: tokio::sync::watch::Receiver<Instant>,
     timer: Option<Pin<Box<Sleep>>>,
     write_shutdown: bool,
     buffer: [u8; 1024],
@@ -83,7 +109,7 @@ impl<I> ClosingIo<I> {
         inner: I,
         abandoned: Arc<AtomicBool>,
         limits: Limits,
-        deadline: Instant,
+        idle_rx: tokio::sync::watch::Receiver<Instant>,
     ) -> Self {
         Self {
             inner,
@@ -91,7 +117,7 @@ impl<I> ClosingIo<I> {
             // Reuse explicit transport budgets, never enlarge a request limit.
             remaining: limits.buffer_bytes,
             grace: limits.header_timeout,
-            deadline,
+            idle_rx,
             timer: None,
             write_shutdown: false,
             buffer: [0; 1024],
@@ -142,10 +168,14 @@ impl<I: AsyncRead + AsyncWrite + Unpin> AsyncWrite for ClosingIo<I> {
             return Poll::Ready(Ok(()));
         }
         let timer = this.timer.get_or_insert_with(|| {
+            // Grant a fresh per-rejection grace window capped by the current
+            // idle deadline (which on keep-alive connections past 2x timeout
+            // is >= now + header_timeout, yet never extends an earlier deadline).
+            let current_deadline = *this.idle_rx.borrow();
             let until = Instant::now()
                 .checked_add(this.grace)
-                .unwrap_or(this.deadline)
-                .min(this.deadline);
+                .unwrap_or(current_deadline)
+                .min(current_deadline);
             Box::pin(tokio::time::sleep_until(until))
         });
         // Yield even when a producer keeps the socket permanently readable.

@@ -11,7 +11,7 @@ use sandbox_controller_core::maintenance::slots::{
 use sandbox_runtime::{RetirementManifest, RuntimeRouteSnapshot, RuntimeRouteState};
 use sandproof_controller_service::application::branching::BranchRelayPort;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::os::unix::{
     ffi::OsStrExt,
     fs::{DirBuilderExt, MetadataExt},
@@ -97,12 +97,27 @@ fn original_release_position<'a>(
 fn released_node_files_absent(retired: &NodeRetirement) -> NodeResult<()> {
     for (path, _) in &retired.files {
         require_absent(path)?;
-        require_absent(&node_staging::path(path)?)?;
     }
     Ok(())
 }
 
 impl NodeRetirement {
+    fn remove_original_files_with_lock(&self, lock: &std::sync::RwLock<()>) -> NodeResult<()> {
+        for (path, expected) in &self.files {
+            if &stamp(path)? != expected {
+                return Err("original unload file changed".into());
+            }
+        }
+        remove_exact_batch_with_stamp_and_lock(
+            self.files
+                .iter()
+                .map(|(path, expected)| (path.as_path(), expected.as_ref())),
+            stamp,
+            Some(lock),
+        )
+    }
+
+    #[cfg(test)]
     fn remove_original_files(&self) -> NodeResult<()> {
         // A fresh run must still own every original. Only replay may
         // treat a previously removed entry as completed cleanup.
@@ -111,10 +126,11 @@ impl NodeRetirement {
                 return Err("original unload file changed".into());
             }
         }
-        for (path, expected) in &self.files {
-            remove_exact(path, expected.as_ref())?;
-        }
-        Ok(())
+        remove_exact_batch(
+            self.files
+                .iter()
+                .map(|(path, expected)| (path.as_path(), expected.as_ref())),
+        )
     }
 }
 
@@ -223,7 +239,6 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> NodeResult<T> {
         return Err("host position record is not private or exceeds its byte bound".into());
     }
     let value = crate::json_file::from_reader(File::open(path)?)?;
-    File::open(path.parent().ok_or("host record parent")?)?.sync_all()?;
     Ok(value)
 }
 
@@ -267,18 +282,42 @@ fn stamp(path: &Path) -> NodeResult<Option<FileStamp>> {
     }
 }
 
-fn remove_exact(path: &Path, expected: Option<&FileStamp>) -> NodeResult<()> {
-    let actual = stamp(path)?;
-    if actual.is_none() {
-        File::open(path.parent().ok_or("retirement parent")?)?.sync_all()?;
-        return Ok(());
+fn remove_exact_batch_with_stamp_and_lock<'a>(
+    items: impl IntoIterator<Item = (&'a Path, Option<&'a FileStamp>)>,
+    stamp_fn: impl Fn(&Path) -> NodeResult<Option<FileStamp>>,
+    lock: Option<&std::sync::RwLock<()>>,
+) -> NodeResult<()> {
+    let mut parents = BTreeSet::new();
+    for (path, expected) in items {
+        let parent = path.parent().ok_or("retirement parent")?;
+        {
+            let _guard = lock.map(|l| l.write().unwrap_or_else(std::sync::PoisonError::into_inner));
+            match stamp_fn(path)? {
+                None => {
+                    parents.insert(parent);
+                }
+                Some(actual) => {
+                    if Some(&actual) != expected {
+                        return Err("retirement file identity changed".into());
+                    }
+                    fs::remove_file(path)?;
+                    parents.insert(parent);
+                }
+            }
+        }
     }
-    if actual.as_ref() != expected {
-        return Err("retirement file identity changed".into());
+    // Parent directory fsync runs strictly OUTSIDE node_state_lock.write().
+    for dir in parents {
+        File::open(dir)?.sync_all()?;
     }
-    fs::remove_file(path)?;
-    File::open(path.parent().ok_or("retirement parent")?)?.sync_all()?;
     Ok(())
+}
+
+#[cfg(test)]
+fn remove_exact_batch<'a>(
+    items: impl IntoIterator<Item = (&'a Path, Option<&'a FileStamp>)>,
+) -> NodeResult<()> {
+    remove_exact_batch_with_stamp_and_lock(items, stamp, None)
 }
 
 pub(super) fn require_slot_binding(binding: &SlotBinding, expected: HostBinding) -> NodeResult<()> {
@@ -574,6 +613,10 @@ impl LinuxWorker {
     }
 
     fn read_host_positions(&self) -> NodeResult<Vec<HostPosition>> {
+        let _guard = self
+            .node_state_lock
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let config = &self.config.bounded_host;
         let lease = &self.host_lease;
         lease.validate()?;
@@ -593,9 +636,6 @@ impl LinuxWorker {
         let mut sandboxes = BTreeSet::new();
         for entry in fs::read_dir(self.config.state_dir.join("host-slots"))? {
             let entry = entry?;
-            if self.known_position_stage(&entry.path(), config.maintenance.max_host_slots)? {
-                continue;
-            }
             let stored: StoredPosition = read_json(&entry.path())?;
             self.validate_helper_gate(stored.position, &stored.helper_gate)?;
             if entry.path() != self.host_position_path(stored.position)
@@ -624,7 +664,138 @@ impl LinuxWorker {
         self.require_known_node_entries(&rows)?;
         self.require_known_gate_entries(config.maintenance.max_host_slots)?;
         rows.sort_by_key(|row| row.context.position.0);
+        self.refresh_slot_position_hints(&rows);
         Ok(rows)
+    }
+
+    fn record_slot_position_hint(&self, row: &HostPosition) {
+        let key = (
+            row.context.binding.sandbox.0,
+            row.context.binding.generation,
+        );
+        let mut hints = self
+            .slot_position_hints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if row.phase == HostSlotPhase::Occupied && row.retirement.is_none() {
+            hints.insert(key, row.context.position);
+        } else {
+            hints.remove(&key);
+        }
+    }
+
+    fn evict_slot_position_hint(&self, sandbox: core::SandboxId, generation: core::Generation) {
+        let mut hints = self
+            .slot_position_hints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        hints.remove(&(sandbox.0, generation));
+    }
+
+    fn refresh_slot_position_hints(&self, rows: &[HostPosition]) {
+        let mut next = HashMap::with_capacity(rows.len());
+        for row in rows {
+            if row.phase == HostSlotPhase::Occupied && row.retirement.is_none() {
+                next.insert(
+                    (
+                        row.context.binding.sandbox.0,
+                        row.context.binding.generation,
+                    ),
+                    row.context.position,
+                );
+            }
+        }
+        let mut hints = self
+            .slot_position_hints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Atomic swap so concurrent fast-path readers never observe a transiently cleared map.
+        *hints = next;
+    }
+
+    fn read_occupied_position_and_gate_fast(
+        &self,
+        sandbox: core::SandboxId,
+        generation: core::Generation,
+        expected_vm: Option<core::VmId>,
+    ) -> NodeResult<Option<(HostPosition, sandbox_runtime::RuntimeHelperGate)>> {
+        let _guard = self
+            .node_state_lock
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let hint = self
+            .slot_position_hints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(sandbox.0, generation))
+            .copied();
+        let Some(hint) = hint else {
+            return Ok(None);
+        };
+        if generation == 0 || hint.0 >= self.config.bounded_host.maintenance.max_host_slots {
+            self.evict_slot_position_hint(sandbox, generation);
+            return Ok(None);
+        }
+        if let Err(err) = self.host_lease.validate() {
+            self.evict_slot_position_hint(sandbox, generation);
+            return Err(err);
+        }
+        let Ok(mapping) =
+            read_json::<StoredMapping>(&self.config.state_dir.join("host-slot-config.json"))
+        else {
+            self.evict_slot_position_hint(sandbox, generation);
+            return Ok(None);
+        };
+        if mapping.version != 1
+            || mapping.phase != MappingPhase::Ready
+            || mapping.lease != self.host_lease.identity
+            || mapping.config != self.config
+        {
+            self.evict_slot_position_hint(sandbox, generation);
+            return Ok(None);
+        }
+        let Ok(stored) = read_json::<StoredPosition>(&self.host_position_path(hint)) else {
+            self.evict_slot_position_hint(sandbox, generation);
+            return Ok(None);
+        };
+        if stored.position != hint
+            || stored.position.0 >= self.config.bounded_host.maintenance.max_host_slots
+            || self
+                .validate_helper_gate(stored.position, &stored.helper_gate)
+                .is_err()
+        {
+            self.evict_slot_position_hint(sandbox, generation);
+            return Ok(None);
+        }
+        let Some(row) = stored.value else {
+            self.evict_slot_position_hint(sandbox, generation);
+            return Ok(None);
+        };
+        if row.context.position != stored.position
+            || row.phase != HostSlotPhase::Occupied
+            || row.retirement.is_some()
+            || row.context.binding.sandbox != sandbox
+            || row.context.binding.generation != generation
+            || expected_vm.is_some_and(|vm| row.context.binding.vm != vm)
+            || row
+                .context
+                .expected_previous
+                .is_some_and(|previous| previous >= row.context.binding.vm)
+        {
+            self.evict_slot_position_hint(sandbox, generation);
+            return Ok(None);
+        }
+        Ok(Some((row, stored.helper_gate)))
+    }
+
+    fn read_occupied_position_fast(
+        &self,
+        sandbox: core::SandboxId,
+        generation: core::Generation,
+        expected_vm: Option<core::VmId>,
+    ) -> NodeResult<Option<HostPosition>> {
+        self.read_occupied_position_and_gate_fast(sandbox, generation, expected_vm)
+            .map(|entry| entry.map(|(row, _)| row))
     }
 
     fn require_known_node_entries(&self, rows: &[HostPosition]) -> NodeResult<()> {
@@ -639,15 +810,7 @@ impl LinuxWorker {
                     require_known_node_entry(&expected, &path)?;
                     check_trusted_path(&path)?;
                 } else {
-                    let target = expected
-                        .iter()
-                        .find(|target| {
-                            node_staging::path(target)
-                                .as_ref()
-                                .is_ok_and(|stage| stage == &path)
-                        })
-                        .ok_or("unknown node-state entry blocks bounded reuse")?;
-                    node_staging::inspect(&self.config, target)?;
+                    return Err("unknown node-state entry blocks bounded reuse".into());
                 }
             }
         }
@@ -695,28 +858,6 @@ impl LinuxWorker {
         Ok(stored.helper_gate)
     }
 
-    fn known_position_stage(&self, path: &Path, maximum: u64) -> NodeResult<bool> {
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            return Ok(false);
-        };
-        let Some(number) = name
-            .strip_prefix('.')
-            .and_then(|name| name.strip_suffix(".json.stage"))
-        else {
-            return Ok(false);
-        };
-        let position = number.parse::<u64>()?;
-        if position >= maximum || position.to_string() != number {
-            return Err("unknown position stage".into());
-        }
-        let target = self.host_position_path(HostSlotId(position));
-        if node_staging::path(&target)? != path {
-            return Err("position stage path mismatch".into());
-        }
-        node_staging::inspect(&self.config, &target)?;
-        Ok(true)
-    }
-
     fn require_known_gate_entries(&self, maximum: u64) -> NodeResult<()> {
         let mapping: StoredMapping =
             read_json(&self.config.state_dir.join("host-slot-config.json"))?;
@@ -746,32 +887,23 @@ impl LinuxWorker {
                 check_optional_gate_marker(&entry.path())?;
                 continue;
             }
-            let (number, staged, inflight) = if let Some(number) = name
-                .strip_prefix('.')
-                .and_then(|name| name.strip_suffix(".lock.stage"))
-            {
-                (number, true, false)
-            } else if let Some(number) = name
+            let (number, inflight) = if let Some(number) = name
                 .strip_prefix(".staging-")
                 .and_then(|name| name.strip_suffix(".lock.inflight.json"))
             {
-                (number, false, true)
+                (number, true)
             } else if let Some(number) = name.strip_suffix(".lock.inflight.json") {
-                (number, false, true)
+                (number, true)
             } else {
                 (
                     name.strip_suffix(".lock")
                         .ok_or("unknown helper gate entry")?,
-                    false,
                     false,
                 )
             };
             let position = number.parse::<u64>()?;
             if position >= maximum || position.to_string() != number {
                 return Err("helper gate outside fixed range".into());
-            }
-            if staged {
-                node_staging::inspect(&self.config, &self.gate_path(HostSlotId(position)))?;
             }
             if inflight {
                 if mapping.phase != MappingPhase::Ready {
@@ -834,7 +966,6 @@ impl LinuxWorker {
 
     fn initialize_position(&self, position: HostSlotId) -> NodeResult<()> {
         let target = self.host_position_path(position);
-        node_staging::cleanup(&self.config, &target)?;
         if target.try_exists()? {
             let stored: StoredPosition = read_json(&target)?;
             StoredPosition::initialize(
@@ -847,9 +978,14 @@ impl LinuxWorker {
             return Ok(());
         }
         let gate_path = self.gate_path(position);
-        node_staging::cleanup(&self.config, &gate_path)?;
         if !gate_path.try_exists()? {
-            node_staging::write(&self.config, &gate_path, &self.gate_bytes(position)?, false)?;
+            node_staging::write_with_lock(
+                &self.config,
+                &gate_path,
+                &self.gate_bytes(position)?,
+                false,
+                Some(&self.node_state_lock),
+            )?;
         }
         check_trusted_path(&gate_path)?;
         let metadata = fs::symlink_metadata(&gate_path)?;
@@ -867,14 +1003,15 @@ impl LinuxWorker {
     }
 
     fn recover_record_stages(&self, maximum: u64) -> NodeResult<()> {
+        node_staging::cleanup_staging_pool(&self.config)?;
         for position in 0..maximum {
-            self.sync_node_record(&self.host_position_path(HostSlotId(position)))?;
-            self.sync_node_record(&self.gate_path(HostSlotId(position)))?;
+            Self::sync_node_record(&self.host_position_path(HostSlotId(position)))?;
+            Self::sync_node_record(&self.gate_path(HostSlotId(position)))?;
         }
         let rows = self.read_host_positions()?;
         for row in rows {
             for path in self.retirement_paths(row.context.binding) {
-                self.sync_node_record(&path)?;
+                Self::sync_node_record(&path)?;
             }
         }
         Ok(())
@@ -885,7 +1022,9 @@ impl LinuxWorker {
         let directories = BOUNDED_STATE_DIRECTORIES.map(|name| self.config.state_dir.join(name));
         let config = &self.config.bounded_host;
         validate_limits(config)?;
-        node_staging::cleanup(&self.config, &mapping)?;
+        // Unconditionally sweep incomplete pooled staging entries on cold boot
+        // (including MappingPhase::Initializing before any mapping write).
+        node_staging::cleanup_staging_pool(&self.config)?;
         let initial = if mapping.try_exists()? {
             let stored: StoredMapping = read_json(&mapping)?;
             if stored.version != 1 || stored.config != self.config {
@@ -926,9 +1065,6 @@ impl LinuxWorker {
         }
         for entry in fs::read_dir(&directories[0])? {
             let entry = entry?;
-            if self.known_position_stage(&entry.path(), config.maintenance.max_host_slots)? {
-                continue;
-            }
             let stored: StoredPosition = read_json(&entry.path())?;
             if stored.value.is_some()
                 || stored.position.0 >= config.maintenance.max_host_slots
@@ -961,7 +1097,7 @@ impl LinuxWorker {
     pub fn bind_host_slot(&self, context: &HostSlotContext, allow_install: bool) -> NodeResult<()> {
         let config = &self.config.bounded_host;
         position_uid(config, context.position)?;
-        self.sync_node_record(&self.host_position_path(context.position))?;
+        Self::sync_node_record(&self.host_position_path(context.position))?;
         let rows = self.read_host_positions()?;
         for row in &rows {
             if row.context.position != context.position
@@ -982,12 +1118,14 @@ impl LinuxWorker {
         }
         let next = HostPosition::bind(prior, context, allow_install)?;
         if prior == Some(&next) {
+            self.record_slot_position_hint(&next);
             return Ok(());
         }
         let gate = self.helper_gate(context.position)?;
         let expected = prior
             .map(|row| self.runtime_host_slot(context.position, row.context.binding.vm))
             .transpose()?;
+        let _permit = self.slot_namespace_lock(context.position.0)?.acquire()?;
         let _guard = gate.try_acquire(expected.as_ref())?;
         let path = self.host_position_path(context.position);
         self.replace_node_json(
@@ -995,9 +1133,11 @@ impl LinuxWorker {
             &StoredPosition {
                 position: context.position,
                 helper_gate: self.helper_gate(context.position)?,
-                value: Some(next),
+                value: Some(next.clone()),
             },
-        )
+        )?;
+        self.record_slot_position_hint(&next);
+        Ok(())
     }
 
     /// Read bounded contexts, retaining the last incarnation in every Free
@@ -1164,7 +1304,7 @@ impl LinuxWorker {
         let mut row = original_release_position(&self.read_host_positions()?, context)?.clone();
         // Before acting on a recovered manifest or acknowledging Free, make
         // a prior uncertain atomic publication durable on this exact parent.
-        self.sync_node_record(&self.host_position_path(context.position))?;
+        Self::sync_node_record(&self.host_position_path(context.position))?;
         if row.phase == HostSlotPhase::Free {
             return self.observe_position_release(&row);
         }
@@ -1182,11 +1322,9 @@ impl LinuxWorker {
             .map_err(|_| "invalid host release")?
             .phase;
             if unload_epoch.is_some() {
-                return self.finish_fresh_unload(
-                    &row,
-                    &releasing,
-                    NodeRetirement::remove_original_files,
-                );
+                return self.finish_fresh_unload(&row, &releasing, |retired| {
+                    retired.remove_original_files_with_lock(&self.node_state_lock)
+                });
             }
             self.store_release_position(&releasing)?;
             row = releasing;
@@ -1199,30 +1337,30 @@ impl LinuxWorker {
         let runtime = Runtime::for_existing(retired.runtime.clone())?;
         let id = self.vm_name(context.binding.vm);
         let remove_files = || -> NodeResult<()> {
-            for (path, expected) in &retired.files {
-                remove_exact(path, expected.as_ref())?;
-            }
-            Ok(())
+            remove_exact_batch_with_stamp_and_lock(
+                retired
+                    .files
+                    .iter()
+                    .map(|(path, expected)| (path.as_path(), expected.as_ref())),
+                stamp,
+                Some(&self.node_state_lock),
+            )
         };
-        if let Some((source, backing)) = retired.manifest.released_save_backing() {
-            return runtime.with_slot_retirement(
-                &id,
-                &retired.manifest,
-                || self.require_release_position(&row, retired),
-                remove_files,
-                || {
-                    self.require_release_position(&row, retired)?;
-                    released_node_files_absent(retired)?;
-                    self.publish_free(&row)?;
-                    Ok(Some(save_backing(context, source, backing)))
-                },
-            );
-        }
-        runtime.retire(&id, &retired.manifest)?;
-        remove_files()?;
-        runtime.observe_retired(&id, &retired.manifest)?;
-        self.publish_free(&row)?;
-        Ok(None)
+        runtime.with_slot_retirement(
+            &id,
+            &retired.manifest,
+            || self.require_release_position(&row, retired),
+            remove_files,
+            || {
+                self.require_release_position(&row, retired)?;
+                released_node_files_absent(retired)?;
+                self.publish_free(&row)?;
+                Ok(retired
+                    .manifest
+                    .released_save_backing()
+                    .map(|(source, backing)| save_backing(context, source, backing)))
+            },
+        )
     }
 
     fn finish_fresh_unload(
@@ -1289,6 +1427,7 @@ impl LinuxWorker {
 
     fn store_release_position(&self, row: &HostPosition) -> NodeResult<()> {
         let position = row.context.position;
+        self.evict_slot_position_hint(row.context.binding.sandbox, row.context.binding.generation);
         self.replace_node_json(
             &self.host_position_path(position),
             &StoredPosition {
@@ -1299,26 +1438,7 @@ impl LinuxWorker {
         )
     }
 
-    fn capture_retirement(
-        &self,
-        context: &HostSlotContext,
-        unload_epoch: Option<core::Epoch>,
-    ) -> NodeResult<NodeRetirement> {
-        let binding = context.binding;
-        for path in self.retirement_paths(binding) {
-            node_staging::cleanup(&self.config, &path)?;
-        }
-        if let Some(epoch) = unload_epoch {
-            self.require_fence(binding.sandbox, epoch, false)?;
-        } else if self.fence_path(binding.sandbox).try_exists()?
-            && !self.fence(binding.sandbox)?.terminal
-        {
-            return Err("host release requires terminal fence".into());
-        }
-        if self.slot_path(binding.network).try_exists()? {
-            let slot = self.slot(binding.network)?;
-            require_slot_binding(&slot, binding)?;
-        }
+    fn validate_retirement_startup(&self, binding: HostBinding) -> NodeResult<()> {
         let startup_path = self
             .config
             .state_dir
@@ -1350,6 +1470,27 @@ impl LinuxWorker {
         } else {
             require_absent(&request_path)?;
         }
+        Ok(())
+    }
+
+    fn capture_retirement(
+        &self,
+        context: &HostSlotContext,
+        unload_epoch: Option<core::Epoch>,
+    ) -> NodeResult<NodeRetirement> {
+        let binding = context.binding;
+        if let Some(epoch) = unload_epoch {
+            self.require_fence(binding.sandbox, epoch, false)?;
+        } else if self.fence_path(binding.sandbox).try_exists()?
+            && !self.fence(binding.sandbox)?.terminal
+        {
+            return Err("host release requires terminal fence".into());
+        }
+        if self.slot_path(binding.network).try_exists()? {
+            let slot = self.slot(binding.network)?;
+            require_slot_binding(&slot, binding)?;
+        }
+        self.validate_retirement_startup(binding)?;
         let runtime = if self.has_secret_record(binding.sandbox, binding.generation)? {
             self.runtime_config(binding.sandbox, binding.vm)?
         } else {
@@ -1427,6 +1568,17 @@ impl LinuxWorker {
         sandbox: core::SandboxId,
         generation: core::Generation,
     ) -> NodeResult<HostSlotContext> {
+        if let Some(row) = self.read_occupied_position_fast(sandbox, generation, None)? {
+            return Ok(row.context);
+        }
+        self.credential_context_full(sandbox, generation)
+    }
+
+    pub(super) fn credential_context_full(
+        &self,
+        sandbox: core::SandboxId,
+        generation: core::Generation,
+    ) -> NodeResult<HostSlotContext> {
         select_credential_context(&self.read_host_positions()?, sandbox, generation)
     }
 
@@ -1459,21 +1611,34 @@ impl LinuxWorker {
         generation: core::Generation,
         exclusive: bool,
     ) -> NodeResult<File> {
-        let rows = self.read_host_positions()?;
-        let row = rows
-            .iter()
-            .find(|row| row.context.binding.vm == vm)
-            .ok_or("data gate VM not bound")?;
-        if row.context.binding.sandbox != sandbox || row.context.binding.generation != generation {
-            return Err("data gate incarnation mismatch".into());
-        }
-        row.require_occupied(row.context.binding)?;
-        let context = self.runtime_host_slot(row.context.position, vm)?;
+        let context = if !exclusive
+            && let Some((row, gate)) =
+                self.read_occupied_position_and_gate_fast(sandbox, generation, Some(vm))?
+        {
+            self.runtime_host_slot_with_gate(row.context.position, vm, gate)?
+        } else {
+            let rows = self.read_host_positions()?;
+            let row = rows
+                .iter()
+                .find(|row| row.context.binding.vm == vm)
+                .ok_or("data gate VM not bound")?;
+            if row.context.binding.sandbox != sandbox
+                || row.context.binding.generation != generation
+            {
+                return Err("data gate incarnation mismatch".into());
+            }
+            row.require_occupied(row.context.binding)?;
+            self.runtime_host_slot(row.context.position, vm)?
+        };
+        let permit = self.slot_namespace_lock(context.position)?.acquire()?;
         let guard = if exclusive {
             context.helper_gate.try_acquire(Some(&context))?
         } else {
             context.helper_gate.try_acquire_shared(Some(&context))?
         };
+        // Release the per-slot mutex immediately once the flock fd is acquired
+        // so long-lived data streams never block subsequent slot operations.
+        drop(permit);
         Ok(guard.into_file())
     }
 
@@ -1597,6 +1762,86 @@ impl LinuxWorker {
         Ok(child)
     }
 
+    /// Connect to the persistent per-VM `relay-mux` Unix socket (Contract A).
+    ///
+    /// Steady-state requests hit the in-memory `RelayMuxPool`, verify
+    /// `(sandbox, vm, generation)` + live child, and return
+    /// `UnixStream::connect(&sock_path)` with zero `fork/execve`, zero disk
+    /// `fsync`, and zero main-process `setns` sockets.
+    ///
+    /// # Errors
+    /// Returns an error if the host slot lookup, trusted socket setup, or
+    /// `relay-mux` helper spawn fails.
+    #[cfg(unix)]
+    pub fn connect_data_relay_mux(
+        &self,
+        sandbox: core::SandboxId,
+        vm: core::VmId,
+        generation: core::Generation,
+        control: bool,
+        executable: &Path,
+    ) -> NodeResult<Option<std::os::unix::net::UnixStream>> {
+        if let Some(stream) = self
+            .relay_mux_pool
+            .try_connect_existing(sandbox, vm, generation)
+        {
+            return Ok(Some(stream));
+        }
+        check_trusted_path(executable)?;
+        if !executable.is_file() {
+            return Err("data relay executable is not a trusted file".into());
+        }
+        let rows = self.read_host_positions()?;
+        let row = rows
+            .iter()
+            .find(|row| row.context.binding.vm == vm)
+            .ok_or("relay VM not bound")?;
+        if row.context.binding.sandbox != sandbox || row.context.binding.generation != generation {
+            return Err("relay incarnation mismatch".into());
+        }
+        row.require_occupied(row.context.binding)?;
+        let (global, own) = self.durable_route_counts(&rows, row.context.position)?;
+        let bounded = &self.config.bounded_host;
+        if !data_route_has_capacity(bounded, global, own, control) {
+            return Err(super::RouteCapacityExceeded.into());
+        }
+        let context = self.runtime_host_slot(row.context.position, vm)?;
+        let guard = context.helper_gate.try_acquire_shared(Some(&context))?;
+        let name = self.vm_name(vm);
+        let executable_str = executable
+            .to_str()
+            .ok_or("relay executable path is not UTF-8")?;
+        let stream =
+            self.relay_mux_pool
+                .spawn_and_connect(sandbox, vm, generation, |sock_path| {
+                    let sock_str = sock_path
+                        .to_str()
+                        .ok_or("relay-mux socket path is not UTF-8")?;
+                    let child = guard.spawn_route(
+                        &context,
+                        control,
+                        "/usr/bin/ip",
+                        &[
+                            "netns",
+                            "exec",
+                            &name,
+                            executable_str,
+                            "relay-mux",
+                            sock_str,
+                        ],
+                    )?;
+                    Ok(child)
+                })?;
+        Ok(Some(stream))
+    }
+
+    /// Kill + reap any persistent `relay-mux` child for `sandbox` and unlink
+    /// its Unix socket so `data_gate_drained` and `observe_netns_unheld` see
+    /// zero processes holding the VM netns (Contract A).
+    pub fn teardown_data_relay_mux(&self, sandbox: core::SandboxId) {
+        self.relay_mux_pool.teardown(sandbox);
+    }
+
     /// Observe the original branch scope in the shared durable route cells.
     /// The caller must have fenced that branch and holds the management lock.
     /// # Errors
@@ -1649,6 +1894,10 @@ impl LinuxWorker {
     /// # Errors
     /// Rejects a mismatched context or untrusted gate.
     pub fn data_gate_drained(&self, context: &HostSlotContext) -> NodeResult<bool> {
+        // Always tear down any persistent relay-mux child for this revoked
+        // sandbox before checking the helper gate so drain never deadlocks
+        // and no process retains the VM netns.
+        self.teardown_data_relay_mux(context.binding.sandbox);
         let rows = self.read_host_positions()?;
         let row = rows
             .iter()
@@ -1665,22 +1914,31 @@ impl LinuxWorker {
         }
     }
 
-    pub(super) fn runtime_host_slot(
+    fn runtime_host_slot_with_gate(
         &self,
         position: HostSlotId,
         vm: core::VmId,
+        helper_gate: sandbox_runtime::RuntimeHelperGate,
     ) -> NodeResult<sandbox_runtime::RuntimeHostSlot> {
         let bounded = &self.config.bounded_host;
         position_uid(bounded, position)?;
         Ok(sandbox_runtime::RuntimeHostSlot {
             position: position.0,
             vm: vm.0,
-            helper_gate: self.helper_gate(position)?,
+            helper_gate,
             uplink_index: bounded
                 .uplink_base
                 .checked_add(position.0)
                 .ok_or("uplink index overflow")?,
         })
+    }
+
+    pub(super) fn runtime_host_slot(
+        &self,
+        position: HostSlotId,
+        vm: core::VmId,
+    ) -> NodeResult<sandbox_runtime::RuntimeHostSlot> {
+        self.runtime_host_slot_with_gate(position, vm, self.helper_gate(position)?)
     }
 
     pub(super) fn original_source_context(
@@ -1748,6 +2006,48 @@ impl LinuxWorker {
     ) -> NodeResult<()> {
         check_occupied_action(&self.read_host_positions()?, action)
     }
+
+    pub(super) fn require_no_conflicting_slot_for_prepare(
+        &self,
+        sandbox: core::SandboxId,
+        generation: core::Generation,
+        vm: core::VmId,
+        slot: core::NetSlotId,
+    ) -> NodeResult<()> {
+        check_no_conflicting_slot_for_prepare(
+            &self.read_host_positions()?,
+            sandbox,
+            generation,
+            vm,
+            slot,
+        )
+    }
+}
+
+fn check_no_conflicting_slot_for_prepare(
+    rows: &[HostPosition],
+    sandbox: core::SandboxId,
+    generation: core::Generation,
+    vm: core::VmId,
+    slot: core::NetSlotId,
+) -> NodeResult<()> {
+    for row in rows {
+        if row.phase == HostSlotPhase::Free {
+            continue;
+        }
+        let binding = row.context.binding;
+        if binding.vm == vm || binding.network == slot {
+            let matches_this_prepare = row.phase == HostSlotPhase::Occupied
+                && binding.sandbox == sandbox
+                && binding.generation == generation
+                && binding.vm == vm
+                && binding.network == slot;
+            if !matches_this_prepare {
+                return Err("missing slot has a conflicting active host position".into());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn original_routes_drained(routes: &[RuntimeRouteSnapshot]) -> bool {
@@ -1894,7 +2194,7 @@ fn check_occupied_action(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[test]
     fn restore_original_routes_ignore_only_classified_siblings() {
         use std::num::NonZeroU16;
@@ -2564,6 +2864,193 @@ mod tests {
         assert!(data_route_has_capacity(&config, 7, 0, true));
         assert!(!data_route_has_capacity(&config, 8, 0, true));
         assert!(!data_route_has_capacity(&config, 3, 3, false));
+    }
+
+    fn stamp_for_owner_test(path: &Path, owner: u32) -> NodeResult<Option<FileStamp>> {
+        match fs::symlink_metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+            Ok(metadata) => {
+                if !metadata.is_file()
+                    || metadata.file_type().is_symlink()
+                    || metadata.uid() != owner
+                    || metadata.mode() & 0o077 != 0
+                {
+                    return Err("test retirement file is not private".into());
+                }
+                Ok(Some(FileStamp {
+                    device: metadata.dev(),
+                    inode: metadata.ino(),
+                    digest: artifact_digest(File::open(path)?)?,
+                }))
+            }
+        }
+    }
+
+    pub(crate) fn test_node_config(root: &Path) -> crate::NodeConfig {
+        crate::NodeConfig {
+            namespace: "0123456789abcdef".into(),
+            state_dir: root.join("node"),
+            jailer: root.join("jailer"),
+            firecracker: root.join("firecracker"),
+            chroot_base: root.join("jails"),
+            kernel: root.join("kernel"),
+            rootfs: root.join("rootfs"),
+            bounded_host: config(),
+            vcpu_count: 1,
+            memory_mib: 128,
+            host_resources: None,
+            enable_memory_diff: false,
+            template_snapshot_dir: None,
+            prewarm_pool_size: 0,
+            file_policy_digest: core::PolicyDigest(1),
+            hot_fanout_template: None,
+            retained_hot_fanout_templates: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn concurrent_node_state_lock_and_atomic_hints_prevent_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let node_dir = dir.path().join("node");
+        let (slots_dir, retire_dir) = (node_dir.join("host-slots"), node_dir.join("fences"));
+        fs::create_dir_all(&slots_dir).unwrap();
+        fs::create_dir_all(&retire_dir).unwrap();
+        let node_config = test_node_config(dir.path());
+        let owner = rustix::process::geteuid().as_raw();
+        let slot_count = 4_usize;
+        let lock = std::sync::RwLock::new(());
+        for i in 0..slot_count {
+            let target = slots_dir.join(format!("position-{i}.json"));
+            let bytes = serde_json::to_vec(&serde_json::json!({ "seq": 0 })).unwrap();
+            node_staging::write_with_lock_for_test(
+                &node_config,
+                &target,
+                &bytes,
+                false,
+                owner,
+                Some(&lock),
+            )
+            .unwrap();
+        }
+        let make_hints = || -> HashMap<(u64, core::Generation), HostSlotId> {
+            (0..slot_count)
+                .map(|i| ((i as u64, 1), HostSlotId(i as u64)))
+                .collect()
+        };
+        let hints = std::sync::Mutex::new(make_hints());
+        let write_pooled = |t: &Path, b: &[u8], rep: bool| {
+            node_staging::write_with_lock_for_test(&node_config, t, b, rep, owner, Some(&lock))
+        };
+        let remove_checked = |p: &Path, exp: Option<&FileStamp>| {
+            remove_exact_batch_with_stamp_and_lock(
+                std::iter::once((p, exp)),
+                |path| stamp_for_owner_test(path, owner),
+                Some(&lock),
+            )
+        };
+        std::thread::scope(|scope| {
+            for writer_id in 0..3_u64 {
+                let (slots_dir, retire_dir, hints) = (&slots_dir, &retire_dir, &hints);
+                scope.spawn(move || {
+                    for iter in 1..=12_u64 {
+                        let target =
+                            slots_dir.join(format!("position-{}.json", (writer_id + iter) % 4));
+                        let bytes =
+                            serde_json::to_vec(&serde_json::json!({ "seq": iter })).unwrap();
+                        write_pooled(&target, &bytes, true).unwrap();
+                        let fence = retire_dir.join(format!("fence-{writer_id}.json"));
+                        let fence_bytes =
+                            serde_json::to_vec(&serde_json::json!({ "epoch": iter })).unwrap();
+                        write_pooled(&fence, &fence_bytes, false).unwrap();
+                        assert!(remove_checked(&fence, None).is_err());
+                        let expected = stamp_for_owner_test(&fence, owner).unwrap();
+                        remove_checked(&fence, expected.as_ref()).unwrap();
+                        *hints.lock().unwrap() = make_hints();
+                    }
+                });
+            }
+            for _ in 0..4_u64 {
+                let (lock, slots_dir, retire_dir) = (&lock, &slots_dir, &retire_dir);
+                let (_node_config, hints) = (&node_config, &hints);
+                scope.spawn(move || {
+                    for _ in 0..40 {
+                        let _guard = lock.read().unwrap();
+                        let mut seen = 0_usize;
+                        for entry in fs::read_dir(slots_dir).unwrap() {
+                            let path = entry.unwrap().path();
+                            let name = path.file_name().unwrap().to_string_lossy();
+                            assert!(!name.ends_with(".stage"), "transient stage dir {name}");
+                            assert!(stamp_for_owner_test(&path, owner).unwrap().is_some());
+                            let parsed: serde_json::Value =
+                                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                            assert!(parsed.get("seq").is_some());
+                            seen += 1;
+                        }
+                        assert_eq!(seen, slot_count);
+                        assert!(fs::read_dir(retire_dir).unwrap().count() <= 3);
+                        assert_eq!(hints.lock().unwrap().len(), slot_count);
+                    }
+                });
+            }
+        });
+        assert_eq!(fs::read_dir(&retire_dir).unwrap().count(), 0);
+        node_staging::cleanup_staging_pool_for_test(&node_config, owner).unwrap();
+    }
+
+    #[test]
+    fn prepare_slot_conflict_check_ignores_other_vms_and_free_slots_only() {
+        let mut peer = HostPosition::bind(None, &context(2, None), true).unwrap();
+        let target = HostPosition::bind(None, &context(1, None), true).unwrap();
+        let b = target.context.binding;
+        // Another concurrent VM occupied on a different slot never blocks reclaim.
+        assert!(
+            check_no_conflicting_slot_for_prepare(
+                &[peer.clone(), target.clone()],
+                b.sandbox,
+                b.generation,
+                b.vm,
+                b.network,
+            )
+            .is_ok()
+        );
+        // Same VM on a different sandbox conflicts.
+        assert!(
+            check_no_conflicting_slot_for_prepare(
+                std::slice::from_ref(&target),
+                core::SandboxId(b.sandbox.0 + 1),
+                b.generation,
+                b.vm,
+                b.network,
+            )
+            .is_err()
+        );
+        // Releasing position holding the same VM conflicts.
+        let mut releasing = target.clone();
+        releasing.phase = HostSlotPhase::Releasing;
+        assert!(
+            check_no_conflicting_slot_for_prepare(
+                &[releasing],
+                b.sandbox,
+                b.generation,
+                b.vm,
+                b.network,
+            )
+            .is_err()
+        );
+        // Free position holding the same VM/slot is ignored.
+        peer.phase = HostSlotPhase::Free;
+        peer.context.binding = b;
+        assert!(
+            check_no_conflicting_slot_for_prepare(
+                &[peer],
+                core::SandboxId(b.sandbox.0 + 1),
+                b.generation,
+                b.vm,
+                b.network,
+            )
+            .is_ok()
+        );
     }
 }
 

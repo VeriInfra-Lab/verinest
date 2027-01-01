@@ -25,6 +25,21 @@ use sandproof_protocol::internal::NodeIdentity;
 use std::{error::Error, io::Write, net::SocketAddr, path::Path, sync::Arc};
 use tokio::sync::{oneshot, watch};
 
+/// Derive template seal timeout from VM memory and deployment capacity
+/// (floor `60s`, ceiling `300s`).
+pub(super) fn scaled_template_seal_timeout(
+    memory_mib: u32,
+    max_active_global: u64,
+) -> std::time::Duration {
+    let mem_bonus_secs = u64::from(memory_mib / 1024).saturating_mul(5);
+    let slot_bonus_secs = max_active_global / 4;
+    let secs = 60_u64
+        .saturating_add(mem_bonus_secs)
+        .saturating_add(slot_bonus_secs)
+        .min(300);
+    std::time::Duration::from_secs(secs)
+}
+
 #[derive(serde::Serialize)]
 struct HostAuditView<'a> {
     schema_version: u16,
@@ -72,8 +87,9 @@ pub(crate) fn prewarm_template(path: &Path) -> Result<(), Box<dyn Error>> {
         .ok_or("native.template_snapshot_dir must be configured for prewarm-template")?;
     let node_config = node_configuration(&config.native, contract.bounded);
     let node = LinuxWorker::new(node_config)?;
-    let manifest =
-        node.seal_base_template_snapshot(&snapshot_dir, std::time::Duration::from_mins(1))?;
+    let seal_timeout =
+        scaled_template_seal_timeout(config.native.memory_mib, config.native.max_active_global);
+    let manifest = node.seal_base_template_snapshot(&snapshot_dir, seal_timeout)?;
     let mut output = std::io::stdout().lock();
     serde_json::to_writer(&mut output, &manifest)?;
     writeln!(output)?;
@@ -483,6 +499,9 @@ fn assemble(path: &Path) -> Result<ActivatedHost, Box<dyn Error>> {
     let limits = config.internal.limits()?;
     let node_config = node_configuration(&config.native, contract.bounded.clone());
     let physical = validate_physical_storage(&config.native, &node_config)?;
+    sandbox_runtime::configure_bundle_cache_capacity_for_retention(usize::from(
+        config.inbox.max_sessions,
+    ));
     let node = Arc::new(LinuxWorker::new(node_config)?);
     let journal = open_journal(
         config.native.database.clone(),
@@ -712,9 +731,6 @@ impl sandproof_host_service::PrewarmPoolPort for PrewarmPoolAdapter {
 /// and non-waiting work gate. Service shutdown is not a VM-destroy operation.
 pub(crate) async fn serve(path: &Path) -> Result<(), Box<dyn Error>> {
     let host = assemble(path)?;
-    if crate::restore_freeze_evidence_enabled() {
-        receiver::start_restore_freeze_evidence();
-    }
     let lifecycle = host.receiver.facade.lifecycle();
     let server = InternalServer::new(host.tls, host.node, host.limits, host.receiver)
         .with_center_peer(host.center_peer)?;
@@ -1072,6 +1088,7 @@ mod mode2_cleaner_tests {
         create.request.operation = LifecycleOperation::Create {
             create: test_lifecycle::fixture::request().create,
             target_incarnation: 101.try_into().unwrap(),
+            fork_source: None,
         };
         create
     }

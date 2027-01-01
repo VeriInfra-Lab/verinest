@@ -276,9 +276,14 @@ std::thread_local! {
     static TEST_TOOL_CACHE_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+fn is_tool_cache_eligible(stamp: &Stamp) -> bool {
+    stamp.owner == 0 && (stamp.mode & 0o022) == 0 && stamp.links == 1
+}
+
 fn tool_for_owner(path: &Path, owner: u32) -> Result<ToolIdentity> {
     let (mut file, stamp) = CheckedFile::open_checked(path, owner, Kind::Executable)?;
-    let cached_sha256 = {
+    let cache_eligible = is_tool_cache_eligible(&stamp);
+    let cached_sha256 = if cache_eligible {
         let cache = tool_digest_cache()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -286,6 +291,8 @@ fn tool_for_owner(path: &Path, owner: u32) -> Result<ToolIdentity> {
             .get(path)
             .filter(|entry| entry.stamp == stamp)
             .map(|entry| entry.sha256)
+    } else {
+        None
     };
     let sha256 = if let Some(digest) = cached_sha256 {
         if Stamp::read(&file.metadata()?) != stamp
@@ -305,16 +312,18 @@ fn tool_for_owner(path: &Path, owner: u32) -> Result<ToolIdentity> {
         }
         #[cfg(test)]
         TEST_TOOL_CACHE_HASHES.with(|hashes| hashes.set(hashes.get() + 1));
-        let mut cache = tool_digest_cache()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.insert(
-            path.to_path_buf(),
-            CachedToolDigest {
-                stamp: stamp.clone(),
-                sha256: digest,
-            },
-        );
+        if cache_eligible {
+            let mut cache = tool_digest_cache()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.insert(
+                path.to_path_buf(),
+                CachedToolDigest {
+                    stamp: stamp.clone(),
+                    sha256: digest,
+                },
+            );
+        }
         digest
     };
     Ok(ToolIdentity {
@@ -498,6 +507,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("firecracker");
         let first_bytes = b"synthetic firecracker binary v1";
+        let owner = fs::symlink_metadata(root.path()).unwrap().uid();
+        let mode = if owner == 0 { 0o755 } else { 0o700 };
+        let expect_cached = owner == 0 && (mode & 0o022) == 0;
         fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -506,7 +518,7 @@ mod tests {
             .unwrap()
             .write_all(first_bytes)
             .unwrap();
-        let owner = fs::symlink_metadata(&path).unwrap().uid();
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
 
         let hits_before = TEST_TOOL_CACHE_HITS.with(std::cell::Cell::get);
         let hashes_before = TEST_TOOL_CACHE_HASHES.with(std::cell::Cell::get);
@@ -523,14 +535,23 @@ mod tests {
 
         let second = tool_for_owner(&path, owner).unwrap();
         assert_eq!(second, first);
-        assert_eq!(
-            TEST_TOOL_CACHE_HITS.with(std::cell::Cell::get),
-            hits_before + 1
-        );
-        assert_eq!(
-            TEST_TOOL_CACHE_HASHES.with(std::cell::Cell::get),
-            hashes_before + 1
-        );
+        if expect_cached {
+            assert_eq!(
+                TEST_TOOL_CACHE_HITS.with(std::cell::Cell::get),
+                hits_before + 1
+            );
+            assert_eq!(
+                TEST_TOOL_CACHE_HASHES.with(std::cell::Cell::get),
+                hashes_before + 1
+            );
+        } else {
+            // Non-root or writable binaries must never populate the digest cache.
+            assert_eq!(TEST_TOOL_CACHE_HITS.with(std::cell::Cell::get), hits_before);
+            assert_eq!(
+                TEST_TOOL_CACHE_HASHES.with(std::cell::Cell::get),
+                hashes_before + 2
+            );
+        }
 
         // Replace with a new inode + bytes of the exact same length to prove
         // inode/mtime/ctime change invalidates the cached digest.
@@ -545,6 +566,7 @@ mod tests {
             .unwrap()
             .write_all(second_bytes)
             .unwrap();
+        fs::set_permissions(&replacement, fs::Permissions::from_mode(mode)).unwrap();
         fs::rename(&replacement, &path).unwrap();
 
         let third = tool_for_owner(&path, owner).unwrap();
@@ -555,11 +577,47 @@ mod tests {
         assert_ne!(third.digest(), first.digest());
         assert_eq!(
             TEST_TOOL_CACHE_HASHES.with(std::cell::Cell::get),
-            hashes_before + 2
+            hashes_before + if expect_cached { 2 } else { 3 }
         );
 
         // Mode change to non-executable or group-writable is still rejected.
         fs::set_permissions(&path, fs::Permissions::from_mode(0o720)).unwrap();
         assert!(tool_for_owner(&path, owner).is_err());
+    }
+
+    #[test]
+    fn tool_cache_eligibility_matches_executable_trust_boundary() {
+        let base = Stamp {
+            device: 1,
+            inode: 2,
+            owner: 0,
+            group: 0,
+            mode: 0o100_755,
+            links: 1,
+            length: 42,
+            modified: (1, 0),
+            changed: (1, 0),
+        };
+        assert!(is_tool_cache_eligible(&base));
+        for mode in [0o100_500, 0o100_555, 0o100_700, 0o100_755] {
+            assert!(is_tool_cache_eligible(&Stamp {
+                mode,
+                ..base.clone()
+            }));
+        }
+        for mode in [0o100_775, 0o100_757, 0o100_777] {
+            assert!(!is_tool_cache_eligible(&Stamp {
+                mode,
+                ..base.clone()
+            }));
+        }
+        assert!(!is_tool_cache_eligible(&Stamp {
+            links: 2,
+            ..base.clone()
+        }));
+        assert!(!is_tool_cache_eligible(&Stamp {
+            owner: 1000,
+            ..base
+        }));
     }
 }

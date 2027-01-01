@@ -473,3 +473,150 @@ fn another_session_progress_during_observation_does_not_invalidate_the_original_
         result.readiness
     );
 }
+
+fn drive_aborted_prepare(journal: &mut crate::ControllerJournal, sandbox: core::SandboxId) {
+    use sandproof_protocol::FailureCode;
+    let mut saw_prepare = false;
+    let mut saw_abort = false;
+    for _ in 0..64 {
+        let world = journal.world().unwrap();
+        if world
+            .sandbox_record(sandbox)
+            .is_some_and(|r| r.terminal && r.phase == core::Phase::Destroyed)
+        {
+            break;
+        }
+        match core::workflow::next_step(&world, sandbox) {
+            core::workflow::WorkflowStep::Apply(input) => {
+                journal.apply(*input, &mut NeverCrash).unwrap();
+            }
+            core::workflow::WorkflowStep::Claim => {
+                let claimed = journal
+                    .claim_next(Some(sandbox), &mut NeverCrash)
+                    .unwrap()
+                    .unwrap();
+                let outcome = match claimed.command.command() {
+                    core::Command::PrepareVm { .. } => {
+                        saw_prepare = true;
+                        WorkOutcome::DefinitiveFailure {
+                            code: FailureCode::PolicyRejected,
+                            retryable: false,
+                            partial: None,
+                        }
+                    }
+                    cmd => {
+                        if matches!(cmd, core::Command::AbortPrepare { .. }) {
+                            saw_abort = true;
+                        }
+                        WorkOutcome::ObservedSuccess(Evidence {
+                            resource: claimed.identity.resource.clone(),
+                            command: cmd.clone(),
+                            established: true,
+                            source: matches!(
+                                cmd,
+                                core::Command::PrepareVm { .. } | core::Command::ActivateVm { .. }
+                            )
+                            .then(source),
+                        })
+                    }
+                };
+                journal
+                    .complete(
+                        &WorkReceipt {
+                            identity: claimed.identity,
+                            outcome,
+                        },
+                        &mut NeverCrash,
+                    )
+                    .unwrap();
+            }
+            core::workflow::WorkflowStep::PublishRunning => {
+                panic!("aborted create must not reach PublishRunning");
+            }
+            core::workflow::WorkflowStep::Complete | core::workflow::WorkflowStep::Blocked => break,
+        }
+    }
+    assert!(saw_prepare, "test must reach PrepareVm");
+    assert!(
+        saw_abort,
+        "test must drive AbortPrepare after PrepareVm failure"
+    );
+}
+
+#[test]
+fn aborted_create_after_prepare_failure_settles_to_not_running_not_pending() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let state = Arc::new(Mutex::new(State {
+        epoch: TestEpoch::Matching,
+        source: Some(source()),
+        ..State::default()
+    }));
+    let app = v3::application(&path, state, true);
+    let create = v3::request();
+    let context = v3::context();
+    app.record_lifecycle_intent(&create, &context).unwrap();
+    app.establish_lifecycle_host_epoch().unwrap();
+    drop(app);
+
+    let mut journal = v3::open(&path);
+    journal
+        .establish_host_epoch(
+            &mut |r| {
+                Ok(crate::capture::HostEpochObservation {
+                    node: r.node().clone(),
+                    registration: r.registration().clone(),
+                })
+            },
+            &mut NeverCrash,
+        )
+        .unwrap();
+    let admission = crate::InternalAdmission {
+        now_ms: 10,
+        limits: v3::limits(),
+        compute: crate::templates::ComputeLimits {
+            max_vcpus_global: 8,
+            max_vcpus_per_tenant: 8,
+            max_memory_bytes_global: 4 * 1024 * 1024 * 1024,
+            max_memory_bytes_per_tenant: 4 * 1024 * 1024 * 1024,
+        },
+        template: v3::fixture::template(),
+        file_policy_digest: core::PolicyDigest(1),
+    };
+    let local = journal
+        .admit_lifecycle_create(&create, &context, admission, &mut NeverCrash)
+        .unwrap()
+        .local
+        .unwrap();
+    drive_aborted_prepare(&mut journal, local.sandbox);
+    drop(journal);
+
+    let state = Arc::new(Mutex::new(State {
+        epoch: TestEpoch::Matching,
+        source: Some(source()),
+        ..State::default()
+    }));
+    let app = v3::application(&path, state, false);
+    app.establish_lifecycle_host_epoch().unwrap();
+    let view = app.observe_lifecycle_create(&create, &context).unwrap();
+    let native = view
+        .native
+        .as_ref()
+        .expect("aborted create keeps terminal native record");
+    assert!(
+        native.terminal,
+        "aborted create must reach terminal state, got {native:?}"
+    );
+    assert_eq!(
+        view.readiness,
+        CreateReadiness::NotRunning,
+        "aborted terminal create must settle to NotRunning, never stall Pending"
+    );
+    assert!(
+        !matches!(
+            view.historical_result,
+            Some(core::OperationResult::Running(_))
+        ),
+        "aborted create must never report Running historical result"
+    );
+}

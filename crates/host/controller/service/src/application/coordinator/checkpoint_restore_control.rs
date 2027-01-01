@@ -123,7 +123,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             return Err(ApplicationError::Conflict);
         }
 
-        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let mut inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
         let current = current_checkpoint_control_identity(
             &inner.journal,
             destination,
@@ -169,7 +169,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .journal
             .checkpoint_preparation(root, &binding)
             .map_err(map_journal)?;
-        let driver = connect(&inner.host, &carrier, &process)?;
+        let driver = connect(inner.host, &carrier, &process)?;
         let plan = RestoreControlPlan {
             root,
             destination,
@@ -244,7 +244,7 @@ struct RestoreControlPlan<'a> {
 }
 
 fn exchange_restore_control<H: ControllerHost, B, T>(
-    inner: &mut Inner<H>,
+    inner: &mut Inner<'_, H>,
     plan: &RestoreControlPlan<'_>,
     prior: CheckpointPreparationStatus,
     ingress: &mut Option<CheckpointRestoreIngress<B>>,
@@ -313,7 +313,7 @@ fn exchange_restore_control<H: ControllerHost, B, T>(
                 if route.is_some() {
                     return Err(ApplicationError::Conflict);
                 }
-                recheck(&inner.host)?;
+                recheck(inner.host)?;
                 if reopen_source
                     && binding.original.source_route.is_none()
                     && let Some(scope) = binding.branch
@@ -333,7 +333,7 @@ fn exchange_restore_control<H: ControllerHost, B, T>(
         send_rollback,
     )
     .map_err(map_journal)?;
-    recheck(&inner.host)?;
+    recheck(inner.host)?;
     if let Some(observation) = route {
         confirm_restore_route(inner, plan, assignment.as_ref(), observation)?;
     }
@@ -395,7 +395,7 @@ fn require_restore_resume(
 }
 
 fn bind_restore_exchange_fence<H: ControllerHost, B>(
-    inner: &mut Inner<H>,
+    inner: &mut Inner<'_, H>,
     plan: &RestoreControlPlan<'_>,
     ingress: &mut Option<CheckpointRestoreIngress<B>>,
     driver: &B,
@@ -425,7 +425,7 @@ fn bind_restore_exchange_fence<H: ControllerHost, B>(
 }
 
 fn confirm_restore_route<H: ControllerHost>(
-    inner: &mut Inner<H>,
+    inner: &mut Inner<'_, H>,
     plan: &RestoreControlPlan<'_>,
     assignment: Option<&RestoreSdkAssignment>,
     observation: CheckpointRestoreControlEvidence,
@@ -451,7 +451,7 @@ fn confirm_restore_route<H: ControllerHost>(
 }
 
 fn close_restore_ingress<H: ControllerHost, B>(
-    inner: &mut Inner<H>,
+    inner: &mut Inner<'_, H>,
     plan: &RestoreControlPlan<'_>,
     driver: &B,
     close: (
@@ -490,7 +490,7 @@ fn close_restore_ingress<H: ControllerHost, B>(
     let Some(reservation) = admit(driver, &credential, source_port).map_err(map_journal)? else {
         return Err(ApplicationError::OutcomeUnknown);
     };
-    recheck(&inner.host)?;
+    recheck(inner.host)?;
     let result =
         inner
             .journal
@@ -502,7 +502,7 @@ fn close_restore_ingress<H: ControllerHost, B>(
 }
 
 fn selected_restore_assignment<H: ControllerHost>(
-    inner: &mut Inner<H>,
+    inner: &mut Inner<'_, H>,
     root: &Path,
     binding: &PreparationBinding<'_>,
     selected_sdk: Option<(ContentDigest, Option<BranchRelayPort>)>,
@@ -533,7 +533,7 @@ fn selected_restore_assignment<H: ControllerHost>(
 }
 
 pub(super) fn resolve_restore_branch<H: ControllerHost>(
-    inner: &Inner<H>,
+    inner: &Inner<'_, H>,
     destination: &LifecycleAccessIdentity,
     context: &AuthenticatedCenterContext,
     now: i64,
@@ -584,7 +584,7 @@ pub(super) fn resolve_restore_branch<H: ControllerHost>(
 }
 
 fn revoke_restore_routes<H: ControllerHost>(
-    inner: &Inner<H>,
+    inner: &Inner<'_, H>,
     binding: &PreparationBinding<'_>,
 ) -> Result<(), ApplicationError> {
     let carrier = binding.carrier;
@@ -614,7 +614,7 @@ fn observe_restore_drain(
 }
 
 pub(super) fn require_restore_drain<H: ControllerHost>(
-    inner: &Inner<H>,
+    inner: &Inner<'_, H>,
     binding: &PreparationBinding<'_>,
     observer: Option<&RestoreDrainObserver>,
 ) -> Result<(), ApplicationError> {
@@ -675,7 +675,7 @@ pub(super) fn require_restore_drain<H: ControllerHost>(
 }
 
 // Restore owns only the source listener; lifecycle stop also revokes branches.
-fn revoke_original_routes<H: ControllerHost>(inner: &Inner<H>, sandbox: core::SandboxId) {
+fn revoke_original_routes<H: ControllerHost>(inner: &Inner<'_, H>, sandbox: core::SandboxId) {
     if let Some(signals) = inner.data_revocations.get(&sandbox.0) {
         for signal in signals {
             signal.send_replace(true);

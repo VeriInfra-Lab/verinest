@@ -124,7 +124,7 @@ async fn formal_public_listener_mounts_original_lifecycle_and_shared_admission()
     // not from a handler stub or a guessed new window.
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
-        serde_json::json!({"window": 9})
+        serde_json::json!({"window": 9, "next_sequence": 1})
     );
     let held = admission.try_acquire(RequestClass::Ordinary).unwrap();
     assert_eq!(get(address, true).await.0, 429);

@@ -1,8 +1,8 @@
 //! Lease and admission accounting lives beside the reducer's accepted-input
 //! transaction. The core still owns lifecycle transitions and authorization.
 
-use super::{ControllerJournal, identity, storage, transaction::WorldTransaction};
-use crate::templates::ComputeLimits;
+use super::{ControllerJournal, checkpoint, identity, storage, transaction::WorldTransaction};
+use crate::templates::{ComputeLimits, TemplateBinding};
 use crate::{CrashInjector, CrashPoint, JournalError};
 use rusqlite::{Connection, OptionalExtension, params};
 use sandbox_controller_core as core;
@@ -11,6 +11,225 @@ use sandproof_protocol::numeric::seconds_to_milliseconds;
 pub use crate::host_contract::{
     AdmissionError, AdmissionLimits, CreateOptions, DEFAULT_TIMEOUT_SECS,
 };
+
+/// Permanent local identities, allocated only with the original create admission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InternalLocalBinding {
+    pub sandbox: core::SandboxId,
+    pub owner: core::TenantId,
+    pub operation: core::OperationId,
+}
+
+/// Protected host cache registration, never deserialized from an HTTP request.
+/// The descriptor digest is checked against the registered center binding;
+/// artifact verification remains the original host/template responsibility.
+#[derive(Clone, Debug)]
+pub struct InternalTemplate {
+    pub revision: sandproof_protocol::ResourceId,
+    pub digest: [u8; 32],
+    /// Exact GLOBAL immutable registration. Its canonical digest is the wire
+    /// binding; global paths are metadata, never local execution targets.
+    pub registered: TemplateBinding,
+    /// Before admission, owner is the registered GLOBAL numeric user identity.
+    /// Admission authenticates that exact decimal ID, then projects it into
+    /// the host's private tenant mapping for the original local algorithm.
+    pub local: TemplateBinding,
+}
+
+/// Trusted local policy and explicitly sampled host clock. No production defaults.
+#[derive(Clone, Debug)]
+pub struct InternalAdmission {
+    pub now_ms: i64,
+    pub limits: AdmissionLimits,
+    pub compute: ComputeLimits,
+    pub template: InternalTemplate,
+    pub file_policy_digest: core::PolicyDigest,
+}
+
+fn binding_policy(options: &CreateOptions) -> Result<core::NetworkPolicy, AdmissionError> {
+    let network = options.networking.as_ref();
+    crate::application::selected_policy(&crate::application::CreateCommand {
+        template_id: String::new(),
+        timeout: None,
+        allow_internet_access: network.and_then(|v| v.allow_internet_access),
+        network: network.and_then(|v| v.network.clone()),
+        metadata: None,
+        env_vars: None,
+        idle_policy: options.idle_policy,
+    })
+    .map_err(|_| AdmissionError::InvalidCreateOptions)
+}
+
+pub(in crate::controller) fn validate_binding_and_time(
+    binding: &sandproof_protocol::internal::lifecycle::CreateBinding,
+    admission: &InternalAdmission,
+) -> Result<(), AdmissionError> {
+    let InternalAdmission {
+        now_ms,
+        limits,
+        template,
+        ..
+    } = admission;
+    let now = u64::try_from(*now_ms).map_err(|_| AdmissionError::InvalidClock)?;
+    let shape = template.local.resources;
+    let mut projected = template.registered.clone();
+    projected
+        .kernel
+        .path
+        .clone_from(&template.local.kernel.path);
+    projected
+        .rootfs
+        .path
+        .clone_from(&template.local.rootfs.path);
+    if !template.local.is_valid()
+        || projected != template.local
+        || template.registered.canonical_digest().ok() != Some(template.digest)
+        || template.revision != binding.template_revision
+        || template.digest != binding.template_digest
+        || binding.resources.instances != 1
+        || binding.resources.cpu != u64::from(shape.cpu_count)
+        || binding.resources.memory_bytes != shape.host_memory_bytes
+        || binding.resources.disk_bytes != shape.disk_bytes
+        || !binding.timeout_ms.is_multiple_of(1000)
+        || !binding.max_lifetime_ms.is_multiple_of(1000)
+        || binding.max_lifetime_ms / 1000 > limits.max_lifetime_secs
+        || now >= binding.startup_deadline_ms
+        || binding.startup_deadline_ms
+            > now
+                .checked_add(
+                    limits
+                        .startup_timeout_secs
+                        .checked_mul(1000)
+                        .ok_or(AdmissionError::TimeOverflow)?,
+                )
+                .ok_or(AdmissionError::TimeOverflow)?
+    {
+        return Err(AdmissionError::InvalidCreateOptions);
+    }
+    Ok(())
+}
+
+pub(in crate::controller) fn validate_owner_id(
+    owner: &sandproof_protocol::TenantId,
+    template: &InternalTemplate,
+) -> Result<(), AdmissionError> {
+    if template
+        .local
+        .owner
+        .is_some_and(|expected| expected.to_string() != owner.as_str())
+    {
+        return Err(AdmissionError::Unauthorized);
+    }
+    Ok(())
+}
+
+pub(in crate::controller) fn checked_binding_options(
+    binding: &sandproof_protocol::internal::lifecycle::CreateBinding,
+) -> Result<(CreateOptions, core::NetworkPolicy), AdmissionError> {
+    let options: CreateOptions = serde_json::from_slice(&binding.options)
+        .map_err(|_| AdmissionError::InvalidCreateOptions)?;
+    if options.template.is_some()
+        || options
+            .metadata
+            .keys()
+            .any(|key| key.starts_with("_sandproof_"))
+    {
+        return Err(AdmissionError::InvalidCreateOptions);
+    }
+    let policy = binding_policy(&options)?;
+    Ok((options, policy))
+}
+
+impl InternalAdmission {
+    /// The original pure binding checks, before a numeric physical-capacity
+    /// veto may become definitive. No mapping, allocation or host I/O occurs.
+    pub(crate) fn validate_create_binding(
+        &self,
+        binding: &sandproof_protocol::internal::lifecycle::CreateBinding,
+        owner: &sandproof_protocol::TenantId,
+    ) -> Result<(), AdmissionError> {
+        validate_binding_and_time(binding, self)?;
+        validate_owner_id(owner, &self.template)?;
+        checked_binding_options(binding)?;
+        Ok(())
+    }
+}
+
+/// Reuse the original starting/unknown-prepare compensation and terminal
+/// cleanup responsibility for an authenticated lifecycle binding.
+pub(in crate::controller) fn terminate_local(
+    tx: &WorldTransaction<'_>,
+    namespace: &str,
+    local: InternalLocalBinding,
+) -> Result<(), JournalError> {
+    let world = tx.world();
+    let record = world
+        .sandbox_record(local.sandbox)
+        .ok_or(JournalError::CorruptStore)?;
+    if record.owner != local.owner {
+        return Err(JournalError::CorruptStore);
+    }
+    // Expiry/compensation or a previously accepted destroy already owns
+    // termination. Reuse it; no second kill operation or stop is admitted.
+    if record.terminal || record.phase == core::Phase::Destroyed {
+        return Ok(());
+    }
+    if record.phase == core::Phase::Starting
+        && record.current_operation.is_some_and(|operation| {
+            operation.kind == core::OperationKind::Create
+                && matches!(
+                    operation.status,
+                    core::OperationStatus::Pending | core::OperationStatus::OutcomeUnknown
+                )
+        })
+    {
+        storage::apply(
+            tx,
+            namespace,
+            core::ControllerInput::Request(core::Request::Compensate(core::CompensationRequest {
+                sandbox: local.sandbox,
+                failure: core::FailureKind::Cancelled,
+                evidence: None,
+            })),
+        )?;
+        return Ok(());
+    }
+    let operation = super::allocators::read(tx, "operation", &local.sandbox.0.to_string())?
+        .checked_add(1)
+        .map(core::OperationId)
+        .ok_or(JournalError::IdentifierExhausted)?;
+    storage::apply(
+        tx,
+        namespace,
+        core::ControllerInput::Request(core::Request::Kill(core::KillRequest {
+            actor: core::Actor::Tenant(local.owner),
+            sandbox: local.sandbox,
+            operation,
+        })),
+    )?;
+    Ok(())
+}
+
+// Shared current native predicate, not a cached wire success. Physical release
+// remains historical evidence even when the same position is later reused.
+pub(in crate::controller) fn native_cleaned(
+    connection: &Connection,
+    world: &core::World,
+    local: InternalLocalBinding,
+) -> Result<bool, JournalError> {
+    let record = world
+        .sandbox_record(local.sandbox)
+        .ok_or(JournalError::CorruptStore)?;
+    if record.owner != local.owner {
+        return Err(JournalError::CorruptStore);
+    }
+    Ok(record.phase == core::Phase::Destroyed
+        && !accounted(world, local.sandbox, record)
+        && checkpoint::release_witnesses(connection, world)?
+            .iter()
+            .any(|w| w.context.binding.sandbox == local.sandbox))
+}
 
 // The same canonical read is also used inside an already validated original
 // read transaction. It does not consult/re-enter the autocommit cache guard.
@@ -225,6 +444,7 @@ pub(super) fn write_lifetime_deadline(
         return Err(AdmissionError::InvalidTimeout);
     }
     let id = identity::sandbox_id(namespace, sandbox)?;
+    let before = tx.total_changes();
     if tx.execute(
         "UPDATE sandbox_lifetimes SET deadline_ms=?1 WHERE sandbox_id=?2",
         params![end_ms, id.as_str()],
@@ -232,6 +452,10 @@ pub(super) fn write_lifetime_deadline(
     {
         return Err(AdmissionError::MissingLifetime);
     }
+    let delta = tx.total_changes().saturating_sub(before);
+    tx.note_touched_sandbox(id.as_str());
+    tx.note_tracked_changes(delta);
+    tx.note_non_inbox_changes(delta);
     lifetime.deadline_ms = end_ms;
     Ok(lifetime)
 }
@@ -325,6 +549,50 @@ fn running_lifetime(
     })
 }
 
+pub(super) fn publish_running_in_tx(
+    tx: &WorldTransaction<'_>,
+    namespace: &str,
+    sandbox: core::SandboxId,
+    started_at_ms: i64,
+) -> Result<core::World, JournalError> {
+    if started_at_ms < 0 {
+        return Err(JournalError::UnsupportedInput);
+    }
+    let world = tx.world();
+    if storage::unresolved(&world, sandbox) {
+        return Err(JournalError::UnresolvedAction);
+    }
+    let record = world
+        .sandbox_record(sandbox)
+        .ok_or(JournalError::UnsupportedInput)?;
+    let lifetime = read_lifetime(tx, namespace, sandbox, record.owner)
+        .map_err(|_| JournalError::CorruptStore)?
+        .ok_or(JournalError::CorruptStore)?;
+    let kind = record
+        .current_operation
+        .ok_or(JournalError::CorruptStore)?
+        .kind;
+    let update = running_lifetime(kind, lifetime, started_at_ms)?;
+    let decision = storage::apply(
+        tx,
+        namespace,
+        core::ControllerInput::Publication(core::PublicationInput::Running(sandbox)),
+    )?;
+    if let Some(lifetime) = update {
+        let id = identity::sandbox_id(namespace, sandbox)?;
+        let before = tx.total_changes();
+        tx.execute(
+            "UPDATE sandbox_lifetimes SET started_at_ms=?1, deadline_ms=?2, max_deadline_ms=?3 WHERE sandbox_id=?4",
+            params![lifetime.started_at_ms, lifetime.deadline_ms, lifetime.max_deadline_ms, id.as_str()],
+        )?;
+        let delta = tx.total_changes().saturating_sub(before);
+        tx.note_touched_sandbox(id.as_str());
+        tx.note_tracked_changes(delta);
+        tx.note_non_inbox_changes(delta);
+    }
+    Ok(decision.next)
+}
+
 impl ControllerJournal {
     /// Bind the visible lifetime origin to the first Running publication.
     /// Admission reserves time and disk before host work, but E2B starts the
@@ -342,37 +610,11 @@ impl ControllerJournal {
             return Err(JournalError::UnsupportedInput);
         }
         let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
-        let world = tx.world();
-        if storage::unresolved(&world, sandbox) {
-            return Err(JournalError::UnresolvedAction);
-        }
-        let record = world
-            .sandbox_record(sandbox)
-            .ok_or(JournalError::UnsupportedInput)?;
-        let lifetime = read_lifetime(&tx, &self.namespace, sandbox, record.owner)
-            .map_err(|_| JournalError::CorruptStore)?
-            .ok_or(JournalError::CorruptStore)?;
-        let kind = record
-            .current_operation
-            .ok_or(JournalError::CorruptStore)?
-            .kind;
-        let update = running_lifetime(kind, lifetime, started_at_ms)?;
-        let decision = storage::apply(
-            &tx,
-            &self.namespace,
-            core::ControllerInput::Publication(core::PublicationInput::Running(sandbox)),
-        )?;
-        if let Some(lifetime) = update {
-            let id = identity::sandbox_id(&self.namespace, sandbox)?;
-            tx.execute(
-                "UPDATE sandbox_lifetimes SET started_at_ms=?1, deadline_ms=?2, max_deadline_ms=?3 WHERE sandbox_id=?4",
-                params![lifetime.started_at_ms, lifetime.deadline_ms, lifetime.max_deadline_ms, id.as_str()],
-            )?;
-        }
+        let next = publish_running_in_tx(&tx, &self.namespace, sandbox, started_at_ms)?;
         crashes.hit(CrashPoint::BeforeCommit)?;
         tx.commit()?;
         crashes.hit(CrashPoint::AfterCommit)?;
-        Ok(decision.next)
+        Ok(next)
     }
 
     /// Accept a create and its lease/physical-disk budget in the same `SQLite`
@@ -450,287 +692,320 @@ impl ControllerJournal {
         )
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "all resource charges and the reducer intent must share one transaction"
-    )]
     pub(super) fn admit_with_compute(
         &mut self,
         request: core::CreateRequest,
         admission: CreateAdmission,
         compute: Option<ComputeLimits>,
         publication: Option<&str>,
-        internal: Option<&super::internal_inbox::AdmissionAttachment>,
+        lifecycle: Option<&super::lifecycle_inbox::CreateAttachment>,
         crashes: &mut impl CrashInjector,
     ) -> Result<core::ControllerDecision, AdmissionError> {
-        let CreateAdmission {
-            now_ms,
-            timeout_secs,
-            disk_bytes,
-            limits,
-            options,
-        } = admission;
-        let encoded_options = options.encoded()?;
         self.committed_world
             .ensure_ready(&self.journal.connection)?;
-        let cap = super::capacity::config(&self.journal.connection)?
-            .ok_or(JournalError::UnsupportedStore)?;
-        if limits.cleanup_reserve_bytes < cap.max_online_storage_bytes {
-            return Err(JournalError::MaintenanceCapacity.into());
-        }
-        match (&options.template, compute) {
-            (Some(template), Some(limits))
-                if limits.is_valid()
-                    && template.resources.disk_bytes == disk_bytes
-                    && template.owner.is_none_or(|owner| owner == request.owner.0) => {}
-            (None, None) => {}
-            _ => return Err(AdmissionError::InvalidCreateOptions),
-        }
-        let end = deadline(now_ms, timeout_secs, limits)?;
-        let startup_deadline_ms = checked_deadline(now_ms, limits.startup_timeout_secs)?;
-        if timeout_secs > limits.max_lifetime_secs {
-            return Err(AdmissionError::InvalidTimeout);
-        }
-        let max_deadline_ms = deadline(
-            now_ms,
-            limits.max_lifetime_secs,
-            AdmissionLimits {
-                max_timeout_secs: limits.max_lifetime_secs,
-                ..limits
-            },
-        )?;
-        if disk_bytes == 0
-            || disk_bytes > i64::MAX as u64
-            || request.actor != core::Actor::Tenant(request.owner)
-        {
-            return Err(AdmissionError::Unauthorized);
-        }
         // Persist expiration at the actual admission timestamp, not an earlier
         // HTTP observation. A rejected Admit must never resurrect after clock rollback.
-        if options.metadata.contains_key("_sandproof_build_window") {
+        if admission
+            .options
+            .metadata
+            .contains_key("_sandproof_build_window")
+        {
             self.advance_build_windows(
-                u64::try_from(now_ms).map_err(|_| AdmissionError::InvalidClock)?,
+                u64::try_from(admission.now_ms).map_err(|_| AdmissionError::InvalidClock)?,
                 crashes,
             )?;
         }
         let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
-        let schema: i64 = tx.query_row(
-            "SELECT version FROM controller_meta WHERE id=1",
-            [],
-            |row| row.get(0),
-        )?;
-        // Configuration rollback cannot introduce uncharged instances.
-        let private_without_templates = schema >= 11
-            && super::private_build::config(&tx)?.is_some()
-            && tx.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('admitted_templates','template_registry_meta')", [], |row| row.get::<_,i64>(0))? == 0;
-        if compute.is_none() && schema >= 8 && !private_without_templates {
-            return Err(AdmissionError::InvalidCreateOptions);
-        }
-        let world = tx.world();
-        super::lifecycle_inbox::check_admission(&tx, internal)?;
-        if storage::unresolved(&world, request.sandbox) {
-            return Err(JournalError::UnresolvedAction.into());
-        }
-        let (global, tenant) = super::admission_usage::usage(
+        let reserved = admit_with_compute_in_tx(
             &tx,
             &self.namespace,
-            &world,
-            request.owner,
-            compute.is_some(),
+            request,
+            admission,
+            compute,
+            publication,
+            lifecycle,
         )?;
-        let (global_cpu, tenant_cpu) = (global.cpu, tenant.cpu);
-        let (global_memory, tenant_memory) = (global.memory_bytes, tenant.memory_bytes);
-        let (global_disk, tenant_disk) = (global.disk_bytes, tenant.disk_bytes);
-        let (global, tenant) = (global.instances, tenant.instances);
-        if global >= limits.max_active_global
-            || tenant >= limits.max_active_per_tenant
-            || global_disk
-                .checked_add(disk_bytes)
-                .and_then(|value| value.checked_add(limits.cleanup_reserve_bytes))
-                .is_none_or(|value| value > limits.max_disk_bytes_global)
-            || tenant_disk
-                .checked_add(disk_bytes)
-                .is_none_or(|value| value > limits.max_disk_bytes_per_tenant)
-        {
-            return Err(AdmissionError::QuotaExceeded);
-        }
-        if let (Some(template), Some(compute)) = (&options.template, compute) {
-            let shape = template.resources;
-            if global_cpu
-                .checked_add(u64::from(shape.cpu_count))
-                .is_none_or(|total| total > compute.max_vcpus_global)
-                || tenant_cpu
-                    .checked_add(u64::from(shape.cpu_count))
-                    .is_none_or(|total| total > compute.max_vcpus_per_tenant)
-                || global_memory
-                    .checked_add(shape.host_memory_bytes)
-                    .is_none_or(|total| total > compute.max_memory_bytes_global)
-                || tenant_memory
-                    .checked_add(shape.host_memory_bytes)
-                    .is_none_or(|total| total > compute.max_memory_bytes_per_tenant)
-            {
-                return Err(AdmissionError::QuotaExceeded);
-            }
-            // A binary without this feature must not reinterpret these as global base.
-            // Keep the original binding as the immutable local ID anchor.
-            // Authenticated lifecycle Create can also pin an approved revision.
-            tx.execute("CREATE TABLE IF NOT EXISTS admitted_templates (template_id TEXT PRIMARY KEY, binding_json BLOB NOT NULL)", [])?;
-            // Distributed admission keeps GLOBAL cache authorization immutable
-            // across native tenant retirement. Native options remain the exact
-            // LOCAL owner projection used by the original core/worker rules.
-            let immutable = if let Some(attachment) = internal {
-                let registered = attachment.registered_template();
-                let local = attachment.local();
-                let mut projected = registered.clone();
-                if projected.owner.is_some() {
-                    projected.owner = Some(request.owner.0);
-                }
-                // Global artifact paths are metadata only. Execution uses the
-                // checked host cache's exact local immutable paths.
-                projected.kernel.path.clone_from(&template.kernel.path);
-                projected.rootfs.path.clone_from(&template.rootfs.path);
-                if !registered.is_valid()
-                    || registered.owner.is_some_and(|owner| {
-                        owner.to_string() != attachment.authenticated_owner().as_str()
-                    })
-                    || projected != *template
-                    || local.owner != request.owner
-                    || local.sandbox != request.sandbox
-                    || local.operation != request.operation
-                {
-                    return Err(AdmissionError::InvalidCreateOptions);
-                }
-                registered
-            } else {
-                template
-            };
-            let binding =
-                serde_json::to_vec(immutable).map_err(|_| AdmissionError::InvalidCreateOptions)?;
-            let previous: Option<Vec<u8>> = tx
-                .query_row(
-                    "SELECT binding_json FROM admitted_templates WHERE template_id=?1",
-                    [&template.template_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            match previous {
-                None => {
-                    tx.execute(
-                        "INSERT INTO admitted_templates (template_id, binding_json) VALUES (?1, ?2)",
-                        params![template.template_id, binding],
-                    )?;
-                }
-                Some(stored) if stored == binding => {}
-                Some(stored) => {
-                    if !matches!(
-                        internal,
-                        Some(super::internal_inbox::AdmissionAttachment::Lifecycle(_))
-                    ) {
-                        return Err(AdmissionError::InvalidCreateOptions);
-                    }
-                    let original: crate::templates::TemplateBinding =
-                        serde_json::from_slice(&stored)
-                            .map_err(|_| AdmissionError::InvalidCreateOptions)?;
-                    if !original.is_valid()
-                        || original.template_id != immutable.template_id
-                        || original.owner != immutable.owner
-                        || original.revision == immutable.revision
-                    {
-                        return Err(AdmissionError::InvalidCreateOptions);
-                    }
-                    tx.execute_batch(
-                        "CREATE TABLE IF NOT EXISTS admitted_lifecycle_template_revisions (
-                            template_id TEXT NOT NULL,
-                            revision TEXT NOT NULL,
-                            binding_json BLOB NOT NULL,
-                            PRIMARY KEY (template_id, revision)
-                        )",
-                    )?;
-                    let accepted: Option<Vec<u8>> = tx
-                        .query_row(
-                            "SELECT binding_json FROM admitted_lifecycle_template_revisions
-                             WHERE template_id=?1 AND revision=?2",
-                            params![immutable.template_id, immutable.revision],
-                            |row| row.get(0),
-                        )
-                        .optional()?;
-                    match accepted {
-                        Some(stored) if stored != binding => {
-                            return Err(AdmissionError::InvalidCreateOptions);
-                        }
-                        Some(_) => {}
-                        None => {
-                            tx.execute(
-                                "INSERT INTO admitted_lifecycle_template_revisions
-                                 (template_id, revision, binding_json) VALUES (?1, ?2, ?3)",
-                                params![immutable.template_id, immutable.revision, binding],
-                            )?;
-                        }
-                    }
-                }
-            }
-            // Older binaries must refuse journals containing startup defaults;
-            // Admitting another base template must never lower this guard.
-            tx.execute(
-                "UPDATE controller_meta SET version=MAX(version, ?1) WHERE id=1",
-                [if template.startup.is_some() { 9 } else { 8 }],
-            )?;
-        }
-        let sandbox = request.sandbox;
-        let operation = request.operation;
-        let owner = request.owner;
-        storage::apply(
-            &tx,
-            &self.namespace,
-            core::ControllerInput::Request(core::Request::Create(request)),
-        )?;
-        let mut reserved = reserve_startup_in_admission(
-            &tx,
-            &self.namespace,
-            core::OperationKey { sandbox, operation },
-        )?;
-        tx.execute(
-            "INSERT INTO sandbox_lifetimes (sandbox_id, owner_id, deadline_ms, disk_bytes, started_at_ms, max_deadline_ms, startup_deadline_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![identity::sandbox_id(&self.namespace, sandbox)?.as_str(),
-                identity::owner_id(owner)?.as_str(), end, i64::try_from(disk_bytes).map_err(|_| AdmissionError::QuotaExceeded)?, now_ms, max_deadline_ms, startup_deadline_ms],
-        )?;
-        tx.execute(
-            "INSERT INTO sandbox_create_options (sandbox_id, options_json) VALUES (?1, ?2)",
-            params![
-                identity::sandbox_id(&self.namespace, sandbox)?.as_str(),
-                encoded_options
-            ],
-        )?;
-        super::private_build::attach(
-            &tx,
-            &self.namespace,
-            owner,
-            sandbox,
-            &options,
-            u64::try_from(now_ms).map_err(|_| AdmissionError::InvalidClock)?,
-        )?;
-        if let Some(publication) = publication {
-            super::registry::attach_validation(
-                &tx,
-                publication,
-                owner.0,
-                sandbox,
-                options
-                    .template
-                    .as_ref()
-                    .ok_or(AdmissionError::InvalidCreateOptions)?,
-            )?;
-        }
-        if let Some(attachment) = internal {
-            super::internal_inbox::attach_admission(&tx, &self.namespace, attachment)?;
-        }
-        reserved.next = tx.world();
         crashes.hit(CrashPoint::BeforeCommit)?;
         tx.commit()?;
         crashes.hit(CrashPoint::AfterCommit)?;
         Ok(reserved)
     }
+}
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "all resource charges and the reducer intent must share one transaction"
+)]
+pub(super) fn admit_with_compute_in_tx(
+    tx: &WorldTransaction<'_>,
+    namespace: &str,
+    request: core::CreateRequest,
+    admission: CreateAdmission,
+    compute: Option<ComputeLimits>,
+    publication: Option<&str>,
+    lifecycle: Option<&super::lifecycle_inbox::CreateAttachment>,
+) -> Result<core::ControllerDecision, AdmissionError> {
+    let CreateAdmission {
+        now_ms,
+        timeout_secs,
+        disk_bytes,
+        limits,
+        options,
+    } = admission;
+    let encoded_options = options.encoded()?;
+    let cap = super::capacity::config(tx)?.ok_or(JournalError::UnsupportedStore)?;
+    if limits.cleanup_reserve_bytes < cap.max_online_storage_bytes {
+        return Err(JournalError::MaintenanceCapacity.into());
+    }
+    match (&options.template, compute) {
+        (Some(template), Some(limits))
+            if limits.is_valid()
+                && template.resources.disk_bytes == disk_bytes
+                && template.owner.is_none_or(|owner| owner == request.owner.0) => {}
+        (None, None) => {}
+        _ => return Err(AdmissionError::InvalidCreateOptions),
+    }
+    let end = deadline(now_ms, timeout_secs, limits)?;
+    let startup_deadline_ms = checked_deadline(now_ms, limits.startup_timeout_secs)?;
+    if timeout_secs > limits.max_lifetime_secs {
+        return Err(AdmissionError::InvalidTimeout);
+    }
+    let max_deadline_ms = deadline(
+        now_ms,
+        limits.max_lifetime_secs,
+        AdmissionLimits {
+            max_timeout_secs: limits.max_lifetime_secs,
+            ..limits
+        },
+    )?;
+    if disk_bytes == 0
+        || disk_bytes > i64::MAX as u64
+        || request.actor != core::Actor::Tenant(request.owner)
+    {
+        return Err(AdmissionError::Unauthorized);
+    }
+    let schema: i64 = tx.query_row(
+        "SELECT version FROM controller_meta WHERE id=1",
+        [],
+        |row| row.get(0),
+    )?;
+    // Configuration rollback cannot introduce uncharged instances.
+    let private_without_templates = schema >= 11
+        && super::private_build::config(tx)?.is_some()
+        && tx.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('admitted_templates','template_registry_meta')", [], |row| row.get::<_,i64>(0))? == 0;
+    if compute.is_none() && schema >= 8 && !private_without_templates {
+        return Err(AdmissionError::InvalidCreateOptions);
+    }
+    let world = tx.world();
+    super::lifecycle_inbox::check_admission(tx, lifecycle)?;
+    if storage::unresolved(&world, request.sandbox) {
+        return Err(JournalError::UnresolvedAction.into());
+    }
+    let (global, tenant) =
+        super::admission_usage::usage(tx, namespace, &world, request.owner, compute.is_some())?;
+    let (global_cpu, tenant_cpu) = (global.cpu, tenant.cpu);
+    let (global_memory, tenant_memory) = (global.memory_bytes, tenant.memory_bytes);
+    let (global_disk, tenant_disk) = (global.disk_bytes, tenant.disk_bytes);
+    let (global, tenant) = (global.instances, tenant.instances);
+    if global >= limits.max_active_global
+        || tenant >= limits.max_active_per_tenant
+        || global_disk
+            .checked_add(disk_bytes)
+            .and_then(|value| value.checked_add(limits.cleanup_reserve_bytes))
+            .is_none_or(|value| value > limits.max_disk_bytes_global)
+        || tenant_disk
+            .checked_add(disk_bytes)
+            .is_none_or(|value| value > limits.max_disk_bytes_per_tenant)
+    {
+        return Err(AdmissionError::QuotaExceeded);
+    }
+    if let (Some(template), Some(compute)) = (&options.template, compute) {
+        let shape = template.resources;
+        if global_cpu
+            .checked_add(u64::from(shape.cpu_count))
+            .is_none_or(|total| total > compute.max_vcpus_global)
+            || tenant_cpu
+                .checked_add(u64::from(shape.cpu_count))
+                .is_none_or(|total| total > compute.max_vcpus_per_tenant)
+            || global_memory
+                .checked_add(shape.host_memory_bytes)
+                .is_none_or(|total| total > compute.max_memory_bytes_global)
+            || tenant_memory
+                .checked_add(shape.host_memory_bytes)
+                .is_none_or(|total| total > compute.max_memory_bytes_per_tenant)
+        {
+            return Err(AdmissionError::QuotaExceeded);
+        }
+        // A binary without this feature must not reinterpret these as global base.
+        // Keep the original binding as the immutable local ID anchor.
+        // Authenticated lifecycle Create can also pin an approved revision.
+        tx.execute("CREATE TABLE IF NOT EXISTS admitted_templates (template_id TEXT PRIMARY KEY, binding_json BLOB NOT NULL)", [])?;
+        // Distributed admission keeps GLOBAL cache authorization immutable
+        // across native tenant retirement. Native options remain the exact
+        // LOCAL owner projection used by the original core/worker rules.
+        let immutable = if let Some(attachment) = lifecycle {
+            let registered = &attachment.registered_template;
+            let local = attachment.local;
+            let mut projected = registered.clone();
+            if projected.owner.is_some() {
+                projected.owner = Some(request.owner.0);
+            }
+            // Global artifact paths are metadata only. Execution uses the
+            // checked host cache's exact local immutable paths.
+            projected.kernel.path.clone_from(&template.kernel.path);
+            projected.rootfs.path.clone_from(&template.rootfs.path);
+            if !registered.is_valid()
+                || registered.owner.is_some_and(|owner| {
+                    owner.to_string() != attachment.intent.request.binding.key.owner.as_str()
+                })
+                || projected != *template
+                || local.owner != request.owner
+                || local.sandbox != request.sandbox
+                || local.operation != request.operation
+            {
+                return Err(AdmissionError::InvalidCreateOptions);
+            }
+            registered
+        } else {
+            template
+        };
+        let binding =
+            serde_json::to_vec(immutable).map_err(|_| AdmissionError::InvalidCreateOptions)?;
+        let previous: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT binding_json FROM admitted_templates WHERE template_id=?1",
+                [&template.template_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match previous {
+            None => {
+                let b = tx.total_changes();
+                tx.execute(
+                    "INSERT INTO admitted_templates (template_id, binding_json) VALUES (?1, ?2)",
+                    params![template.template_id, binding],
+                )?;
+                let d = tx.total_changes().saturating_sub(b);
+                tx.note_touched_unowned_table("admitted_templates");
+                tx.note_tracked_changes(d);
+                tx.note_non_inbox_changes(d);
+            }
+            Some(stored) if stored == binding => {}
+            Some(stored) => {
+                if lifecycle.is_none() {
+                    return Err(AdmissionError::InvalidCreateOptions);
+                }
+                let original: crate::templates::TemplateBinding =
+                    serde_json::from_slice(&stored)
+                        .map_err(|_| AdmissionError::InvalidCreateOptions)?;
+                if !original.is_valid()
+                    || original.template_id != immutable.template_id
+                    || original.owner != immutable.owner
+                    || original.revision == immutable.revision
+                {
+                    return Err(AdmissionError::InvalidCreateOptions);
+                }
+                tx.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS admitted_lifecycle_template_revisions (
+                        template_id TEXT NOT NULL,
+                        revision TEXT NOT NULL,
+                        binding_json BLOB NOT NULL,
+                        PRIMARY KEY (template_id, revision)
+                    )",
+                )?;
+                let accepted: Option<Vec<u8>> = tx
+                    .query_row(
+                        "SELECT binding_json FROM admitted_lifecycle_template_revisions
+                         WHERE template_id=?1 AND revision=?2",
+                        params![immutable.template_id, immutable.revision],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                match accepted {
+                    Some(stored) if stored != binding => {
+                        return Err(AdmissionError::InvalidCreateOptions);
+                    }
+                    Some(_) => {}
+                    None => {
+                        let b = tx.total_changes();
+                        tx.execute(
+                            "INSERT INTO admitted_lifecycle_template_revisions
+                             (template_id, revision, binding_json) VALUES (?1, ?2, ?3)",
+                            params![immutable.template_id, immutable.revision, binding],
+                        )?;
+                        let d = tx.total_changes().saturating_sub(b);
+                        tx.note_touched_unowned_table("admitted_lifecycle_template_revisions");
+                        tx.note_tracked_changes(d);
+                        tx.note_non_inbox_changes(d);
+                    }
+                }
+            }
+        }
+        // Older binaries must refuse journals containing startup defaults;
+        // Admitting another base template must never lower this guard.
+        let b_meta = tx.total_changes();
+        tx.execute(
+            "UPDATE controller_meta SET version=MAX(version, ?1) WHERE id=1",
+            [if template.startup.is_some() { 9 } else { 8 }],
+        )?;
+        let d_meta = tx.total_changes().saturating_sub(b_meta);
+        tx.note_touched_unowned_table("controller_meta");
+        tx.note_tracked_changes(d_meta);
+        tx.note_non_inbox_changes(d_meta);
+    }
+    let sandbox = request.sandbox;
+    let operation = request.operation;
+    let owner = request.owner;
+    storage::apply(
+        tx,
+        namespace,
+        core::ControllerInput::Request(core::Request::Create(request)),
+    )?;
+    let mut reserved =
+        reserve_startup_in_admission(tx, namespace, core::OperationKey { sandbox, operation })?;
+    let sb_public = identity::sandbox_id(namespace, sandbox)?;
+    let b_sb = tx.total_changes();
+    tx.execute(
+        "INSERT INTO sandbox_lifetimes (sandbox_id, owner_id, deadline_ms, disk_bytes, started_at_ms, max_deadline_ms, startup_deadline_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![sb_public.as_str(),
+            identity::owner_id(owner)?.as_str(), end, i64::try_from(disk_bytes).map_err(|_| AdmissionError::QuotaExceeded)?, now_ms, max_deadline_ms, startup_deadline_ms],
+    )?;
+    tx.execute(
+        "INSERT INTO sandbox_create_options (sandbox_id, options_json) VALUES (?1, ?2)",
+        params![sb_public.as_str(), encoded_options],
+    )?;
+    let d_sb = tx.total_changes().saturating_sub(b_sb);
+    tx.note_touched_sandbox(sb_public.as_str());
+    tx.note_tracked_changes(d_sb);
+    tx.note_non_inbox_changes(d_sb);
+    super::private_build::attach(
+        tx,
+        namespace,
+        owner,
+        sandbox,
+        &options,
+        u64::try_from(now_ms).map_err(|_| AdmissionError::InvalidClock)?,
+    )?;
+    if let Some(publication) = publication {
+        super::registry::attach_validation(
+            tx,
+            publication,
+            owner.0,
+            sandbox,
+            options
+                .template
+                .as_ref()
+                .ok_or(AdmissionError::InvalidCreateOptions)?,
+        )?;
+    }
+    if let Some(attachment) = lifecycle {
+        super::lifecycle_inbox::attach_create(tx, namespace, attachment)?;
+    }
+    reserved.next = tx.world();
+    Ok(reserved)
+}
+
+impl ControllerJournal {
     /// Read the immutable creation data for host initialization or metadata
     /// projection. Legacy admitted sandboxes had only empty options.
     /// # Errors
@@ -876,6 +1151,48 @@ impl ControllerJournal {
     ) -> Result<usize, AdmissionError> {
         if now_ms < 0 {
             return Err(AdmissionError::InvalidClock);
+        }
+        // Fast read-only early return: avoid BEGIN IMMEDIATE on Pause/Destroy/Running
+        // turns or when no Starting (Create | Resume) sandbox has reached its deadline.
+        {
+            let world = self.world()?;
+            let mut any_due = false;
+            for (sandbox, record) in world.sandbox_records() {
+                let Some(operation) = record.current_operation else {
+                    continue;
+                };
+                if record.phase != core::Phase::Starting
+                    || !matches!(
+                        operation.kind,
+                        core::OperationKind::Create | core::OperationKind::Resume
+                    )
+                    || !matches!(
+                        operation.status,
+                        core::OperationStatus::Pending | core::OperationStatus::OutcomeUnknown
+                    )
+                {
+                    continue;
+                }
+                let lifetime = read_lifetime(
+                    &self.journal.connection,
+                    &self.namespace,
+                    *sandbox,
+                    record.owner,
+                )?
+                .ok_or(AdmissionError::UnmanagedActive)?;
+                let deadline = if operation.kind == core::OperationKind::Resume {
+                    lifetime.deadline_ms.min(lifetime.max_deadline_ms)
+                } else {
+                    lifetime.startup_deadline_ms
+                };
+                if deadline <= now_ms {
+                    any_due = true;
+                    break;
+                }
+            }
+            if !any_due {
+                return Ok(0);
+            }
         }
         let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
         let world = tx.world();

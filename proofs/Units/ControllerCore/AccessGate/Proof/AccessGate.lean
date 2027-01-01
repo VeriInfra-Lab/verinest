@@ -641,37 +641,106 @@ theorem handle_ingress_capability_iff_ok :
   · simp [Result.ok.injEq]
   · simp [world_clone_eq w, bind_tc_ok]
 
-@[qedup.proof of := HandleEgressAdmitsIffGateAndPolicy]
-theorem handle_egress_admits_iff_gate_and_policy_ok :
-    HandleEgressAdmitsIffGateAndPolicy := by
-  intro w sid vm slot dest parsed rec hGet
-  refine ⟨?_, ?_⟩
-  · constructor
-    · rintro ⟨dec, hOk⟩
-      unfold handle_egress_with_parsed_ipv4 at hOk
-      rcases bind_eq_ok hOk with ⟨r, hGate, hRest⟩
-      cases r with
-      | Err e =>
-        simp [core.result.Result.Insts.CoreOpsTry.branch,
-          core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
-          bind_tc_ok, Result.ok.injEq] at hRest
-      | Ok u =>
-        cases u
-        simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_tc_ok] at hRest
-        rw [hGet, bind_tc_ok] at hRest
-        dsimp only at hRest
-        rcases bind_eq_ok hRest with ⟨b, hAllow, hRest2⟩
-        cases b with
-        | false => simp [Result.ok.injEq] at hRest2
-        | true => exact ⟨hGate, hAllow⟩
-    · rintro ⟨hGate, hAllow⟩
-      unfold handle_egress_with_parsed_ipv4
-      rw [hGate, bind_tc_ok]
-      simp [core.result.Result.Insts.CoreOpsTry.branch, hGet, hAllow,
-        world_clone_eq w, bind_tc_ok]
-  · intro hGate hDeny
-    unfold handle_egress_with_parsed_ipv4
-    rw [hGate, bind_tc_ok]
-    simp [core.result.Result.Insts.CoreOpsTry.branch, hGet, hDeny, bind_tc_ok]
+private theorem allows_file_eq_true_iff (rec : SandboxRecord) (sid : ids.SandboxId) (gen : Std.U64) :
+    allows_file rec sid gen = ok true ↔
+      ∃ (vm : ids.VmId) (slot : ids.NetSlotId) (pol : NetworkPolicy),
+        rec.effective =
+          Authority.Running sid gen vm rec.workspace rec.workspace_access slot pol := by
+  unfold allows_file
+  cases he : rec.effective with
+  | Closed => simp [Result.ok.injEq]
+  | Paused _ _ => simp [Result.ok.injEq]
+  | Running asb agen avm ws acc slot pol =>
+    simp only [ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq,
+      ids.FsId.Insts.CoreCmpPartialEqFsId.eq,
+      WorkspaceApiAccess.Insts.CoreCmpPartialEqWorkspaceApiAccess.eq,
+      bind_tc_ok]
+    cases acc; cases hwa : rec.workspace_access;
+      by_cases hsb : asb = sid <;> by_cases hgen : agen = gen <;>
+      by_cases hws : ws = rec.workspace <;>
+      simp [hsb, hgen, hws, Result.ok.injEq]
+
+private theorem allows_file_tot (rec : SandboxRecord) (sid : ids.SandboxId) (gen : Std.U64) :
+    ∃ b, allows_file rec sid gen = ok b := by
+  unfold allows_file
+  cases rec.effective with
+  | Closed => exact ⟨false, rfl⟩
+  | Paused _ _ => exact ⟨false, rfl⟩
+  | Running asb agen avm ws acc slot pol =>
+    simp only [ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq,
+      ids.FsId.Insts.CoreCmpPartialEqFsId.eq,
+      WorkspaceApiAccess.Insts.CoreCmpPartialEqWorkspaceApiAccess.eq,
+      bind_tc_ok]
+    by_cases hsb : asb = sid
+    · by_cases hgen : agen = gen
+      · by_cases hws : ws = rec.workspace
+        · cases acc; cases rec.workspace_access;
+            simp [hsb, hgen, hws]
+        · exact ⟨false, by simp [hsb, hgen, hws]⟩
+      · exact ⟨false, by simp [hsb, hgen]⟩
+    · exact ⟨false, by simp [hsb]⟩
+
+@[qedup.proof of := HandleFileReadCapabilityIff]
+theorem handle_file_read_capability_iff_ok :
+    HandleFileReadCapabilityIff := by
+  intro w actor sid gen rec hGet hRunning hNonTerm hEqGen hAuth
+  unfold handle_file_read
+  rw [hGet, bind_tc_ok]
+  dsimp only
+  rw [phase_running_non_term_gate rec hRunning hNonTerm]
+  have hAuthOk : transition.authorized actor rec.owner = ok true :=
+    (authorized_eq_true_iff actor rec.owner).mpr hAuth
+  simp only [hEqGen, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, hAuthOk, bind_tc_ok]
+  rw [← allows_file_eq_true_iff]
+  rcases allows_file_tot rec sid rec.generation with ⟨b, hb⟩
+  rw [hb, bind_tc_ok]
+  cases b
+  · simp [Result.ok.injEq]
+  · simp [world_clone_eq w, bind_tc_ok]
+
+@[qedup.proof of := HandleFileWriteCapabilityIff]
+theorem handle_file_write_capability_iff_ok :
+    HandleFileWriteCapabilityIff := by
+  intro w actor sid gen rec hGet hRunning hNonTerm hEqGen hAuth
+  unfold handle_file_write
+  rw [hGet, bind_tc_ok]
+  dsimp only
+  rw [phase_running_non_term_gate rec hRunning hNonTerm]
+  have hAuthOk : transition.authorized actor rec.owner = ok true :=
+    (authorized_eq_true_iff actor rec.owner).mpr hAuth
+  simp only [hEqGen, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, hAuthOk, bind_tc_ok]
+  rw [← allows_file_eq_true_iff]
+  rcases allows_file_tot rec sid rec.generation with ⟨b, hb⟩
+  rw [hb, bind_tc_ok]
+  cases b
+  · simp [Result.ok.injEq]
+  · simp [world_clone_eq w, bind_tc_ok]
+
+@[qedup.proof of := EgressAdmissionGateIff]
+theorem egress_admission_gate_iff_ok :
+    EgressAdmissionGateIff := by
+  intro w sid vm slot rec hGet
+  unfold egress_admission_gate
+  rw [hGet, bind_tc_ok]
+  dsimp only
+  by_cases hBad : rec.phase ≠ Phase.Running ∨ rec.terminal = true
+  · rw [phase_ne_running_or_terminal_gate rec hBad]
+    constructor
+    · intro h; simp [Result.ok.injEq] at h
+    · rintro ⟨hp, ht, _⟩
+      rcases hBad with hnp | htm
+      · exact absurd hp hnp
+      · simp [htm] at ht
+  · push Not at hBad
+    rcases hBad with ⟨hRun, hTerm⟩
+    have hTermF : rec.terminal = false := by
+      cases h : rec.terminal <;> simp_all
+    rw [phase_running_non_term_gate rec hRun hTermF]
+    rcases allows_network_tot rec sid vm slot with ⟨b, hb⟩
+    rw [hb, bind_tc_ok]
+    rw [← allows_network_eq_true_iff]
+    cases b
+    · simp [hRun, hTermF, hb]
+    · simp [hRun, hTermF, hb]
 
 end Proofs.Units.ControllerCore.AccessGate

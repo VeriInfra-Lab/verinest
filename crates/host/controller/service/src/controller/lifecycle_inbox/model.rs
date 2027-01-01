@@ -86,7 +86,7 @@ pub(crate) fn config_bounds_valid(
             max_options_bytes,
             max_profile_bytes,
             max_manifest_bytes,
-        ) <= 16 * 1024 * 1024
+        ) <= 64 * 1024 * 1024
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,7 +163,7 @@ impl LifecycleInboxConfig {
             self.max_manifest_bytes,
         )
     }
-    pub(super) fn context(&self) -> AuthenticatedCenterContext {
+    pub(in crate::controller) fn context(&self) -> AuthenticatedCenterContext {
         AuthenticatedCenterContext::from_verified_peer_registration(
             self.center.clone(),
             self.node.clone(),
@@ -186,7 +186,7 @@ pub struct LifecycleWorkState {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Entry {
+pub(in crate::controller) struct Entry {
     pub intent: AcceptedLifecycleIntent,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_snapshot: Option<Box<crate::application::branching::BranchSnapshot>>,
@@ -202,7 +202,7 @@ pub(super) struct Entry {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Session {
+pub(in crate::controller) struct Session {
     pub id: SessionId,
     pub retention: sandproof_protocol::lifecycle::RetentionBinding,
     pub owner: TenantId,
@@ -286,12 +286,12 @@ pub(super) struct Owner {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Inbox {
+pub(in crate::controller) struct Inbox {
     pub config: LifecycleInboxConfig,
     pub host_epoch_observation: Option<crate::capture::HostEpochObservation>,
     pub owner_high_water: u64,
-    pub owners: Vec<Owner>,
-    pub sessions: Vec<Session>,
+    pub(super) owners: Vec<Owner>,
+    pub(in crate::controller) sessions: Vec<Session>,
     pub lanes: Vec<LifecycleRetentionLane>,
 }
 impl Inbox {
@@ -305,7 +305,7 @@ impl Inbox {
         Ok(())
     }
 
-    pub(super) fn find(
+    pub(in crate::controller) fn find(
         &self,
         intent: &AcceptedLifecycleIntent,
     ) -> Result<Option<(usize, usize)>, JournalError> {
@@ -317,7 +317,7 @@ impl Inbox {
         Ok(None)
     }
 
-    pub(super) fn state(&self, s: usize, e: usize) -> LifecycleWorkState {
+    pub(in crate::controller) fn state(&self, s: usize, e: usize) -> LifecycleWorkState {
         let session = &self.sessions[s];
         let entry = &session.entries[e];
         LifecycleWorkState {
@@ -767,6 +767,7 @@ impl Inbox {
             LifecycleOperation::Create {
                 create,
                 target_incarnation,
+                ..
             } if create.options.len() <= self.config.max_options_bytes as usize => {
                 (false, Some(*target_incarnation))
             }

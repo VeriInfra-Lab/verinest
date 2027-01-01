@@ -284,12 +284,14 @@ impl NodeHost {
             .host_epoch_source
             .as_ref()
             .ok_or("missing original protected bootstrap source")?;
-        self.capture_profile = Some(Arc::new(crate::linux::ProtectedCaptureProfile::assemble(
+        let profile = Arc::new(crate::linux::ProtectedCaptureProfile::assemble(
             &self.worker,
             provider,
             settings,
             original,
-        )?));
+        )?);
+        self.worker.set_snapshot_layout(profile.layout());
+        self.capture_profile = Some(profile);
         Ok(self)
     }
 
@@ -659,7 +661,14 @@ impl WorkExecution for NodeHost {
         time_command(action.command.command(), || {
             #[cfg(debug_assertions)]
             faults::before_execute(action);
-            let result = self.worker.execute(action);
+            let result = Ok(self
+                .worker
+                .execute_diagnosed_with_capture(
+                    action,
+                    self.capture_profile.as_deref(),
+                    self.host_epoch_source.as_ref(),
+                )
+                .receipt);
             #[cfg(debug_assertions)]
             faults::after_execute(action, &result);
             result
@@ -751,6 +760,30 @@ impl WorkRecovery for NodeHost {
         action: &WorkAction<core::EffectId>,
         work: &sandproof_controller_service::capture::RestoreWorkRequest,
     ) -> Option<WorkReceipt<Self::Evidence>> {
+        if let core::Command::PrepareVm {
+            sandbox,
+            generation,
+            vm,
+            slot,
+            source: Some(_),
+            ..
+        } = action.command.command()
+            && self.worker.is_restore_prepare_reclaimed_unlaunched(
+                *sandbox,
+                *generation,
+                *vm,
+                *slot,
+            )
+        {
+            return Some(WorkReceipt {
+                identity: action.identity.clone(),
+                outcome: sandproof_protocol::WorkOutcome::DefinitiveFailure {
+                    code: sandproof_protocol::FailureCode::InvalidResource,
+                    retryable: false,
+                    partial: None,
+                },
+            });
+        }
         self.restore_action_observation(action, work, None, true)
             .inspect_err(|error| {
                 project(
@@ -765,6 +798,75 @@ impl WorkRecovery for NodeHost {
                 identity: action.identity.clone(),
                 outcome: sandproof_protocol::WorkOutcome::ObservedSuccess(observed),
             })
+    }
+
+    fn continue_unlaunched_restore_prepare(
+        &self,
+        action: &WorkAction<core::EffectId>,
+        work: &sandproof_controller_service::capture::RestoreWorkRequest,
+    ) -> Result<Option<WorkReceipt<Self::Evidence>>, ApplicationError> {
+        let provider = self
+            .host_epoch_source
+            .as_ref()
+            .ok_or(ApplicationError::Busy)?;
+        let profile = self
+            .capture_profile
+            .as_ref()
+            .ok_or(ApplicationError::Busy)?;
+        match self
+            .worker
+            .continue_unlaunched_restore_prepare(provider, profile, action, work)
+        {
+            Ok(observed) => Ok(Some(WorkReceipt {
+                identity: action.identity.clone(),
+                outcome: sandproof_protocol::WorkOutcome::ObservedSuccess(observed),
+            })),
+            Err(error) => {
+                project(
+                    FaultStage::Reclaim,
+                    FaultContext::action(action),
+                    error.as_ref(),
+                )
+                .emit();
+                Ok(None)
+            }
+        }
+    }
+
+    fn is_unlaunched_fork_prepare(&self, action: &WorkAction<core::EffectId>) -> bool {
+        self.worker.is_fork_prepare(action)
+    }
+
+    fn continue_unlaunched_fork_prepare(
+        &self,
+        action: &WorkAction<core::EffectId>,
+    ) -> Result<Option<WorkReceipt<Self::Evidence>>, ApplicationError> {
+        let provider = self
+            .host_epoch_source
+            .as_ref()
+            .ok_or(ApplicationError::Busy)?;
+        let profile = self
+            .capture_profile
+            .as_ref()
+            .ok_or(ApplicationError::Busy)?;
+        match self
+            .worker
+            .continue_unlaunched_fork_prepare(provider, profile, action)
+        {
+            Ok(observed) => Ok(Some(WorkReceipt {
+                identity: action.identity.clone(),
+                outcome: sandproof_protocol::WorkOutcome::ObservedSuccess(observed),
+            })),
+            Err(error) => {
+                project(
+                    FaultStage::Reclaim,
+                    FaultContext::action(action),
+                    error.as_ref(),
+                )
+                .emit();
+                Ok(None)
+            }
+        }
     }
 
     fn observe_lifecycle_original_continue_exit(
@@ -1269,6 +1371,23 @@ impl DataRelay for NodeHost {
                 FaultContext::slot(context),
             )
         })
+    }
+
+    #[cfg(unix)]
+    fn connect_data_relay_mux(
+        &self,
+        sandbox: core::SandboxId,
+        vm: core::VmId,
+        generation: core::Generation,
+        control: bool,
+    ) -> Result<Option<std::os::unix::net::UnixStream>, ApplicationError> {
+        self.worker
+            .connect_data_relay_mux(sandbox, vm, generation, control, &self.relay_executable)
+            .map_err(|error| relay_launch_error(error.as_ref(), sandbox, vm, generation))
+    }
+
+    fn teardown_data_relay_mux(&self, sandbox: core::SandboxId) {
+        self.worker.teardown_data_relay_mux(sandbox);
     }
 }
 

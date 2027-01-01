@@ -522,7 +522,7 @@ mod tests {
                 mode: NodeMode::Accepting,
                 healthy_until_ms: u64::MAX,
                 free: resources(4),
-                free_execution_slots: None,
+                free_execution_slots: 4,
                 templates: vec![AvailableTemplate {
                     revision: "tmpl-r1".try_into().unwrap(),
                     digest: [7; 32],
@@ -850,6 +850,7 @@ mod tests {
                     },
                     unload_outcome: last.unloaded().map(|u| u.outcome.clone()),
                     create_refusal: None,
+                    auto_resume: false,
                 })
             },
         )
@@ -1150,6 +1151,7 @@ mod tests {
                 phase,
                 unload_outcome,
                 create_refusal: None,
+                auto_resume: false,
             };
 
         // OriginalContinued -> Conflict

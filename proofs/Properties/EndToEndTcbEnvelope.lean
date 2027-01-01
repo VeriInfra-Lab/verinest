@@ -30,18 +30,27 @@ import Proofs.Units.Protocol.Lifecycle.Proof.Lifecycle
 # V9 End-to-End TCB Refinement Envelope (`EndToEndTcbEnvelope`)
 
 Links the pure `L3:KernelProved` control-plane, runtime-decision, DeltaBox-guard, cross-layer
-`Promote`, Mode 2 isolation (`Proofs.Properties.Mode2Operational`), and stuttering refinement
-kernel (`SystemCompositionV9` + `SystemRefinement`, covering all 35 `ConcreteCoreStep`
-transitions across all 7 top-level `sandbox_controller_core` dispatchers) to ONLY the **12 pure
-external OS/VMM/DB/crypto primitive contracts** (10 Mode 1 + 2 Mode 2, 0 Rust placeholders).
+`Promote`, Mode 2 isolation (`Proofs.Properties.Mode2Operational`), PR-6 fast-commit / lazy
+background reclaim, PR-7 stuttering batch coalescing, and stuttering refinement kernel
+(`SystemCompositionV9` + `SystemRefinement`) to ONLY the **12 pure external OS/VMM/DB/crypto
+primitive contracts** (10 Mode 1 + 2 Mode 2, 0 Rust placeholders).
 
-`ConcreteTcbWorld (S W : Type)` tracks only physically observable external state:
-- `unreapedPhysicalVms : List Nat` (projected directly into `tcbAbstractState.activeVms`)
-- `redisState : S` (passed directly to `RedisCasAtomicContract`'s `cas` and read on `recover`
-  with `RedisDurabilityContract`)
-- `durableSqlWorld : W` (committed on every `CoreWorld`-mutating step except `crash`, decoded
-  via `decodeSql : W → CoreWorld`, and reloaded directly on `recover` with zero circular premise)
-- `authorizedWriter : Nat` (gates version commits via `WriterLeaseFlockContract`)
+`DurableControllerSnapshot` captures all 17 durable controller fields persisted in SQLite WAL.
+`ConcreteTcbWorld (S W : Type)` separates volatile in-batch execution (`simCore`,
+`pendingBatchCount`) from durably committed state (`durableSqlWorld`, decoded via
+`decodeSql : W → DurableControllerSnapshot`):
+- `tcbAbstractState decodeSql loadedExecuting tw` projects strictly from
+  `durableConcreteWorld decodeSql tw` (plus `physicalExecutingVmsFor` and
+  `tw.unreapedPhysicalVms`).
+- `accumulateStutterStep` runs real PR-7-batchable `ConcreteCoreStep` commands on `simCore`
+  without modifying `durableSqlWorld` (exact `rfl` stutter on `tcbAbstractState`).
+- `flushAndCommitBarrier` commits the accumulated `ConcreteCoreStar` batch via `sqliteCommit`
+  and simulates `Relation.ReflTransGen KernelStep`.
+- `crash` works both flushed and mid-batch, wiping volatile `simCore` back to
+  `(decodeSql tw.durableSqlWorld).toConcreteWorld` with `controller_up := false`.
+- `recover` reloads strictly from `decodeSql tw.durableSqlWorld`, consumes `recAction` from
+  `recover_promote_after_crash`, restores `centerVersion` via `readRedis`/`redisDurable`, and
+  commits via `sqliteCommit`.
 
 The closed full-lifecycle reachability witness lives in `Proofs.Properties.ReachabilityWitness`.
 -/
@@ -74,17 +83,136 @@ open Proofs.Units.GuestService.BranchdAuth
 open Proofs.Units.GuestRuntime.BranchPath
 open Proofs.Units.Protocol.Lifecycle
 
-/-! ## Ghost-Free TCB-Instrumented Concrete State & Physical VM Projection -/
+/-! ## Durable Controller Snapshot & Volatile/Durable Concrete World -/
 
-/-- Ghost-free concrete world extending `ConcreteWorld` only with physically observable external
-state: unreaped VM processes, live Redis CAS state, durable SQLite world state, and the
-flock-authorized writer ID. -/
+/-- All 17 durable controller fields persisted atomically inside SQLite WAL (`W`). -/
+structure DurableControllerSnapshot where
+  coreWorld : CoreWorld
+  sandboxId : CoreSandboxId
+  record : CoreSandboxRecord
+  handoff : Option CoreCaptureHandoff
+  hostSlot : Option CoreHostSlotRecord
+  claim : SvcRestoreClaim
+  promote : CorePromoteRecord
+  loadPaused : Bool
+  durableVersion : Nat
+  sealedDigest : Option Nat
+  materialPhase : MaterialPhase
+  openPins : Nat
+  successorAdopted : Bool
+  sessionPhase : CenterSessionPhase
+  expectedEndAtMs : Std.U64
+  unloadedEndAtMs : Std.U64
+  dataDigest : Nat
+
+/-- Extract the durable snapshot fields from a `ConcreteWorld`. -/
+def DurableControllerSnapshot.ofConcreteWorld (w : ConcreteWorld) : DurableControllerSnapshot where
+  coreWorld := w.coreWorld
+  sandboxId := w.sandboxId
+  record := w.record
+  handoff := w.handoff
+  hostSlot := w.hostSlot
+  claim := w.claim
+  promote := w.promote
+  loadPaused := w.loadPaused
+  durableVersion := w.durableVersion
+  sealedDigest := w.sealedDigest
+  materialPhase := w.materialPhase
+  openPins := w.openPins
+  successorAdopted := w.successorAdopted
+  sessionPhase := w.sessionPhase
+  expectedEndAtMs := w.expectedEndAtMs
+  unloadedEndAtMs := w.unloadedEndAtMs
+  dataDigest := w.dataDigest
+
+/-- Reconstruct a `ConcreteWorld` from a `DurableControllerSnapshot` and volatile flags. -/
+def DurableControllerSnapshot.toConcreteWorld (s : DurableControllerSnapshot)
+    (crashed centerFenced : Bool) (centerVersion : Nat)
+    (routesDropped : Bool) : ConcreteWorld where
+  coreWorld := s.coreWorld
+  sandboxId := s.sandboxId
+  record := s.record
+  handoff := s.handoff
+  hostSlot := s.hostSlot
+  promote := s.promote
+  claim := s.claim
+  routesDropped := routesDropped
+  loadPaused := s.loadPaused
+  openPins := s.openPins
+  materialPhase := s.materialPhase
+  successorAdopted := s.successorAdopted
+  sessionPhase := s.sessionPhase
+  centerVersion := centerVersion
+  centerFenced := centerFenced
+  durableVersion := s.durableVersion
+  crashed := crashed
+  expectedEndAtMs := s.expectedEndAtMs
+  unloadedEndAtMs := s.unloadedEndAtMs
+  dataDigest := s.dataDigest
+  sealedDigest := s.sealedDigest
+
+/-- Exact round-trip: reconstructing from `ofConcreteWorld w` with `w`'s volatile flags recovers `w`. -/
+@[simp]
+theorem DurableControllerSnapshot.toConcreteWorld_ofConcreteWorld (w : ConcreteWorld) :
+    (DurableControllerSnapshot.ofConcreteWorld w).toConcreteWorld
+      w.crashed w.centerFenced w.centerVersion w.routesDropped = w := by
+  cases w
+  rfl
+
+/-- Helper mapping `CoreCaptureCommit` to the extracted `SandproofControllerService` mirror. -/
+def toSvcCaptureCommit :
+    Extracted.SandboxControllerCore.capture.CaptureCommit →
+    Extracted.SandproofControllerService.sandbox_controller_core.capture.CaptureCommit
+  | .NotRegistered => .NotRegistered
+  | .Unknown => .Unknown
+  | .Registered => .Registered
+
+/-- Helper mapping a PR-7-batchable `CoreWorld` command to its `SandproofControllerService` mirror. -/
+abbrev SvcCmd := Extracted.SandproofControllerService.sandbox_controller_core.model.Command
+abbrev SvcBarrierClass :=
+  Extracted.SandproofControllerService.application.coordinator.stuttering.CommandBarrierClass
+abbrev SvcFlushDecision :=
+  Extracted.SandproofControllerService.application.coordinator.stuttering.StutterBatchFlushDecision
+
+/-- Concrete world separating volatile in-batch state (`simCore`, `pendingBatchCount`) from
+durably persisted external state (`unreapedPhysicalVms`, `redisState`, `durableSqlWorld`,
+`authorizedWriter`). -/
 structure ConcreteTcbWorld (S W : Type) where
-  core : ConcreteWorld
+  simCore : ConcreteWorld
   unreapedPhysicalVms : List Nat
   redisState : S
   durableSqlWorld : W
   authorizedWriter : Nat
+  pendingBatchCount : Nat
+
+/-- The durably persisted `ConcreteWorld` reconstructed strictly from `decodeSql tw.durableSqlWorld`
+and volatile runtime flags (setting `controller_up := false` when `tw.simCore.crashed = true`). -/
+def durableConcreteWorld {S W : Type} (decodeSql : W → DurableControllerSnapshot)
+    (tw : ConcreteTcbWorld S W) : ConcreteWorld :=
+  let snap := decodeSql tw.durableSqlWorld
+  let cw := if tw.simCore.crashed then { snap.coreWorld with controller_up := false } else snap.coreWorld
+  { snap.toConcreteWorld tw.simCore.crashed tw.simCore.centerFenced
+      tw.simCore.centerVersion tw.simCore.routesDropped with
+    coreWorld := cw }
+
+/-- Reflexive-transitive multi-step closure of `ConcreteCoreStep`. -/
+abbrev ConcreteCoreStar : ConcreteWorld → ConcreteWorld → Prop :=
+  Relation.ReflTransGen ConcreteCoreStep
+
+/-- Every `ConcreteCoreStar` execution preserves `ConcreteInv` and simulates a multi-step
+`Relation.ReflTransGen KernelStep` sequence (stutters collapse). -/
+theorem concreteCoreStar_preserves_and_simulates {w w' : ConcreteWorld}
+    (hInv : ConcreteInv w) (hStar : ConcreteCoreStar w w') :
+    ConcreteInv w' ∧ Relation.ReflTransGen KernelStep (abstractState w) (abstractState w') := by
+  induction hStar with
+  | refl => exact ⟨hInv, Relation.ReflTransGen.refl⟩
+  | tail _ hStep ih =>
+    rcases ih with ⟨hInv1, hSim1⟩
+    rcases v9_refinement_core_step_simulates_kernel_ok _ _ hInv1 hStep with ⟨hInv2, hSim2⟩
+    refine ⟨hInv2, ?_⟩
+    rcases hSim2 with hKs | hEq
+    · exact Relation.ReflTransGen.tail hSim1 hKs
+    · rw [hEq]; exact hSim1
 
 /-- Predicate matching VMs physically executing for sandbox `sb`, counting both
 `VmStatus.Executing` and any `VmStatus.Prepared` VM whose hypervisor load erroneously executes
@@ -117,61 +245,192 @@ theorem physicalExecutingVmsFor_eq_executingVmsFor
   cases entry.2.status <;>
     simp [Sc3LoadPausedInactiveContract.not_executing_before_activate (loadedExecuting := loadedExecuting)]
 
-/-- Abstract projection of `ConcreteTcbWorld`, exposing physically executing (`Prepared` with
-`loadedExecuting = true` or `Executing`) and unreaped physical VMs directly in `activeVms`. -/
-def tcbAbstractState {S W : Type} (loadedExecuting : Nat → Bool) (tw : ConcreteTcbWorld S W) :
-    KernelState :=
-  { abstractState tw.core with
-    activeVms := physicalExecutingVmsFor loadedExecuting tw.core.coreWorld tw.core.sandboxId ++
+/-- Abstract projection of `ConcreteTcbWorld`, projected strictly from `durableConcreteWorld`
+(plus physically executing and unreaped physical VMs). Uncommitted in-batch steps in `simCore`
+are invisible until `flushAndCommitBarrier`. -/
+def tcbAbstractState {S W : Type} (decodeSql : W → DurableControllerSnapshot)
+    (loadedExecuting : Nat → Bool) (tw : ConcreteTcbWorld S W) : KernelState :=
+  let dw := durableConcreteWorld decodeSql tw
+  { abstractState dw with
+    activeVms := physicalExecutingVmsFor loadedExecuting dw.coreWorld dw.sandboxId ++
       tw.unreapedPhysicalVms }
 
 /-- When `Sc3LoadPausedInactiveContract` holds and no physical VM is unreaped,
-`tcbAbstractState` agrees identically with `abstractState`. -/
+`tcbAbstractState` agrees identically with `abstractState (durableConcreteWorld decodeSql tw)`. -/
 theorem tcbAbstractState_eq_abstractState {S W : Type}
+    (decodeSql : W → DurableControllerSnapshot)
     {loadedExecuting : Nat → Bool} [Sc3LoadPausedInactiveContract loadedExecuting]
     (tw : ConcreteTcbWorld S W) (hClean : tw.unreapedPhysicalVms = []) :
-    tcbAbstractState loadedExecuting tw = abstractState tw.core := by
+    tcbAbstractState decodeSql loadedExecuting tw =
+      abstractState (durableConcreteWorld decodeSql tw) := by
+  let dw := durableConcreteWorld decodeSql tw
   have hPhys := physicalExecutingVmsFor_eq_executingVmsFor
-    (loadedExecuting := loadedExecuting) tw.core.coreWorld tw.core.sandboxId
+    (loadedExecuting := loadedExecuting) dw.coreWorld dw.sandboxId
   dsimp only [tcbAbstractState, abstractState]
   rw [hPhys, hClean, List.append_nil]
 
-/-- Ghost-free TCB-strengthened concrete safety invariant binding `ConcreteInv` to all external
-OS/VMM/DB guarantees (`S-C1`, `S-C2`, clean physical VM set, Redis CAS state & durability across
-crashes, `flock` lease ownership, and SQLite WAL persistence with exact `decodeSql` agreement). -/
+/-- Helper: if `tw.simCore.crashed = false` and `decodeSql tw.durableSqlWorld = ofConcreteWorld tw.simCore`,
+then `durableConcreteWorld decodeSql tw = tw.simCore`. -/
+theorem durableConcreteWorld_eq_simCore_of_live {S W : Type}
+    (decodeSql : W → DurableControllerSnapshot) (tw : ConcreteTcbWorld S W)
+    (hLive : tw.simCore.crashed = false)
+    (hEq : decodeSql tw.durableSqlWorld = DurableControllerSnapshot.ofConcreteWorld tw.simCore) :
+    durableConcreteWorld decodeSql tw = tw.simCore := by
+  unfold durableConcreteWorld
+  rw [hEq, hLive]
+  simp only [Bool.false_eq_true, ↓reduceIte,
+    DurableControllerSnapshot.toConcreteWorld, DurableControllerSnapshot.ofConcreteWorld]
+  conv_lhs =>
+    change (DurableControllerSnapshot.ofConcreteWorld tw.simCore).toConcreteWorld
+      false tw.simCore.centerFenced tw.simCore.centerVersion tw.simCore.routesDropped
+  rw [← hLive]
+  exact DurableControllerSnapshot.toConcreteWorld_ofConcreteWorld tw.simCore
+
+/-- TCB-strengthened concrete safety invariant binding both `durableConcreteWorld` and volatile
+`simCore` via `ConcreteCoreStar`, together with SQLite WAL persistence, Redis CAS & durability,
+flock lease ownership, `S-C1`, `S-C2`, and clean physical VM state. -/
 def ConcreteTcbInv {S W : Type}
-    (decodeSql : W → CoreWorld)
+    (decodeSql : W → DurableControllerSnapshot)
     (readRedis : S → Nat)
     (sealedDigestRel : Nat → Nat → Prop)
     (redisDurable : Nat → Prop)
     (holdsLease : Nat → Prop)
     (sqlitePersisted : W → Prop)
     (tw : ConcreteTcbWorld S W) : Prop :=
-  ConcreteInv tw.core ∧
+  let dw := durableConcreteWorld decodeSql tw
+  ConcreteInv dw ∧
+  ConcreteInv tw.simCore ∧
+  ConcreteCoreStar dw tw.simCore ∧
+  -- Flushed state agrees identically with SQLite WAL
+  (tw.simCore.crashed = false → tw.pendingBatchCount = 0 →
+    decodeSql tw.durableSqlWorld = DurableControllerSnapshot.ofConcreteWorld tw.simCore) ∧
+  (tw.simCore.crashed = true → tw.pendingBatchCount = 0 → dw = tw.simCore) ∧
+  -- Batched stuttering steps never introduce executing VMs absent from durable state
+  (∀ v, v ∈ executingVmsFor tw.simCore.coreWorld tw.simCore.sandboxId →
+    v ∈ executingVmsFor dw.coreWorld dw.sandboxId) ∧
+  -- Batched stuttering steps leave snapshot/phase/digest/version durable fields invariant
+  tw.simCore.sandboxId = dw.sandboxId ∧
+  tw.simCore.record.durable_snapshot = dw.record.durable_snapshot ∧
+  tw.simCore.record.phase = dw.record.phase ∧
+  tw.simCore.sealedDigest = dw.sealedDigest ∧
+  tw.simCore.dataDigest = dw.dataDigest ∧
+  tw.simCore.durableVersion = dw.durableVersion ∧
   -- S-C4 & S-C6: no unreaped or duplicate physical VMs remain outside `coreWorld.vms`
   tw.unreapedPhysicalVms = [] ∧
   -- S-C1: every durable snapshot carries a positive capture identifier
-  (∀ rs, tw.core.record.durable_snapshot = some rs → rs.snapshot.val > 0) ∧
+  (∀ rs, dw.record.durable_snapshot = some rs → rs.snapshot.val > 0) ∧
   -- S-C2: sealed bundle digest witnessed on disk matches user dataDigest in `Paused` / `Starting`
-  (∀ rs, (tw.core.record.phase = .Paused ∨ tw.core.record.phase = .Starting) →
-    tw.core.record.durable_snapshot = some rs →
-    tw.core.sealedDigest = some tw.core.dataDigest →
-    sealedDigestRel rs.snapshot.val tw.core.dataDigest) ∧
+  (∀ rs, (dw.record.phase = .Paused ∨ dw.record.phase = .Starting) →
+    dw.record.durable_snapshot = some rs →
+    dw.sealedDigest = some dw.dataDigest →
+    sealedDigestRel rs.snapshot.val dw.dataDigest) ∧
   -- Redis CAS state tracks the durable version across crashes
-  readRedis tw.redisState = tw.core.durableVersion ∧
+  readRedis tw.redisState = dw.durableVersion ∧
   -- Redis durability: every positive durable version survives crash-restart
-  (tw.core.durableVersion > 0 → redisDurable tw.core.durableVersion) ∧
+  (dw.durableVersion > 0 → redisDurable dw.durableVersion) ∧
   -- WriterLease flock: single authorized writer holds the lock
   holdsLease tw.authorizedWriter ∧
-  -- SQLite WAL ACID: local controller world state is durably persisted and matches pre-crash state
-  sqlitePersisted tw.durableSqlWorld ∧
-  (tw.core.crashed = false → decodeSql tw.durableSqlWorld = tw.core.coreWorld) ∧
-  (tw.core.crashed = true →
-    { decodeSql tw.durableSqlWorld with controller_up := false } = tw.core.coreWorld)
+  -- SQLite WAL ACID: local controller snapshot is durably persisted
+  sqlitePersisted tw.durableSqlWorld
 
-/-! ## Local Helpers for `durable_snapshot` Preservation on `publication` -/
+/-! ## PR-7 Batchable Concrete Step Relation -/
 
-section PublicationSnapshotHelpers
+/-- Exact subset of 6 real `ConcreteCoreStep` commands admitted into a PR-7 stuttering batch
+without touching `durableSqlWorld`, `record.durable_snapshot`, `record.phase`, `sealedDigest`,
+`dataDigest`, or `durableVersion`. -/
+inductive ConcreteStutterBatchStep : ConcreteWorld → ConcreteWorld → SvcCmd → Prop where
+  | installFence (w : ConcreteWorld) (id : CoreEffectId) (ep : Std.U64)
+      (dec : CoreWorkerDecision) (nextRec : CoreSandboxRecord) :
+      w.crashed = false →
+      id.logical.command = .InstallFence w.sandboxId ep false →
+      Extracted.SandboxControllerCore.worker.handle_worker w.coreWorld id =
+        ok (core.result.Result.Ok dec) →
+      Extracted.SandboxControllerCore.store.Store.get
+        Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
+        dec.next.sandboxes w.sandboxId = ok (some nextRec) →
+      ConcreteStutterBatchStep w { w with coreWorld := dec.next, record := nextRec }
+        (.InstallFence w.sandboxId ep false)
+
+  | configureNetworkDenyAll (w : ConcreteWorld) (id : CoreEffectId) (ep gen : Std.U64)
+      (vm : CoreVmId) (slot : CoreNetSlotId) (dec : CoreWorkerDecision) :
+      w.crashed = false →
+      id.logical.command = .ConfigureNetwork w.sandboxId ep gen vm slot .DenyAll →
+      Extracted.SandboxControllerCore.worker.handle_worker w.coreWorld id =
+        ok (core.result.Result.Ok dec) →
+      ConcreteStutterBatchStep w { w with coreWorld := dec.next }
+        (.ConfigureNetwork w.sandboxId ep gen vm slot .DenyAll)
+
+  | applyFilePolicy (w : ConcreteWorld) (id : CoreEffectId) (ep gen : Std.U64)
+      (ws : CoreFsId) (policy : CoreFilePolicyRef) (dec : CoreWorkerDecision) :
+      w.crashed = false →
+      id.logical.command = .ApplyFilePolicy w.sandboxId ep gen ws policy →
+      Extracted.SandboxControllerCore.worker.handle_worker w.coreWorld id =
+        ok (core.result.Result.Ok dec) →
+      ConcreteStutterBatchStep w { w with coreWorld := dec.next }
+        (.ApplyFilePolicy w.sandboxId ep gen ws ⟨policy.digest⟩)
+
+  | freezeVm (w : ConcreteWorld) (id : CoreEffectId) (ep gen : Std.U64)
+      (vm : CoreVmId) (dec : CoreWorkerDecision) :
+      w.crashed = false →
+      id.logical.command = .FreezeVm w.sandboxId ep gen vm →
+      (w.record.phase = .Pausing → w.handoff.bind (·.original_continuation) = none) →
+      Extracted.SandboxControllerCore.worker.handle_worker w.coreWorld id =
+        ok (core.result.Result.Ok dec) →
+      ConcreteStutterBatchStep w { w with coreWorld := dec.next }
+        (.FreezeVm w.sandboxId ep gen vm)
+
+  | reclaimPausedCleanupVm (w : ConcreteWorld) (id : CoreEffectId) (gen : Std.U64)
+      (vm : CoreVmId) (stored : Extracted.SandboxControllerCore.model.Vm)
+      (dec : CoreWorkerDecision) :
+      w.crashed = false →
+      w.record.phase = .Paused →
+      id.logical.command = .CleanupVm w.sandboxId gen vm →
+      Extracted.SandboxControllerCore.store.Store.get
+        Extracted.SandboxControllerCore.ids.VmId.Insts.CoreCmpPartialEqVmId
+        w.coreWorld.vms vm = ok (some stored) →
+      stored.sandbox = w.sandboxId →
+      stored.status ≠ .Reclaimed →
+      Extracted.SandboxControllerCore.worker.handle_worker w.coreWorld id =
+        ok (core.result.Result.Ok dec) →
+      ConcreteStutterBatchStep w { w with coreWorld := dec.next }
+        (.CleanupVm w.sandboxId gen vm)
+
+  | reclaimPausedCleanupSlot (w : ConcreteWorld) (id : CoreEffectId) (gen : Std.U64)
+      (slot : CoreNetSlotId) (stored : Extracted.SandboxControllerCore.model.NetSlot)
+      (dec : CoreWorkerDecision) :
+      w.crashed = false →
+      w.record.phase = .Paused →
+      id.logical.command = .CleanupSlot w.sandboxId gen slot →
+      Extracted.SandboxControllerCore.store.Store.get
+        Extracted.SandboxControllerCore.ids.NetSlotId.Insts.CoreCmpPartialEqNetSlotId
+        w.coreWorld.net_slots slot = ok (some stored) →
+      stored.sandbox = w.sandboxId →
+      stored.reclaimed = false →
+      Extracted.SandboxControllerCore.worker.handle_worker w.coreWorld id =
+        ok (core.result.Result.Ok dec) →
+      ConcreteStutterBatchStep w { w with coreWorld := dec.next }
+        (.CleanupSlot w.sandboxId gen slot)
+
+/-- Convert a `ConcreteStutterBatchStep` to its underlying `ConcreteCoreStep`. -/
+def ConcreteStutterBatchStep.toCoreStep {w w' : ConcreteWorld} {cmd : SvcCmd}
+    (h : ConcreteStutterBatchStep w w' cmd) : ConcreteCoreStep w w' := by
+  cases h with
+  | installFence id ep dec nextRec hNC hCmd hW hGet =>
+    exact ConcreteCoreStep.workerInstallFence w id ep false dec nextRec hNC hCmd hW hGet
+  | configureNetworkDenyAll id ep gen vm slot dec hNC hCmd hW =>
+    exact ConcreteCoreStep.workerConfigureNetwork w id ep gen vm slot .DenyAll dec hNC hCmd hW
+  | applyFilePolicy id ep gen ws policy dec hNC hCmd hW =>
+    exact ConcreteCoreStep.workerApplyFilePolicy w id ep gen ws policy dec hNC hCmd hW
+  | freezeVm id ep gen vm dec hNC hCmd hNoOrig hW =>
+    exact ConcreteCoreStep.workerFreezeVm w id ep gen vm dec hNC hCmd hNoOrig hW
+  | reclaimPausedCleanupVm id gen vm stored dec hNC hP hCmd hGet hSb hNR hW =>
+    exact ConcreteCoreStep.reclaimPausedCleanupVm w id gen vm stored dec hNC hP hCmd hGet hSb hNR hW
+  | reclaimPausedCleanupSlot id gen slot stored dec hNC hP hCmd hGet hSb hNR hW =>
+    exact ConcreteCoreStep.reclaimPausedCleanupSlot w id gen slot stored dec hNC hP hCmd hGet hSb hNR hW
+
+/-! ## Local Helpers for `durable_snapshot` & `executingVmsFor` Preservation -/
+
+section Helpers
 
 open Extracted.SandboxControllerCore
 open Extracted.SandboxControllerCore.ids
@@ -432,17 +691,120 @@ private theorem env_handle_publish_failure_preserves_snap
             rw [env_get_some_unique _ w.sandboxes sb oldRec record hO hGet]
             exact hSn newRec hN
 
-end PublicationSnapshotHelpers
+private theorem env_exec_vms_congr (w1 w2 : CoreWorld) (sb : CoreSandboxId) (hVms : w1.vms = w2.vms) :
+    executingVmsFor w1 sb = executingVmsFor w2 sb := by
+  unfold executingVmsFor; rw [hVms]
+
+private theorem env_freeze_vm_shrinks_exec_vms (w : CoreWorld) (id : CoreEffectId)
+    (sb : CoreSandboxId) (ep gen : Std.U64) (vm : CoreVmId) (dec : CoreWorkerDecision)
+    (hCmd : id.logical.command = .FreezeVm sb ep gen vm)
+    (hWork : worker.handle_worker w id = ok (core.result.Result.Ok dec)) :
+    ∀ v, v ∈ executingVmsFor dec.next sb → v ∈ executingVmsFor w sb := by
+  rcases handle_worker_freeze_vm_contract_proof w id sb ep gen vm dec hCmd hWork with
+    ⟨_, stored, w1, _, hVmGet, _, _, _, hPutVm, hVmsEq, _, _, _, _⟩
+  intro v hv
+  have hv1 : v ∈ executingVmsFor w1 sb := by
+    simpa only [env_exec_vms_congr dec.next w1 sb hVmsEq] using hv
+  unfold worker.put_vm at hPutVm
+  rcases bind_eq_ok hPutVm with ⟨wReg, hReg, hRest⟩
+  rcases bind_eq_ok hRest with ⟨vms', hPV, hRet⟩
+  have hW1Vms : w1.vms = vms' := by rw [← Result.ok_injective hRet]
+  unfold worker.register_vm at hReg
+  rcases bind_eq_ok hReg with ⟨idx, _, hReg1⟩
+  rcases bind_eq_ok hReg1 with ⟨vs', _, hReg2⟩
+  rcases bind_eq_ok hReg2 with ⟨ri', _, hWReg⟩
+  have hWRegVms : wReg.vms = w.vms := by rw [← Result.ok_injective hWReg]
+  rw [hWRegVms] at hPV
+  have hv' : v ∈ executingVmsFor { w with vms := vms' } sb := by
+    simpa only [env_exec_vms_congr w1 { w with vms := vms' } sb hW1Vms] using hv1
+  rcases store_put_entries VmId.Insts.CoreCmpPartialEqVmId vmId_lawful_eq
+    w.vms vms' vm { stored with status := .Frozen } hPV with
+    ⟨i, hiLt, _, _, hSet⟩ | ⟨hAbs, _⟩
+  · unfold executingVmsFor at hv'
+    rw [hSet] at hv'
+    rcases List.mem_map.mp hv' with ⟨entry, hFilt, hMap⟩
+    rcases List.mem_filter.mp hFilt with ⟨hEntryMem, hIsExec⟩
+    rcases List.mem_or_eq_of_mem_set hEntryMem with hOrig | hNew
+    · unfold executingVmsFor
+      exact List.mem_map.mpr ⟨entry, List.mem_filter.mpr ⟨hOrig, hIsExec⟩, hMap⟩
+    · subst hNew
+      simp [isExecutingVmFor] at hIsExec
+  · exfalso
+    rcases store_get_spec VmId.Insts.CoreCmpPartialEqVmId vmId_lawful_eq w.vms vm (some stored) hVmGet with
+      ⟨j, hjLt, hjEq, _⟩
+    exact hAbs j hjLt (by rw [hjEq])
+
+private theorem env_batch_step_preserves_durable_fields {w w' : ConcreteWorld} {cmd : SvcCmd}
+    (hInv : ConcreteInv w) (hBatch : ConcreteStutterBatchStep w w' cmd) :
+    w'.sandboxId = w.sandboxId ∧
+    w'.record.durable_snapshot = w.record.durable_snapshot ∧
+    w'.record.phase = w.record.phase ∧
+    w'.sealedDigest = w.sealedDigest ∧
+    w'.dataDigest = w.dataDigest ∧
+    w'.durableVersion = w.durableVersion ∧
+    (∀ v, v ∈ executingVmsFor w'.coreWorld w'.sandboxId →
+      v ∈ executingVmsFor w.coreWorld w.sandboxId) := by
+  have hGetRec := hInv.1
+  cases hBatch with
+  | installFence id ep dec nextRec _ hCmd hWork hNextGet =>
+    rcases handle_worker_install_fence_contract_proof w.coreWorld id w.sandboxId ep false dec hCmd hWork with
+      ⟨hVmsEq, _, hSbs, _, _⟩
+    have hSnapPhase : nextRec.durable_snapshot = w.record.durable_snapshot ∧
+        nextRec.phase = w.record.phase := by
+      rcases hSbs with hEq | ⟨oldRec, hOldGet, hPut⟩
+      · rw [hEq] at hNextGet
+        have hRecEq := env_get_some_unique _ _ w.sandboxId nextRec w.record hNextGet hGetRec
+        simp [hRecEq]
+      · have hOldEq := env_get_some_unique _ _ w.sandboxId oldRec w.record hOldGet hGetRec
+        have hNextEq := env_get_some_unique _ _ w.sandboxId nextRec _ hNextGet
+          (store_get_put_same _ sandboxId_lawful_eq _ _ _ _ hPut)
+        simp [hNextEq, hOldEq]
+    refine ⟨rfl, hSnapPhase.1, hSnapPhase.2, rfl, rfl, rfl, ?_⟩
+    intro v hv
+    rw [env_exec_vms_congr dec.next w.coreWorld w.sandboxId hVmsEq] at hv
+    exact hv
+  | configureNetworkDenyAll id ep gen vm slot dec _ hCmd hWork =>
+    rcases handle_worker_configure_network_contract_proof w.coreWorld id w.sandboxId ep gen vm slot .DenyAll dec hCmd hWork with
+      ⟨_, hVmsEq, _, _, _⟩
+    refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, ?_⟩
+    intro v hv
+    rw [env_exec_vms_congr dec.next w.coreWorld w.sandboxId hVmsEq] at hv
+    exact hv
+  | applyFilePolicy id ep gen ws policy dec _ hCmd hWork =>
+    rcases handle_worker_apply_file_policy_contract_proof w.coreWorld id w.sandboxId ep gen ws policy dec hCmd hWork with
+      ⟨_, hVmsEq, _, _, _⟩
+    refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, ?_⟩
+    intro v hv
+    rw [env_exec_vms_congr dec.next w.coreWorld w.sandboxId hVmsEq] at hv
+    exact hv
+  | freezeVm id ep gen vm dec _ hCmd _ hWork =>
+    exact ⟨rfl, rfl, rfl, rfl, rfl, rfl,
+      env_freeze_vm_shrinks_exec_vms w.coreWorld id w.sandboxId ep gen vm dec hCmd hWork⟩
+  | reclaimPausedCleanupVm id gen vm stored dec hNC hP hCmd hGet hSb hNR hWork =>
+    have hInv' := (v9_refinement_core_step_simulates_kernel_ok w _ hInv
+      (ConcreteCoreStep.reclaimPausedCleanupVm w id gen vm stored dec hNC hP hCmd hGet hSb hNR hWork)).1
+    have hEmpty : executingVmsFor dec.next w.sandboxId = [] :=
+      (hInv'.2.2.2.2.2.2.2.2.2.2.2.1 hP).2.2.2.1
+    exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, fun v hv => by rw [hEmpty] at hv; cases hv⟩
+  | reclaimPausedCleanupSlot id gen slot stored dec _ hP hCmd hGet hSb hNR hWork =>
+    rcases handle_worker_cleanup_contract_proof.2.2 w.coreWorld id w.sandboxId gen slot dec hCmd hWork with
+      ⟨_, hVmsEq, _, _, _⟩
+    refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, ?_⟩
+    intro v hv
+    rw [env_exec_vms_congr dec.next w.coreWorld w.sandboxId hVmsEq] at hv
+    exact hv
+
+end Helpers
 
 
-/-! ## Zero-Teleport TCB Transition Relation (All 35 `ConcreteCoreStep` Constructors) -/
+/-! ## Zero-Teleport TCB Transition Relation (with PR-6 Fast-Commit/Reclaim & PR-7 Batching) -/
 
-/-- End-to-end concrete transition relation mirroring all 35 zero-teleport `ConcreteCoreStep`
-constructors and gating external OS/VMM/DB/crypto effects solely through the 10 Mode 1
-`@[qedup.boundary]` primitive contracts. -/
+/-- End-to-end concrete transition relation mirroring `ConcreteCoreStep` (including PR-6
+fast-commit + 4 background reclaim steps and PR-7 batched stuttering + flush barriers), gating
+external OS/VMM/DB/crypto effects solely through the 10 Mode 1 `@[qedup.boundary]` contracts. -/
 inductive ConcreteTcbStep
     {S W : Type}
-    {decodeSql : W → CoreWorld}
+    {decodeSql : W → DurableControllerSnapshot}
     {readRedis : S → Nat}
     {captureSnapshot : Nat → Nat → Nat → Prop} [Sc1FreezeCaptureContract captureSnapshot]
     {sealedDigestRel : Nat → Nat → Prop} [Sc2ImmutableBundleContract sealedDigestRel]
@@ -456,29 +818,84 @@ inductive ConcreteTcbStep
     {sqliteCommit : W → W → Bool} {sqlitePersisted : W → Prop}
       [SqliteWorldTransactionContract W sqliteCommit sqlitePersisted] :
     ConcreteTcbWorld S W → ConcreteTcbWorld S W → Prop where
-  | writeData (tw : ConcreteTcbWorld S W) (vm : CoreVmId) (newDigest : Nat) :
-      tw.core.crashed = false →
-      tw.core.record.phase = .Running →
-      executingVmsFor tw.core.coreWorld tw.core.sandboxId = [vm.val] →
-      ConcreteTcbStep tw { tw with core := { tw.core with dataDigest := newDigest } }
+
+  /-- PR-7 in-batch stuttering step: advances volatile `simCore` via a real
+  `ConcreteStutterBatchStep` gated by `classify_command_barrier = ok CoalesceStutteringStep`
+  and `decide_stutter_batch_flush = ok AccumulateInBatch`, leaving `durableSqlWorld` untouched. -/
+  | accumulateStutterStep (tw : ConcreteTcbWorld S W) (nextSim : ConcreteWorld)
+      (cmd : SvcCmd) (sandboxTerminal : Bool)
+      (captureCommit : Option Extracted.SandproofControllerService.sandbox_controller_core.capture.CaptureCommit)
+      (isPubOrEnd hasBranchFreeze : Bool) (pending nextCost maxTx : Std.U64) :
+      tw.simCore.crashed = false →
+      pending.val = tw.pendingBatchCount →
+      sandboxTerminal = tw.simCore.record.terminal →
+      captureCommit = tw.simCore.handoff.map (fun h => toSvcCaptureCommit h.commit) →
+      ConcreteStutterBatchStep tw.simCore nextSim cmd →
+      Extracted.SandproofControllerService.application.coordinator.stuttering.classify_command_barrier
+        cmd (toSvcPhase tw.simCore.record.phase) sandboxTerminal captureCommit =
+        ok .CoalesceStutteringStep →
+      Extracted.SandproofControllerService.application.coordinator.stuttering.decide_stutter_batch_flush
+        .CoalesceStutteringStep isPubOrEnd hasBranchFreeze pending nextCost maxTx =
+        ok .AccumulateInBatch →
+      ConcreteTcbStep tw
+        { tw with
+          simCore := nextSim
+          pendingBatchCount := tw.pendingBatchCount + 1 }
+
+  /-- PR-7 batch flush barrier: gated by `decide_stutter_batch_flush = ok FlushAndCommitBarrier`
+  and atomic `sqliteCommit`, commits the accumulated `ConcreteCoreStar` batch to SQLite WAL. -/
+  | flushAndCommitBarrier (tw : ConcreteTcbWorld S W)
+      (barrier : SvcBarrierClass) (isPubOrEnd hasBranchFreeze : Bool)
+      (pending nextCost maxTx : Std.U64) (sqlAfter : W) :
+      tw.simCore.crashed = false →
+      pending.val = tw.pendingBatchCount →
+      Extracted.SandproofControllerService.application.coordinator.stuttering.decide_stutter_batch_flush
+        barrier isPubOrEnd hasBranchFreeze pending nextCost maxTx =
+        ok .FlushAndCommitBarrier →
+      sqliteCommit tw.durableSqlWorld sqlAfter = true →
+      decodeSql sqlAfter = DurableControllerSnapshot.ofConcreteWorld tw.simCore →
+      ConcreteTcbStep tw
+        { tw with
+          durableSqlWorld := sqlAfter
+          pendingBatchCount := 0 }
+
+  | writeData (tw : ConcreteTcbWorld S W) (vm : CoreVmId) (newDigest : Nat) (sqlAfter : W) :
+      tw.simCore.crashed = false →
+      tw.pendingBatchCount = 0 →
+      tw.simCore.record.phase = .Running →
+      executingVmsFor tw.simCore.coreWorld tw.simCore.sandboxId = [vm.val] →
+      sqliteCommit tw.durableSqlWorld sqlAfter = true →
+      decodeSql sqlAfter = DurableControllerSnapshot.ofConcreteWorld
+        { tw.simCore with dataDigest := newDigest } →
+      ConcreteTcbStep tw
+        { tw with
+          simCore := { tw.simCore with dataDigest := newDigest }
+          durableSqlWorld := sqlAfter }
 
   | requestPause (tw : ConcreteTcbWorld S W) (req : CorePauseRequest) (dec : CoreRequestDecision)
       (nextRec : CoreSandboxRecord) (nextHandoff : Option CoreCaptureHandoff) (sqlAfter : W) :
-      tw.core.crashed = false →
-      req.sandbox = tw.core.sandboxId →
-      Extracted.SandboxControllerCore.request.handle tw.core.coreWorld (.Pause req) =
+      tw.simCore.crashed = false →
+      tw.pendingBatchCount = 0 →
+      req.sandbox = tw.simCore.sandboxId →
+      Extracted.SandboxControllerCore.request.handle tw.simCore.coreWorld (.Pause req) =
         ok (core.result.Result.Ok dec) →
       Extracted.SandboxControllerCore.store.Store.get
         Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
-        dec.next.sandboxes tw.core.sandboxId = ok (some nextRec) →
+        dec.next.sandboxes tw.simCore.sandboxId = ok (some nextRec) →
       Extracted.SandboxControllerCore.transition.current_capture
-        dec.next tw.core.sandboxId nextRec = ok nextHandoff →
+        dec.next tw.simCore.sandboxId nextRec = ok nextHandoff →
       sqliteCommit tw.durableSqlWorld sqlAfter = true →
-      decodeSql sqlAfter = dec.next →
+      decodeSql sqlAfter = DurableControllerSnapshot.ofConcreteWorld
+        { tw.simCore with
+          coreWorld := dec.next
+          record := nextRec
+          handoff := nextHandoff
+          routesDropped := false
+          sessionPhase := .Unloading } →
       ConcreteTcbStep tw
         { tw with
-          core :=
-            { tw.core with
+          simCore :=
+            { tw.simCore with
               coreWorld := dec.next
               record := nextRec
               handoff := nextHandoff
@@ -489,23 +906,28 @@ inductive ConcreteTcbStep
   | requestCompensatePause (tw : ConcreteTcbWorld S W) (req : CoreCompensationRequest)
       (op : CoreOperation) (dec : CoreRequestDecision)
       (nextRec : CoreSandboxRecord) (nextHandoff : Option CoreCaptureHandoff) (sqlAfter : W) :
-      tw.core.crashed = false →
-      req.sandbox = tw.core.sandboxId →
-      tw.core.record.current_operation = some op →
+      tw.simCore.crashed = false →
+      tw.pendingBatchCount = 0 →
+      req.sandbox = tw.simCore.sandboxId →
+      tw.simCore.record.current_operation = some op →
       op.kind = .Pause →
-      Extracted.SandboxControllerCore.request.handle tw.core.coreWorld (.Compensate req) =
+      Extracted.SandboxControllerCore.request.handle tw.simCore.coreWorld (.Compensate req) =
         ok (core.result.Result.Ok dec) →
       Extracted.SandboxControllerCore.store.Store.get
         Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
-        dec.next.sandboxes tw.core.sandboxId = ok (some nextRec) →
+        dec.next.sandboxes tw.simCore.sandboxId = ok (some nextRec) →
       Extracted.SandboxControllerCore.transition.current_capture
-        dec.next tw.core.sandboxId nextRec = ok nextHandoff →
+        dec.next tw.simCore.sandboxId nextRec = ok nextHandoff →
       sqliteCommit tw.durableSqlWorld sqlAfter = true →
-      decodeSql sqlAfter = dec.next →
+      decodeSql sqlAfter = DurableControllerSnapshot.ofConcreteWorld
+        { tw.simCore with
+          coreWorld := dec.next
+          record := nextRec
+          handoff := nextHandoff } →
       ConcreteTcbStep tw
         { tw with
-          core :=
-            { tw.core with
+          simCore :=
+            { tw.simCore with
               coreWorld := dec.next
               record := nextRec
               handoff := nextHandoff }
@@ -513,21 +935,27 @@ inductive ConcreteTcbStep
 
   | requestCompensateNonPause (tw : ConcreteTcbWorld S W) (req : CoreCompensationRequest)
       (op : CoreOperation) (dec : CoreRequestDecision) (nextRec : CoreSandboxRecord) (sqlAfter : W) :
-      tw.core.crashed = false →
-      req.sandbox = tw.core.sandboxId →
-      tw.core.record.current_operation = some op →
+      tw.simCore.crashed = false →
+      tw.pendingBatchCount = 0 →
+      req.sandbox = tw.simCore.sandboxId →
+      tw.simCore.record.current_operation = some op →
       op.kind ≠ .Pause →
-      Extracted.SandboxControllerCore.request.handle tw.core.coreWorld (.Compensate req) =
+      Extracted.SandboxControllerCore.request.handle tw.simCore.coreWorld (.Compensate req) =
         ok (core.result.Result.Ok dec) →
       Extracted.SandboxControllerCore.store.Store.get
         Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
-        dec.next.sandboxes tw.core.sandboxId = ok (some nextRec) →
+        dec.next.sandboxes tw.simCore.sandboxId = ok (some nextRec) →
       sqliteCommit tw.durableSqlWorld sqlAfter = true →
-      decodeSql sqlAfter = dec.next →
+      decodeSql sqlAfter = DurableControllerSnapshot.ofConcreteWorld
+        { tw.simCore with
+          coreWorld := dec.next
+          record := nextRec
+          handoff := none
+          sessionPhase := .Terminating } →
       ConcreteTcbStep tw
         { tw with
-          core :=
-            { tw.core with
+          simCore :=
+            { tw.simCore with
               coreWorld := dec.next
               record := nextRec
               handoff := none
@@ -540,27 +968,34 @@ inductive ConcreteTcbStep
       (terminating hasUnloaded nodeReachable : Bool)
       (sampled endAt maxEnd nowMs : Std.U64) (opCount opsLimit : Std.Usize)
       (resumeVm clockRt netEmpty : Bool) (sqlAfter : W) :
-      tw.core.crashed = false →
-      req.sandbox = tw.core.sandboxId →
-      tw.core.record.durable_snapshot = some capSrc →
+      tw.simCore.crashed = false →
+      tw.pendingBatchCount = 0 →
+      req.sandbox = tw.simCore.sandboxId →
+      tw.simCore.record.durable_snapshot = some capSrc →
       Extracted.SandproofControllerService.controller.lifecycle_inbox.source_work.restore.permits_resume_claim
-        tw.core.claim resumeReq (toSvcRecord tw.core.record) targetSnap = ok true →
+        tw.simCore.claim resumeReq (toSvcRecord tw.simCore.record) targetSnap = ok true →
       Extracted.SandproofCenterCore.lifecycle.resume.permits_resume_admission
-        tw.core.sessionPhase terminating hasUnloaded sampled endAt maxEnd nowMs
+        tw.simCore.sessionPhase terminating hasUnloaded sampled endAt maxEnd nowMs
         nodeReachable opCount opsLimit = ok (core.result.Result.Ok ()) →
       Extracted.SandboxRuntime.linux.snapshot_restore.load_request_paused_only
         resumeVm clockRt netEmpty = ok true →
-      Extracted.SandboxControllerCore.request.handle tw.core.coreWorld (.Resume req) =
+      Extracted.SandboxControllerCore.request.handle tw.simCore.coreWorld (.Resume req) =
         ok (core.result.Result.Ok dec) →
       Extracted.SandboxControllerCore.store.Store.get
         Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
-        dec.next.sandboxes tw.core.sandboxId = ok (some nextRec) →
+        dec.next.sandboxes tw.simCore.sandboxId = ok (some nextRec) →
       sqliteCommit tw.durableSqlWorld sqlAfter = true →
-      decodeSql sqlAfter = dec.next →
+      decodeSql sqlAfter = DurableControllerSnapshot.ofConcreteWorld
+        { tw.simCore with
+          coreWorld := dec.next
+          record := nextRec
+          handoff := none
+          loadPaused := !resumeVm
+          sessionPhase := if terminating then .Terminating else .Resuming } →
       ConcreteTcbStep tw
         { tw with
-          core :=
-            { tw.core with
+          simCore :=
+            { tw.simCore with
               coreWorld := dec.next
               record := nextRec
               handoff := none
@@ -570,19 +1005,25 @@ inductive ConcreteTcbStep
 
   | requestKill (tw : ConcreteTcbWorld S W) (req : CoreKillRequest) (dec : CoreRequestDecision)
       (nextRec : CoreSandboxRecord) (sqlAfter : W) :
-      tw.core.crashed = false →
-      req.sandbox = tw.core.sandboxId →
-      Extracted.SandboxControllerCore.request.handle tw.core.coreWorld (.Kill req) =
+      tw.simCore.crashed = false →
+      tw.pendingBatchCount = 0 →
+      req.sandbox = tw.simCore.sandboxId →
+      Extracted.SandboxControllerCore.request.handle tw.simCore.coreWorld (.Kill req) =
         ok (core.result.Result.Ok dec) →
       Extracted.SandboxControllerCore.store.Store.get
         Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
-        dec.next.sandboxes tw.core.sandboxId = ok (some nextRec) →
+        dec.next.sandboxes tw.simCore.sandboxId = ok (some nextRec) →
       sqliteCommit tw.durableSqlWorld sqlAfter = true →
-      decodeSql sqlAfter = dec.next →
+      decodeSql sqlAfter = DurableControllerSnapshot.ofConcreteWorld
+        { tw.simCore with
+          coreWorld := dec.next
+          record := nextRec
+          handoff := none
+          sessionPhase := .Terminating } →
       ConcreteTcbStep tw
         { tw with
-          core :=
-            { tw.core with
+          simCore :=
+            { tw.simCore with
               coreWorld := dec.next
               record := nextRec
               handoff := none
@@ -591,162 +1032,182 @@ inductive ConcreteTcbStep
 
   | schedulerStep (tw : ConcreteTcbWorld S W) (input : CoreSchedulerInput)
       (dec : CoreRequestDecision) (sqlAfter : W) :
-      tw.core.crashed = false →
-      Extracted.SandboxControllerCore.scheduler.handle_scheduler tw.core.coreWorld input =
+      tw.simCore.crashed = false →
+      tw.pendingBatchCount = 0 →
+      Extracted.SandboxControllerCore.scheduler.handle_scheduler tw.simCore.coreWorld input =
         ok (core.result.Result.Ok dec) →
       sqliteCommit tw.durableSqlWorld sqlAfter = true →
-      decodeSql sqlAfter = dec.next →
+      decodeSql sqlAfter = DurableControllerSnapshot.ofConcreteWorld
+        { tw.simCore with coreWorld := dec.next } →
       ConcreteTcbStep tw
         { tw with
-          core := { tw.core with coreWorld := dec.next }
+          simCore := { tw.simCore with coreWorld := dec.next }
           durableSqlWorld := sqlAfter }
 
   | effectStep (tw : ConcreteTcbWorld S W) (input : CoreEffectInput) (dec : CoreEffectDecision)
       (nextHandoff : Option CoreCaptureHandoff) (sqlAfter : W) :
-      tw.core.crashed = false →
-      Extracted.SandboxControllerCore.effect.handle_effect tw.core.coreWorld input =
+      tw.simCore.crashed = false →
+      tw.pendingBatchCount = 0 →
+      Extracted.SandboxControllerCore.effect.handle_effect tw.simCore.coreWorld input =
         ok (core.result.Result.Ok dec) →
       Extracted.SandboxControllerCore.transition.current_capture
-        dec.next tw.core.sandboxId tw.core.record = ok nextHandoff →
+        dec.next tw.simCore.sandboxId tw.simCore.record = ok nextHandoff →
       sqliteCommit tw.durableSqlWorld sqlAfter = true →
-      decodeSql sqlAfter = dec.next →
+      decodeSql sqlAfter = DurableControllerSnapshot.ofConcreteWorld
+        { tw.simCore with coreWorld := dec.next, handoff := nextHandoff } →
       ConcreteTcbStep tw
         { tw with
-          core := { tw.core with coreWorld := dec.next, handoff := nextHandoff }
+          simCore := { tw.simCore with coreWorld := dec.next, handoff := nextHandoff }
           durableSqlWorld := sqlAfter }
 
   | workerInstallFence (tw : ConcreteTcbWorld S W) (id : CoreEffectId) (ep : Std.U64) (term : Bool)
       (dec : CoreWorkerDecision) (nextRec : CoreSandboxRecord) (sqlAfter : W) :
-      tw.core.crashed = false →
-      id.logical.command = .InstallFence tw.core.sandboxId ep term →
-      Extracted.SandboxControllerCore.worker.handle_worker tw.core.coreWorld id =
+      tw.simCore.crashed = false →
+      tw.pendingBatchCount = 0 →
+      id.logical.command = .InstallFence tw.simCore.sandboxId ep term →
+      Extracted.SandboxControllerCore.worker.handle_worker tw.simCore.coreWorld id =
         ok (core.result.Result.Ok dec) →
       Extracted.SandboxControllerCore.store.Store.get
         Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
-        dec.next.sandboxes tw.core.sandboxId = ok (some nextRec) →
+        dec.next.sandboxes tw.simCore.sandboxId = ok (some nextRec) →
       sqliteCommit tw.durableSqlWorld sqlAfter = true →
-      decodeSql sqlAfter = dec.next →
+      decodeSql sqlAfter = DurableControllerSnapshot.ofConcreteWorld
+        { tw.simCore with coreWorld := dec.next, record := nextRec } →
       ConcreteTcbStep tw
         { tw with
-          core := { tw.core with coreWorld := dec.next, record := nextRec }
+          simCore := { tw.simCore with coreWorld := dec.next, record := nextRec }
           durableSqlWorld := sqlAfter }
 
-  -- S-C3 load-bearing: `physicalExecutingVmsFor loadedExecuting` excludes `VmStatus.Prepared`
   | workerPrepareVm (tw : ConcreteTcbWorld S W) (id : CoreEffectId) (ep gen : Std.U64)
       (vm : CoreVmId) (slot : CoreNetSlotId) (src : Option CoreRestoreSource)
       (dec : CoreWorkerDecision) (nextRec : CoreSandboxRecord) (sqlAfter : W) :
-      tw.core.crashed = false →
-      id.logical.command = .PrepareVm tw.core.sandboxId ep gen vm slot src →
-      (tw.core.record.phase = .Starting → tw.core.claim.activation = none) →
-      Extracted.SandboxControllerCore.worker.handle_worker tw.core.coreWorld id =
+      tw.simCore.crashed = false →
+      tw.pendingBatchCount = 0 →
+      id.logical.command = .PrepareVm tw.simCore.sandboxId ep gen vm slot src →
+      (tw.simCore.record.phase = .Starting → tw.simCore.claim.activation = none) →
+      Extracted.SandboxControllerCore.worker.handle_worker tw.simCore.coreWorld id =
         ok (core.result.Result.Ok dec) →
       Extracted.SandboxControllerCore.store.Store.get
         Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
-        dec.next.sandboxes tw.core.sandboxId = ok (some nextRec) →
+        dec.next.sandboxes tw.simCore.sandboxId = ok (some nextRec) →
       sqliteCommit tw.durableSqlWorld sqlAfter = true →
-      decodeSql sqlAfter = dec.next →
+      decodeSql sqlAfter = DurableControllerSnapshot.ofConcreteWorld
+        { tw.simCore with coreWorld := dec.next, record := nextRec } →
       ConcreteTcbStep tw
         { tw with
-          core := { tw.core with coreWorld := dec.next, record := nextRec }
+          simCore := { tw.simCore with coreWorld := dec.next, record := nextRec }
           durableSqlWorld := sqlAfter }
 
   | workerConfigureNetwork (tw : ConcreteTcbWorld S W) (id : CoreEffectId) (ep gen : Std.U64)
       (vm : CoreVmId) (slot : CoreNetSlotId) (policy : CoreNetworkPolicy)
       (dec : CoreWorkerDecision) (sqlAfter : W) :
-      tw.core.crashed = false →
-      id.logical.command = .ConfigureNetwork tw.core.sandboxId ep gen vm slot policy →
-      Extracted.SandboxControllerCore.worker.handle_worker tw.core.coreWorld id =
+      tw.simCore.crashed = false →
+      tw.pendingBatchCount = 0 →
+      id.logical.command = .ConfigureNetwork tw.simCore.sandboxId ep gen vm slot policy →
+      Extracted.SandboxControllerCore.worker.handle_worker tw.simCore.coreWorld id =
         ok (core.result.Result.Ok dec) →
       sqliteCommit tw.durableSqlWorld sqlAfter = true →
-      decodeSql sqlAfter = dec.next →
+      decodeSql sqlAfter = DurableControllerSnapshot.ofConcreteWorld
+        { tw.simCore with coreWorld := dec.next } →
       ConcreteTcbStep tw
         { tw with
-          core := { tw.core with coreWorld := dec.next }
+          simCore := { tw.simCore with coreWorld := dec.next }
           durableSqlWorld := sqlAfter }
 
   | workerApplyFilePolicy (tw : ConcreteTcbWorld S W) (id : CoreEffectId) (ep gen : Std.U64)
       (ws : CoreFsId) (policy : CoreFilePolicyRef) (dec : CoreWorkerDecision) (sqlAfter : W) :
-      tw.core.crashed = false →
-      id.logical.command = .ApplyFilePolicy tw.core.sandboxId ep gen ws policy →
-      Extracted.SandboxControllerCore.worker.handle_worker tw.core.coreWorld id =
+      tw.simCore.crashed = false →
+      tw.pendingBatchCount = 0 →
+      id.logical.command = .ApplyFilePolicy tw.simCore.sandboxId ep gen ws policy →
+      Extracted.SandboxControllerCore.worker.handle_worker tw.simCore.coreWorld id =
         ok (core.result.Result.Ok dec) →
       sqliteCommit tw.durableSqlWorld sqlAfter = true →
-      decodeSql sqlAfter = dec.next →
+      decodeSql sqlAfter = DurableControllerSnapshot.ofConcreteWorld
+        { tw.simCore with coreWorld := dec.next } →
       ConcreteTcbStep tw
         { tw with
-          core := { tw.core with coreWorld := dec.next }
+          simCore := { tw.simCore with coreWorld := dec.next }
           durableSqlWorld := sqlAfter }
 
   | workerFreezeVm (tw : ConcreteTcbWorld S W) (id : CoreEffectId) (ep gen : Std.U64)
       (vm : CoreVmId) (dec : CoreWorkerDecision) (sqlAfter : W) :
-      tw.core.crashed = false →
-      id.logical.command = .FreezeVm tw.core.sandboxId ep gen vm →
-      (tw.core.record.phase = .Pausing → tw.core.handoff.bind (·.original_continuation) = none) →
-      Extracted.SandboxControllerCore.worker.handle_worker tw.core.coreWorld id =
+      tw.simCore.crashed = false →
+      tw.pendingBatchCount = 0 →
+      id.logical.command = .FreezeVm tw.simCore.sandboxId ep gen vm →
+      (tw.simCore.record.phase = .Pausing → tw.simCore.handoff.bind (·.original_continuation) = none) →
+      Extracted.SandboxControllerCore.worker.handle_worker tw.simCore.coreWorld id =
         ok (core.result.Result.Ok dec) →
       sqliteCommit tw.durableSqlWorld sqlAfter = true →
-      decodeSql sqlAfter = dec.next →
+      decodeSql sqlAfter = DurableControllerSnapshot.ofConcreteWorld
+        { tw.simCore with coreWorld := dec.next } →
       ConcreteTcbStep tw
         { tw with
-          core := { tw.core with coreWorld := dec.next }
+          simCore := { tw.simCore with coreWorld := dec.next }
           durableSqlWorld := sqlAfter }
 
   | workerSealSnapshot (tw : ConcreteTcbWorld S W) (id : CoreEffectId) (ep gen : Std.U64)
       (vm : CoreVmId) (ws : CoreFsId) (snap : CoreSnapshotId) (man : CoreManifestRef)
       (dec : CoreWorkerDecision) (sqlAfter : W) :
-      tw.core.crashed = false →
-      id.logical.command = .SealSnapshot tw.core.sandboxId ep gen vm ws snap man →
-      Extracted.SandboxControllerCore.worker.handle_worker tw.core.coreWorld id =
+      tw.simCore.crashed = false →
+      tw.pendingBatchCount = 0 →
+      id.logical.command = .SealSnapshot tw.simCore.sandboxId ep gen vm ws snap man →
+      Extracted.SandboxControllerCore.worker.handle_worker tw.simCore.coreWorld id =
         ok (core.result.Result.Ok dec) →
       sqliteCommit tw.durableSqlWorld sqlAfter = true →
-      decodeSql sqlAfter = dec.next →
+      decodeSql sqlAfter = DurableControllerSnapshot.ofConcreteWorld
+        { tw.simCore with coreWorld := dec.next } →
       ConcreteTcbStep tw
         { tw with
-          core := { tw.core with coreWorld := dec.next }
+          simCore := { tw.simCore with coreWorld := dec.next }
           durableSqlWorld := sqlAfter }
 
   | workerCommitSnapshot (tw : ConcreteTcbWorld S W) (id : CoreEffectId) (ep gen : Std.U64)
       (snap : CoreSnapshotId) (man : CoreManifestRef) (dec : CoreWorkerDecision)
       (nextHandoff : Option CoreCaptureHandoff) (sqlAfter : W) :
-      tw.core.crashed = false →
-      id.logical.command = .CommitSnapshot tw.core.sandboxId ep gen snap man →
-      Extracted.SandboxControllerCore.worker.handle_worker tw.core.coreWorld id =
+      tw.simCore.crashed = false →
+      tw.pendingBatchCount = 0 →
+      id.logical.command = .CommitSnapshot tw.simCore.sandboxId ep gen snap man →
+      Extracted.SandboxControllerCore.worker.handle_worker tw.simCore.coreWorld id =
         ok (core.result.Result.Ok dec) →
       Extracted.SandboxControllerCore.transition.current_capture
-        dec.next tw.core.sandboxId tw.core.record = ok nextHandoff →
+        dec.next tw.simCore.sandboxId tw.simCore.record = ok nextHandoff →
       sqliteCommit tw.durableSqlWorld sqlAfter = true →
-      decodeSql sqlAfter = dec.next →
+      decodeSql sqlAfter = DurableControllerSnapshot.ofConcreteWorld
+        { tw.simCore with coreWorld := dec.next, handoff := nextHandoff } →
       ConcreteTcbStep tw
         { tw with
-          core := { tw.core with coreWorld := dec.next, handoff := nextHandoff }
+          simCore := { tw.simCore with coreWorld := dec.next, handoff := nextHandoff }
           durableSqlWorld := sqlAfter }
 
-  -- S-C2 & S-C6 load-bearing: `restoredDigest` matches `dataDigest` via S-C2;
-  -- `vmOther` matches `newVm.val` via S-C6 (otherwise remains in `unreapedPhysicalVms`).
   | workerActivateResumeVm (tw : ConcreteTcbWorld S W) (id : CoreEffectId) (ep gen : Std.U64)
       (newVm : CoreVmId) (dec : CoreWorkerDecision)
       (capSrc : CoreRestoreSource) (restoredDigest : Nat) (vmOther : Nat)
       (action : SvcWorkAction) (s : SvcSandboxId) (e g : Std.U64) (sqlAfter : W) :
-      tw.core.crashed = false →
-      tw.core.record.phase = .Starting →
-      tw.core.record.durable_snapshot = some capSrc →
-      id.logical.command = .ActivateVm tw.core.sandboxId ep gen newVm →
+      tw.simCore.crashed = false →
+      tw.pendingBatchCount = 0 →
+      tw.simCore.record.phase = .Starting →
+      tw.simCore.record.durable_snapshot = some capSrc →
+      id.logical.command = .ActivateVm tw.simCore.sandboxId ep gen newVm →
       action.command.logical.command = .ActivateVm s e g newVm →
       Extracted.SandproofControllerService.controller.lifecycle_inbox.source_work.restore.decide_activation_claim
-        tw.core.claim action = ok .RecordNew →
-      Extracted.SandboxControllerCore.worker.handle_worker tw.core.coreWorld id =
+        tw.simCore.claim action = ok .RecordNew →
+      Extracted.SandboxControllerCore.worker.handle_worker tw.simCore.coreWorld id =
         ok (core.result.Result.Ok dec) →
       sealedDigestRel capSrc.snapshot.val restoredDigest →
       activated capSrc.snapshot.val newVm.val →
       activated capSrc.snapshot.val vmOther →
       sqliteCommit tw.durableSqlWorld sqlAfter = true →
-      decodeSql sqlAfter = dec.next →
+      decodeSql sqlAfter = DurableControllerSnapshot.ofConcreteWorld
+        { tw.simCore with
+          coreWorld := dec.next
+          claim := { tw.simCore.claim with activation := some action }
+          dataDigest := restoredDigest } →
       ConcreteTcbStep tw
         { tw with
-          core :=
-            { tw.core with
+          simCore :=
+            { tw.simCore with
               coreWorld := dec.next
-              claim := { tw.core.claim with activation := some action }
+              claim := { tw.simCore.claim with activation := some action }
               dataDigest := restoredDigest }
           unreapedPhysicalVms :=
             if vmOther = newVm.val then tw.unreapedPhysicalVms
@@ -755,68 +1216,78 @@ inductive ConcreteTcbStep
 
   | workerActivateContinueVm (tw : ConcreteTcbWorld S W) (id : CoreEffectId) (ep gen : Std.U64)
       (vm : CoreVmId) (dec : CoreWorkerDecision) (sqlAfter : W) :
-      tw.core.crashed = false →
-      tw.core.record.phase = .Pausing →
-      id.logical.command = .ActivateVm tw.core.sandboxId ep gen vm →
-      Extracted.SandboxControllerCore.worker.handle_worker tw.core.coreWorld id =
+      tw.simCore.crashed = false →
+      tw.pendingBatchCount = 0 →
+      tw.simCore.record.phase = .Pausing →
+      id.logical.command = .ActivateVm tw.simCore.sandboxId ep gen vm →
+      Extracted.SandboxControllerCore.worker.handle_worker tw.simCore.coreWorld id =
         ok (core.result.Result.Ok dec) →
       sqliteCommit tw.durableSqlWorld sqlAfter = true →
-      decodeSql sqlAfter = dec.next →
+      decodeSql sqlAfter = DurableControllerSnapshot.ofConcreteWorld
+        { tw.simCore with coreWorld := dec.next } →
       ConcreteTcbStep tw
         { tw with
-          core := { tw.core with coreWorld := dec.next }
+          simCore := { tw.simCore with coreWorld := dec.next }
           durableSqlWorld := sqlAfter }
 
-  -- S-C4 load-bearing: `exited = false` leaves `vm.val` in `unreapedPhysicalVms`.
   | workerStopVm (tw : ConcreteTcbWorld S W) (id : CoreEffectId) (ep gen : Std.U64)
       (vm : CoreVmId) (dec : CoreWorkerDecision) (exited : Bool) (sqlAfter : W) :
-      tw.core.crashed = false →
-      id.logical.command = .StopVm tw.core.sandboxId ep gen vm →
-      Extracted.SandboxControllerCore.worker.handle_worker tw.core.coreWorld id =
+      tw.simCore.crashed = false →
+      tw.pendingBatchCount = 0 →
+      id.logical.command = .StopVm tw.simCore.sandboxId ep gen vm →
+      Extracted.SandboxControllerCore.worker.handle_worker tw.simCore.coreWorld id =
         ok (core.result.Result.Ok dec) →
       stopReceipt vm.val exited →
       sqliteCommit tw.durableSqlWorld sqlAfter = true →
-      decodeSql sqlAfter = dec.next →
+      decodeSql sqlAfter = DurableControllerSnapshot.ofConcreteWorld
+        { tw.simCore with coreWorld := dec.next } →
       ConcreteTcbStep tw
         { tw with
-          core := { tw.core with coreWorld := dec.next }
+          simCore := { tw.simCore with coreWorld := dec.next }
           unreapedPhysicalVms :=
             if exited then tw.unreapedPhysicalVms else vm.val :: tw.unreapedPhysicalVms
           durableSqlWorld := sqlAfter }
 
   | workerCleanup (tw : ConcreteTcbWorld S W) (id : CoreEffectId) (dec : CoreWorkerDecision)
       (sqlAfter : W) :
-      tw.core.crashed = false →
-      ((∃ ep gen vm slot, id.logical.command = .AbortPrepare tw.core.sandboxId ep gen vm slot) ∨
-       (∃ gen vm, id.logical.command = .CleanupVm tw.core.sandboxId gen vm) ∨
-       (∃ gen slot, id.logical.command = .CleanupSlot tw.core.sandboxId gen slot)) →
-      Extracted.SandboxControllerCore.worker.handle_worker tw.core.coreWorld id =
+      tw.simCore.crashed = false →
+      tw.pendingBatchCount = 0 →
+      ((∃ ep gen vm slot, id.logical.command = .AbortPrepare tw.simCore.sandboxId ep gen vm slot) ∨
+       (∃ gen vm, id.logical.command = .CleanupVm tw.simCore.sandboxId gen vm) ∨
+       (∃ gen slot, id.logical.command = .CleanupSlot tw.simCore.sandboxId gen slot)) →
+      Extracted.SandboxControllerCore.worker.handle_worker tw.simCore.coreWorld id =
         ok (core.result.Result.Ok dec) →
       sqliteCommit tw.durableSqlWorld sqlAfter = true →
-      decodeSql sqlAfter = dec.next →
+      decodeSql sqlAfter = DurableControllerSnapshot.ofConcreteWorld
+        { tw.simCore with coreWorld := dec.next } →
       ConcreteTcbStep tw
         { tw with
-          core := { tw.core with coreWorld := dec.next }
+          simCore := { tw.simCore with coreWorld := dec.next }
           durableSqlWorld := sqlAfter }
 
   | prepareOriginalContinue (tw : ConcreteTcbWorld S W) (id : CoreOriginalContinueIdentity)
       (receipt : CoreCaptureWorkEndReceipt) (dec : CoreCaptureDecision)
       (nextRec : CoreSandboxRecord) (nextHandoff : Option CoreCaptureHandoff) (sqlAfter : W) :
-      tw.core.crashed = false →
-      id.key.sandbox = tw.core.sandboxId →
+      tw.simCore.crashed = false →
+      tw.pendingBatchCount = 0 →
+      id.key.sandbox = tw.simCore.sandboxId →
       Extracted.SandboxControllerCore.capture.continuation.prepare_original_continue
-        tw.core.coreWorld id receipt = ok (core.result.Result.Ok dec) →
+        tw.simCore.coreWorld id receipt = ok (core.result.Result.Ok dec) →
       Extracted.SandboxControllerCore.store.Store.get
         Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
-        dec.next.sandboxes tw.core.sandboxId = ok (some nextRec) →
+        dec.next.sandboxes tw.simCore.sandboxId = ok (some nextRec) →
       Extracted.SandboxControllerCore.transition.current_capture
-        dec.next tw.core.sandboxId nextRec = ok nextHandoff →
+        dec.next tw.simCore.sandboxId nextRec = ok nextHandoff →
       sqliteCommit tw.durableSqlWorld sqlAfter = true →
-      decodeSql sqlAfter = dec.next →
+      decodeSql sqlAfter = DurableControllerSnapshot.ofConcreteWorld
+        { tw.simCore with
+          coreWorld := dec.next
+          record := nextRec
+          handoff := nextHandoff } →
       ConcreteTcbStep tw
         { tw with
-          core :=
-            { tw.core with
+          simCore :=
+            { tw.simCore with
               coreWorld := dec.next
               record := nextRec
               handoff := nextHandoff }
@@ -824,36 +1295,41 @@ inductive ConcreteTcbStep
 
   | publishOriginalContinued (tw : ConcreteTcbWorld S W) (id : CoreOriginalContinueIdentity)
       (dec : CoreCaptureDecision) (nextRec : CoreSandboxRecord) (sqlAfter : W) :
-      tw.core.crashed = false →
-      id.key.sandbox = tw.core.sandboxId →
+      tw.simCore.crashed = false →
+      tw.pendingBatchCount = 0 →
+      id.key.sandbox = tw.simCore.sandboxId →
       Extracted.SandboxControllerCore.capture.continuation.publish_original_continued
-        tw.core.coreWorld id = ok (core.result.Result.Ok dec) →
+        tw.simCore.coreWorld id = ok (core.result.Result.Ok dec) →
       (∀ led,
         Extracted.SandboxControllerCore.store.Store.get
           Extracted.SandboxControllerCore.model.OperationKey.Insts.CoreCmpPartialEqOperationKey
-          tw.core.coreWorld.operations id.key = ok (some led) →
+          tw.simCore.coreWorld.operations id.key = ok (some led) →
         ∀ oldRec op,
           Extracted.SandboxControllerCore.store.Store.get
             Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
-            tw.core.coreWorld.sandboxes id.key.sandbox = ok (some oldRec) →
+            tw.simCore.coreWorld.sandboxes id.key.sandbox = ok (some oldRec) →
           oldRec.current_operation = some op →
           led.operation.id = op.id ∧ led.operation.epoch = op.epoch ∧ led.operation.kind = op.kind) →
       Extracted.SandboxControllerCore.store.Store.get
         Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
-        dec.next.sandboxes tw.core.sandboxId = ok (some nextRec) →
+        dec.next.sandboxes tw.simCore.sandboxId = ok (some nextRec) →
       sqliteCommit tw.durableSqlWorld sqlAfter = true →
-      decodeSql sqlAfter = dec.next →
+      decodeSql sqlAfter = DurableControllerSnapshot.ofConcreteWorld
+        { tw.simCore with
+          coreWorld := dec.next
+          record := nextRec
+          routesDropped := false
+          sessionPhase := .Running } →
       ConcreteTcbStep tw
         { tw with
-          core :=
-            { tw.core with
+          simCore :=
+            { tw.simCore with
               coreWorld := dec.next
               record := nextRec
               routesDropped := false
               sessionPhase := .Running }
           durableSqlWorld := sqlAfter }
 
-  -- S-C1, S-C2, Redis CAS (on `tw.redisState`), Redis Durability, WriterLease flock, and SQLite ACID load-bearing
   | publishPaused (tw : ConcreteTcbWorld S W) (vm : CoreVmId) (source : CoreRestoreSource)
       (dec : CorePublicationDecision) (nextRec : CoreSandboxRecord)
       (nextHandoff : Option CoreCaptureHandoff)
@@ -861,66 +1337,236 @@ inductive ConcreteTcbStep
       (leaseSc : Option Std.Usize) (opId : SvcOperationId) (svcPlan : SvcOperationPlan)
       (facts : CenterUnloadedFacts) (ps pm psd acc nowMs : Std.U64)
       (redisAfter : S) (nextVer writerId : Nat) (sqlAfter : W) :
-      tw.core.crashed = false →
-      tw.core.record.current_vm = some vm →
-      Extracted.SandproofCenterStore.store.permits_commit_start tw.core.centerFenced =
+      tw.simCore.crashed = false →
+      tw.pendingBatchCount = 0 →
+      tw.simCore.record.current_vm = some vm →
+      Extracted.SandproofCenterStore.store.permits_commit_start tw.simCore.centerFenced =
         ok (core.result.Result.Ok ()) →
       Extracted.SandproofControllerService.application.coordinator.lifecycle_unload.decide_pre_freeze_drain
         .Pausing watchesOk leaseSc branchesOk hostOk ctxOk branchesStillOk =
         ok .ProceedToFreeze →
       Extracted.SandboxControllerCore.publication.handle_publication
-        tw.core.coreWorld (.Paused tw.core.sandboxId source) = ok (core.result.Result.Ok dec) →
+        tw.simCore.coreWorld (.Paused tw.simCore.sandboxId source) = ok (core.result.Result.Ok dec) →
       Extracted.SandboxControllerCore.store.Store.get
         Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
-        dec.next.sandboxes tw.core.sandboxId = ok (some nextRec) →
+        dec.next.sandboxes tw.simCore.sandboxId = ok (some nextRec) →
       Extracted.SandboxControllerCore.transition.current_capture
-        dec.next tw.core.sandboxId nextRec = ok nextHandoff →
+        dec.next tw.simCore.sandboxId nextRec = ok nextHandoff →
       Extracted.SandproofControllerService.controller.lifecycle_inbox.source_work.full.unloaded.row_ready_for_unloaded
         (toSvcRecord nextRec) opId svcPlan = ok true →
       Extracted.SandproofCenterCore.lifecycle.unloaded.unload_outcome_lifetime_valid
-        (.Unloaded facts) ps tw.core.expectedEndAtMs pm psd acc nowMs = ok true →
-      captureSnapshot vm.val source.snapshot.val tw.core.dataDigest →
-      sealedDigestRel source.snapshot.val tw.core.dataDigest →
-      cas tw.redisState tw.core.centerVersion nextVer redisAfter = true →
+        (.Unloaded facts) ps tw.simCore.expectedEndAtMs pm psd acc nowMs = ok true →
+      captureSnapshot vm.val source.snapshot.val tw.simCore.dataDigest →
+      sealedDigestRel source.snapshot.val tw.simCore.dataDigest →
+      cas tw.redisState tw.simCore.centerVersion nextVer redisAfter = true →
       readRedis redisAfter = nextVer →
       redisCommitted nextVer →
       holdsLease writerId →
       sqliteCommit tw.durableSqlWorld sqlAfter = true →
-      decodeSql sqlAfter = dec.next →
+      decodeSql sqlAfter = DurableControllerSnapshot.ofConcreteWorld
+        { tw.simCore with
+          coreWorld := dec.next
+          record := nextRec
+          handoff := nextHandoff
+          claim := { tw.simCore.claim with activation := none, material_use := true }
+          routesDropped := watchesOk
+          materialPhase := .Held
+          openPins := tw.simCore.openPins + 1
+          successorAdopted := false
+          sessionPhase := .Unloaded
+          centerVersion := if writerId = tw.authorizedWriter then nextVer else 0
+          durableVersion := if writerId = tw.authorizedWriter then nextVer else 0
+          unloadedEndAtMs := facts.end_at_ms
+          sealedDigest := some tw.simCore.dataDigest } →
       ConcreteTcbStep tw
         { tw with
-          core :=
-            { tw.core with
+          simCore :=
+            { tw.simCore with
               coreWorld := dec.next
               record := nextRec
               handoff := nextHandoff
-              claim := { tw.core.claim with activation := none, material_use := true }
+              claim := { tw.simCore.claim with activation := none, material_use := true }
               routesDropped := watchesOk
               materialPhase := .Held
-              openPins := tw.core.openPins + 1
+              openPins := tw.simCore.openPins + 1
               successorAdopted := false
               sessionPhase := .Unloaded
               centerVersion := if writerId = tw.authorizedWriter then nextVer else 0
               durableVersion := if writerId = tw.authorizedWriter then nextVer else 0
               unloadedEndAtMs := facts.end_at_ms
-              sealedDigest := some tw.core.dataDigest }
+              sealedDigest := some tw.simCore.dataDigest }
           redisState := redisAfter
+          durableSqlWorld := sqlAfter }
+
+  /-- PR-6 fast-commit unload publication: commits `Phase.Paused` while allowing uncleaned
+  VM/slot entries and `hostSlot = Occupied | Releasing` to be reclaimed asynchronously. -/
+  | publishPausedFastCommit (tw : ConcreteTcbWorld S W) (vm : CoreVmId) (source : CoreRestoreSource)
+      (dec : CorePublicationDecision) (nextRec : CoreSandboxRecord)
+      (nextHandoff : Option CoreCaptureHandoff)
+      (watchesOk branchesOk hostOk ctxOk branchesStillOk : Bool)
+      (leaseSc : Option Std.Usize) (opId : SvcOperationId) (svcPlan : SvcOperationPlan)
+      (captureCompleted hasMaterialBytes stopVmSucceeded lifetimeMatches withinDeadline : Bool)
+      (facts : CenterUnloadedFacts) (ps pm psd acc nowMs : Std.U64)
+      (redisAfter : S) (nextVer writerId : Nat) (sqlAfter : W) :
+      tw.simCore.crashed = false →
+      tw.pendingBatchCount = 0 →
+      tw.simCore.record.current_vm = some vm →
+      Extracted.SandproofCenterStore.store.permits_commit_start tw.simCore.centerFenced =
+        ok (core.result.Result.Ok ()) →
+      Extracted.SandproofControllerService.application.coordinator.lifecycle_unload.decide_pre_freeze_drain
+        .Pausing watchesOk leaseSc branchesOk hostOk ctxOk branchesStillOk =
+        ok .ProceedToFreeze →
+      Extracted.SandboxControllerCore.publication.handle_publication
+        tw.simCore.coreWorld (.Paused tw.simCore.sandboxId source) = ok (core.result.Result.Ok dec) →
+      Extracted.SandboxControllerCore.store.Store.get
+        Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
+        dec.next.sandboxes tw.simCore.sandboxId = ok (some nextRec) →
+      Extracted.SandboxControllerCore.transition.current_capture
+        dec.next tw.simCore.sandboxId nextRec = ok nextHandoff →
+      Extracted.SandproofControllerService.controller.lifecycle_inbox.source_work.full.unloaded.unloaded_fast_commit_ready
+        (toSvcRecord nextRec) opId svcPlan
+        captureCompleted hasMaterialBytes stopVmSucceeded lifetimeMatches withinDeadline = ok true →
+      Extracted.SandproofCenterCore.lifecycle.unloaded.unload_outcome_lifetime_valid
+        (.Unloaded facts) ps tw.simCore.expectedEndAtMs pm psd acc nowMs = ok true →
+      captureSnapshot vm.val source.snapshot.val tw.simCore.dataDigest →
+      sealedDigestRel source.snapshot.val tw.simCore.dataDigest →
+      cas tw.redisState tw.simCore.centerVersion nextVer redisAfter = true →
+      readRedis redisAfter = nextVer →
+      redisCommitted nextVer →
+      holdsLease writerId →
+      sqliteCommit tw.durableSqlWorld sqlAfter = true →
+      decodeSql sqlAfter = DurableControllerSnapshot.ofConcreteWorld
+        { tw.simCore with
+          coreWorld := dec.next
+          record := nextRec
+          handoff := nextHandoff
+          claim := { tw.simCore.claim with activation := none, material_use := true }
+          routesDropped := watchesOk
+          materialPhase := .Held
+          openPins := tw.simCore.openPins + 1
+          successorAdopted := false
+          sessionPhase := .Unloaded
+          centerVersion := if writerId = tw.authorizedWriter then nextVer else 0
+          durableVersion := if writerId = tw.authorizedWriter then nextVer else 0
+          unloadedEndAtMs := facts.end_at_ms
+          sealedDigest := some tw.simCore.dataDigest } →
+      ConcreteTcbStep tw
+        { tw with
+          simCore :=
+            { tw.simCore with
+              coreWorld := dec.next
+              record := nextRec
+              handoff := nextHandoff
+              claim := { tw.simCore.claim with activation := none, material_use := true }
+              routesDropped := watchesOk
+              materialPhase := .Held
+              openPins := tw.simCore.openPins + 1
+              successorAdopted := false
+              sessionPhase := .Unloaded
+              centerVersion := if writerId = tw.authorizedWriter then nextVer else 0
+              durableVersion := if writerId = tw.authorizedWriter then nextVer else 0
+              unloadedEndAtMs := facts.end_at_ms
+              sealedDigest := some tw.simCore.dataDigest }
+          redisState := redisAfter
+          durableSqlWorld := sqlAfter }
+
+  | reclaimPausedCleanupVm (tw : ConcreteTcbWorld S W) (id : CoreEffectId) (gen : Std.U64)
+      (vm : CoreVmId) (stored : Extracted.SandboxControllerCore.model.Vm)
+      (dec : CoreWorkerDecision) (sqlAfter : W) :
+      tw.simCore.crashed = false →
+      tw.pendingBatchCount = 0 →
+      tw.simCore.record.phase = .Paused →
+      id.logical.command = .CleanupVm tw.simCore.sandboxId gen vm →
+      Extracted.SandboxControllerCore.store.Store.get
+        Extracted.SandboxControllerCore.ids.VmId.Insts.CoreCmpPartialEqVmId
+        tw.simCore.coreWorld.vms vm = ok (some stored) →
+      stored.sandbox = tw.simCore.sandboxId →
+      stored.status ≠ .Reclaimed →
+      Extracted.SandboxControllerCore.worker.handle_worker tw.simCore.coreWorld id =
+        ok (core.result.Result.Ok dec) →
+      sqliteCommit tw.durableSqlWorld sqlAfter = true →
+      decodeSql sqlAfter = DurableControllerSnapshot.ofConcreteWorld
+        { tw.simCore with coreWorld := dec.next } →
+      ConcreteTcbStep tw
+        { tw with
+          simCore := { tw.simCore with coreWorld := dec.next }
+          durableSqlWorld := sqlAfter }
+
+  | reclaimPausedCleanupSlot (tw : ConcreteTcbWorld S W) (id : CoreEffectId) (gen : Std.U64)
+      (slot : CoreNetSlotId) (stored : Extracted.SandboxControllerCore.model.NetSlot)
+      (dec : CoreWorkerDecision) (sqlAfter : W) :
+      tw.simCore.crashed = false →
+      tw.pendingBatchCount = 0 →
+      tw.simCore.record.phase = .Paused →
+      id.logical.command = .CleanupSlot tw.simCore.sandboxId gen slot →
+      Extracted.SandboxControllerCore.store.Store.get
+        Extracted.SandboxControllerCore.ids.NetSlotId.Insts.CoreCmpPartialEqNetSlotId
+        tw.simCore.coreWorld.net_slots slot = ok (some stored) →
+      stored.sandbox = tw.simCore.sandboxId →
+      stored.reclaimed = false →
+      Extracted.SandboxControllerCore.worker.handle_worker tw.simCore.coreWorld id =
+        ok (core.result.Result.Ok dec) →
+      sqliteCommit tw.durableSqlWorld sqlAfter = true →
+      decodeSql sqlAfter = DurableControllerSnapshot.ofConcreteWorld
+        { tw.simCore with coreWorld := dec.next } →
+      ConcreteTcbStep tw
+        { tw with
+          simCore := { tw.simCore with coreWorld := dec.next }
+          durableSqlWorld := sqlAfter }
+
+  | reclaimPausedBeginHostSlotRelease (tw : ConcreteTcbWorld S W) (pos : CoreHostSlotId)
+      (prior nextSlot : CoreHostSlotRecord) (sqlAfter : W) :
+      tw.simCore.crashed = false →
+      tw.pendingBatchCount = 0 →
+      tw.simCore.record.phase = .Paused →
+      tw.simCore.hostSlot = some prior →
+      prior.phase = .Occupied →
+      Extracted.SandboxControllerCore.maintenance.slots.reduce_slot
+        (some prior) (.BeginRelease pos prior.binding) = ok (core.result.Result.Ok nextSlot) →
+      sqliteCommit tw.durableSqlWorld sqlAfter = true →
+      decodeSql sqlAfter = DurableControllerSnapshot.ofConcreteWorld
+        { tw.simCore with hostSlot := some nextSlot } →
+      ConcreteTcbStep tw
+        { tw with
+          simCore := { tw.simCore with hostSlot := some nextSlot }
+          durableSqlWorld := sqlAfter }
+
+  | reclaimPausedConfirmHostSlotRelease (tw : ConcreteTcbWorld S W) (pos : CoreHostSlotId)
+      (prior nextSlot : CoreHostSlotRecord) (sqlAfter : W) :
+      tw.simCore.crashed = false →
+      tw.pendingBatchCount = 0 →
+      tw.simCore.record.phase = .Paused →
+      tw.simCore.hostSlot = some prior →
+      prior.phase = .Releasing →
+      Extracted.SandboxControllerCore.maintenance.slots.reduce_slot
+        (some prior) (.ConfirmRelease pos prior.binding) = ok (core.result.Result.Ok nextSlot) →
+      sqliteCommit tw.durableSqlWorld sqlAfter = true →
+      decodeSql sqlAfter = DurableControllerSnapshot.ofConcreteWorld
+        { tw.simCore with hostSlot := some nextSlot } →
+      ConcreteTcbStep tw
+        { tw with
+          simCore := { tw.simCore with hostSlot := some nextSlot }
           durableSqlWorld := sqlAfter }
 
   | publishRunning (tw : ConcreteTcbWorld S W) (dec : CorePublicationDecision)
       (nextRec : CoreSandboxRecord) (sqlAfter : W) :
-      tw.core.crashed = false →
+      tw.simCore.crashed = false →
+      tw.pendingBatchCount = 0 →
       Extracted.SandboxControllerCore.publication.handle_publication
-        tw.core.coreWorld (.Running tw.core.sandboxId) = ok (core.result.Result.Ok dec) →
+        tw.simCore.coreWorld (.Running tw.simCore.sandboxId) = ok (core.result.Result.Ok dec) →
       Extracted.SandboxControllerCore.store.Store.get
         Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
-        dec.next.sandboxes tw.core.sandboxId = ok (some nextRec) →
+        dec.next.sandboxes tw.simCore.sandboxId = ok (some nextRec) →
       sqliteCommit tw.durableSqlWorld sqlAfter = true →
-      decodeSql sqlAfter = dec.next →
+      decodeSql sqlAfter = DurableControllerSnapshot.ofConcreteWorld
+        { tw.simCore with
+          coreWorld := dec.next
+          record := nextRec
+          sessionPhase := .Running } →
       ConcreteTcbStep tw
         { tw with
-          core :=
-            { tw.core with
+          simCore :=
+            { tw.simCore with
               coreWorld := dec.next
               record := nextRec
               sessionPhase := .Running }
@@ -928,18 +1574,23 @@ inductive ConcreteTcbStep
 
   | publishDestroyed (tw : ConcreteTcbWorld S W) (dec : CorePublicationDecision)
       (nextRec : CoreSandboxRecord) (sqlAfter : W) :
-      tw.core.crashed = false →
+      tw.simCore.crashed = false →
+      tw.pendingBatchCount = 0 →
       Extracted.SandboxControllerCore.publication.handle_publication
-        tw.core.coreWorld (.Destroyed tw.core.sandboxId) = ok (core.result.Result.Ok dec) →
+        tw.simCore.coreWorld (.Destroyed tw.simCore.sandboxId) = ok (core.result.Result.Ok dec) →
       Extracted.SandboxControllerCore.store.Store.get
         Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
-        dec.next.sandboxes tw.core.sandboxId = ok (some nextRec) →
+        dec.next.sandboxes tw.simCore.sandboxId = ok (some nextRec) →
       sqliteCommit tw.durableSqlWorld sqlAfter = true →
-      decodeSql sqlAfter = dec.next →
+      decodeSql sqlAfter = DurableControllerSnapshot.ofConcreteWorld
+        { tw.simCore with
+          coreWorld := dec.next
+          record := nextRec
+          sessionPhase := .Cleaned } →
       ConcreteTcbStep tw
         { tw with
-          core :=
-            { tw.core with
+          simCore :=
+            { tw.simCore with
               coreWorld := dec.next
               record := nextRec
               sessionPhase := .Cleaned }
@@ -947,165 +1598,239 @@ inductive ConcreteTcbStep
 
   | publishFailure (tw : ConcreteTcbWorld S W) (fk : CoreFailureKind)
       (dec : CorePublicationDecision) (nextRec : CoreSandboxRecord) (sqlAfter : W) :
-      tw.core.crashed = false →
+      tw.simCore.crashed = false →
+      tw.pendingBatchCount = 0 →
       Extracted.SandboxControllerCore.publication.handle_publication
-        tw.core.coreWorld (.Failed tw.core.sandboxId fk) = ok (core.result.Result.Ok dec) →
+        tw.simCore.coreWorld (.Failed tw.simCore.sandboxId fk) = ok (core.result.Result.Ok dec) →
       Extracted.SandboxControllerCore.store.Store.get
         Extracted.SandboxControllerCore.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
-        dec.next.sandboxes tw.core.sandboxId = ok (some nextRec) →
+        dec.next.sandboxes tw.simCore.sandboxId = ok (some nextRec) →
       sqliteCommit tw.durableSqlWorld sqlAfter = true →
-      decodeSql sqlAfter = dec.next →
+      decodeSql sqlAfter = DurableControllerSnapshot.ofConcreteWorld
+        { tw.simCore with
+          coreWorld := dec.next
+          record := nextRec
+          sessionPhase := .Cleaned } →
       ConcreteTcbStep tw
         { tw with
-          core :=
-            { tw.core with
+          simCore :=
+            { tw.simCore with
               coreWorld := dec.next
               record := nextRec
               sessionPhase := .Cleaned }
           durableSqlWorld := sqlAfter }
 
-  | adoptSuccessor (tw : ConcreteTcbWorld S W) :
-      tw.core.crashed = false →
-      tw.core.record.phase = .Running →
-      ConcreteTcbStep tw { tw with core := { tw.core with successorAdopted := true } }
+  | adoptSuccessor (tw : ConcreteTcbWorld S W) (sqlAfter : W) :
+      tw.simCore.crashed = false →
+      tw.pendingBatchCount = 0 →
+      tw.simCore.record.phase = .Running →
+      sqliteCommit tw.durableSqlWorld sqlAfter = true →
+      decodeSql sqlAfter = DurableControllerSnapshot.ofConcreteWorld
+        { tw.simCore with successorAdopted := true } →
+      ConcreteTcbStep tw
+        { tw with
+          simCore := { tw.simCore with successorAdopted := true }
+          durableSqlWorld := sqlAfter }
 
-  | releasePin (tw : ConcreteTcbWorld S W) (n : Nat) :
-      tw.core.crashed = false →
-      tw.core.openPins = n + 1 →
-      ConcreteTcbStep tw { tw with core := { tw.core with openPins := n } }
+  | releasePin (tw : ConcreteTcbWorld S W) (n : Nat) (sqlAfter : W) :
+      tw.simCore.crashed = false →
+      tw.pendingBatchCount = 0 →
+      tw.simCore.openPins = n + 1 →
+      sqliteCommit tw.durableSqlWorld sqlAfter = true →
+      decodeSql sqlAfter = DurableControllerSnapshot.ofConcreteWorld
+        { tw.simCore with openPins := n } →
+      ConcreteTcbStep tw
+        { tw with
+          simCore := { tw.simCore with openPins := n }
+          durableSqlWorld := sqlAfter }
 
-  -- S-C5 load-bearing: `cap` is bound directly to `durable_snapshot` and `deleteMaterial`
-  -- witnessing `pinsClosed = true` gates `permits_terminal_retirement` (and `openPins = 0`).
   | retireSettleMaterial (tw : ConcreteTcbWorld S W)
       (facts : SvcMaterialReleaseFacts) (restored writerAndCleanupClosed : Bool)
-      (pinsClosed : Bool) :
-      tw.core.crashed = false →
+      (pinsClosed : Bool) (sqlAfter : W) :
+      tw.simCore.crashed = false →
+      tw.pendingBatchCount = 0 →
       (pinsClosed = true →
         Extracted.SandproofControllerService.controller.lifecycle_inbox.source_work.retirement.closure.permits_terminal_retirement
-          facts restored (toSvcRecord tw.core.record) writerAndCleanupClosed
-          (decide (tw.core.openPins = 0)) = ok true) →
+          facts restored (toSvcRecord tw.simCore.record) writerAndCleanupClosed
+          (decide (tw.simCore.openPins = 0)) = ok true) →
       deleteMaterial
-        (match tw.core.record.durable_snapshot with | some rs => rs.snapshot.val | none => 0)
+        (match tw.simCore.record.durable_snapshot with | some rs => rs.snapshot.val | none => 0)
         pinsClosed →
+      sqliteCommit tw.durableSqlWorld sqlAfter = true →
+      decodeSql sqlAfter = DurableControllerSnapshot.ofConcreteWorld
+        { tw.simCore with materialPhase := .Settled } →
       ConcreteTcbStep tw
         { tw with
-          core := { tw.core with materialPhase := .Settled } }
+          simCore := { tw.simCore with materialPhase := .Settled }
+          durableSqlWorld := sqlAfter }
 
-  -- On crash, `durableSqlWorld` and `redisState` remain intact holding the last committed state.
+  /-- Crash works both flushed and mid-batch (`pendingBatchCount > 0`): wipes volatile `simCore`
+  back to `(decodeSql tw.durableSqlWorld).toConcreteWorld` with `coreWorld := dec.next`,
+  `crashed := true`, `centerFenced := true`, `centerVersion := 0`, `routesDropped := false`,
+  and `pendingBatchCount := 0`. -/
   | crash (tw : ConcreteTcbWorld S W) (dec : CoreRuntimeDecision) :
-      tw.core.crashed = false →
-      Extracted.SandboxControllerCore.recovery_monitor.handle_runtime tw.core.coreWorld .Crash =
-        ok (core.result.Result.Ok dec) →
+      tw.simCore.crashed = false →
+      Extracted.SandboxControllerCore.recovery_monitor.handle_runtime
+        (decodeSql tw.durableSqlWorld).coreWorld .Crash = ok (core.result.Result.Ok dec) →
       ConcreteTcbStep tw
         { tw with
-          core :=
-            { tw.core with
-              coreWorld := dec.next
-              crashed := true
-              centerFenced := true
-              centerVersion := 0
-              routesDropped := false } }
+          simCore :=
+            { (decodeSql tw.durableSqlWorld).toConcreteWorld
+                true true 0 false with
+              coreWorld := dec.next }
+          pendingBatchCount := 0 }
 
-  -- SQLite ACID & Redis Durability load-bearing: reloads `{ decodeSql tw.durableSqlWorld with
-  -- controller_up := false }` directly (no circular premise), commits the recovered world via
-  -- `sqliteCommit`, and restores `centerVersion` from `readRedis tw.redisState` + `redisDurable`.
+  /-- Recover reloads strictly from `decodeSql tw.durableSqlWorld`, consumes `recAction` from
+  `recover_promote_after_crash`, restores `centerVersion` via `readRedis`/`redisDurable`, and
+  commits the recovered snapshot via `sqliteCommit`. -/
   | recover (tw : ConcreteTcbWorld S W) (dec : CoreRuntimeDecision)
       (restoredVer : Nat) (reconnected readOk reaffirmed : Bool)
       (recAction : CorePromoteRecoveryAction) (sqlAfter : W) :
-      tw.core.crashed = true →
+      tw.simCore.crashed = true →
+      tw.pendingBatchCount = 0 →
       Extracted.SandboxControllerCore.recovery_monitor.handle_runtime
-        { decodeSql tw.durableSqlWorld with controller_up := false } .Recover =
+        { (decodeSql tw.durableSqlWorld).coreWorld with controller_up := false } .Recover =
         ok (core.result.Result.Ok dec) →
       Extracted.SandproofCenterStore.authority.recover_lifts_fence
         reconnected readOk reaffirmed = ok true →
-      Extracted.SandboxControllerCore.promote.recover_promote_after_crash tw.core.promote =
-        ok recAction →
-      (redisDurable tw.core.durableVersion → restoredVer = readRedis tw.redisState) →
-      (tw.core.durableVersion = 0 → restoredVer = 0) →
+      Extracted.SandboxControllerCore.promote.recover_promote_after_crash
+        (decodeSql tw.durableSqlWorld).promote = ok recAction →
+      (redisDurable (decodeSql tw.durableSqlWorld).durableVersion →
+        restoredVer = readRedis tw.redisState) →
+      ((decodeSql tw.durableSqlWorld).durableVersion = 0 → restoredVer = 0) →
       sqliteCommit tw.durableSqlWorld sqlAfter = true →
-      decodeSql sqlAfter = dec.next →
+      decodeSql sqlAfter = DurableControllerSnapshot.ofConcreteWorld
+        { (decodeSql tw.durableSqlWorld).toConcreteWorld
+            false (!reaffirmed) restoredVer
+            (match (decodeSql tw.durableSqlWorld).record.phase with | .Paused => true | _ => false) with
+          coreWorld := dec.next
+          promote :=
+            match recAction with
+            | .NothingToRecover => { (decodeSql tw.durableSqlWorld).promote with state := .Idle }
+            | .ResumeMode1Apply => (decodeSql tw.durableSqlWorld).promote
+            | .ResumeDeleteMode2Winner =>
+              { (decodeSql tw.durableSqlWorld).promote with state := .Mode1Committed, mode1_durable := true }
+            | .AlreadySettled => { (decodeSql tw.durableSqlWorld).promote with state := .Settled } } →
       ConcreteTcbStep tw
         { tw with
-          core :=
-            { tw.core with
+          simCore :=
+            { (decodeSql tw.durableSqlWorld).toConcreteWorld
+                false (!reaffirmed) restoredVer
+                (match (decodeSql tw.durableSqlWorld).record.phase with | .Paused => true | _ => false) with
               coreWorld := dec.next
-              crashed := false
-              centerFenced := !reaffirmed
-              centerVersion := restoredVer
-              routesDropped := match tw.core.record.phase with | .Paused => true | _ => false }
-          durableSqlWorld := sqlAfter }
+              promote :=
+                match recAction with
+                | .NothingToRecover => { (decodeSql tw.durableSqlWorld).promote with state := .Idle }
+                | .ResumeMode1Apply => (decodeSql tw.durableSqlWorld).promote
+                | .ResumeDeleteMode2Winner =>
+                  { (decodeSql tw.durableSqlWorld).promote with state := .Mode1Committed, mode1_durable := true }
+                | .AlreadySettled => { (decodeSql tw.durableSqlWorld).promote with state := .Settled } }
+          durableSqlWorld := sqlAfter
+          pendingBatchCount := 0 }
 
   | promotePinWinner (tw : ConcreteTcbWorld S W) (branchId snapId : Std.U64)
-      (nextProm : CorePromoteRecord) :
-      tw.core.crashed = false →
-      tw.core.record.phase ≠ .Pausing →
-      tw.core.record.phase ≠ .Revoking →
-      tw.core.record.phase ≠ .Destroyed →
-      tw.core.promote.state = .Idle →
+      (nextProm : CorePromoteRecord) (sqlAfter : W) :
+      tw.simCore.crashed = false →
+      tw.pendingBatchCount = 0 →
+      tw.simCore.record.phase ≠ .Pausing →
+      tw.simCore.record.phase ≠ .Revoking →
+      tw.simCore.record.phase ≠ .Destroyed →
+      tw.simCore.promote.state = .Idle →
       Extracted.SandboxControllerCore.promote.begin_promote_pin_winner
-        tw.core.promote branchId snapId = ok (core.result.Result.Ok nextProm) →
-      ConcreteTcbStep tw { tw with core := { tw.core with promote := nextProm } }
+        tw.simCore.promote branchId snapId = ok (core.result.Result.Ok nextProm) →
+      sqliteCommit tw.durableSqlWorld sqlAfter = true →
+      decodeSql sqlAfter = DurableControllerSnapshot.ofConcreteWorld
+        { tw.simCore with promote := nextProm } →
+      ConcreteTcbStep tw
+        { tw with
+          simCore := { tw.simCore with promote := nextProm }
+          durableSqlWorld := sqlAfter }
 
-  | promoteApplyMode1 (tw : ConcreteTcbWorld S W) (nextProm : CorePromoteRecord) :
-      tw.core.crashed = false →
-      tw.core.record.phase ≠ .Pausing →
-      tw.core.record.phase ≠ .Revoking →
-      tw.core.record.phase ≠ .Destroyed →
-      tw.core.promote.state = .WinnerPinned →
+  | promoteApplyMode1 (tw : ConcreteTcbWorld S W) (nextProm : CorePromoteRecord) (sqlAfter : W) :
+      tw.simCore.crashed = false →
+      tw.pendingBatchCount = 0 →
+      tw.simCore.record.phase ≠ .Pausing →
+      tw.simCore.record.phase ≠ .Revoking →
+      tw.simCore.record.phase ≠ .Destroyed →
+      tw.simCore.promote.state = .WinnerPinned →
       Extracted.SandboxControllerCore.promote.begin_promote_mode1_apply
-        tw.core.promote = ok (core.result.Result.Ok nextProm) →
-      ConcreteTcbStep tw { tw with core := { tw.core with promote := nextProm } }
+        tw.simCore.promote = ok (core.result.Result.Ok nextProm) →
+      sqliteCommit tw.durableSqlWorld sqlAfter = true →
+      decodeSql sqlAfter = DurableControllerSnapshot.ofConcreteWorld
+        { tw.simCore with promote := nextProm } →
+      ConcreteTcbStep tw
+        { tw with
+          simCore := { tw.simCore with promote := nextProm }
+          durableSqlWorld := sqlAfter }
 
-  -- Redis CAS (on `tw.redisState`), Redis Durability, WriterLease flock, and SQLite ACID load-bearing.
   | promoteCommitMode1 (tw : ConcreteTcbWorld S W) (mode1Ver : Std.U64)
       (nextProm : CorePromoteRecord)
       (redisAfter : S) (nextVer writerId : Nat) (sqlAfter : W) :
-      tw.core.crashed = false →
-      tw.core.record.phase ≠ .Pausing →
-      tw.core.record.phase ≠ .Revoking →
-      tw.core.record.phase ≠ .Destroyed →
-      tw.core.promote.state = .Mode1Applying →
-      Extracted.SandproofCenterStore.store.permits_commit_start tw.core.centerFenced =
+      tw.simCore.crashed = false →
+      tw.pendingBatchCount = 0 →
+      tw.simCore.record.phase ≠ .Pausing →
+      tw.simCore.record.phase ≠ .Revoking →
+      tw.simCore.record.phase ≠ .Destroyed →
+      tw.simCore.promote.state = .Mode1Applying →
+      Extracted.SandproofCenterStore.store.permits_commit_start tw.simCore.centerFenced =
         ok (core.result.Result.Ok ()) →
       Extracted.SandboxControllerCore.promote.commit_promote_mode1
-        tw.core.promote mode1Ver = ok (core.result.Result.Ok nextProm) →
-      cas tw.redisState tw.core.centerVersion nextVer redisAfter = true →
+        tw.simCore.promote mode1Ver = ok (core.result.Result.Ok nextProm) →
+      cas tw.redisState tw.simCore.centerVersion nextVer redisAfter = true →
       readRedis redisAfter = nextVer →
       redisCommitted nextVer →
       holdsLease writerId →
       sqliteCommit tw.durableSqlWorld sqlAfter = true →
-      decodeSql sqlAfter = tw.core.coreWorld →
+      decodeSql sqlAfter = DurableControllerSnapshot.ofConcreteWorld
+        { tw.simCore with
+          promote := nextProm
+          centerVersion := if writerId = tw.authorizedWriter then nextVer else 0
+          durableVersion := if writerId = tw.authorizedWriter then nextVer else 0 } →
       ConcreteTcbStep tw
         { tw with
-          core :=
-            { tw.core with
+          simCore :=
+            { tw.simCore with
               promote := nextProm
               centerVersion := if writerId = tw.authorizedWriter then nextVer else 0
               durableVersion := if writerId = tw.authorizedWriter then nextVer else 0 }
           redisState := redisAfter
           durableSqlWorld := sqlAfter }
 
-  | promoteSettle (tw : ConcreteTcbWorld S W) (nextProm : CorePromoteRecord) :
-      tw.core.crashed = false →
+  | promoteSettle (tw : ConcreteTcbWorld S W) (nextProm : CorePromoteRecord) (sqlAfter : W) :
+      tw.simCore.crashed = false →
+      tw.pendingBatchCount = 0 →
       Extracted.SandboxControllerCore.promote.decide_promote_delete_mode2_winner
-        tw.core.promote.state tw.core.promote.mode1_durable tw.core.promote.winner_pinned_mode2 =
+        tw.simCore.promote.state tw.simCore.promote.mode1_durable tw.simCore.promote.winner_pinned_mode2 =
         ok true →
       Extracted.SandboxControllerCore.promote.settle_promote_delete_winner
-        tw.core.promote = ok (core.result.Result.Ok nextProm) →
-      ConcreteTcbStep tw { tw with core := { tw.core with promote := nextProm } }
+        tw.simCore.promote = ok (core.result.Result.Ok nextProm) →
+      sqliteCommit tw.durableSqlWorld sqlAfter = true →
+      decodeSql sqlAfter = DurableControllerSnapshot.ofConcreteWorld
+        { tw.simCore with promote := nextProm } →
+      ConcreteTcbStep tw
+        { tw with
+          simCore := { tw.simCore with promote := nextProm }
+          durableSqlWorld := sqlAfter }
 
-  | promoteAbortUncommitted (tw : ConcreteTcbWorld S W) (nextProm : CorePromoteRecord) :
-      tw.core.crashed = false →
-      tw.core.record.phase = .Destroyed →
-      (tw.core.promote.state = .WinnerPinned ∨ tw.core.promote.state = .Mode1Applying) →
-      tw.core.promote.mode1_durable = false →
+  | promoteAbortUncommitted (tw : ConcreteTcbWorld S W) (nextProm : CorePromoteRecord) (sqlAfter : W) :
+      tw.simCore.crashed = false →
+      tw.pendingBatchCount = 0 →
+      tw.simCore.record.phase = .Destroyed →
+      (tw.simCore.promote.state = .WinnerPinned ∨ tw.simCore.promote.state = .Mode1Applying) →
+      tw.simCore.promote.mode1_durable = false →
       Extracted.SandboxControllerCore.promote.promote_record_idle = ok nextProm →
-      ConcreteTcbStep tw { tw with core := { tw.core with promote := nextProm } }
+      sqliteCommit tw.durableSqlWorld sqlAfter = true →
+      decodeSql sqlAfter = DurableControllerSnapshot.ofConcreteWorld
+        { tw.simCore with promote := nextProm } →
+      ConcreteTcbStep tw
+        { tw with
+          simCore := { tw.simCore with promote := nextProm }
+          durableSqlWorld := sqlAfter }
 
 /-- Reflexive-transitive multi-step execution closure of `ConcreteTcbStep`. -/
 inductive ConcreteTcbStar
     {S W : Type}
-    {decodeSql : W → CoreWorld}
+    {decodeSql : W → DurableControllerSnapshot}
     {readRedis : S → Nat}
     {captureSnapshot : Nat → Nat → Nat → Prop} [Sc1FreezeCaptureContract captureSnapshot]
     {sealedDigestRel : Nat → Nat → Prop} [Sc2ImmutableBundleContract sealedDigestRel]
@@ -1144,7 +1869,7 @@ inductive ConcreteTcbStar
 /-- Transitivity of `ConcreteTcbStar`. -/
 theorem concreteTcbStar_trans
     {S W : Type}
-    {decodeSql : W → CoreWorld}
+    {decodeSql : W → DurableControllerSnapshot}
     {readRedis : S → Nat}
     {captureSnapshot : Nat → Nat → Nat → Prop} [Sc1FreezeCaptureContract captureSnapshot]
     {sealedDigestRel : Nat → Nat → Prop} [Sc2ImmutableBundleContract sealedDigestRel]
@@ -1189,11 +1914,77 @@ theorem concreteTcbStar_trans
   | refl _ => exact h2
   | step hStep _ ih => exact ConcreteTcbStar.step hStep (ih h2)
 
-/-! ## Single-Step Simulation Under All 10 Mode 1 Boundaries -/
+/-! ## Single-Step Simulation Helper & Proof -/
+
+private theorem env_flushed_inv_of_step
+    {S W : Type}
+    {decodeSql : W → DurableControllerSnapshot}
+    {readRedis : S → Nat}
+    {sealedDigestRel : Nat → Nat → Prop}
+    {redisDurable : Nat → Prop}
+    {holdsLease : Nat → Prop}
+    {sqlitePersisted : W → Prop}
+    {nextSim : ConcreteWorld} {redisAfter : S} {sqlAfter : W} {authW : Nat}
+    {unreaped : List Nat} {pbc : Nat}
+    (hP0 : pbc = 0)
+    (hLive : nextSim.crashed = false)
+    (hCore' : ConcreteInv nextSim)
+    (hDec : decodeSql sqlAfter = DurableControllerSnapshot.ofConcreteWorld nextSim)
+    (hUnreaped' : unreaped = [])
+    (hSc1' : ∀ rs, nextSim.record.durable_snapshot = some rs → rs.snapshot.val > 0)
+    (hSc2' : ∀ rs, (nextSim.record.phase = .Paused ∨ nextSim.record.phase = .Starting) →
+      nextSim.record.durable_snapshot = some rs →
+      nextSim.sealedDigest = some nextSim.dataDigest →
+      sealedDigestRel rs.snapshot.val nextSim.dataDigest)
+    (hRedRead' : readRedis redisAfter = nextSim.durableVersion)
+    (hRedDur' : nextSim.durableVersion > 0 → redisDurable nextSim.durableVersion)
+    (hLease' : holdsLease authW)
+    (hSql' : sqlitePersisted sqlAfter) :
+    ConcreteTcbInv decodeSql readRedis sealedDigestRel redisDurable holdsLease sqlitePersisted
+      { simCore := nextSim
+        unreapedPhysicalVms := unreaped
+        redisState := redisAfter
+        durableSqlWorld := sqlAfter
+        authorizedWriter := authW
+        pendingBatchCount := pbc } := by
+  subst hP0
+  have hDwEq : durableConcreteWorld decodeSql
+      { simCore := nextSim, unreapedPhysicalVms := unreaped, redisState := redisAfter,
+        durableSqlWorld := sqlAfter, authorizedWriter := authW, pendingBatchCount := 0 } =
+      nextSim :=
+    durableConcreteWorld_eq_simCore_of_live decodeSql _ hLive hDec
+  dsimp only [ConcreteTcbInv]
+  rw [hDwEq]
+  exact ⟨hCore', hCore', Relation.ReflTransGen.refl,
+    (fun _ _ => hDec), (fun h => by rw [hLive] at h; cases h),
+    (fun _ hv => hv),
+    rfl, rfl, rfl, rfl, rfl, rfl,
+    hUnreaped', hSc1', hSc2', hRedRead', hRedDur', hLease', hSql'⟩
+
+private theorem env_sim_lift
+    {S W : Type}
+    {decodeSql : W → DurableControllerSnapshot}
+    {loadedExecuting : Nat → Bool} [Sc3LoadPausedInactiveContract loadedExecuting]
+    {tw tw' : ConcreteTcbWorld S W}
+    (hClean : tw.unreapedPhysicalVms = [])
+    (hClean' : tw'.unreapedPhysicalVms = [])
+    (hDw : durableConcreteWorld decodeSql tw = tw.simCore)
+    (hDw' : durableConcreteWorld decodeSql tw' = tw'.simCore)
+    (hSim : KernelStep (abstractState tw.simCore) (abstractState tw'.simCore) ∨
+      abstractState tw'.simCore = abstractState tw.simCore) :
+    Relation.ReflTransGen KernelStep
+      (tcbAbstractState decodeSql loadedExecuting tw)
+      (tcbAbstractState decodeSql loadedExecuting tw') := by
+  rw [tcbAbstractState_eq_abstractState decodeSql tw hClean,
+      tcbAbstractState_eq_abstractState decodeSql tw' hClean',
+      hDw, hDw']
+  rcases hSim with hKs | hEq
+  · exact Relation.ReflTransGen.single hKs
+  · rw [hEq]
 
 private theorem concreteTcbStep_preserves_and_simulates
     {S W : Type}
-    {decodeSql : W → CoreWorld}
+    {decodeSql : W → DurableControllerSnapshot}
     {readRedis : S → Nat}
     {captureSnapshot : Nat → Nat → Nat → Prop} [Sc1FreezeCaptureContract captureSnapshot]
     {sealedDigestRel : Nat → Nat → Prop} [Sc2ImmutableBundleContract sealedDigestRel]
@@ -1218,581 +2009,1010 @@ private theorem concreteTcbStep_preserves_and_simulates
       (holdsLease := holdsLease) (sqliteCommit := sqliteCommit) (sqlitePersisted := sqlitePersisted)
       tw tw') :
     ConcreteTcbInv decodeSql readRedis sealedDigestRel redisDurable holdsLease sqlitePersisted tw' ∧
-    (KernelStep (tcbAbstractState loadedExecuting tw) (tcbAbstractState loadedExecuting tw') ∨
-      tcbAbstractState loadedExecuting tw' = tcbAbstractState loadedExecuting tw) := by
-  rcases hInv with ⟨hCoreInv, hUnreaped, hSc1, hSc2, hRedRead, hRedDur, hLeaseAuth, hSqlPers, hSqlLive, hSqlCrash⟩
-  have hGetRec := hCoreInv.1
-  have hAbsEq : tcbAbstractState loadedExecuting tw = abstractState tw.core :=
-    tcbAbstractState_eq_abstractState (loadedExecuting := loadedExecuting) tw hUnreaped
+    Relation.ReflTransGen KernelStep
+      (tcbAbstractState decodeSql loadedExecuting tw)
+      (tcbAbstractState decodeSql loadedExecuting tw') := by
+  rcases hInv with
+    ⟨hDwInv, hSimInv, hStar, hFlushLive, hFlushCrash, hExecSub,
+     hSbEq, hSnapEqB, hPhaseEqB, hSealEqB, hDataEqB, hDurEqB,
+     hUnreaped, hSc1, hSc2, hRedRead, hRedDur, hLeaseAuth, hSqlPers⟩
+  have hGetRec := hSimInv.1
   cases hStep with
-  | writeData vm newDigest hNotCrash hPhase hVms =>
-    have hCoreStep := ConcreteCoreStep.writeData tw.core vm newDigest hNotCrash hPhase hVms
-    rcases v9_refinement_core_step_simulates_kernel_ok tw.core _ hCoreInv hCoreStep with ⟨hCore', hSim⟩
-    refine ⟨⟨hCore', hUnreaped, hSc1, ?_, hRedRead, hRedDur, hLeaseAuth, hSqlPers, hSqlLive, hSqlCrash⟩, ?_⟩
-    · intro rs hPh _ _
-      rw [hPhase] at hPh
-      rcases hPh with h1 | h1 <;> cases h1
-    · rw [hAbsEq, tcbAbstractState_eq_abstractState (loadedExecuting := loadedExecuting) _ (by dsimp only; exact hUnreaped)]; exact hSim
+  | accumulateStutterStep nextSim cmd sandboxTerminal captureCommit isPubOrEnd hasBranchFreeze
+      pending nextCost maxTx hNC _ _ _ hBatch _ _ =>
+    have hCoreStep := hBatch.toCoreStep
+    have hNextSimInv := (v9_refinement_core_step_simulates_kernel_ok tw.simCore nextSim hSimInv hCoreStep).1
+    have hCrashEq : nextSim.crashed = false := by cases hBatch <;> exact hNC
+    have hVolEq :
+        nextSim.centerFenced = tw.simCore.centerFenced ∧
+        nextSim.centerVersion = tw.simCore.centerVersion ∧
+        nextSim.routesDropped = tw.simCore.routesDropped := by
+      cases hBatch <;> exact ⟨rfl, rfl, rfl⟩
+    have hDwUnch : durableConcreteWorld decodeSql
+        { tw with simCore := nextSim, pendingBatchCount := tw.pendingBatchCount + 1 } =
+        durableConcreteWorld decodeSql tw := by
+      unfold durableConcreteWorld
+      dsimp only
+      rw [hCrashEq, hNC, hVolEq.1, hVolEq.2.1, hVolEq.2.2]
+    rcases env_batch_step_preserves_durable_fields hSimInv hBatch with
+      ⟨hBSb, hBSn, hBPh, hBSl, hBDt, hBDu, hBExec⟩
+    refine ⟨?_, ?_⟩
+    · dsimp only [ConcreteTcbInv]
+      rw [hDwUnch]
+      exact ⟨hDwInv, hNextSimInv, Relation.ReflTransGen.tail hStar hCoreStep,
+        (fun _ h0 => by cases h0), (fun _ h0 => by cases h0),
+        (fun v hv => hExecSub v (hBExec v hv)),
+        hBSb.trans hSbEq, hBSn.trans hSnapEqB, hBPh.trans hPhaseEqB,
+        hBSl.trans hSealEqB, hBDt.trans hDataEqB, hBDu.trans hDurEqB,
+        hUnreaped, hSc1, hSc2, hRedRead, hRedDur, hLeaseAuth, hSqlPers⟩
+    · have hAbsEq : tcbAbstractState decodeSql loadedExecuting
+          { tw with simCore := nextSim, pendingBatchCount := tw.pendingBatchCount + 1 } =
+          tcbAbstractState decodeSql loadedExecuting tw := by
+        unfold tcbAbstractState
+        dsimp only
+        rw [hDwUnch]
+      rw [hAbsEq]
 
-  | requestPause req dec nextRec nextHandoff sqlAfter hNotCrash hSb hReq hNextGet hNextCap hSql hDec =>
+  | flushAndCommitBarrier barrier isPubOrEnd hasBranchFreeze pending nextCost maxTx sqlAfter
+      hNC _ _ hSql hDec =>
+    have hSqlAfter : sqlitePersisted sqlAfter :=
+      SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
+    have hDwEq' : durableConcreteWorld decodeSql { tw with durableSqlWorld := sqlAfter, pendingBatchCount := 0 } =
+        tw.simCore :=
+      durableConcreteWorld_eq_simCore_of_live decodeSql _ hNC hDec
+    rcases concreteCoreStar_preserves_and_simulates hDwInv hStar with ⟨_, hSimStar⟩
+    refine ⟨?_, ?_⟩
+    · exact env_flushed_inv_of_step rfl hNC hSimInv hDec hUnreaped
+        (fun rs hRs => hSc1 rs (hSnapEqB ▸ hRs))
+        (fun rs hPh hRs hDig => by
+          rw [hDataEqB]
+          exact hDataEqB ▸ hSc2 rs (hPhaseEqB ▸ hPh) (hSnapEqB ▸ hRs)
+            (by rw [← hSealEqB, ← hDataEqB]; exact hDig))
+        (by rw [hDurEqB]; exact hRedRead)
+        (fun hPos => by rw [hDurEqB] at hPos ⊢; exact hRedDur hPos)
+        hLeaseAuth hSqlAfter
+    · rw [tcbAbstractState_eq_abstractState decodeSql tw hUnreaped,
+          tcbAbstractState_eq_abstractState decodeSql
+            { tw with durableSqlWorld := sqlAfter, pendingBatchCount := 0 } hUnreaped,
+          hDwEq']
+      exact hSimStar
+
+  | writeData vm newDigest sqlAfter hNC hP0 hPhase hVms hSql hDec =>
+    have hSqlAfter : sqlitePersisted sqlAfter :=
+      SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
+    have hDwEq := durableConcreteWorld_eq_simCore_of_live decodeSql tw hNC (hFlushLive hNC hP0)
+    rcases v9_refinement_core_step_simulates_kernel_ok tw.simCore _ hSimInv
+      (ConcreteCoreStep.writeData tw.simCore vm newDigest hNC hPhase hVms) with ⟨hCore', hSim⟩
+    refine ⟨env_flushed_inv_of_step hP0 hNC hCore' hDec hUnreaped
+        (fun rs hRs => hSc1 rs (hSnapEqB ▸ hRs))
+        (fun rs hPh _ _ => by rw [hPhase] at hPh; rcases hPh with h1 | h1 <;> cases h1)
+        (hDurEqB ▸ hRedRead) (hDurEqB ▸ hRedDur) hLeaseAuth hSqlAfter,
+      env_sim_lift hUnreaped hUnreaped hDwEq
+        (durableConcreteWorld_eq_simCore_of_live decodeSql _ hNC hDec) hSim⟩
+
+  | requestPause req dec nextRec nextHandoff sqlAfter hNC hP0 hSb hReq hNextGet hNextCap hSql hDec =>
     have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
-    have hCoreStep := ConcreteCoreStep.requestPause tw.core req dec nextRec nextHandoff
-      hNotCrash hSb hReq hNextGet hNextCap
-    rcases v9_refinement_core_step_simulates_kernel_ok tw.core _ hCoreInv hCoreStep with ⟨hCore', hSim⟩
-    rcases handle_request_pause_contract_proof.2 tw.core.coreWorld req dec hReq with
+    have hDwEq := durableConcreteWorld_eq_simCore_of_live decodeSql tw hNC (hFlushLive hNC hP0)
+    rcases v9_refinement_core_step_simulates_kernel_ok tw.simCore _ hSimInv
+      (ConcreteCoreStep.requestPause tw.simCore req dec nextRec nextHandoff hNC hSb hReq hNextGet hNextCap) with
+      ⟨hCore', hSim⟩
+    rcases handle_request_pause_contract_proof.2 tw.simCore.coreWorld req dec hReq with
       ⟨oldRec, updated, _, _, hOldGet, _, _, _, _, hPut, hUpdPh, _, _, hUpdSnap, _, _, _, _, _⟩
-    have hOldEq := env_get_some_unique _ tw.core.coreWorld.sandboxes req.sandbox oldRec tw.core.record
-      hOldGet (by rwa [hSb])
-    have hNextEq := env_get_some_unique _ dec.next.sandboxes req.sandbox nextRec updated
-      (by rwa [hSb]) (store_get_put_same _ sandboxId_lawful_eq _ _ _ _ hPut)
-    have hSnapEq : nextRec.durable_snapshot = tw.core.record.durable_snapshot := by
-      rw [hNextEq, hUpdSnap, hOldEq]
+    have hOldEq := env_get_some_unique _ _ req.sandbox oldRec tw.simCore.record hOldGet (by rwa [hSb])
+    have hNextEq := env_get_some_unique _ _ req.sandbox nextRec updated (by rwa [hSb])
+      (store_get_put_same _ sandboxId_lawful_eq _ _ _ _ hPut)
+    have hSnapEq : nextRec.durable_snapshot = tw.simCore.record.durable_snapshot := by rw [hNextEq, hUpdSnap, hOldEq]
     have hPhPausing : nextRec.phase = .Pausing := by rw [hNextEq, hUpdPh]
-    refine ⟨⟨hCore', hUnreaped, ?_, ?_, hRedRead, hRedDur, hLeaseAuth, hSqlAfter, fun _ => hDec, fun h => by rw [hNotCrash] at h; cases h⟩, ?_⟩
-    · intro rs hRs; rw [hSnapEq] at hRs; exact hSc1 rs hRs
-    · intro rs hPh _ _; rw [hPhPausing] at hPh; rcases hPh with h1 | h1 <;> cases h1
-    · rw [hAbsEq, tcbAbstractState_eq_abstractState (loadedExecuting := loadedExecuting) _ (by dsimp only; exact hUnreaped)]; exact hSim
+    refine ⟨env_flushed_inv_of_step hP0 hNC hCore' hDec hUnreaped
+        (fun rs hRs => hSc1 rs (hSnapEqB ▸ hSnapEq ▸ hRs))
+        (fun rs hPh _ _ => by dsimp only at hPh; rw [hPhPausing] at hPh; rcases hPh with h1 | h1 <;> cases h1)
+        (hDurEqB ▸ hRedRead) (hDurEqB ▸ hRedDur) hLeaseAuth hSqlAfter,
+      env_sim_lift hUnreaped hUnreaped hDwEq
+        (durableConcreteWorld_eq_simCore_of_live decodeSql _ hNC hDec) hSim⟩
 
-  | requestCompensatePause req op dec nextRec nextHandoff sqlAfter hNotCrash hSb hCurOp hKind hReq hNextGet hNextCap hSql hDec =>
+  | requestCompensatePause req op dec nextRec nextHandoff sqlAfter hNC hP0 hSb hCurOp hKind hReq hNextGet hNextCap hSql hDec =>
     have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
-    have hCoreStep := ConcreteCoreStep.requestCompensatePause tw.core req op dec nextRec nextHandoff
-      hNotCrash hSb hCurOp hKind hReq hNextGet hNextCap
-    rcases v9_refinement_core_step_simulates_kernel_ok tw.core _ hCoreInv hCoreStep with ⟨hCore', hSim⟩
-    rcases handle_request_compensate_contract_proof.2 tw.core.coreWorld req dec hReq with
+    have hDwEq := durableConcreteWorld_eq_simCore_of_live decodeSql tw hNC (hFlushLive hNC hP0)
+    rcases v9_refinement_core_step_simulates_kernel_ok tw.simCore _ hSimInv
+      (ConcreteCoreStep.requestCompensatePause tw.simCore req op dec nextRec nextHandoff hNC hSb hCurOp hKind hReq hNextGet hNextCap) with
+      ⟨hCore', hSim⟩
+    rcases handle_request_compensate_contract_proof.2 tw.simCore.coreWorld req dec hReq with
       ⟨oldRec, op', updated, _, hOldGet, _, hOldOp, _, _, hPut, hUpdSnap, _, _, hCases⟩
-    have hOldEq := env_get_some_unique _ tw.core.coreWorld.sandboxes req.sandbox oldRec tw.core.record
-      hOldGet (by rwa [hSb])
-    have hNextEq := env_get_some_unique _ dec.next.sandboxes req.sandbox nextRec updated
-      (by rwa [hSb]) (store_get_put_same _ sandboxId_lawful_eq _ _ _ _ hPut)
-    have hSnapEq : nextRec.durable_snapshot = tw.core.record.durable_snapshot := by
-      rw [hNextEq, hUpdSnap, hOldEq]
+    have hOldEq := env_get_some_unique _ _ req.sandbox oldRec tw.simCore.record hOldGet (by rwa [hSb])
+    have hNextEq := env_get_some_unique _ _ req.sandbox nextRec updated (by rwa [hSb])
+      (store_get_put_same _ sandboxId_lawful_eq _ _ _ _ hPut)
+    have hSnapEq : nextRec.durable_snapshot = tw.simCore.record.durable_snapshot := by rw [hNextEq, hUpdSnap, hOldEq]
     have hOpEq : op' = op := Option.some.inj (hOldOp.symm.trans (hOldEq ▸ hCurOp))
-    have hPhEq : nextRec.phase = tw.core.record.phase := by
+    have hPhEq : nextRec.phase = tw.simCore.record.phase := by
       rcases hCases with ⟨_, hPh, _⟩ | ⟨hNotP, _⟩
       · rw [hNextEq, hPh, hOldEq]
       · exact absurd (hOpEq ▸ hKind) hNotP
-    refine ⟨⟨hCore', hUnreaped, ?_, ?_, hRedRead, hRedDur, hLeaseAuth, hSqlAfter, fun _ => hDec, fun h => by rw [hNotCrash] at h; cases h⟩, ?_⟩
-    · intro rs hRs; rw [hSnapEq] at hRs; exact hSc1 rs hRs
-    · intro rs hPh hRs hDig; rw [hPhEq] at hPh; rw [hSnapEq] at hRs; exact hSc2 rs hPh hRs hDig
-    · rw [hAbsEq, tcbAbstractState_eq_abstractState (loadedExecuting := loadedExecuting) _ (by dsimp only; exact hUnreaped)]; exact hSim
+    refine ⟨env_flushed_inv_of_step hP0 hNC hCore' hDec hUnreaped
+        (fun rs hRs => hSc1 rs (hSnapEqB ▸ hSnapEq ▸ hRs))
+        (fun rs hPh hRs hDig => hDataEqB ▸ hSc2 rs (hPhaseEqB ▸ hPhEq ▸ hPh) (hSnapEqB ▸ hSnapEq ▸ hRs)
+          (by rw [← hSealEqB, ← hDataEqB]; exact hDig))
+        (hDurEqB ▸ hRedRead) (hDurEqB ▸ hRedDur) hLeaseAuth hSqlAfter,
+      env_sim_lift hUnreaped hUnreaped hDwEq
+        (durableConcreteWorld_eq_simCore_of_live decodeSql _ hNC hDec) hSim⟩
 
-  | requestCompensateNonPause req op dec nextRec sqlAfter hNotCrash hSb hCurOp hNotPause hReq hNextGet hSql hDec =>
+  | requestCompensateNonPause req op dec nextRec sqlAfter hNC hP0 hSb hCurOp hNotPause hReq hNextGet hSql hDec =>
     have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
-    have hCoreStep := ConcreteCoreStep.requestCompensateNonPause tw.core req op dec nextRec
-      hNotCrash hSb hCurOp hNotPause hReq hNextGet
-    rcases v9_refinement_core_step_simulates_kernel_ok tw.core _ hCoreInv hCoreStep with ⟨hCore', hSim⟩
-    rcases handle_request_compensate_contract_proof.2 tw.core.coreWorld req dec hReq with
+    have hDwEq := durableConcreteWorld_eq_simCore_of_live decodeSql tw hNC (hFlushLive hNC hP0)
+    rcases v9_refinement_core_step_simulates_kernel_ok tw.simCore _ hSimInv
+      (ConcreteCoreStep.requestCompensateNonPause tw.simCore req op dec nextRec hNC hSb hCurOp hNotPause hReq hNextGet) with
+      ⟨hCore', hSim⟩
+    rcases handle_request_compensate_contract_proof.2 tw.simCore.coreWorld req dec hReq with
       ⟨oldRec, op', updated, _, hOldGet, _, hOldOp, _, _, hPut, hUpdSnap, _, _, hCases⟩
-    have hOldEq := env_get_some_unique _ tw.core.coreWorld.sandboxes req.sandbox oldRec tw.core.record
-      hOldGet (by rwa [hSb])
-    have hNextEq := env_get_some_unique _ dec.next.sandboxes req.sandbox nextRec updated
-      (by rwa [hSb]) (store_get_put_same _ sandboxId_lawful_eq _ _ _ _ hPut)
-    have hSnapEq : nextRec.durable_snapshot = tw.core.record.durable_snapshot := by
-      rw [hNextEq, hUpdSnap, hOldEq]
+    have hOldEq := env_get_some_unique _ _ req.sandbox oldRec tw.simCore.record hOldGet (by rwa [hSb])
+    have hNextEq := env_get_some_unique _ _ req.sandbox nextRec updated (by rwa [hSb])
+      (store_get_put_same _ sandboxId_lawful_eq _ _ _ _ hPut)
+    have hSnapEq : nextRec.durable_snapshot = tw.simCore.record.durable_snapshot := by rw [hNextEq, hUpdSnap, hOldEq]
     have hOpEq : op' = op := Option.some.inj (hOldOp.symm.trans (hOldEq ▸ hCurOp))
     have hPhRev : nextRec.phase = .Revoking := by
       rcases hCases with ⟨hIsP, _⟩ | ⟨_, hRev, _⟩
       · exact absurd (hOpEq ▸ hIsP) hNotPause
       · rw [hNextEq, hRev]
-    refine ⟨⟨hCore', hUnreaped, ?_, ?_, hRedRead, hRedDur, hLeaseAuth, hSqlAfter, fun _ => hDec, fun h => by rw [hNotCrash] at h; cases h⟩, ?_⟩
-    · intro rs hRs; rw [hSnapEq] at hRs; exact hSc1 rs hRs
-    · intro rs hPh _ _; rw [hPhRev] at hPh; rcases hPh with h1 | h1 <;> cases h1
-    · rw [hAbsEq, tcbAbstractState_eq_abstractState (loadedExecuting := loadedExecuting) _ (by dsimp only; exact hUnreaped)]; exact hSim
+    refine ⟨env_flushed_inv_of_step hP0 hNC hCore' hDec hUnreaped
+        (fun rs hRs => hSc1 rs (hSnapEqB ▸ hSnapEq ▸ hRs))
+        (fun rs hPh _ _ => by dsimp only at hPh; rw [hPhRev] at hPh; rcases hPh with h1 | h1 <;> cases h1)
+        (hDurEqB ▸ hRedRead) (hDurEqB ▸ hRedDur) hLeaseAuth hSqlAfter,
+      env_sim_lift hUnreaped hUnreaped hDwEq
+        (durableConcreteWorld_eq_simCore_of_live decodeSql _ hNC hDec) hSim⟩
 
   | requestResume req dec nextRec capSrc resumeReq targetSnap terminating hasUnloaded nodeReachable
       sampled endAt maxEnd nowMs opCount opsLimit resumeVm clockRt netEmpty sqlAfter
-      hNotCrash hSb hSnap hClaim hAdm hLoad hReq hNextGet hSql hDec =>
+      hNC hP0 hSb hSnap hClaim hAdm hLoad hReq hNextGet hSql hDec =>
     have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
-    have hCoreStep := ConcreteCoreStep.requestResume tw.core req dec nextRec capSrc resumeReq targetSnap
-      terminating hasUnloaded nodeReachable sampled endAt maxEnd nowMs opCount opsLimit
-      resumeVm clockRt netEmpty hNotCrash hSb hSnap hClaim hAdm hLoad hReq hNextGet
-    rcases v9_refinement_core_step_simulates_kernel_ok tw.core _ hCoreInv hCoreStep with ⟨hCore', hSim⟩
-    rcases handle_request_resume_contract_proof.2 tw.core.coreWorld req dec hReq with
-      ⟨oldRec, src, updated, _, hOldGet, hOldPh, _, hOldSnap, _, _, hPut, _, _, _, _, hUpdSnap, _, _, _, _, _, _⟩
-    have hOldEq := env_get_some_unique _ tw.core.coreWorld.sandboxes req.sandbox oldRec tw.core.record
-      hOldGet (by rwa [hSb])
-    have hNextEq := env_get_some_unique _ dec.next.sandboxes req.sandbox nextRec updated
-      (by rwa [hSb]) (store_get_put_same _ sandboxId_lawful_eq _ _ _ _ hPut)
-    have hSnapEq : nextRec.durable_snapshot = tw.core.record.durable_snapshot := by
-      rw [hNextEq, hUpdSnap, ← hOldSnap, hOldEq]
-    have hWasPaused : tw.core.record.phase = .Paused := by rw [← hOldEq, hOldPh]
-    refine ⟨⟨hCore', hUnreaped, ?_, ?_, hRedRead, hRedDur, hLeaseAuth, hSqlAfter, fun _ => hDec, fun h => by rw [hNotCrash] at h; cases h⟩, ?_⟩
-    · intro rs hRs; rw [hSnapEq] at hRs; exact hSc1 rs hRs
-    · intro rs _ hRs hDig; rw [hSnapEq] at hRs; exact hSc2 rs (Or.inl hWasPaused) hRs hDig
-    · rw [hAbsEq, tcbAbstractState_eq_abstractState (loadedExecuting := loadedExecuting) _ (by dsimp only; exact hUnreaped)]; exact hSim
-
-  | requestKill req dec nextRec sqlAfter hNotCrash hSb hReq hNextGet hSql hDec =>
-    have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
-    have hCoreStep := ConcreteCoreStep.requestKill tw.core req dec nextRec hNotCrash hSb hReq hNextGet
-    rcases v9_refinement_core_step_simulates_kernel_ok tw.core _ hCoreInv hCoreStep with ⟨hCore', hSim⟩
-    rcases handle_request_kill_contract_proof.2.2 tw.core.coreWorld req dec hReq with
-      ⟨oldRec, updated, _, hOldGet, _, _, _, _, hPut, hUpdPh, _, hUpdSnap, _, _, _⟩
-    have hOldEq := env_get_some_unique _ tw.core.coreWorld.sandboxes req.sandbox oldRec tw.core.record
-      hOldGet (by rwa [hSb])
-    have hNextEq := env_get_some_unique _ dec.next.sandboxes req.sandbox nextRec updated
-      (by rwa [hSb]) (store_get_put_same _ sandboxId_lawful_eq _ _ _ _ hPut)
-    have hSnapEq : nextRec.durable_snapshot = tw.core.record.durable_snapshot := by
-      rw [hNextEq, hUpdSnap, hOldEq]
-    have hPhRev : nextRec.phase = .Revoking := by rw [hNextEq, hUpdPh]
-    refine ⟨⟨hCore', hUnreaped, ?_, ?_, hRedRead, hRedDur, hLeaseAuth, hSqlAfter, fun _ => hDec, fun h => by rw [hNotCrash] at h; cases h⟩, ?_⟩
-    · intro rs hRs; rw [hSnapEq] at hRs; exact hSc1 rs hRs
-    · intro rs hPh _ _; rw [hPhRev] at hPh; rcases hPh with h1 | h1 <;> cases h1
-    · rw [hAbsEq, tcbAbstractState_eq_abstractState (loadedExecuting := loadedExecuting) _ (by dsimp only; exact hUnreaped)]; exact hSim
-
-  | schedulerStep input dec sqlAfter hNotCrash hSch hSql hDec =>
-    have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
-    have hCoreStep := ConcreteCoreStep.schedulerStep tw.core input dec hNotCrash hSch
-    rcases v9_refinement_core_step_simulates_kernel_ok tw.core _ hCoreInv hCoreStep with ⟨hCore', hSim⟩
-    refine ⟨⟨hCore', hUnreaped, hSc1, hSc2, hRedRead, hRedDur, hLeaseAuth, hSqlAfter, fun _ => hDec, fun h => by rw [hNotCrash] at h; cases h⟩, ?_⟩
-    rw [hAbsEq, tcbAbstractState_eq_abstractState (loadedExecuting := loadedExecuting) _ (by dsimp only; exact hUnreaped)]; exact hSim
-
-  | effectStep input dec nextHandoff sqlAfter hNotCrash hEff hNextCap hSql hDec =>
-    have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
-    have hCoreStep := ConcreteCoreStep.effectStep tw.core input dec nextHandoff hNotCrash hEff hNextCap
-    rcases v9_refinement_core_step_simulates_kernel_ok tw.core _ hCoreInv hCoreStep with ⟨hCore', hSim⟩
-    refine ⟨⟨hCore', hUnreaped, hSc1, hSc2, hRedRead, hRedDur, hLeaseAuth, hSqlAfter, fun _ => hDec, fun h => by rw [hNotCrash] at h; cases h⟩, ?_⟩
-    rw [hAbsEq, tcbAbstractState_eq_abstractState (loadedExecuting := loadedExecuting) _ (by dsimp only; exact hUnreaped)]; exact hSim
-
-  | workerInstallFence id ep term dec nextRec sqlAfter hNotCrash hCmd hWork hNextGet hSql hDec =>
-    have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
-    have hCoreStep := ConcreteCoreStep.workerInstallFence tw.core id ep term dec nextRec
-      hNotCrash hCmd hWork hNextGet
-    rcases v9_refinement_core_step_simulates_kernel_ok tw.core _ hCoreInv hCoreStep with ⟨hCore', hSim⟩
-    rcases handle_worker_install_fence_contract_proof tw.core.coreWorld id tw.core.sandboxId ep term dec hCmd hWork with
-      ⟨_, _, hSbs, _, _⟩
-    have hSnapEq : nextRec.durable_snapshot = tw.core.record.durable_snapshot := by
-      rcases hSbs with hEq | ⟨oldRec, hOldGet, hPut⟩
-      · rw [hEq] at hNextGet
-        rw [env_get_some_unique _ _ tw.core.sandboxId nextRec tw.core.record hNextGet hGetRec]
-      · have hOldEq := env_get_some_unique _ _ tw.core.sandboxId oldRec tw.core.record hOldGet hGetRec
-        have hNextEq := env_get_some_unique _ _ tw.core.sandboxId nextRec _ hNextGet
-          (store_get_put_same _ sandboxId_lawful_eq _ _ _ _ hPut)
-        rw [hNextEq, hOldEq]
-    have hPhEq : nextRec.phase = tw.core.record.phase := by
-      rcases hSbs with hEq | ⟨oldRec, hOldGet, hPut⟩
-      · rw [hEq] at hNextGet
-        rw [env_get_some_unique _ _ tw.core.sandboxId nextRec tw.core.record hNextGet hGetRec]
-      · have hOldEq := env_get_some_unique _ _ tw.core.sandboxId oldRec tw.core.record hOldGet hGetRec
-        have hNextEq := env_get_some_unique _ _ tw.core.sandboxId nextRec _ hNextGet
-          (store_get_put_same _ sandboxId_lawful_eq _ _ _ _ hPut)
-        rw [hNextEq, hOldEq]
-    refine ⟨⟨hCore', hUnreaped, ?_, ?_, hRedRead, hRedDur, hLeaseAuth, hSqlAfter, fun _ => hDec, fun h => by rw [hNotCrash] at h; cases h⟩, ?_⟩
-    · intro rs hRs; rw [hSnapEq] at hRs; exact hSc1 rs hRs
-    · intro rs hPh hRs hDig; rw [hPhEq] at hPh; rw [hSnapEq] at hRs; exact hSc2 rs hPh hRs hDig
-    · rw [hAbsEq, tcbAbstractState_eq_abstractState (loadedExecuting := loadedExecuting) _ (by dsimp only; exact hUnreaped)]; exact hSim
-
-  | workerPrepareVm id ep gen vm slot src dec nextRec sqlAfter hNotCrash hCmd hActIfSt hWork hNextGet hSql hDec =>
-    have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
-    have hCoreStep := ConcreteCoreStep.workerPrepareVm tw.core id ep gen vm slot src dec nextRec
-      hNotCrash hCmd hActIfSt hWork hNextGet
-    rcases v9_refinement_core_step_simulates_kernel_ok tw.core _ hCoreInv hCoreStep with ⟨hCore', hSim⟩
-    rcases handle_worker_prepare_vm_contract_proof tw.core.coreWorld id tw.core.sandboxId ep gen vm slot src dec hCmd hWork with
-      ⟨oldRec, _, updated, hOldGet, _, _, _, hUpdDef, hPut, _, _, _⟩
-    have hOldEq := env_get_some_unique _ _ tw.core.sandboxId oldRec tw.core.record hOldGet hGetRec
-    have hNextEq := env_get_some_unique _ _ tw.core.sandboxId nextRec updated hNextGet
+    have hDwEq := durableConcreteWorld_eq_simCore_of_live decodeSql tw hNC (hFlushLive hNC hP0)
+    rcases v9_refinement_core_step_simulates_kernel_ok tw.simCore _ hSimInv
+      (ConcreteCoreStep.requestResume tw.simCore req dec nextRec capSrc resumeReq targetSnap
+        terminating hasUnloaded nodeReachable sampled endAt maxEnd nowMs opCount opsLimit
+        resumeVm clockRt netEmpty hNC hSb hSnap hClaim hAdm hLoad hReq hNextGet) with ⟨hCore', hSim⟩
+    rcases handle_request_resume_contract_proof.2 tw.simCore.coreWorld req dec hReq with
+      ⟨oldRec, _, updated, _, hOldGet, hOldPh, _, hOldSnap, _, _, hPut, _, _, _, _, hUpdSnap, _, _, _, _, _, _⟩
+    have hOldEq := env_get_some_unique _ _ req.sandbox oldRec tw.simCore.record hOldGet (by rwa [hSb])
+    have hNextEq := env_get_some_unique _ _ req.sandbox nextRec updated (by rwa [hSb])
       (store_get_put_same _ sandboxId_lawful_eq _ _ _ _ hPut)
-    have hSnapEq : nextRec.durable_snapshot = tw.core.record.durable_snapshot := by
-      rw [hNextEq, hUpdDef, hOldEq]
-    have hPhEq : nextRec.phase = tw.core.record.phase := by
-      rw [hNextEq, hUpdDef, hOldEq]
-    have hPhysEq :
-        physicalExecutingVmsFor loadedExecuting dec.next tw.core.sandboxId =
-        executingVmsFor dec.next tw.core.sandboxId :=
-      physicalExecutingVmsFor_eq_executingVmsFor (loadedExecuting := loadedExecuting) dec.next tw.core.sandboxId
-    refine ⟨⟨hCore', hUnreaped, ?_, ?_, hRedRead, hRedDur, hLeaseAuth, hSqlAfter, fun _ => hDec, fun h => by rw [hNotCrash] at h; cases h⟩, ?_⟩
-    · intro rs hRs; rw [hSnapEq] at hRs; exact hSc1 rs hRs
-    · intro rs hPh hRs hDig; rw [hPhEq] at hPh; rw [hSnapEq] at hRs; exact hSc2 rs hPh hRs hDig
-    · rw [hAbsEq]
-      have hAbsEq' : tcbAbstractState loadedExecuting
-          { tw with core := { tw.core with coreWorld := dec.next, record := nextRec }, durableSqlWorld := sqlAfter } =
-          abstractState { tw.core with coreWorld := dec.next, record := nextRec } := by
-        unfold tcbAbstractState abstractState
-        dsimp only
-        rw [hPhysEq, hUnreaped, List.append_nil]
-      rw [hAbsEq']; exact hSim
+    have hSnapEq : nextRec.durable_snapshot = tw.simCore.record.durable_snapshot := by
+      rw [hNextEq, hUpdSnap, ← hOldSnap, hOldEq]
+    have hWasPaused : tw.simCore.record.phase = .Paused := by rw [← hOldEq, hOldPh]
+    refine ⟨env_flushed_inv_of_step hP0 hNC hCore' hDec hUnreaped
+        (fun rs hRs => hSc1 rs (hSnapEqB ▸ hSnapEq ▸ hRs))
+        (fun rs _ hRs hDig => hDataEqB ▸ hSc2 rs (Or.inl (hPhaseEqB ▸ hWasPaused))
+          (hSnapEqB ▸ hSnapEq ▸ hRs) (by rw [← hSealEqB, ← hDataEqB]; exact hDig))
+        (hDurEqB ▸ hRedRead) (hDurEqB ▸ hRedDur) hLeaseAuth hSqlAfter,
+      env_sim_lift hUnreaped hUnreaped hDwEq
+        (durableConcreteWorld_eq_simCore_of_live decodeSql _ hNC hDec) hSim⟩
 
-  | workerConfigureNetwork id ep gen vm slot policy dec sqlAfter hNotCrash hCmd hWork hSql hDec =>
+  | requestKill req dec nextRec sqlAfter hNC hP0 hSb hReq hNextGet hSql hDec =>
     have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
-    have hCoreStep := ConcreteCoreStep.workerConfigureNetwork tw.core id ep gen vm slot policy dec hNotCrash hCmd hWork
-    rcases v9_refinement_core_step_simulates_kernel_ok tw.core _ hCoreInv hCoreStep with ⟨hCore', hSim⟩
-    refine ⟨⟨hCore', hUnreaped, hSc1, hSc2, hRedRead, hRedDur, hLeaseAuth, hSqlAfter, fun _ => hDec, fun h => by rw [hNotCrash] at h; cases h⟩, ?_⟩
-    rw [hAbsEq, tcbAbstractState_eq_abstractState (loadedExecuting := loadedExecuting) _ (by dsimp only; exact hUnreaped)]; exact hSim
+    have hDwEq := durableConcreteWorld_eq_simCore_of_live decodeSql tw hNC (hFlushLive hNC hP0)
+    rcases v9_refinement_core_step_simulates_kernel_ok tw.simCore _ hSimInv
+      (ConcreteCoreStep.requestKill tw.simCore req dec nextRec hNC hSb hReq hNextGet) with ⟨hCore', hSim⟩
+    rcases handle_request_kill_contract_proof.2.2 tw.simCore.coreWorld req dec hReq with
+      ⟨oldRec, updated, _, hOldGet, _, _, _, _, hPut, hUpdPh, _, hUpdSnap, _, _, _⟩
+    have hOldEq := env_get_some_unique _ _ req.sandbox oldRec tw.simCore.record hOldGet (by rwa [hSb])
+    have hNextEq := env_get_some_unique _ _ req.sandbox nextRec updated (by rwa [hSb])
+      (store_get_put_same _ sandboxId_lawful_eq _ _ _ _ hPut)
+    have hSnapEq : nextRec.durable_snapshot = tw.simCore.record.durable_snapshot := by rw [hNextEq, hUpdSnap, hOldEq]
+    have hPhRev : nextRec.phase = .Revoking := by rw [hNextEq, hUpdPh]
+    refine ⟨env_flushed_inv_of_step hP0 hNC hCore' hDec hUnreaped
+        (fun rs hRs => hSc1 rs (hSnapEqB ▸ hSnapEq ▸ hRs))
+        (fun rs hPh _ _ => by dsimp only at hPh; rw [hPhRev] at hPh; rcases hPh with h1 | h1 <;> cases h1)
+        (hDurEqB ▸ hRedRead) (hDurEqB ▸ hRedDur) hLeaseAuth hSqlAfter,
+      env_sim_lift hUnreaped hUnreaped hDwEq
+        (durableConcreteWorld_eq_simCore_of_live decodeSql _ hNC hDec) hSim⟩
 
-  | workerApplyFilePolicy id ep gen ws policy dec sqlAfter hNotCrash hCmd hWork hSql hDec =>
+  | schedulerStep input dec sqlAfter hNC hP0 hSch hSql hDec =>
     have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
-    have hCoreStep := ConcreteCoreStep.workerApplyFilePolicy tw.core id ep gen ws policy dec hNotCrash hCmd hWork
-    rcases v9_refinement_core_step_simulates_kernel_ok tw.core _ hCoreInv hCoreStep with ⟨hCore', hSim⟩
-    refine ⟨⟨hCore', hUnreaped, hSc1, hSc2, hRedRead, hRedDur, hLeaseAuth, hSqlAfter, fun _ => hDec, fun h => by rw [hNotCrash] at h; cases h⟩, ?_⟩
-    rw [hAbsEq, tcbAbstractState_eq_abstractState (loadedExecuting := loadedExecuting) _ (by dsimp only; exact hUnreaped)]; exact hSim
+    have hDwEq := durableConcreteWorld_eq_simCore_of_live decodeSql tw hNC (hFlushLive hNC hP0)
+    rcases v9_refinement_core_step_simulates_kernel_ok tw.simCore _ hSimInv
+      (ConcreteCoreStep.schedulerStep tw.simCore input dec hNC hSch) with ⟨hCore', hSim⟩
+    refine ⟨env_flushed_inv_of_step hP0 hNC hCore' hDec hUnreaped
+        (hSnapEqB ▸ hSc1)
+        (fun rs hPh hRs hDig => hDataEqB ▸ hSc2 rs (hPhaseEqB ▸ hPh) (hSnapEqB ▸ hRs)
+          (by rw [← hSealEqB, ← hDataEqB]; exact hDig))
+        (hDurEqB ▸ hRedRead) (hDurEqB ▸ hRedDur) hLeaseAuth hSqlAfter,
+      env_sim_lift hUnreaped hUnreaped hDwEq
+        (durableConcreteWorld_eq_simCore_of_live decodeSql _ hNC hDec) hSim⟩
 
-  | workerFreezeVm id ep gen vm dec sqlAfter hNotCrash hCmd hNoOrig hWork hSql hDec =>
+  | effectStep input dec nextHandoff sqlAfter hNC hP0 hEff hNextCap hSql hDec =>
     have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
-    have hCoreStep := ConcreteCoreStep.workerFreezeVm tw.core id ep gen vm dec hNotCrash hCmd hNoOrig hWork
-    rcases v9_refinement_core_step_simulates_kernel_ok tw.core _ hCoreInv hCoreStep with ⟨hCore', hSim⟩
-    refine ⟨⟨hCore', hUnreaped, hSc1, hSc2, hRedRead, hRedDur, hLeaseAuth, hSqlAfter, fun _ => hDec, fun h => by rw [hNotCrash] at h; cases h⟩, ?_⟩
-    rw [hAbsEq, tcbAbstractState_eq_abstractState (loadedExecuting := loadedExecuting) _ (by dsimp only; exact hUnreaped)]; exact hSim
+    have hDwEq := durableConcreteWorld_eq_simCore_of_live decodeSql tw hNC (hFlushLive hNC hP0)
+    rcases v9_refinement_core_step_simulates_kernel_ok tw.simCore _ hSimInv
+      (ConcreteCoreStep.effectStep tw.simCore input dec nextHandoff hNC hEff hNextCap) with ⟨hCore', hSim⟩
+    refine ⟨env_flushed_inv_of_step hP0 hNC hCore' hDec hUnreaped
+        (hSnapEqB ▸ hSc1)
+        (fun rs hPh hRs hDig => hDataEqB ▸ hSc2 rs (hPhaseEqB ▸ hPh) (hSnapEqB ▸ hRs)
+          (by rw [← hSealEqB, ← hDataEqB]; exact hDig))
+        (hDurEqB ▸ hRedRead) (hDurEqB ▸ hRedDur) hLeaseAuth hSqlAfter,
+      env_sim_lift hUnreaped hUnreaped hDwEq
+        (durableConcreteWorld_eq_simCore_of_live decodeSql _ hNC hDec) hSim⟩
 
-  | workerSealSnapshot id ep gen vm ws snap man dec sqlAfter hNotCrash hCmd hWork hSql hDec =>
+  | workerInstallFence id ep term dec nextRec sqlAfter hNC hP0 hCmd hWork hNextGet hSql hDec =>
     have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
-    have hCoreStep := ConcreteCoreStep.workerSealSnapshot tw.core id ep gen vm ws snap man dec hNotCrash hCmd hWork
-    rcases v9_refinement_core_step_simulates_kernel_ok tw.core _ hCoreInv hCoreStep with ⟨hCore', hSim⟩
-    refine ⟨⟨hCore', hUnreaped, hSc1, hSc2, hRedRead, hRedDur, hLeaseAuth, hSqlAfter, fun _ => hDec, fun h => by rw [hNotCrash] at h; cases h⟩, ?_⟩
-    rw [hAbsEq, tcbAbstractState_eq_abstractState (loadedExecuting := loadedExecuting) _ (by dsimp only; exact hUnreaped)]; exact hSim
+    have hDwEq := durableConcreteWorld_eq_simCore_of_live decodeSql tw hNC (hFlushLive hNC hP0)
+    rcases v9_refinement_core_step_simulates_kernel_ok tw.simCore _ hSimInv
+      (ConcreteCoreStep.workerInstallFence tw.simCore id ep term dec nextRec hNC hCmd hWork hNextGet) with
+      ⟨hCore', hSim⟩
+    rcases handle_worker_install_fence_contract_proof tw.simCore.coreWorld id tw.simCore.sandboxId ep term dec hCmd hWork with
+      ⟨_, _, hSbs, _, _⟩
+    have hSnapPhase : nextRec.durable_snapshot = tw.simCore.record.durable_snapshot ∧
+        nextRec.phase = tw.simCore.record.phase := by
+      rcases hSbs with hEq | ⟨oldRec, hOldGet, hPut⟩
+      · rw [hEq] at hNextGet
+        have hRecEq := env_get_some_unique _ _ tw.simCore.sandboxId nextRec tw.simCore.record hNextGet hGetRec
+        simp [hRecEq]
+      · have hOldEq := env_get_some_unique _ _ tw.simCore.sandboxId oldRec tw.simCore.record hOldGet hGetRec
+        have hNextEq := env_get_some_unique _ _ tw.simCore.sandboxId nextRec _ hNextGet
+          (store_get_put_same _ sandboxId_lawful_eq _ _ _ _ hPut)
+        simp [hNextEq, hOldEq]
+    refine ⟨env_flushed_inv_of_step hP0 hNC hCore' hDec hUnreaped
+        (fun rs hRs => hSc1 rs (by dsimp only at hRs; rw [hSnapPhase.1] at hRs; exact hSnapEqB ▸ hRs))
+        (fun rs hPh hRs hDig => by
+          rw [hDataEqB]
+          exact hSc2 rs
+            (by dsimp only at hPh; rw [hSnapPhase.2] at hPh; exact hPhaseEqB ▸ hPh)
+            (by dsimp only at hRs; rw [hSnapPhase.1] at hRs; exact hSnapEqB ▸ hRs)
+            (by rw [← hSealEqB, ← hDataEqB]; exact hDig))
+        (hDurEqB ▸ hRedRead) (hDurEqB ▸ hRedDur) hLeaseAuth hSqlAfter,
+      env_sim_lift hUnreaped hUnreaped hDwEq
+        (durableConcreteWorld_eq_simCore_of_live decodeSql _ hNC hDec) hSim⟩
 
-  | workerCommitSnapshot id ep gen snap man dec nextHandoff sqlAfter hNotCrash hCmd hWork hNextCap hSql hDec =>
+  | workerPrepareVm id ep gen vm slot src dec nextRec sqlAfter hNC hP0 hCmd hActIfSt hWork hNextGet hSql hDec =>
     have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
-    have hCoreStep := ConcreteCoreStep.workerCommitSnapshot tw.core id ep gen snap man dec nextHandoff
-      hNotCrash hCmd hWork hNextCap
-    rcases v9_refinement_core_step_simulates_kernel_ok tw.core _ hCoreInv hCoreStep with ⟨hCore', hSim⟩
-    refine ⟨⟨hCore', hUnreaped, hSc1, hSc2, hRedRead, hRedDur, hLeaseAuth, hSqlAfter, fun _ => hDec, fun h => by rw [hNotCrash] at h; cases h⟩, ?_⟩
-    rw [hAbsEq, tcbAbstractState_eq_abstractState (loadedExecuting := loadedExecuting) _ (by dsimp only; exact hUnreaped)]; exact hSim
+    have hDwEq := durableConcreteWorld_eq_simCore_of_live decodeSql tw hNC (hFlushLive hNC hP0)
+    rcases v9_refinement_core_step_simulates_kernel_ok tw.simCore _ hSimInv
+      (ConcreteCoreStep.workerPrepareVm tw.simCore id ep gen vm slot src dec nextRec hNC hCmd hActIfSt hWork hNextGet) with
+      ⟨hCore', hSim⟩
+    rcases handle_worker_prepare_vm_contract_proof tw.simCore.coreWorld id tw.simCore.sandboxId ep gen vm slot src dec hCmd hWork with
+      ⟨oldRec, _, updated, hOldGet, _, _, _, hUpdDef, hPut, _, _, _⟩
+    have hOldEq := env_get_some_unique _ _ tw.simCore.sandboxId oldRec tw.simCore.record hOldGet hGetRec
+    have hNextEq := env_get_some_unique _ _ tw.simCore.sandboxId nextRec updated hNextGet
+      (store_get_put_same _ sandboxId_lawful_eq _ _ _ _ hPut)
+    have hSnapEq : nextRec.durable_snapshot = tw.simCore.record.durable_snapshot := by rw [hNextEq, hUpdDef, hOldEq]
+    have hPhEq : nextRec.phase = tw.simCore.record.phase := by rw [hNextEq, hUpdDef, hOldEq]
+    refine ⟨env_flushed_inv_of_step hP0 hNC hCore' hDec hUnreaped
+        (fun rs hRs => hSc1 rs (hSnapEqB ▸ hSnapEq ▸ hRs))
+        (fun rs hPh hRs hDig => hDataEqB ▸ hSc2 rs (hPhaseEqB ▸ hPhEq ▸ hPh) (hSnapEqB ▸ hSnapEq ▸ hRs)
+          (by rw [← hSealEqB, ← hDataEqB]; exact hDig))
+        (hDurEqB ▸ hRedRead) (hDurEqB ▸ hRedDur) hLeaseAuth hSqlAfter,
+      env_sim_lift hUnreaped hUnreaped hDwEq
+        (durableConcreteWorld_eq_simCore_of_live decodeSql _ hNC hDec) hSim⟩
+
+  | workerConfigureNetwork id ep gen vm slot policy dec sqlAfter hNC hP0 hCmd hWork hSql hDec =>
+    have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
+    have hDwEq := durableConcreteWorld_eq_simCore_of_live decodeSql tw hNC (hFlushLive hNC hP0)
+    rcases v9_refinement_core_step_simulates_kernel_ok tw.simCore _ hSimInv
+      (ConcreteCoreStep.workerConfigureNetwork tw.simCore id ep gen vm slot policy dec hNC hCmd hWork) with ⟨hCore', hSim⟩
+    refine ⟨env_flushed_inv_of_step hP0 hNC hCore' hDec hUnreaped
+        (hSnapEqB ▸ hSc1)
+        (fun rs hPh hRs hDig => hDataEqB ▸ hSc2 rs (hPhaseEqB ▸ hPh) (hSnapEqB ▸ hRs)
+          (by rw [← hSealEqB, ← hDataEqB]; exact hDig))
+        (hDurEqB ▸ hRedRead) (hDurEqB ▸ hRedDur) hLeaseAuth hSqlAfter,
+      env_sim_lift hUnreaped hUnreaped hDwEq
+        (durableConcreteWorld_eq_simCore_of_live decodeSql _ hNC hDec) hSim⟩
+
+  | workerApplyFilePolicy id ep gen ws policy dec sqlAfter hNC hP0 hCmd hWork hSql hDec =>
+    have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
+    have hDwEq := durableConcreteWorld_eq_simCore_of_live decodeSql tw hNC (hFlushLive hNC hP0)
+    rcases v9_refinement_core_step_simulates_kernel_ok tw.simCore _ hSimInv
+      (ConcreteCoreStep.workerApplyFilePolicy tw.simCore id ep gen ws policy dec hNC hCmd hWork) with ⟨hCore', hSim⟩
+    refine ⟨env_flushed_inv_of_step hP0 hNC hCore' hDec hUnreaped
+        (hSnapEqB ▸ hSc1)
+        (fun rs hPh hRs hDig => hDataEqB ▸ hSc2 rs (hPhaseEqB ▸ hPh) (hSnapEqB ▸ hRs)
+          (by rw [← hSealEqB, ← hDataEqB]; exact hDig))
+        (hDurEqB ▸ hRedRead) (hDurEqB ▸ hRedDur) hLeaseAuth hSqlAfter,
+      env_sim_lift hUnreaped hUnreaped hDwEq
+        (durableConcreteWorld_eq_simCore_of_live decodeSql _ hNC hDec) hSim⟩
+
+  | workerFreezeVm id ep gen vm dec sqlAfter hNC hP0 hCmd hNoOrig hWork hSql hDec =>
+    have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
+    have hDwEq := durableConcreteWorld_eq_simCore_of_live decodeSql tw hNC (hFlushLive hNC hP0)
+    rcases v9_refinement_core_step_simulates_kernel_ok tw.simCore _ hSimInv
+      (ConcreteCoreStep.workerFreezeVm tw.simCore id ep gen vm dec hNC hCmd hNoOrig hWork) with ⟨hCore', hSim⟩
+    refine ⟨env_flushed_inv_of_step hP0 hNC hCore' hDec hUnreaped
+        (hSnapEqB ▸ hSc1)
+        (fun rs hPh hRs hDig => hDataEqB ▸ hSc2 rs (hPhaseEqB ▸ hPh) (hSnapEqB ▸ hRs)
+          (by rw [← hSealEqB, ← hDataEqB]; exact hDig))
+        (hDurEqB ▸ hRedRead) (hDurEqB ▸ hRedDur) hLeaseAuth hSqlAfter,
+      env_sim_lift hUnreaped hUnreaped hDwEq
+        (durableConcreteWorld_eq_simCore_of_live decodeSql _ hNC hDec) hSim⟩
+
+  | workerSealSnapshot id ep gen vm ws snap man dec sqlAfter hNC hP0 hCmd hWork hSql hDec =>
+    have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
+    have hDwEq := durableConcreteWorld_eq_simCore_of_live decodeSql tw hNC (hFlushLive hNC hP0)
+    rcases v9_refinement_core_step_simulates_kernel_ok tw.simCore _ hSimInv
+      (ConcreteCoreStep.workerSealSnapshot tw.simCore id ep gen vm ws snap man dec hNC hCmd hWork) with ⟨hCore', hSim⟩
+    refine ⟨env_flushed_inv_of_step hP0 hNC hCore' hDec hUnreaped
+        (hSnapEqB ▸ hSc1)
+        (fun rs hPh hRs hDig => hDataEqB ▸ hSc2 rs (hPhaseEqB ▸ hPh) (hSnapEqB ▸ hRs)
+          (by rw [← hSealEqB, ← hDataEqB]; exact hDig))
+        (hDurEqB ▸ hRedRead) (hDurEqB ▸ hRedDur) hLeaseAuth hSqlAfter,
+      env_sim_lift hUnreaped hUnreaped hDwEq
+        (durableConcreteWorld_eq_simCore_of_live decodeSql _ hNC hDec) hSim⟩
+
+  | workerCommitSnapshot id ep gen snap man dec nextHandoff sqlAfter hNC hP0 hCmd hWork hNextCap hSql hDec =>
+    have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
+    have hDwEq := durableConcreteWorld_eq_simCore_of_live decodeSql tw hNC (hFlushLive hNC hP0)
+    rcases v9_refinement_core_step_simulates_kernel_ok tw.simCore _ hSimInv
+      (ConcreteCoreStep.workerCommitSnapshot tw.simCore id ep gen snap man dec nextHandoff hNC hCmd hWork hNextCap) with
+      ⟨hCore', hSim⟩
+    refine ⟨env_flushed_inv_of_step hP0 hNC hCore' hDec hUnreaped
+        (hSnapEqB ▸ hSc1)
+        (fun rs hPh hRs hDig => hDataEqB ▸ hSc2 rs (hPhaseEqB ▸ hPh) (hSnapEqB ▸ hRs)
+          (by rw [← hSealEqB, ← hDataEqB]; exact hDig))
+        (hDurEqB ▸ hRedRead) (hDurEqB ▸ hRedDur) hLeaseAuth hSqlAfter,
+      env_sim_lift hUnreaped hUnreaped hDwEq
+        (durableConcreteWorld_eq_simCore_of_live decodeSql _ hNC hDec) hSim⟩
 
   | workerActivateResumeVm id ep gen newVm dec capSrc restoredDigest vmOther action s e g sqlAfter
-      hNotCrash hPhase hSnap hCmd hActCmd hActDec hWork hReadSeal hActiv hOther hSql hDec =>
+      hNC hP0 hPhase hSnap hCmd hActCmd hActDec hWork hReadSeal hActiv hOther hSql hDec =>
     have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
-    have hDigEq : tw.core.sealedDigest = some tw.core.dataDigest := (hCoreInv.2.2.2.2.2.2.2.2.2.2.2.1 hPhase).2.1
-    have hInvSeal : sealedDigestRel capSrc.snapshot.val tw.core.dataDigest :=
-      hSc2 capSrc (Or.inr hPhase) hSnap hDigEq
-    have hRestoredEq : restoredDigest = tw.core.dataDigest :=
+    have hDwEq := durableConcreteWorld_eq_simCore_of_live decodeSql tw hNC (hFlushLive hNC hP0)
+    have hDigEq : tw.simCore.sealedDigest = some tw.simCore.dataDigest :=
+      (hSimInv.2.2.2.2.2.2.2.2.2.2.2.2.1 hPhase).2.1
+    have hInvSeal : sealedDigestRel capSrc.snapshot.val tw.simCore.dataDigest := by
+      have := hSc2 capSrc (Or.inr (hPhaseEqB ▸ hPhase)) (hSnapEqB ▸ hSnap)
+        (by rw [← hSealEqB, ← hDataEqB]; exact hDigEq)
+      rwa [← hDataEqB] at this
+    have hRestoredEq : restoredDigest = tw.simCore.dataDigest :=
       Sc2ImmutableBundleContract.digest_deterministic
-        capSrc.snapshot.val restoredDigest tw.core.dataDigest hReadSeal hInvSeal
+        capSrc.snapshot.val restoredDigest tw.simCore.dataDigest hReadSeal hInvSeal
     have hVmEq : vmOther = newVm.val :=
       Sc6SingleActivationContract.unique_vm_per_activation
         capSrc.snapshot.val vmOther newVm.val hOther hActiv
-    have hSealedRestored : tw.core.sealedDigest = some restoredDigest := by
+    have hSealedRestored : tw.simCore.sealedDigest = some restoredDigest := by
       rw [hRestoredEq]; exact hDigEq
-    have hCoreStep := ConcreteCoreStep.workerActivateResumeVm tw.core id ep gen newVm dec capSrc
-      restoredDigest action s e g hNotCrash hPhase hSnap hSealedRestored hCmd hActCmd hActDec hWork
-    rcases v9_refinement_core_step_simulates_kernel_ok tw.core _ hCoreInv hCoreStep with ⟨hCore', hSim⟩
+    rcases v9_refinement_core_step_simulates_kernel_ok tw.simCore _ hSimInv
+      (ConcreteCoreStep.workerActivateResumeVm tw.simCore id ep gen newVm dec capSrc
+        restoredDigest action s e g hNC hPhase hSnap hSealedRestored hCmd hActCmd hActDec hWork) with
+      ⟨hCore', hSim⟩
     have hUnreaped' : (if vmOther = newVm.val then tw.unreapedPhysicalVms else vmOther :: tw.unreapedPhysicalVms) = [] := by
       simp [hVmEq, hUnreaped]
-    refine ⟨⟨hCore', hUnreaped', hSc1, ?_, hRedRead, hRedDur, hLeaseAuth, hSqlAfter, fun _ => hDec, fun h => by rw [hNotCrash] at h; cases h⟩, ?_⟩
-    · intro rs _ hRs _
-      rw [hSnap] at hRs; cases hRs
-      exact hReadSeal
-    · rw [hAbsEq, tcbAbstractState_eq_abstractState (loadedExecuting := loadedExecuting) _ (by dsimp only; exact hUnreaped')]; exact hSim
+    refine ⟨env_flushed_inv_of_step hP0 hNC hCore' hDec hUnreaped'
+        (hSnapEqB ▸ hSc1)
+        (fun rs _ hRs _ => by dsimp only at hRs; rw [hSnap] at hRs; cases hRs; exact hReadSeal)
+        (hDurEqB ▸ hRedRead) (hDurEqB ▸ hRedDur) hLeaseAuth hSqlAfter,
+      env_sim_lift hUnreaped hUnreaped' hDwEq
+        (durableConcreteWorld_eq_simCore_of_live decodeSql _ hNC hDec) hSim⟩
 
-  | workerActivateContinueVm id ep gen vm dec sqlAfter hNotCrash hPhase hCmd hWork hSql hDec =>
+  | workerActivateContinueVm id ep gen vm dec sqlAfter hNC hP0 hPhase hCmd hWork hSql hDec =>
     have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
-    have hCoreStep := ConcreteCoreStep.workerActivateContinueVm tw.core id ep gen vm dec hNotCrash hPhase hCmd hWork
-    rcases v9_refinement_core_step_simulates_kernel_ok tw.core _ hCoreInv hCoreStep with ⟨hCore', hSim⟩
-    refine ⟨⟨hCore', hUnreaped, hSc1, hSc2, hRedRead, hRedDur, hLeaseAuth, hSqlAfter, fun _ => hDec, fun h => by rw [hNotCrash] at h; cases h⟩, ?_⟩
-    rw [hAbsEq, tcbAbstractState_eq_abstractState (loadedExecuting := loadedExecuting) _ (by dsimp only; exact hUnreaped)]; exact hSim
+    have hDwEq := durableConcreteWorld_eq_simCore_of_live decodeSql tw hNC (hFlushLive hNC hP0)
+    rcases v9_refinement_core_step_simulates_kernel_ok tw.simCore _ hSimInv
+      (ConcreteCoreStep.workerActivateContinueVm tw.simCore id ep gen vm dec hNC hPhase hCmd hWork) with
+      ⟨hCore', hSim⟩
+    refine ⟨env_flushed_inv_of_step hP0 hNC hCore' hDec hUnreaped
+        (hSnapEqB ▸ hSc1)
+        (fun rs hPh hRs hDig => hDataEqB ▸ hSc2 rs (hPhaseEqB ▸ hPh) (hSnapEqB ▸ hRs)
+          (by rw [← hSealEqB, ← hDataEqB]; exact hDig))
+        (hDurEqB ▸ hRedRead) (hDurEqB ▸ hRedDur) hLeaseAuth hSqlAfter,
+      env_sim_lift hUnreaped hUnreaped hDwEq
+        (durableConcreteWorld_eq_simCore_of_live decodeSql _ hNC hDec) hSim⟩
 
-  | workerStopVm id ep gen vm dec exited sqlAfter hNotCrash hCmd hWork hStopRec hSql hDec =>
+  | workerStopVm id ep gen vm dec exited sqlAfter hNC hP0 hCmd hWork hStopRec hSql hDec =>
     have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
-    have hExited : exited = true :=
-      Sc4ExactStopContract.stopped_implies_exited vm.val exited hStopRec
-    have hCoreStep := ConcreteCoreStep.workerStopVm tw.core id ep gen vm dec hNotCrash hCmd hWork
-    rcases v9_refinement_core_step_simulates_kernel_ok tw.core _ hCoreInv hCoreStep with ⟨hCore', hSim⟩
+    have hDwEq := durableConcreteWorld_eq_simCore_of_live decodeSql tw hNC (hFlushLive hNC hP0)
+    have hExited : exited = true := Sc4ExactStopContract.stopped_implies_exited vm.val exited hStopRec
+    rcases v9_refinement_core_step_simulates_kernel_ok tw.simCore _ hSimInv
+      (ConcreteCoreStep.workerStopVm tw.simCore id ep gen vm dec hNC hCmd hWork) with ⟨hCore', hSim⟩
     have hUnreaped' : (if exited then tw.unreapedPhysicalVms else vm.val :: tw.unreapedPhysicalVms) = [] := by
       simp [hExited, hUnreaped]
-    refine ⟨⟨hCore', hUnreaped', hSc1, hSc2, hRedRead, hRedDur, hLeaseAuth, hSqlAfter, fun _ => hDec, fun h => by rw [hNotCrash] at h; cases h⟩, ?_⟩
-    rw [hAbsEq, tcbAbstractState_eq_abstractState (loadedExecuting := loadedExecuting) _ (by dsimp only; exact hUnreaped')]; exact hSim
+    refine ⟨env_flushed_inv_of_step hP0 hNC hCore' hDec hUnreaped'
+        (hSnapEqB ▸ hSc1)
+        (fun rs hPh hRs hDig => hDataEqB ▸ hSc2 rs (hPhaseEqB ▸ hPh) (hSnapEqB ▸ hRs)
+          (by rw [← hSealEqB, ← hDataEqB]; exact hDig))
+        (hDurEqB ▸ hRedRead) (hDurEqB ▸ hRedDur) hLeaseAuth hSqlAfter,
+      env_sim_lift hUnreaped hUnreaped' hDwEq
+        (durableConcreteWorld_eq_simCore_of_live decodeSql _ hNC hDec) hSim⟩
 
-  | workerCleanup id dec sqlAfter hNotCrash hCmdDisj hWork hSql hDec =>
+  | workerCleanup id dec sqlAfter hNC hP0 hCmdDisj hWork hSql hDec =>
     have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
-    have hCoreStep := ConcreteCoreStep.workerCleanup tw.core id dec hNotCrash hCmdDisj hWork
-    rcases v9_refinement_core_step_simulates_kernel_ok tw.core _ hCoreInv hCoreStep with ⟨hCore', hSim⟩
-    refine ⟨⟨hCore', hUnreaped, hSc1, hSc2, hRedRead, hRedDur, hLeaseAuth, hSqlAfter, fun _ => hDec, fun h => by rw [hNotCrash] at h; cases h⟩, ?_⟩
-    rw [hAbsEq, tcbAbstractState_eq_abstractState (loadedExecuting := loadedExecuting) _ (by dsimp only; exact hUnreaped)]; exact hSim
+    have hDwEq := durableConcreteWorld_eq_simCore_of_live decodeSql tw hNC (hFlushLive hNC hP0)
+    rcases v9_refinement_core_step_simulates_kernel_ok tw.simCore _ hSimInv
+      (ConcreteCoreStep.workerCleanup tw.simCore id dec hNC hCmdDisj hWork) with ⟨hCore', hSim⟩
+    refine ⟨env_flushed_inv_of_step hP0 hNC hCore' hDec hUnreaped
+        (hSnapEqB ▸ hSc1)
+        (fun rs hPh hRs hDig => hDataEqB ▸ hSc2 rs (hPhaseEqB ▸ hPh) (hSnapEqB ▸ hRs)
+          (by rw [← hSealEqB, ← hDataEqB]; exact hDig))
+        (hDurEqB ▸ hRedRead) (hDurEqB ▸ hRedDur) hLeaseAuth hSqlAfter,
+      env_sim_lift hUnreaped hUnreaped hDwEq
+        (durableConcreteWorld_eq_simCore_of_live decodeSql _ hNC hDec) hSim⟩
 
-  | prepareOriginalContinue id receipt dec nextRec nextHandoff sqlAfter hNotCrash hSb hPrep hNextGet hNextCap hSql hDec =>
+  | prepareOriginalContinue id receipt dec nextRec nextHandoff sqlAfter hNC hP0 hSb hPrep hNextGet hNextCap hSql hDec =>
     have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
-    have hCoreStep := ConcreteCoreStep.prepareOriginalContinue tw.core id receipt dec nextRec nextHandoff
-      hNotCrash hSb hPrep hNextGet hNextCap
-    rcases v9_refinement_core_step_simulates_kernel_ok tw.core _ hCoreInv hCoreStep with ⟨hCore', hSim⟩
-    rcases prepare_original_continue_contract_proof tw.core.coreWorld id receipt dec hPrep with
+    have hDwEq := durableConcreteWorld_eq_simCore_of_live decodeSql tw hNC (hFlushLive hNC hP0)
+    rcases v9_refinement_core_step_simulates_kernel_ok tw.simCore _ hSimInv
+      (ConcreteCoreStep.prepareOriginalContinue tw.simCore id receipt dec nextRec nextHandoff hNC hSb hPrep hNextGet hNextCap) with
+      ⟨hCore', hSim⟩
+    rcases prepare_original_continue_contract_proof tw.simCore.coreWorld id receipt dec hPrep with
       ⟨oldRec, updated, _, _, _, hOldGet, _, _, _, _, _, hPut, hUpdPh, _, _, hUpdSnap, _, _, _, _, _⟩
-    have hOldEq := env_get_some_unique _ _ tw.core.sandboxId oldRec tw.core.record (by rwa [hSb] at hOldGet) hGetRec
-    have hNextEq := env_get_some_unique _ _ tw.core.sandboxId nextRec updated hNextGet
+    have hOldEq := env_get_some_unique _ _ tw.simCore.sandboxId oldRec tw.simCore.record (by rwa [hSb] at hOldGet) hGetRec
+    have hNextEq := env_get_some_unique _ _ tw.simCore.sandboxId nextRec updated hNextGet
       (store_get_put_same _ sandboxId_lawful_eq _ _ _ _ (by rwa [hSb] at hPut))
-    have hSnapEq : nextRec.durable_snapshot = tw.core.record.durable_snapshot := by
-      rw [hNextEq, hUpdSnap, hOldEq]
+    have hSnapEq : nextRec.durable_snapshot = tw.simCore.record.durable_snapshot := by rw [hNextEq, hUpdSnap, hOldEq]
     have hPhPausing : nextRec.phase = .Pausing := by rw [hNextEq, hUpdPh]
-    refine ⟨⟨hCore', hUnreaped, ?_, ?_, hRedRead, hRedDur, hLeaseAuth, hSqlAfter, fun _ => hDec, fun h => by rw [hNotCrash] at h; cases h⟩, ?_⟩
-    · intro rs hRs; rw [hSnapEq] at hRs; exact hSc1 rs hRs
-    · intro rs hPh _ _; rw [hPhPausing] at hPh; rcases hPh with h1 | h1 <;> cases h1
-    · rw [hAbsEq, tcbAbstractState_eq_abstractState (loadedExecuting := loadedExecuting) _ (by dsimp only; exact hUnreaped)]; exact hSim
+    refine ⟨env_flushed_inv_of_step hP0 hNC hCore' hDec hUnreaped
+        (fun rs hRs => hSc1 rs (hSnapEqB ▸ hSnapEq ▸ hRs))
+        (fun rs hPh _ _ => by dsimp only at hPh; rw [hPhPausing] at hPh; rcases hPh with h1 | h1 <;> cases h1)
+        (hDurEqB ▸ hRedRead) (hDurEqB ▸ hRedDur) hLeaseAuth hSqlAfter,
+      env_sim_lift hUnreaped hUnreaped hDwEq
+        (durableConcreteWorld_eq_simCore_of_live decodeSql _ hNC hDec) hSim⟩
 
-  | publishOriginalContinued id dec nextRec sqlAfter hNotCrash hSb hPub hLed hNextGet hSql hDec =>
+  | publishOriginalContinued id dec nextRec sqlAfter hNC hP0 hSb hPub hLed hNextGet hSql hDec =>
     have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
-    have hCoreStep := ConcreteCoreStep.publishOriginalContinued tw.core id dec nextRec
-      hNotCrash hSb hPub hLed hNextGet
-    rcases v9_refinement_core_step_simulates_kernel_ok tw.core _ hCoreInv hCoreStep with ⟨hCore', hSim⟩
-    rcases publish_original_continued_contract_proof tw.core.coreWorld id dec hPub with
+    have hDwEq := durableConcreteWorld_eq_simCore_of_live decodeSql tw hNC (hFlushLive hNC hP0)
+    rcases v9_refinement_core_step_simulates_kernel_ok tw.simCore _ hSimInv
+      (ConcreteCoreStep.publishOriginalContinued tw.simCore id dec nextRec hNC hSb hPub hLed hNextGet) with
+      ⟨hCore', hSim⟩
+    rcases publish_original_continued_contract_proof tw.simCore.coreWorld id dec hPub with
       ⟨oldRec, updated, _, _, hOldGet, _, _, _, _, hPut, hUpdPh, _, _, hUpdSnap, _, _, _⟩
-    have hOldEq := env_get_some_unique _ _ tw.core.sandboxId oldRec tw.core.record (by rwa [hSb] at hOldGet) hGetRec
-    have hNextEq := env_get_some_unique _ _ tw.core.sandboxId nextRec updated hNextGet
+    have hOldEq := env_get_some_unique _ _ tw.simCore.sandboxId oldRec tw.simCore.record (by rwa [hSb] at hOldGet) hGetRec
+    have hNextEq := env_get_some_unique _ _ tw.simCore.sandboxId nextRec updated hNextGet
       (store_get_put_same _ sandboxId_lawful_eq _ _ _ _ (by rwa [hSb] at hPut))
-    have hSnapEq : nextRec.durable_snapshot = tw.core.record.durable_snapshot := by
-      rw [hNextEq, hUpdSnap, hOldEq]
+    have hSnapEq : nextRec.durable_snapshot = tw.simCore.record.durable_snapshot := by rw [hNextEq, hUpdSnap, hOldEq]
     have hPhRun : nextRec.phase = .Running := by rw [hNextEq, hUpdPh]
-    refine ⟨⟨hCore', hUnreaped, ?_, ?_, hRedRead, hRedDur, hLeaseAuth, hSqlAfter, fun _ => hDec, fun h => by rw [hNotCrash] at h; cases h⟩, ?_⟩
-    · intro rs hRs; rw [hSnapEq] at hRs; exact hSc1 rs hRs
-    · intro rs hPh _ _; rw [hPhRun] at hPh; rcases hPh with h1 | h1 <;> cases h1
-    · rw [hAbsEq, tcbAbstractState_eq_abstractState (loadedExecuting := loadedExecuting) _ (by dsimp only; exact hUnreaped)]; exact hSim
+    refine ⟨env_flushed_inv_of_step hP0 hNC hCore' hDec hUnreaped
+        (fun rs hRs => hSc1 rs (hSnapEqB ▸ hSnapEq ▸ hRs))
+        (fun rs hPh _ _ => by dsimp only at hPh; rw [hPhRun] at hPh; rcases hPh with h1 | h1 <;> cases h1)
+        (hDurEqB ▸ hRedRead) (hDurEqB ▸ hRedDur) hLeaseAuth hSqlAfter,
+      env_sim_lift hUnreaped hUnreaped hDwEq
+        (durableConcreteWorld_eq_simCore_of_live decodeSql _ hNC hDec) hSim⟩
 
   | publishPaused vm source dec nextRec nextHandoff watchesOk branchesOk hostOk ctxOk branchesStillOk
       leaseSc opId svcPlan facts ps pm psd acc nowMs redisAfter nextVer writerId sqlAfter
-      hNotCrash hCurVm hCommitStart hDrain hPub hNextGet hNextCap hRow hLife
+      hNC hP0 hCurVm hCommitStart hDrain hPub hNextGet hNextCap hRow hLife
       hCap hSeal hCas hReadAfter hRedis hLease hSql hDec =>
-    have hNextVer : nextVer = tw.core.centerVersion + 1 :=
-      RedisCasAtomicContract.version_guard tw.redisState tw.core.centerVersion nextVer redisAfter hCas
+    have hDwEq := durableConcreteWorld_eq_simCore_of_live decodeSql tw hNC (hFlushLive hNC hP0)
+    have hNextVer : nextVer = tw.simCore.centerVersion + 1 :=
+      RedisCasAtomicContract.version_guard tw.redisState tw.simCore.centerVersion nextVer redisAfter hCas
     have hDurNext : redisDurable nextVer :=
       @RedisDurabilityContract.committed_survives_restart redisCommitted redisDurable _ nextVer hRedis
     have hWrEq : writerId = tw.authorizedWriter :=
       WriterLeaseFlockContract.single_writer writerId tw.authorizedWriter hLease hLeaseAuth
-    have hSqlAfter : sqlitePersisted sqlAfter :=
-      SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
-    have hVerEq : tw.core.centerVersion = tw.core.durableVersion :=
-      (hCoreInv.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 hNotCrash).2
-    have hPubEq := (handle_publication_contract_proof.2.1 tw.core.coreWorld tw.core.sandboxId source).symm.trans hPub
-    rcases handle_publish_paused_contract_ok.1.2 tw.core.coreWorld tw.core.sandboxId source dec hPubEq with
+    have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
+    have hVerEq : tw.simCore.centerVersion = tw.simCore.durableVersion :=
+      (hSimInv.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 hNC).2
+    have hPubEq := (handle_publication_contract_proof.2.1 tw.simCore.coreWorld tw.simCore.sandboxId source).symm.trans hPub
+    rcases handle_publish_paused_contract_ok.1.2 tw.simCore.coreWorld tw.simCore.sandboxId source dec hPubEq with
       ⟨oldRec, _, vmId, _, _, _, _, updated, _, hOldGet, _, _, _, _, _, _, hOldCurVm,
        _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hUpdSnap, _, _, _, _, _, hPut⟩
-    have hOldEq := env_get_some_unique _ tw.core.coreWorld.sandboxes tw.core.sandboxId oldRec tw.core.record
-      hOldGet hGetRec
+    have hOldEq := env_get_some_unique _ _ tw.simCore.sandboxId oldRec tw.simCore.record hOldGet hGetRec
     have hVmEq : vmId = vm := Option.some.inj (hOldCurVm.symm.trans (hOldEq ▸ hCurVm))
     subst hVmEq
     have hCapPos : source.snapshot.val > 0 :=
-      Sc1FreezeCaptureContract.single_quiesced_cut vmId.val source.snapshot.val tw.core.dataDigest hCap
-    have hNextEq := env_get_some_unique _ dec.next.sandboxes tw.core.sandboxId nextRec updated hNextGet
+      Sc1FreezeCaptureContract.single_quiesced_cut vmId.val source.snapshot.val tw.simCore.dataDigest hCap
+    have hNextEq := env_get_some_unique _ _ tw.simCore.sandboxId nextRec updated hNextGet
       (store_get_put_same _ sandboxId_lawful_eq _ _ _ _ hPut)
     have hNextSnap : nextRec.durable_snapshot = some source := by rw [hNextEq, hUpdSnap]
-    have hCoreStep := ConcreteCoreStep.publishPaused tw.core source dec nextRec nextHandoff
-      watchesOk branchesOk hostOk ctxOk branchesStillOk leaseSc opId svcPlan facts ps pm psd acc nowMs
-      hNotCrash hCommitStart hDrain hPub hNextGet hNextCap hRow hLife
-    rcases v9_refinement_core_step_simulates_kernel_ok tw.core _ hCoreInv hCoreStep with ⟨hCore', hSim⟩
+    rcases v9_refinement_core_step_simulates_kernel_ok tw.simCore _ hSimInv
+      (ConcreteCoreStep.publishPaused tw.simCore source dec nextRec nextHandoff
+        watchesOk branchesOk hostOk ctxOk branchesStillOk leaseSc opId svcPlan facts ps pm psd acc nowMs
+        hNC hCommitStart hDrain hPub hNextGet hNextCap hRow hLife) with ⟨hCore', hSim⟩
     have hCoreEq :
-        { tw.core with
+        { tw.simCore with
           coreWorld := dec.next
           record := nextRec
           handoff := nextHandoff
-          claim := { tw.core.claim with activation := none, material_use := true }
+          claim := { tw.simCore.claim with activation := none, material_use := true }
           routesDropped := watchesOk
           materialPhase := .Held
-          openPins := tw.core.openPins + 1
+          openPins := tw.simCore.openPins + 1
           successorAdopted := false
           sessionPhase := .Unloaded
           centerVersion := if writerId = tw.authorizedWriter then nextVer else 0
           durableVersion := if writerId = tw.authorizedWriter then nextVer else 0
           unloadedEndAtMs := facts.end_at_ms
-          sealedDigest := some tw.core.dataDigest } =
-        { tw.core with
+          sealedDigest := some tw.simCore.dataDigest } =
+        { tw.simCore with
           coreWorld := dec.next
           record := nextRec
           handoff := nextHandoff
-          claim := { tw.core.claim with activation := none, material_use := true }
+          claim := { tw.simCore.claim with activation := none, material_use := true }
           routesDropped := watchesOk
           materialPhase := .Held
-          openPins := tw.core.openPins + 1
+          openPins := tw.simCore.openPins + 1
           successorAdopted := false
           sessionPhase := .Unloaded
-          centerVersion := tw.core.centerVersion + 1
-          durableVersion := tw.core.durableVersion + 1
+          centerVersion := tw.simCore.centerVersion + 1
+          durableVersion := tw.simCore.durableVersion + 1
           unloadedEndAtMs := facts.end_at_ms
-          sealedDigest := some tw.core.dataDigest } := by
+          sealedDigest := some tw.simCore.dataDigest } := by
       simp [hWrEq, hNextVer, hVerEq]
-    refine ⟨⟨by rw [hCoreEq]; exact hCore', hUnreaped, ?_, ?_, ?_, ?_, hLeaseAuth, hSqlAfter, fun _ => hDec, fun h => by rw [hNotCrash] at h; cases h⟩, ?_⟩
-    · intro rs hRs; rw [hNextSnap] at hRs; cases hRs; exact hCapPos
-    · intro rs _ hRs _; rw [hNextSnap] at hRs; cases hRs; exact hSeal
-    · dsimp only; simp only [hWrEq, ↓reduceIte]; exact hReadAfter
-    · intro _; dsimp only; simp only [hWrEq, ↓reduceIte]; exact hDurNext
-    · rw [hAbsEq, tcbAbstractState_eq_abstractState (loadedExecuting := loadedExecuting) _ (by dsimp only; exact hUnreaped), hCoreEq]; exact hSim
+    refine ⟨env_flushed_inv_of_step hP0 hNC (by rw [hCoreEq]; exact hCore') hDec hUnreaped
+        (fun rs hRs => by dsimp only at hRs; rw [hNextSnap] at hRs; cases hRs; exact hCapPos)
+        (fun rs _ hRs _ => by dsimp only at hRs; rw [hNextSnap] at hRs; cases hRs; exact hSeal)
+        (by dsimp only; simp only [hWrEq, ↓reduceIte]; exact hReadAfter)
+        (fun _ => by dsimp only; simp only [hWrEq, ↓reduceIte]; exact hDurNext)
+        hLeaseAuth hSqlAfter,
+      env_sim_lift hUnreaped hUnreaped hDwEq
+        (durableConcreteWorld_eq_simCore_of_live decodeSql _ hNC hDec)
+        (by rwa [hCoreEq])⟩
 
-  | publishRunning dec nextRec sqlAfter hNotCrash hPub hNextGet hSql hDec =>
-    have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
-    have hCoreStep := ConcreteCoreStep.publishRunning tw.core dec nextRec hNotCrash hPub hNextGet
-    rcases v9_refinement_core_step_simulates_kernel_ok tw.core _ hCoreInv hCoreStep with ⟨hCore', hSim⟩
-    have hPubEq := (handle_publication_contract_proof.1 tw.core.coreWorld tw.core.sandboxId).symm.trans hPub
-    have hSnapEq := env_handle_publish_running_preserves_snap tw.core.coreWorld tw.core.sandboxId dec hPubEq
-      tw.core.record nextRec hGetRec hNextGet
-    have hPhRun : nextRec.phase = .Running := by
-      rcases handle_publish_running_contract_ok.1.2 tw.core.coreWorld tw.core.sandboxId dec hPubEq with
-        ⟨_, _, _, _, _, _, _, updated, _,
-         _, _, _, _, _, _, _,
-         _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _,
-         hUpdPh, _, _, _, _, _, _, hPut, _⟩
-      rw [env_get_some_unique _ dec.next.sandboxes tw.core.sandboxId nextRec updated hNextGet
-        (store_get_put_same _ sandboxId_lawful_eq _ _ _ _ hPut), hUpdPh]
-    refine ⟨⟨hCore', hUnreaped, ?_, ?_, hRedRead, hRedDur, hLeaseAuth, hSqlAfter, fun _ => hDec, fun h => by rw [hNotCrash] at h; cases h⟩, ?_⟩
-    · intro rs hRs; rw [hSnapEq] at hRs; exact hSc1 rs hRs
-    · intro rs hPh _ _; rw [hPhRun] at hPh; rcases hPh with h1 | h1 <;> cases h1
-    · rw [hAbsEq, tcbAbstractState_eq_abstractState (loadedExecuting := loadedExecuting) _ (by dsimp only; exact hUnreaped)]; exact hSim
-
-  | publishDestroyed dec nextRec sqlAfter hNotCrash hPub hNextGet hSql hDec =>
-    have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
-    have hCoreStep := ConcreteCoreStep.publishDestroyed tw.core dec nextRec hNotCrash hPub hNextGet
-    rcases v9_refinement_core_step_simulates_kernel_ok tw.core _ hCoreInv hCoreStep with ⟨hCore', hSim⟩
-    have hPubEq := (handle_publication_contract_proof.2.2.1 tw.core.coreWorld tw.core.sandboxId).symm.trans hPub
-    have hSnapEq := env_handle_publish_destroyed_preserves_snap tw.core.coreWorld tw.core.sandboxId dec hPubEq
-      tw.core.record nextRec hGetRec hNextGet
-    have hPhDes : nextRec.phase = .Destroyed := by
-      rcases handle_publish_destroyed_contract_ok.1.2 tw.core.coreWorld tw.core.sandboxId dec hPubEq with
-        ⟨_, _, _, updated, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hUpdPh, _, _, _, _, _, _, _, hPut⟩
-      rw [env_get_some_unique _ dec.next.sandboxes tw.core.sandboxId nextRec updated hNextGet
-        (store_get_put_same _ sandboxId_lawful_eq _ _ _ _ hPut), hUpdPh]
-    refine ⟨⟨hCore', hUnreaped, ?_, ?_, hRedRead, hRedDur, hLeaseAuth, hSqlAfter, fun _ => hDec, fun h => by rw [hNotCrash] at h; cases h⟩, ?_⟩
-    · intro rs hRs; rw [hSnapEq] at hRs; exact hSc1 rs hRs
-    · intro rs hPh _ _; rw [hPhDes] at hPh; rcases hPh with h1 | h1 <;> cases h1
-    · rw [hAbsEq, tcbAbstractState_eq_abstractState (loadedExecuting := loadedExecuting) _ (by dsimp only; exact hUnreaped)]; exact hSim
-
-  | publishFailure fk dec nextRec sqlAfter hNotCrash hPub hNextGet hSql hDec =>
-    have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
-    have hCoreStep := ConcreteCoreStep.publishFailure tw.core fk dec nextRec hNotCrash hPub hNextGet
-    rcases v9_refinement_core_step_simulates_kernel_ok tw.core _ hCoreInv hCoreStep with ⟨hCore', hSim⟩
-    have hPubEq := (handle_publication_contract_proof.2.2.2.1 tw.core.coreWorld tw.core.sandboxId fk).symm.trans hPub
-    have hSnapEq := env_handle_publish_failure_preserves_snap tw.core.coreWorld tw.core.sandboxId fk dec hPubEq
-      tw.core.record nextRec hGetRec hNextGet
-    have hPhDes : nextRec.phase = .Destroyed := by
-      rcases handle_publish_failure_contract_ok.1.2 tw.core.coreWorld tw.core.sandboxId fk dec hPubEq with
-        ⟨_, _, _, _, updated, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hUpdPh, _, _, _, _, _, _, _, hPut⟩
-      rw [env_get_some_unique _ dec.next.sandboxes tw.core.sandboxId nextRec updated hNextGet
-        (store_get_put_same _ sandboxId_lawful_eq _ _ _ _ hPut), hUpdPh]
-    refine ⟨⟨hCore', hUnreaped, ?_, ?_, hRedRead, hRedDur, hLeaseAuth, hSqlAfter, fun _ => hDec, fun h => by rw [hNotCrash] at h; cases h⟩, ?_⟩
-    · intro rs hRs; rw [hSnapEq] at hRs; exact hSc1 rs hRs
-    · intro rs hPh _ _; rw [hPhDes] at hPh; rcases hPh with h1 | h1 <;> cases h1
-    · rw [hAbsEq, tcbAbstractState_eq_abstractState (loadedExecuting := loadedExecuting) _ (by dsimp only; exact hUnreaped)]; exact hSim
-
-  | adoptSuccessor hNotCrash hPhase =>
-    have hCoreStep := ConcreteCoreStep.adoptSuccessor tw.core hNotCrash hPhase
-    rcases v9_refinement_core_step_simulates_kernel_ok tw.core _ hCoreInv hCoreStep with ⟨hCore', hSim⟩
-    refine ⟨⟨hCore', hUnreaped, hSc1, hSc2, hRedRead, hRedDur, hLeaseAuth, hSqlPers, hSqlLive, hSqlCrash⟩, ?_⟩
-    rw [hAbsEq, tcbAbstractState_eq_abstractState (loadedExecuting := loadedExecuting) _ (by dsimp only; exact hUnreaped)]; exact hSim
-
-  | releasePin n hNotCrash hPins =>
-    have hCoreStep := ConcreteCoreStep.releasePin tw.core n hNotCrash hPins
-    rcases v9_refinement_core_step_simulates_kernel_ok tw.core _ hCoreInv hCoreStep with ⟨hCore', hSim⟩
-    refine ⟨⟨hCore', hUnreaped, hSc1, hSc2, hRedRead, hRedDur, hLeaseAuth, hSqlPers, hSqlLive, hSqlCrash⟩, ?_⟩
-    rw [hAbsEq, tcbAbstractState_eq_abstractState (loadedExecuting := loadedExecuting) _ (by dsimp only; exact hUnreaped)]; exact hSim
-
-  | retireSettleMaterial facts restored writerAndCleanupClosed pinsClosed
-      hNotCrash hRetCond hDel =>
-    have hPinsClosed : pinsClosed = true :=
-      Sc5SafeDeletionContract.no_live_readers_on_delete
-        (match tw.core.record.durable_snapshot with | some rs => rs.snapshot.val | none => 0)
-        pinsClosed hDel
-    have hRet := hRetCond hPinsClosed
-    have hCoreStep := ConcreteCoreStep.retireSettleMaterial tw.core facts restored
-      writerAndCleanupClosed hNotCrash hRet
-    rcases v9_refinement_core_step_simulates_kernel_ok tw.core _ hCoreInv hCoreStep with ⟨hCore', hSim⟩
-    refine ⟨⟨hCore', hUnreaped, hSc1, hSc2, hRedRead, hRedDur, hLeaseAuth, hSqlPers, hSqlLive, hSqlCrash⟩, ?_⟩
-    rw [hAbsEq, tcbAbstractState_eq_abstractState (loadedExecuting := loadedExecuting) _ (by dsimp only; exact hUnreaped)]; exact hSim
-
-  | crash dec hNotCrash hRt =>
-    rcases (handle_runtime_contract_proof.1 tw.core.coreWorld dec).mp hRt with ⟨_, _, hNextEq⟩
-    have hCoreStep := ConcreteCoreStep.crash tw.core dec hNotCrash hRt
-    rcases v9_refinement_core_step_simulates_kernel_ok tw.core _ hCoreInv hCoreStep with ⟨hCore', hSim⟩
-    have hCrashDecode : { decodeSql tw.durableSqlWorld with controller_up := false } = dec.next := by
-      rw [hSqlLive hNotCrash, hNextEq]
-    refine ⟨⟨hCore', hUnreaped, hSc1, hSc2, hRedRead, hRedDur, hLeaseAuth, hSqlPers,
-      (fun h => by cases h), (fun _ => hCrashDecode)⟩, ?_⟩
-    rw [hAbsEq, tcbAbstractState_eq_abstractState (loadedExecuting := loadedExecuting) _ (by dsimp only; exact hUnreaped)]; exact hSim
-
-  | recover dec restoredVer reconnected readOk reaffirmed recAction sqlAfter
-      hCrash hRt hRec hPromRec hDurRestore hZero hSql hDec =>
-    have hSqlAfter : sqlitePersisted sqlAfter :=
-      SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
-    have hReloadEq : { decodeSql tw.durableSqlWorld with controller_up := false } =
-        tw.core.coreWorld := hSqlCrash hCrash
-    rw [hReloadEq] at hRt
-    have hVerRestore : restoredVer = tw.core.durableVersion := by
-      by_cases hPos : tw.core.durableVersion > 0
-      · exact (hDurRestore (hRedDur hPos)).trans hRedRead
-      · have hZ : tw.core.durableVersion = 0 := Nat.eq_zero_of_not_pos hPos
-        rw [hZero hZ, hZ]
-    have hCoreStep := ConcreteCoreStep.recover tw.core dec reconnected readOk reaffirmed recAction
-      hCrash hRt hRec hPromRec
-    rcases v9_refinement_core_step_simulates_kernel_ok tw.core _ hCoreInv hCoreStep with ⟨hCore', hSim⟩
-    have hCoreEq :
-        { tw.core with
-          coreWorld := dec.next
-          crashed := false
-          centerFenced := !reaffirmed
-          centerVersion := restoredVer
-          routesDropped := match tw.core.record.phase with | .Paused => true | _ => false } =
-        { tw.core with
-          coreWorld := dec.next
-          crashed := false
-          centerFenced := !reaffirmed
-          centerVersion := tw.core.durableVersion
-          routesDropped := match tw.core.record.phase with | .Paused => true | _ => false } := by
-      simp [hVerRestore]
-    refine ⟨⟨by rw [hCoreEq]; exact hCore', hUnreaped, hSc1, hSc2, hRedRead, hRedDur, hLeaseAuth,
-      hSqlAfter, (fun _ => hDec), (fun h => by cases h)⟩, ?_⟩
-    rw [hAbsEq, tcbAbstractState_eq_abstractState (loadedExecuting := loadedExecuting) _ (by dsimp only; exact hUnreaped), hCoreEq]; exact hSim
-
-  | promotePinWinner branchId snapId nextProm hNotCrash hNoPausing hNoRev hNoDes hIdle hPin =>
-    have hCoreStep := ConcreteCoreStep.promotePinWinner tw.core branchId snapId nextProm
-      hNotCrash hNoPausing hNoRev hNoDes hIdle hPin
-    rcases v9_refinement_core_step_simulates_kernel_ok tw.core _ hCoreInv hCoreStep with ⟨hCore', hSim⟩
-    refine ⟨⟨hCore', hUnreaped, hSc1, hSc2, hRedRead, hRedDur, hLeaseAuth, hSqlPers, hSqlLive, hSqlCrash⟩, ?_⟩
-    rw [hAbsEq, tcbAbstractState_eq_abstractState (loadedExecuting := loadedExecuting) _ (by dsimp only; exact hUnreaped)]; exact hSim
-
-  | promoteApplyMode1 nextProm hNotCrash hNoPausing hNoRev hNoDes hWp hApp =>
-    have hCoreStep := ConcreteCoreStep.promoteApplyMode1 tw.core nextProm
-      hNotCrash hNoPausing hNoRev hNoDes hWp hApp
-    rcases v9_refinement_core_step_simulates_kernel_ok tw.core _ hCoreInv hCoreStep with ⟨hCore', hSim⟩
-    refine ⟨⟨hCore', hUnreaped, hSc1, hSc2, hRedRead, hRedDur, hLeaseAuth, hSqlPers, hSqlLive, hSqlCrash⟩, ?_⟩
-    rw [hAbsEq, tcbAbstractState_eq_abstractState (loadedExecuting := loadedExecuting) _ (by dsimp only; exact hUnreaped)]; exact hSim
-
-  | promoteCommitMode1 mode1Ver nextProm redisAfter nextVer writerId sqlAfter
-      hNotCrash hNoPausing hNoRev hNoDes hApplying hCommitStart hCom
-      hCas hReadAfter hRedis hLease hSql hDec =>
-    have hNextVer : nextVer = tw.core.centerVersion + 1 :=
-      RedisCasAtomicContract.version_guard tw.redisState tw.core.centerVersion nextVer redisAfter hCas
+  | publishPausedFastCommit vm source dec nextRec nextHandoff watchesOk branchesOk hostOk ctxOk branchesStillOk
+      leaseSc opId svcPlan captureCompleted hasMaterialBytes stopVmSucceeded lifetimeMatches withinDeadline
+      facts ps pm psd acc nowMs redisAfter nextVer writerId sqlAfter
+      hNC hP0 hCurVm hCommitStart hDrain hPub hNextGet hNextCap hFast hLife
+      hCap hSeal hCas hReadAfter hRedis hLease hSql hDec =>
+    have hDwEq := durableConcreteWorld_eq_simCore_of_live decodeSql tw hNC (hFlushLive hNC hP0)
+    have hNextVer : nextVer = tw.simCore.centerVersion + 1 :=
+      RedisCasAtomicContract.version_guard tw.redisState tw.simCore.centerVersion nextVer redisAfter hCas
     have hDurNext : redisDurable nextVer :=
       @RedisDurabilityContract.committed_survives_restart redisCommitted redisDurable _ nextVer hRedis
     have hWrEq : writerId = tw.authorizedWriter :=
       WriterLeaseFlockContract.single_writer writerId tw.authorizedWriter hLease hLeaseAuth
-    have hSqlAfter : sqlitePersisted sqlAfter :=
-      SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
-    have hVerEq : tw.core.centerVersion = tw.core.durableVersion :=
-      (hCoreInv.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 hNotCrash).2
-    have hCoreStep := ConcreteCoreStep.promoteCommitMode1 tw.core mode1Ver nextProm
-      hNotCrash hNoPausing hNoRev hNoDes hApplying hCommitStart hCom
-    rcases v9_refinement_core_step_simulates_kernel_ok tw.core _ hCoreInv hCoreStep with ⟨hCore', hSim⟩
+    have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
+    have hVerEq : tw.simCore.centerVersion = tw.simCore.durableVersion :=
+      (hSimInv.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 hNC).2
+    have hPubEq := (handle_publication_contract_proof.2.1 tw.simCore.coreWorld tw.simCore.sandboxId source).symm.trans hPub
+    rcases handle_publish_paused_contract_ok.1.2 tw.simCore.coreWorld tw.simCore.sandboxId source dec hPubEq with
+      ⟨oldRec, _, vmId, _, _, _, _, updated, _, hOldGet, _, _, _, _, _, _, hOldCurVm,
+       _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hUpdSnap, _, _, _, _, _, hPut⟩
+    have hOldEq := env_get_some_unique _ _ tw.simCore.sandboxId oldRec tw.simCore.record hOldGet hGetRec
+    have hVmEq : vmId = vm := Option.some.inj (hOldCurVm.symm.trans (hOldEq ▸ hCurVm))
+    subst hVmEq
+    have hCapPos : source.snapshot.val > 0 :=
+      Sc1FreezeCaptureContract.single_quiesced_cut vmId.val source.snapshot.val tw.simCore.dataDigest hCap
+    have hNextEq := env_get_some_unique _ _ tw.simCore.sandboxId nextRec updated hNextGet
+      (store_get_put_same _ sandboxId_lawful_eq _ _ _ _ hPut)
+    have hNextSnap : nextRec.durable_snapshot = some source := by rw [hNextEq, hUpdSnap]
+    rcases v9_refinement_core_step_simulates_kernel_ok tw.simCore _ hSimInv
+      (ConcreteCoreStep.publishPausedFastCommit tw.simCore source dec nextRec nextHandoff
+        watchesOk branchesOk hostOk ctxOk branchesStillOk leaseSc opId svcPlan
+        captureCompleted hasMaterialBytes stopVmSucceeded lifetimeMatches withinDeadline
+        facts ps pm psd acc nowMs
+        hNC hCommitStart hDrain hPub hNextGet hNextCap hFast hLife) with ⟨hCore', hSim⟩
     have hCoreEq :
-        { tw.core with
+        { tw.simCore with
+          coreWorld := dec.next
+          record := nextRec
+          handoff := nextHandoff
+          claim := { tw.simCore.claim with activation := none, material_use := true }
+          routesDropped := watchesOk
+          materialPhase := .Held
+          openPins := tw.simCore.openPins + 1
+          successorAdopted := false
+          sessionPhase := .Unloaded
+          centerVersion := if writerId = tw.authorizedWriter then nextVer else 0
+          durableVersion := if writerId = tw.authorizedWriter then nextVer else 0
+          unloadedEndAtMs := facts.end_at_ms
+          sealedDigest := some tw.simCore.dataDigest } =
+        { tw.simCore with
+          coreWorld := dec.next
+          record := nextRec
+          handoff := nextHandoff
+          claim := { tw.simCore.claim with activation := none, material_use := true }
+          routesDropped := watchesOk
+          materialPhase := .Held
+          openPins := tw.simCore.openPins + 1
+          successorAdopted := false
+          sessionPhase := .Unloaded
+          centerVersion := tw.simCore.centerVersion + 1
+          durableVersion := tw.simCore.durableVersion + 1
+          unloadedEndAtMs := facts.end_at_ms
+          sealedDigest := some tw.simCore.dataDigest } := by
+      simp [hWrEq, hNextVer, hVerEq]
+    refine ⟨env_flushed_inv_of_step hP0 hNC (by rw [hCoreEq]; exact hCore') hDec hUnreaped
+        (fun rs hRs => by dsimp only at hRs; rw [hNextSnap] at hRs; cases hRs; exact hCapPos)
+        (fun rs _ hRs _ => by dsimp only at hRs; rw [hNextSnap] at hRs; cases hRs; exact hSeal)
+        (by dsimp only; simp only [hWrEq, ↓reduceIte]; exact hReadAfter)
+        (fun _ => by dsimp only; simp only [hWrEq, ↓reduceIte]; exact hDurNext)
+        hLeaseAuth hSqlAfter,
+      env_sim_lift hUnreaped hUnreaped hDwEq
+        (durableConcreteWorld_eq_simCore_of_live decodeSql _ hNC hDec)
+        (by rwa [hCoreEq])⟩
+
+  | reclaimPausedCleanupVm id gen vm stored dec sqlAfter hNC hP0 hP hCmd hGet hSb hNR hWork hSql hDec =>
+    have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
+    have hDwEq := durableConcreteWorld_eq_simCore_of_live decodeSql tw hNC (hFlushLive hNC hP0)
+    rcases v9_refinement_core_step_simulates_kernel_ok tw.simCore _ hSimInv
+      (ConcreteCoreStep.reclaimPausedCleanupVm tw.simCore id gen vm stored dec hNC hP hCmd hGet hSb hNR hWork) with
+      ⟨hCore', hSim⟩
+    refine ⟨env_flushed_inv_of_step hP0 hNC hCore' hDec hUnreaped
+        (hSnapEqB ▸ hSc1)
+        (fun rs hPh hRs hDig => hDataEqB ▸ hSc2 rs (hPhaseEqB ▸ hPh) (hSnapEqB ▸ hRs)
+          (by rw [← hSealEqB, ← hDataEqB]; exact hDig))
+        (hDurEqB ▸ hRedRead) (hDurEqB ▸ hRedDur) hLeaseAuth hSqlAfter,
+      env_sim_lift hUnreaped hUnreaped hDwEq
+        (durableConcreteWorld_eq_simCore_of_live decodeSql _ hNC hDec) hSim⟩
+
+  | reclaimPausedCleanupSlot id gen slot stored dec sqlAfter hNC hP0 hP hCmd hGet hSb hNR hWork hSql hDec =>
+    have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
+    have hDwEq := durableConcreteWorld_eq_simCore_of_live decodeSql tw hNC (hFlushLive hNC hP0)
+    rcases v9_refinement_core_step_simulates_kernel_ok tw.simCore _ hSimInv
+      (ConcreteCoreStep.reclaimPausedCleanupSlot tw.simCore id gen slot stored dec hNC hP hCmd hGet hSb hNR hWork) with
+      ⟨hCore', hSim⟩
+    refine ⟨env_flushed_inv_of_step hP0 hNC hCore' hDec hUnreaped
+        (hSnapEqB ▸ hSc1)
+        (fun rs hPh hRs hDig => hDataEqB ▸ hSc2 rs (hPhaseEqB ▸ hPh) (hSnapEqB ▸ hRs)
+          (by rw [← hSealEqB, ← hDataEqB]; exact hDig))
+        (hDurEqB ▸ hRedRead) (hDurEqB ▸ hRedDur) hLeaseAuth hSqlAfter,
+      env_sim_lift hUnreaped hUnreaped hDwEq
+        (durableConcreteWorld_eq_simCore_of_live decodeSql _ hNC hDec) hSim⟩
+
+  | reclaimPausedBeginHostSlotRelease pos prior nextSlot sqlAfter hNC hP0 hP hSlot hPh hRed hSql hDec =>
+    have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
+    have hDwEq := durableConcreteWorld_eq_simCore_of_live decodeSql tw hNC (hFlushLive hNC hP0)
+    rcases v9_refinement_core_step_simulates_kernel_ok tw.simCore _ hSimInv
+      (ConcreteCoreStep.reclaimPausedBeginHostSlotRelease tw.simCore pos prior nextSlot hNC hP hSlot hPh hRed) with
+      ⟨hCore', hSim⟩
+    refine ⟨env_flushed_inv_of_step hP0 hNC hCore' hDec hUnreaped
+        (hSnapEqB ▸ hSc1)
+        (fun rs hPh' hRs hDig => hDataEqB ▸ hSc2 rs (hPhaseEqB ▸ hPh') (hSnapEqB ▸ hRs)
+          (by rw [← hSealEqB, ← hDataEqB]; exact hDig))
+        (hDurEqB ▸ hRedRead) (hDurEqB ▸ hRedDur) hLeaseAuth hSqlAfter,
+      env_sim_lift hUnreaped hUnreaped hDwEq
+        (durableConcreteWorld_eq_simCore_of_live decodeSql _ hNC hDec) hSim⟩
+
+  | reclaimPausedConfirmHostSlotRelease pos prior nextSlot sqlAfter hNC hP0 hP hSlot hPh hRed hSql hDec =>
+    have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
+    have hDwEq := durableConcreteWorld_eq_simCore_of_live decodeSql tw hNC (hFlushLive hNC hP0)
+    rcases v9_refinement_core_step_simulates_kernel_ok tw.simCore _ hSimInv
+      (ConcreteCoreStep.reclaimPausedConfirmHostSlotRelease tw.simCore pos prior nextSlot hNC hP hSlot hPh hRed) with
+      ⟨hCore', hSim⟩
+    refine ⟨env_flushed_inv_of_step hP0 hNC hCore' hDec hUnreaped
+        (hSnapEqB ▸ hSc1)
+        (fun rs hPh' hRs hDig => hDataEqB ▸ hSc2 rs (hPhaseEqB ▸ hPh') (hSnapEqB ▸ hRs)
+          (by rw [← hSealEqB, ← hDataEqB]; exact hDig))
+        (hDurEqB ▸ hRedRead) (hDurEqB ▸ hRedDur) hLeaseAuth hSqlAfter,
+      env_sim_lift hUnreaped hUnreaped hDwEq
+        (durableConcreteWorld_eq_simCore_of_live decodeSql _ hNC hDec) hSim⟩
+
+  | publishRunning dec nextRec sqlAfter hNC hP0 hPub hNextGet hSql hDec =>
+    have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
+    have hDwEq := durableConcreteWorld_eq_simCore_of_live decodeSql tw hNC (hFlushLive hNC hP0)
+    rcases v9_refinement_core_step_simulates_kernel_ok tw.simCore _ hSimInv
+      (ConcreteCoreStep.publishRunning tw.simCore dec nextRec hNC hPub hNextGet) with ⟨hCore', hSim⟩
+    have hPubEq := (handle_publication_contract_proof.1 tw.simCore.coreWorld tw.simCore.sandboxId).symm.trans hPub
+    have hSnapEq := env_handle_publish_running_preserves_snap tw.simCore.coreWorld tw.simCore.sandboxId dec hPubEq
+      tw.simCore.record nextRec hGetRec hNextGet
+    have hPhRun : nextRec.phase = .Running := by
+      rcases handle_publish_running_contract_ok.1.2 tw.simCore.coreWorld tw.simCore.sandboxId dec hPubEq with
+        ⟨_, _, _, _, _, _, _, updated, _,
+         _, _, _, _, _, _, _,
+         _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _,
+         hUpdPh, _, _, _, _, _, _, hPut, _⟩
+      rw [env_get_some_unique _ _ tw.simCore.sandboxId nextRec updated hNextGet
+        (store_get_put_same _ sandboxId_lawful_eq _ _ _ _ hPut), hUpdPh]
+    refine ⟨env_flushed_inv_of_step hP0 hNC hCore' hDec hUnreaped
+        (fun rs hRs => hSc1 rs (hSnapEqB ▸ hSnapEq ▸ hRs))
+        (fun rs hPh _ _ => by dsimp only at hPh; rw [hPhRun] at hPh; rcases hPh with h1 | h1 <;> cases h1)
+        (hDurEqB ▸ hRedRead) (hDurEqB ▸ hRedDur) hLeaseAuth hSqlAfter,
+      env_sim_lift hUnreaped hUnreaped hDwEq
+        (durableConcreteWorld_eq_simCore_of_live decodeSql _ hNC hDec) hSim⟩
+
+  | publishDestroyed dec nextRec sqlAfter hNC hP0 hPub hNextGet hSql hDec =>
+    have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
+    have hDwEq := durableConcreteWorld_eq_simCore_of_live decodeSql tw hNC (hFlushLive hNC hP0)
+    rcases v9_refinement_core_step_simulates_kernel_ok tw.simCore _ hSimInv
+      (ConcreteCoreStep.publishDestroyed tw.simCore dec nextRec hNC hPub hNextGet) with ⟨hCore', hSim⟩
+    have hPubEq := (handle_publication_contract_proof.2.2.1 tw.simCore.coreWorld tw.simCore.sandboxId).symm.trans hPub
+    have hSnapEq := env_handle_publish_destroyed_preserves_snap tw.simCore.coreWorld tw.simCore.sandboxId dec hPubEq
+      tw.simCore.record nextRec hGetRec hNextGet
+    have hPhDes : nextRec.phase = .Destroyed := by
+      rcases handle_publish_destroyed_contract_ok.1.2 tw.simCore.coreWorld tw.simCore.sandboxId dec hPubEq with
+        ⟨_, _, _, updated, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hUpdPh, _, _, _, _, _, _, _, hPut⟩
+      rw [env_get_some_unique _ _ tw.simCore.sandboxId nextRec updated hNextGet
+        (store_get_put_same _ sandboxId_lawful_eq _ _ _ _ hPut), hUpdPh]
+    refine ⟨env_flushed_inv_of_step hP0 hNC hCore' hDec hUnreaped
+        (fun rs hRs => hSc1 rs (hSnapEqB ▸ hSnapEq ▸ hRs))
+        (fun rs hPh _ _ => by dsimp only at hPh; rw [hPhDes] at hPh; rcases hPh with h1 | h1 <;> cases h1)
+        (hDurEqB ▸ hRedRead) (hDurEqB ▸ hRedDur) hLeaseAuth hSqlAfter,
+      env_sim_lift hUnreaped hUnreaped hDwEq
+        (durableConcreteWorld_eq_simCore_of_live decodeSql _ hNC hDec) hSim⟩
+
+  | publishFailure fk dec nextRec sqlAfter hNC hP0 hPub hNextGet hSql hDec =>
+    have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
+    have hDwEq := durableConcreteWorld_eq_simCore_of_live decodeSql tw hNC (hFlushLive hNC hP0)
+    rcases v9_refinement_core_step_simulates_kernel_ok tw.simCore _ hSimInv
+      (ConcreteCoreStep.publishFailure tw.simCore fk dec nextRec hNC hPub hNextGet) with ⟨hCore', hSim⟩
+    have hPubEq := (handle_publication_contract_proof.2.2.2.1 tw.simCore.coreWorld tw.simCore.sandboxId fk).symm.trans hPub
+    have hSnapEq := env_handle_publish_failure_preserves_snap tw.simCore.coreWorld tw.simCore.sandboxId fk dec hPubEq
+      tw.simCore.record nextRec hGetRec hNextGet
+    have hPhDes : nextRec.phase = .Destroyed := by
+      rcases handle_publish_failure_contract_ok.1.2 tw.simCore.coreWorld tw.simCore.sandboxId fk dec hPubEq with
+        ⟨_, _, _, _, updated, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hUpdPh, _, _, _, _, _, _, _, hPut⟩
+      rw [env_get_some_unique _ _ tw.simCore.sandboxId nextRec updated hNextGet
+        (store_get_put_same _ sandboxId_lawful_eq _ _ _ _ hPut), hUpdPh]
+    refine ⟨env_flushed_inv_of_step hP0 hNC hCore' hDec hUnreaped
+        (fun rs hRs => hSc1 rs (hSnapEqB ▸ hSnapEq ▸ hRs))
+        (fun rs hPh _ _ => by dsimp only at hPh; rw [hPhDes] at hPh; rcases hPh with h1 | h1 <;> cases h1)
+        (hDurEqB ▸ hRedRead) (hDurEqB ▸ hRedDur) hLeaseAuth hSqlAfter,
+      env_sim_lift hUnreaped hUnreaped hDwEq
+        (durableConcreteWorld_eq_simCore_of_live decodeSql _ hNC hDec) hSim⟩
+
+  | adoptSuccessor sqlAfter hNC hP0 hPhase hSql hDec =>
+    have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
+    have hDwEq := durableConcreteWorld_eq_simCore_of_live decodeSql tw hNC (hFlushLive hNC hP0)
+    rcases v9_refinement_core_step_simulates_kernel_ok tw.simCore _ hSimInv
+      (ConcreteCoreStep.adoptSuccessor tw.simCore hNC hPhase) with ⟨hCore', hSim⟩
+    refine ⟨env_flushed_inv_of_step hP0 hNC hCore' hDec hUnreaped
+        (hSnapEqB ▸ hSc1)
+        (fun rs hPh hRs hDig => hDataEqB ▸ hSc2 rs (hPhaseEqB ▸ hPh) (hSnapEqB ▸ hRs)
+          (by rw [← hSealEqB, ← hDataEqB]; exact hDig))
+        (hDurEqB ▸ hRedRead) (hDurEqB ▸ hRedDur) hLeaseAuth hSqlAfter,
+      env_sim_lift hUnreaped hUnreaped hDwEq
+        (durableConcreteWorld_eq_simCore_of_live decodeSql _ hNC hDec) hSim⟩
+
+  | releasePin n sqlAfter hNC hP0 hPins hSql hDec =>
+    have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
+    have hDwEq := durableConcreteWorld_eq_simCore_of_live decodeSql tw hNC (hFlushLive hNC hP0)
+    rcases v9_refinement_core_step_simulates_kernel_ok tw.simCore _ hSimInv
+      (ConcreteCoreStep.releasePin tw.simCore n hNC hPins) with ⟨hCore', hSim⟩
+    refine ⟨env_flushed_inv_of_step hP0 hNC hCore' hDec hUnreaped
+        (hSnapEqB ▸ hSc1)
+        (fun rs hPh hRs hDig => hDataEqB ▸ hSc2 rs (hPhaseEqB ▸ hPh) (hSnapEqB ▸ hRs)
+          (by rw [← hSealEqB, ← hDataEqB]; exact hDig))
+        (hDurEqB ▸ hRedRead) (hDurEqB ▸ hRedDur) hLeaseAuth hSqlAfter,
+      env_sim_lift hUnreaped hUnreaped hDwEq
+        (durableConcreteWorld_eq_simCore_of_live decodeSql _ hNC hDec) hSim⟩
+
+  | retireSettleMaterial facts restored writerAndCleanupClosed pinsClosed sqlAfter
+      hNC hP0 hRetCond hDel hSql hDec =>
+    have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
+    have hDwEq := durableConcreteWorld_eq_simCore_of_live decodeSql tw hNC (hFlushLive hNC hP0)
+    have hPinsClosed : pinsClosed = true :=
+      Sc5SafeDeletionContract.no_live_readers_on_delete
+        (match tw.simCore.record.durable_snapshot with | some rs => rs.snapshot.val | none => 0)
+        pinsClosed hDel
+    rcases v9_refinement_core_step_simulates_kernel_ok tw.simCore _ hSimInv
+      (ConcreteCoreStep.retireSettleMaterial tw.simCore facts restored writerAndCleanupClosed
+        hNC (hRetCond hPinsClosed)) with ⟨hCore', hSim⟩
+    refine ⟨env_flushed_inv_of_step hP0 hNC hCore' hDec hUnreaped
+        (hSnapEqB ▸ hSc1)
+        (fun rs hPh hRs hDig => hDataEqB ▸ hSc2 rs (hPhaseEqB ▸ hPh) (hSnapEqB ▸ hRs)
+          (by rw [← hSealEqB, ← hDataEqB]; exact hDig))
+        (hDurEqB ▸ hRedRead) (hDurEqB ▸ hRedDur) hLeaseAuth hSqlAfter,
+      env_sim_lift hUnreaped hUnreaped hDwEq
+        (durableConcreteWorld_eq_simCore_of_live decodeSql _ hNC hDec) hSim⟩
+
+  | crash dec hNC hRt =>
+    have hDwLive : durableConcreteWorld decodeSql tw =
+        (decodeSql tw.durableSqlWorld).toConcreteWorld
+          false tw.simCore.centerFenced tw.simCore.centerVersion
+          tw.simCore.routesDropped := by
+      unfold durableConcreteWorld
+      simp only [hNC, Bool.false_eq_true, ↓reduceIte,
+        DurableControllerSnapshot.toConcreteWorld]
+    have hRtDw : Extracted.SandboxControllerCore.recovery_monitor.handle_runtime
+        (durableConcreteWorld decodeSql tw).coreWorld .Crash = ok (core.result.Result.Ok dec) := by
+      rw [hDwLive]; exact hRt
+    rcases (handle_runtime_contract_proof.1 (decodeSql tw.durableSqlWorld).coreWorld dec).mp hRt with
+      ⟨_, _, hNextEq⟩
+    have hCoreStep := ConcreteCoreStep.crash (durableConcreteWorld decodeSql tw) dec
+      (by rw [hDwLive]; rfl) hRtDw
+    rcases v9_refinement_core_step_simulates_kernel_ok (durableConcreteWorld decodeSql tw) _ hDwInv hCoreStep with
+      ⟨hCore', hSim⟩
+    have hAfterEq :
+        { (decodeSql tw.durableSqlWorld).toConcreteWorld true true 0 false with
+          coreWorld := dec.next } =
+        { durableConcreteWorld decodeSql tw with
+          coreWorld := dec.next
+          crashed := true
+          centerFenced := true
+          centerVersion := 0
+          routesDropped := false } := by
+      rw [hDwLive]; rfl
+    have hDwAfter : durableConcreteWorld decodeSql
+        { tw with
+          simCore :=
+            { (decodeSql tw.durableSqlWorld).toConcreteWorld true true 0 false with
+              coreWorld := dec.next }
+          pendingBatchCount := 0 } =
+        { (decodeSql tw.durableSqlWorld).toConcreteWorld true true 0 false with
+          coreWorld := dec.next } := by
+      unfold durableConcreteWorld
+      dsimp only
+      simp only [hNextEq]
+      rfl
+    refine ⟨?_, ?_⟩
+    · dsimp only [ConcreteTcbInv]
+      rw [hDwAfter, hAfterEq]
+      exact ⟨hCore', hCore', Relation.ReflTransGen.refl,
+        (fun h => by cases h), (fun _ _ => rfl),
+        (fun _ hv => hv),
+        rfl, rfl, rfl, rfl, rfl, rfl,
+        hUnreaped, hSc1, hSc2, hRedRead, hRedDur, hLeaseAuth, hSqlPers⟩
+    · rw [tcbAbstractState_eq_abstractState decodeSql tw hUnreaped,
+          tcbAbstractState_eq_abstractState decodeSql
+            { tw with
+              simCore :=
+                { (decodeSql tw.durableSqlWorld).toConcreteWorld true true 0 false with
+                  coreWorld := dec.next }
+              pendingBatchCount := 0 } hUnreaped,
+          hDwAfter, hAfterEq]
+      rcases hSim with hKs | hEq
+      · exact Relation.ReflTransGen.single hKs
+      · rw [hEq]
+
+  | recover dec restoredVer reconnected readOk reaffirmed recAction sqlAfter
+      hCrash hP0 hRt hRec hPromRec hDurRestore hZero hSql hDec =>
+    have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
+    have hDwEqC : durableConcreteWorld decodeSql tw =
+        { (decodeSql tw.durableSqlWorld).toConcreteWorld
+            true tw.simCore.centerFenced tw.simCore.centerVersion
+            tw.simCore.routesDropped with
+          coreWorld := { (decodeSql tw.durableSqlWorld).coreWorld with controller_up := false } } := by
+      unfold durableConcreteWorld
+      simp [hCrash]
+    have hRtDw : Extracted.SandboxControllerCore.recovery_monitor.handle_runtime
+        (durableConcreteWorld decodeSql tw).coreWorld .Recover = ok (core.result.Result.Ok dec) := by
+      rw [hDwEqC]; exact hRt
+    have hPromRecDw : Extracted.SandboxControllerCore.promote.recover_promote_after_crash
+        (durableConcreteWorld decodeSql tw).promote = ok recAction := by
+      rw [hDwEqC]; exact hPromRec
+    have hVerRestore : restoredVer = (durableConcreteWorld decodeSql tw).durableVersion := by
+      by_cases hPos : (durableConcreteWorld decodeSql tw).durableVersion > 0
+      · exact (hDurRestore (hRedDur hPos)).trans hRedRead
+      · have hZ : (durableConcreteWorld decodeSql tw).durableVersion = 0 := Nat.eq_zero_of_not_pos hPos
+        rw [hZero hZ, hZ]
+    have hCoreStep := ConcreteCoreStep.recover (durableConcreteWorld decodeSql tw) dec
+      reconnected readOk reaffirmed recAction (by rw [hDwEqC]; rfl) hRtDw hRec hPromRecDw
+    rcases v9_refinement_core_step_simulates_kernel_ok (durableConcreteWorld decodeSql tw) _ hDwInv hCoreStep with
+      ⟨hCore', hSim⟩
+    refine ⟨env_flushed_inv_of_step rfl rfl
+        (by
+          refine Eq.mp ?_ hCore'
+          congr 1
+          cases recAction <;>
+            (simp only [hDwEqC, hVerRestore, DurableControllerSnapshot.toConcreteWorld]; rfl)) hDec hUnreaped
+        (by rw [hDwEqC] at hSc1; exact hSc1)
+        (by rw [hDwEqC] at hSc2; exact hSc2)
+        (by rw [hDwEqC] at hRedRead; exact hRedRead)
+        (by rw [hDwEqC] at hRedDur; exact hRedDur)
+        hLeaseAuth hSqlAfter, ?_⟩
+    have hRhs : ∀ (x : ConcreteWorld),
+        decodeSql sqlAfter = DurableControllerSnapshot.ofConcreteWorld x →
+        x.crashed = false →
+        tcbAbstractState decodeSql loadedExecuting
+          { tw with simCore := x, durableSqlWorld := sqlAfter, pendingBatchCount := 0 } =
+        abstractState x := fun x hd hl => by
+      rw [tcbAbstractState_eq_abstractState decodeSql
+            { tw with simCore := x, durableSqlWorld := sqlAfter, pendingBatchCount := 0 }
+            (by exact hUnreaped),
+          durableConcreteWorld_eq_simCore_of_live decodeSql
+            { tw with simCore := x, durableSqlWorld := sqlAfter, pendingBatchCount := 0 }
+            hl hd]
+    rw [tcbAbstractState_eq_abstractState decodeSql tw hUnreaped]
+    rw [hRhs _ hDec rfl]
+    have hTargetEq : ∀ (ra : CorePromoteRecoveryAction),
+        { (decodeSql tw.durableSqlWorld).toConcreteWorld
+            false (!reaffirmed) restoredVer
+            (match (decodeSql tw.durableSqlWorld).record.phase with | .Paused => true | _ => false) with
+          coreWorld := dec.next
+          promote :=
+            match ra with
+            | .NothingToRecover => { (decodeSql tw.durableSqlWorld).promote with state := .Idle }
+            | .ResumeMode1Apply => (decodeSql tw.durableSqlWorld).promote
+            | .ResumeDeleteMode2Winner =>
+              { (decodeSql tw.durableSqlWorld).promote with state := .Mode1Committed, mode1_durable := true }
+            | .AlreadySettled => { (decodeSql tw.durableSqlWorld).promote with state := .Settled } } =
+        { durableConcreteWorld decodeSql tw with
+          coreWorld := dec.next
+          promote :=
+            match ra with
+            | .NothingToRecover => { (durableConcreteWorld decodeSql tw).promote with state := .Idle }
+            | .ResumeMode1Apply => (durableConcreteWorld decodeSql tw).promote
+            | .ResumeDeleteMode2Winner =>
+              { (durableConcreteWorld decodeSql tw).promote with state := .Mode1Committed, mode1_durable := true }
+            | .AlreadySettled => { (durableConcreteWorld decodeSql tw).promote with state := .Settled }
+          crashed := false
+          centerFenced := !reaffirmed
+          centerVersion := (durableConcreteWorld decodeSql tw).durableVersion
+          routesDropped := match (durableConcreteWorld decodeSql tw).record.phase with | .Paused => true | _ => false } := by
+      intro ra; cases ra <;> simp only [hDwEqC, hVerRestore, DurableControllerSnapshot.toConcreteWorld]
+    rw [hTargetEq recAction]
+    rcases hSim with hKs | hEq
+    · exact Relation.ReflTransGen.single hKs
+    · convert Relation.ReflTransGen.refl using 1; exact hEq
+
+  | promotePinWinner branchId snapId nextProm sqlAfter hNC hP0 hNoPausing hNoRev hNoDes hIdle hPin hSql hDec =>
+    have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
+    have hDwEq := durableConcreteWorld_eq_simCore_of_live decodeSql tw hNC (hFlushLive hNC hP0)
+    rcases v9_refinement_core_step_simulates_kernel_ok tw.simCore _ hSimInv
+      (ConcreteCoreStep.promotePinWinner tw.simCore branchId snapId nextProm hNC hNoPausing hNoRev hNoDes hIdle hPin) with
+      ⟨hCore', hSim⟩
+    refine ⟨env_flushed_inv_of_step hP0 hNC hCore' hDec hUnreaped
+        (hSnapEqB ▸ hSc1)
+        (fun rs hPh hRs hDig => hDataEqB ▸ hSc2 rs (hPhaseEqB ▸ hPh) (hSnapEqB ▸ hRs)
+          (by rw [← hSealEqB, ← hDataEqB]; exact hDig))
+        (hDurEqB ▸ hRedRead) (hDurEqB ▸ hRedDur) hLeaseAuth hSqlAfter,
+      env_sim_lift hUnreaped hUnreaped hDwEq
+        (durableConcreteWorld_eq_simCore_of_live decodeSql _ hNC hDec) hSim⟩
+
+  | promoteApplyMode1 nextProm sqlAfter hNC hP0 hNoPausing hNoRev hNoDes hWp hApp hSql hDec =>
+    have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
+    have hDwEq := durableConcreteWorld_eq_simCore_of_live decodeSql tw hNC (hFlushLive hNC hP0)
+    rcases v9_refinement_core_step_simulates_kernel_ok tw.simCore _ hSimInv
+      (ConcreteCoreStep.promoteApplyMode1 tw.simCore nextProm hNC hNoPausing hNoRev hNoDes hWp hApp) with
+      ⟨hCore', hSim⟩
+    refine ⟨env_flushed_inv_of_step hP0 hNC hCore' hDec hUnreaped
+        (hSnapEqB ▸ hSc1)
+        (fun rs hPh hRs hDig => hDataEqB ▸ hSc2 rs (hPhaseEqB ▸ hPh) (hSnapEqB ▸ hRs)
+          (by rw [← hSealEqB, ← hDataEqB]; exact hDig))
+        (hDurEqB ▸ hRedRead) (hDurEqB ▸ hRedDur) hLeaseAuth hSqlAfter,
+      env_sim_lift hUnreaped hUnreaped hDwEq
+        (durableConcreteWorld_eq_simCore_of_live decodeSql _ hNC hDec) hSim⟩
+
+  | promoteCommitMode1 mode1Ver nextProm redisAfter nextVer writerId sqlAfter
+      hNC hP0 hNoPausing hNoRev hNoDes hApplying hCommitStart hCom
+      hCas hReadAfter hRedis hLease hSql hDec =>
+    have hDwEq := durableConcreteWorld_eq_simCore_of_live decodeSql tw hNC (hFlushLive hNC hP0)
+    have hNextVer : nextVer = tw.simCore.centerVersion + 1 :=
+      RedisCasAtomicContract.version_guard tw.redisState tw.simCore.centerVersion nextVer redisAfter hCas
+    have hDurNext : redisDurable nextVer :=
+      @RedisDurabilityContract.committed_survives_restart redisCommitted redisDurable _ nextVer hRedis
+    have hWrEq : writerId = tw.authorizedWriter :=
+      WriterLeaseFlockContract.single_writer writerId tw.authorizedWriter hLease hLeaseAuth
+    have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
+    have hVerEq : tw.simCore.centerVersion = tw.simCore.durableVersion :=
+      (hSimInv.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 hNC).2
+    rcases v9_refinement_core_step_simulates_kernel_ok tw.simCore _ hSimInv
+      (ConcreteCoreStep.promoteCommitMode1 tw.simCore mode1Ver nextProm
+        hNC hNoPausing hNoRev hNoDes hApplying hCommitStart hCom) with ⟨hCore', hSim⟩
+    have hCoreEq :
+        { tw.simCore with
           promote := nextProm
           centerVersion := if writerId = tw.authorizedWriter then nextVer else 0
           durableVersion := if writerId = tw.authorizedWriter then nextVer else 0 } =
-        { tw.core with
+        { tw.simCore with
           promote := nextProm
-          centerVersion := tw.core.centerVersion + 1
-          durableVersion := tw.core.durableVersion + 1 } := by
+          centerVersion := tw.simCore.centerVersion + 1
+          durableVersion := tw.simCore.durableVersion + 1 } := by
       simp [hWrEq, hNextVer, hVerEq]
-    refine ⟨⟨by rw [hCoreEq]; exact hCore', hUnreaped, hSc1, hSc2, ?_, ?_, hLeaseAuth,
-      hSqlAfter, (fun _ => hDec), (fun h => by rw [hNotCrash] at h; cases h)⟩, ?_⟩
-    · dsimp only; simp only [hWrEq, ↓reduceIte]; exact hReadAfter
-    · intro _; dsimp only; simp only [hWrEq, ↓reduceIte]; exact hDurNext
-    · rw [hAbsEq, tcbAbstractState_eq_abstractState (loadedExecuting := loadedExecuting) _ (by dsimp only; exact hUnreaped), hCoreEq]; exact hSim
+    refine ⟨env_flushed_inv_of_step hP0 hNC (by rw [hCoreEq]; exact hCore') hDec hUnreaped
+        (hSnapEqB ▸ hSc1)
+        (fun rs hPh hRs hDig => hDataEqB ▸ hSc2 rs (hPhaseEqB ▸ hPh) (hSnapEqB ▸ hRs)
+          (by rw [← hSealEqB, ← hDataEqB]; exact hDig))
+        (by dsimp only; simp only [hWrEq, ↓reduceIte]; exact hReadAfter)
+        (fun _ => by dsimp only; simp only [hWrEq, ↓reduceIte]; exact hDurNext)
+        hLeaseAuth hSqlAfter,
+      env_sim_lift hUnreaped hUnreaped hDwEq
+        (durableConcreteWorld_eq_simCore_of_live decodeSql _ hNC hDec)
+        (by rwa [hCoreEq])⟩
 
-  | promoteSettle nextProm hNotCrash hDec hSet =>
-    have hCoreStep := ConcreteCoreStep.promoteSettle tw.core nextProm hNotCrash hDec hSet
-    rcases v9_refinement_core_step_simulates_kernel_ok tw.core _ hCoreInv hCoreStep with ⟨hCore', hSim⟩
-    refine ⟨⟨hCore', hUnreaped, hSc1, hSc2, hRedRead, hRedDur, hLeaseAuth, hSqlPers, hSqlLive, hSqlCrash⟩, ?_⟩
-    rw [hAbsEq, tcbAbstractState_eq_abstractState (loadedExecuting := loadedExecuting) _ (by dsimp only; exact hUnreaped)]; exact hSim
+  | promoteSettle nextProm sqlAfter hNC hP0 hDecP hSet hSql hDec =>
+    have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
+    have hDwEq := durableConcreteWorld_eq_simCore_of_live decodeSql tw hNC (hFlushLive hNC hP0)
+    rcases v9_refinement_core_step_simulates_kernel_ok tw.simCore _ hSimInv
+      (ConcreteCoreStep.promoteSettle tw.simCore nextProm hNC hDecP hSet) with ⟨hCore', hSim⟩
+    refine ⟨env_flushed_inv_of_step hP0 hNC hCore' hDec hUnreaped
+        (hSnapEqB ▸ hSc1)
+        (fun rs hPh hRs hDig => hDataEqB ▸ hSc2 rs (hPhaseEqB ▸ hPh) (hSnapEqB ▸ hRs)
+          (by rw [← hSealEqB, ← hDataEqB]; exact hDig))
+        (hDurEqB ▸ hRedRead) (hDurEqB ▸ hRedDur) hLeaseAuth hSqlAfter,
+      env_sim_lift hUnreaped hUnreaped hDwEq
+        (durableConcreteWorld_eq_simCore_of_live decodeSql _ hNC hDec) hSim⟩
 
-  | promoteAbortUncommitted nextProm hNotCrash hDes hUncom hDurF hIdle =>
-    have hCoreStep := ConcreteCoreStep.promoteAbortUncommitted tw.core nextProm
-      hNotCrash hDes hUncom hDurF hIdle
-    rcases v9_refinement_core_step_simulates_kernel_ok tw.core _ hCoreInv hCoreStep with ⟨hCore', hSim⟩
-    refine ⟨⟨hCore', hUnreaped, hSc1, hSc2, hRedRead, hRedDur, hLeaseAuth, hSqlPers, hSqlLive, hSqlCrash⟩, ?_⟩
-    rw [hAbsEq, tcbAbstractState_eq_abstractState (loadedExecuting := loadedExecuting) _ (by dsimp only; exact hUnreaped)]; exact hSim
+  | promoteAbortUncommitted nextProm sqlAfter hNC hP0 hDes hUncom hDurF hIdle hSql hDec =>
+    have hSqlAfter : sqlitePersisted sqlAfter := SqliteWorldTransactionContract.atomic_commit tw.durableSqlWorld sqlAfter hSql
+    have hDwEq := durableConcreteWorld_eq_simCore_of_live decodeSql tw hNC (hFlushLive hNC hP0)
+    rcases v9_refinement_core_step_simulates_kernel_ok tw.simCore _ hSimInv
+      (ConcreteCoreStep.promoteAbortUncommitted tw.simCore nextProm hNC hDes hUncom hDurF hIdle) with
+      ⟨hCore', hSim⟩
+    refine ⟨env_flushed_inv_of_step hP0 hNC hCore' hDec hUnreaped
+        (hSnapEqB ▸ hSc1)
+        (fun rs hPh hRs hDig => hDataEqB ▸ hSc2 rs (hPhaseEqB ▸ hPh) (hSnapEqB ▸ hRs)
+          (by rw [← hSealEqB, ← hDataEqB]; exact hDig))
+        (hDurEqB ▸ hRedRead) (hDurEqB ▸ hRedDur) hLeaseAuth hSqlAfter,
+      env_sim_lift hUnreaped hUnreaped hDwEq
+        (durableConcreteWorld_eq_simCore_of_live decodeSql _ hNC hDec) hSim⟩
 
 /-! ## End-to-End Theorem Parameterized Over All 12 Load-Bearing TCB Boundaries -/
 
 /-- End-to-end Mode 1 + Mode 2 TCB refinement theorem parameterized explicitly over ONLY the 12
 pure external OS/VMM/DB/crypto primitive contracts (10 Mode 1 + 2 Mode 2, 0 Rust placeholders,
-zero write-only ghost fields). -/
+zero write-only ghost fields). Single-step concludes `Relation.ReflTransGen KernelStep` (so PR-7
+`flushAndCommitBarrier` expands cleanly to its multi-step kernel trace); multi-step
+`ConcreteTcbStar` preserves `ConcreteTcbInv` and `KernelSafe`. -/
 @[qedup.property id := "v9_end_to_end_with_tcb_boundaries",
   uses := [
     "prop:system_composition_v9#v9_system_composition_master",
     "prop:cross_service_liveness::cross_service_liveness#cross_service_liveness_master",
     "prop:system_refinement#v9_refinement_abstraction_sound",
     "prop:system_refinement#v9_refinement_core_step_simulates_kernel",
+    "prop:system_refinement#v9_refinement_lazy_reclaim_convergence",
     "unit:controller_core::state_machine#handle_publish_paused_contract",
     "unit:guest_service::branchd_auth#decide_http_auth_inactive_always_401",
     "unit:guest_service::branchd_auth#permits_branch_signal_iff",
@@ -1805,7 +3025,7 @@ zero write-only ghost fields). -/
   stack := "pure_lean"]
 def V9EndToEndWithTcbBoundaries : Prop :=
   ∀ {S W B : Type}
-    {decodeSql : W → CoreWorld}
+    {decodeSql : W → DurableControllerSnapshot}
     {readRedis : S → Nat}
     {captureSnapshot : Nat → Nat → Nat → Prop} [Sc1FreezeCaptureContract captureSnapshot]
     {sealedDigestRel : Nat → Nat → Prop} [Sc2ImmutableBundleContract sealedDigestRel]
@@ -1835,8 +3055,9 @@ def V9EndToEndWithTcbBoundaries : Prop :=
         (holdsLease := holdsLease) (sqliteCommit := sqliteCommit) (sqlitePersisted := sqlitePersisted)
         tw tw' →
       ConcreteTcbInv decodeSql readRedis sealedDigestRel redisDurable holdsLease sqlitePersisted tw' ∧
-      (KernelStep (tcbAbstractState loadedExecuting tw) (tcbAbstractState loadedExecuting tw') ∨
-        tcbAbstractState loadedExecuting tw' = tcbAbstractState loadedExecuting tw)) ∧
+      Relation.ReflTransGen KernelStep
+        (tcbAbstractState decodeSql loadedExecuting tw)
+        (tcbAbstractState decodeSql loadedExecuting tw')) ∧
     (∀ (tw₀ tw : ConcreteTcbWorld S W),
       ConcreteTcbInv decodeSql readRedis sealedDigestRel redisDurable holdsLease sqlitePersisted tw₀ →
       ConcreteTcbStar
@@ -1849,7 +3070,7 @@ def V9EndToEndWithTcbBoundaries : Prop :=
         (holdsLease := holdsLease) (sqliteCommit := sqliteCommit) (sqlitePersisted := sqlitePersisted)
         tw₀ tw →
       ConcreteTcbInv decodeSql readRedis sealedDigestRel redisDurable holdsLease sqlitePersisted tw ∧
-      KernelSafe (tcbAbstractState loadedExecuting tw)) ∧
+      KernelSafe (tcbAbstractState decodeSql loadedExecuting tw)) ∧
     (∀ (s s' : Mode2State B),
       s.unauthorizedAccessLog = [] →
       s.symlinkEscapeLog = [] →
@@ -1893,8 +3114,8 @@ theorem v9_end_to_end_with_tcb_boundaries_ok : V9EndToEndWithTcbBoundaries := by
     induction hStar with
     | refl tw0 =>
       refine ⟨hInv₀, ?_⟩
-      rw [tcbAbstractState_eq_abstractState (loadedExecuting := loadedExecuting) tw0 hInv₀.2.1]
-      exact v9_refinement_abstraction_sound_ok tw0.core hInv₀.1
+      rw [tcbAbstractState_eq_abstractState decodeSql tw0 hInv₀.2.2.2.2.2.2.2.2.2.2.2.2.1]
+      exact v9_refinement_abstraction_sound_ok (durableConcreteWorld decodeSql tw0) hInv₀.1
     | step hStep _ ih =>
       exact ih (concreteTcbStep_preserves_and_simulates hInv₀ hStep).1
   · intro s s' hU hE hStar

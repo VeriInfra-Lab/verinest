@@ -48,6 +48,13 @@ impl<H: ControllerHost + Send + 'static> HostFacade<H> {
         })
     }
 
+    /// Override the derived [`crate::HostScalingProfile`] before serving.
+    #[must_use]
+    pub fn with_scaling(mut self, profile: crate::HostScalingProfile) -> Self {
+        self.lifecycle = self.lifecycle.with_scaling(profile);
+        self
+    }
+
     /// Attach the cleaner responsible for deleting pinned Mode 2 winners after Mode 1 commit.
     #[must_use]
     pub fn with_mode2_winner_cleaner(
@@ -124,12 +131,34 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostFacade<H> {
         self.lifecycle.observe_resume(intent, context).await
     }
 
+    async fn observe_resume_wait(
+        &self,
+        intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+        wait_ms: u64,
+    ) -> Result<sandproof_protocol::lifecycle::ResumeObservation, ReceiveError> {
+        self.lifecycle
+            .observe_resume_wait(intent, context, wait_ms)
+            .await
+    }
+
     async fn observe_unload(
         &self,
         intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
         context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
     ) -> Result<sandproof_protocol::lifecycle::UnloadObservation, ReceiveError> {
         self.lifecycle.observe_unload(intent, context).await
+    }
+
+    async fn observe_unload_wait(
+        &self,
+        intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+        wait_ms: u64,
+    ) -> Result<sandproof_protocol::lifecycle::UnloadObservation, ReceiveError> {
+        self.lifecycle
+            .observe_unload_wait(intent, context, wait_ms)
+            .await
     }
 
     async fn confirm_renewal(
@@ -160,12 +189,32 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostFacade<H> {
     ) -> Result<sandproof_protocol::lifecycle::TerminalLifecycleObservation, ReceiveError> {
         self.lifecycle.observe_terminal(intent, context).await
     }
+    async fn observe_terminal_wait(
+        &self,
+        intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+        wait_ms: u64,
+    ) -> Result<sandproof_protocol::lifecycle::TerminalLifecycleObservation, ReceiveError> {
+        self.lifecycle
+            .observe_terminal_wait(intent, context, wait_ms)
+            .await
+    }
     async fn observe_create(
         &self,
         intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
         context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
     ) -> Result<sandproof_protocol::lifecycle::CreateObservation, ReceiveError> {
         self.lifecycle.observe_create(intent, context).await
+    }
+    async fn observe_create_wait(
+        &self,
+        intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+        wait_ms: u64,
+    ) -> Result<sandproof_protocol::lifecycle::CreateObservation, ReceiveError> {
+        self.lifecycle
+            .observe_create_wait(intent, context, wait_ms)
+            .await
     }
     async fn observe_checkpoint_create(
         &self,

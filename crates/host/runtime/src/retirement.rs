@@ -2,8 +2,10 @@
 //! before deleting anything, and serializes all access to the physical slot.
 
 use super::{
-    NetworkRecord, ProcessRecord, ResourceMarker, Runtime, RuntimeConfig, RuntimeError,
-    check_trusted_path, errno_to_io, path_present, read_trusted_record, verified_process,
+    AbortedRecord, NetworkRecord, ProcessRecord, Runtime, RuntimeConfig, RuntimeError,
+    check_trusted_path, errno_to_io, path_present,
+    prepare_intent::{PREPARE_INTENT_FILE, PREPARE_INTENT_VERSION, PrepareIntent},
+    read_trusted_record, verified_process,
 };
 use rustix::fs::{AtFlags, Dir, Mode, OFlags, open, openat, statat, unlinkat};
 use serde::{Deserialize, Serialize};
@@ -18,6 +20,18 @@ use std::{
 };
 
 use super::staging::{MAX_CLAIM_RECORD_BYTES, claim_file_names, known_claim_file};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum NetworkRetirementEvidence {
+    None,
+    InRecord,
+    InAborted,
+}
+
+const fn default_network_evidence() -> NetworkRetirementEvidence {
+    NetworkRetirementEvidence::None
+}
 
 /// A bounded exact-delete capability, durable outside the claim it retires.
 /// Fields are deliberately private; consumers may persist/round-trip it but
@@ -34,6 +48,10 @@ pub struct RetirementManifest {
     uplink_intent: bool,
     namespace: Option<NamespaceIdentity>,
     unlaunched_network_absence: bool,
+    #[serde(default)]
+    prepare_intent_private_netns: bool,
+    #[serde(default = "default_network_evidence")]
+    network_evidence: NetworkRetirementEvidence,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     save_backing: Option<[u8; 32]>,
 }
@@ -345,6 +363,68 @@ pub(crate) fn retirement_observation_ok(
         && retired_claim_and_flows_clear(claim_present, conntrack_absent)
 }
 
+/// Constructive vs fallback `/proc` retirement probe mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub(crate) enum RetirementProbeMode {
+    FastCgroupAndTrackedHelpers,
+    LegacyProcScan,
+}
+
+/// Pure constructive-retirement mode decision: selects O(1) cgroup+helper-gate
+/// verification iff the VM ran inside an isolated cgroup v2 leaf with
+/// exclusive `host_slot` `vm_uid`, the cgroup leaf reached `populated 0` and
+/// was removed via `rmdir`, all tracked helper children in `helper_gate` were
+/// reaped/closed, and any configured private netns handle was unmounted/removed.
+/// Otherwise fails closed to the full `/proc` UID + namespace scan.
+#[allow(clippy::fn_params_excessive_bools)]
+pub(crate) fn decide_retirement_probe_mode(
+    has_cgroup_v2_leaf: bool,
+    cgroup_populated_zero_and_removed: bool,
+    has_exclusive_vm_uid: bool,
+    tracked_helpers_reaped_and_closed: bool,
+    has_private_netns: bool,
+    named_netns_removed: bool,
+) -> RetirementProbeMode {
+    if has_cgroup_v2_leaf
+        && cgroup_populated_zero_and_removed
+        && has_exclusive_vm_uid
+        && tracked_helpers_reaped_and_closed
+        && (!has_private_netns || named_netns_removed)
+    {
+        RetirementProbeMode::FastCgroupAndTrackedHelpers
+    } else {
+        RetirementProbeMode::LegacyProcScan
+    }
+}
+
+/// Pure pre-delete netns probe-mode decision: selects O(1) cgroup+helper-gate
+/// verification before `ip netns delete` iff the VM ran inside an isolated
+/// cgroup v2 leaf, an in-process drained-cgroup witness proves the leaf reached
+/// `populated 0` and was removed in this process, `vm_uid` is exclusive to a
+/// `host_slot`, all tracked helper children in `helper_gate` were reaped and
+/// closed, and the caller holds the exclusive helper gate. Otherwise fails
+/// closed to `LegacyProcScan`.
+#[allow(clippy::fn_params_excessive_bools)]
+pub(crate) fn decide_pre_delete_netns_probe_mode(
+    has_cgroup_v2_leaf: bool,
+    cgroup_drained_witness: bool,
+    has_exclusive_vm_uid: bool,
+    all_tracked_helpers_reaped: bool,
+    exclusive_helper_gate_held: bool,
+) -> RetirementProbeMode {
+    if has_cgroup_v2_leaf
+        && cgroup_drained_witness
+        && has_exclusive_vm_uid
+        && all_tracked_helpers_reaped
+        && exclusive_helper_gate_held
+    {
+        RetirementProbeMode::FastCgroupAndTrackedHelpers
+    } else {
+        RetirementProbeMode::LegacyProcScan
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileIdentity {
@@ -569,6 +649,49 @@ impl RetirementManifest {
                 start_time_ticks: u64::MAX,
                 boot_id: "ffffffff-ffff-ffff-ffff-ffffffffffff".into(),
                 launch_cpu_domain: vec![u32::MAX; 256],
+                jail: Some(super::jail::JailRecord {
+                    version: u32::MAX,
+                    resource_id: resource_id.to_owned(),
+                    vm_uid: u32::MAX,
+                    vm_gid: u32::MAX,
+                    host_slot: Some([u64::MAX; 3]),
+                    parent: super::jail::DirectoryIdentity {
+                        device: u64::MAX,
+                        inode: u64::MAX,
+                        birth_seconds: i64::MIN,
+                        birth_nanoseconds: u32::MAX,
+                    },
+                    jail: super::jail::DirectoryIdentity {
+                        device: u64::MAX,
+                        inode: u64::MAX,
+                        birth_seconds: i64::MIN,
+                        birth_nanoseconds: u32::MAX,
+                    },
+                    root: super::jail::DirectoryIdentity {
+                        device: u64::MAX,
+                        inode: u64::MAX,
+                        birth_seconds: i64::MIN,
+                        birth_nanoseconds: u32::MAX,
+                    },
+                }),
+                cgroup: Some(super::cgroup::Record {
+                    intent: super::cgroup::Intent {
+                        resource_id: resource_id.to_owned(),
+                        parent: config.chroot_base.clone(),
+                        parent_device: u64::MAX,
+                        parent_inode: u64::MAX,
+                        boot_id: "ffffffff-ffff-ffff-ffff-ffffffffffff".into(),
+                        cpu_quota_us: u64::MAX,
+                        memory_max_bytes: u64::MAX,
+                    },
+                    device: u64::MAX,
+                    inode: u64::MAX,
+                }),
+                network: Some(NetworkRecord {
+                    resource_id: resource_id.to_owned(),
+                    namespace_inode: u64::MAX,
+                    namespace_device: Some(u64::MAX),
+                }),
             }),
             uplink_intent: false,
             namespace: Some(NamespaceIdentity {
@@ -576,6 +699,8 @@ impl RetirementManifest {
                 inode: u64::MAX,
             }),
             unlaunched_network_absence: false,
+            prepare_intent_private_netns: false,
+            network_evidence: NetworkRetirementEvidence::InRecord,
             save_backing: Some([u8::MAX; 32]),
         };
         checked_u64_from_usize(serde_json::to_vec(&value)?.len()).ok_or(
@@ -645,6 +770,7 @@ impl Runtime {
         self.retirement_manifest_locked(id)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn retirement_manifest_locked(&self, id: &str) -> Result<RetirementManifest, RuntimeError> {
         self.validate_network_id(id)?;
         let claim_path = self.config.chroot_base.join(".claims").join(id);
@@ -658,6 +784,8 @@ impl Runtime {
             uplink_intent: false,
             namespace: None,
             unlaunched_network_absence: false,
+            prepare_intent_private_netns: false,
+            network_evidence: NetworkRetirementEvidence::None,
             save_backing: None,
         };
         if path_present(&claim_path)? {
@@ -678,50 +806,86 @@ impl Runtime {
             }
             manifest.claim = Some(FileIdentity::from_metadata(&metadata));
             manifest.files = capture_claim_files(&claim_dir)?;
+            if manifest.files.contains_key(PREPARE_INTENT_FILE) {
+                let intent: PrepareIntent =
+                    read_trusted_record(&claim_path.join(PREPARE_INTENT_FILE))?;
+                if intent.version != PREPARE_INTENT_VERSION
+                    || intent.resource_id != id
+                    || intent.host_slot != self.jail_slot()
+                    || intent.private_netns != self.config.private_netns.is_some()
+                {
+                    return Err(RuntimeError::IdentityMismatch(
+                        "retirement prepare intent context",
+                    ));
+                }
+                manifest.prepare_intent_private_netns = intent.private_netns;
+            }
             if manifest.files.contains_key("record.json") {
                 let process = self.read_record(id)?;
+                if let Some(record) = &process.network {
+                    if record.resource_id != id || record.namespace_inode == 0 {
+                        return Err(RuntimeError::IdentityMismatch(
+                            "retirement namespace record",
+                        ));
+                    }
+                    manifest.namespace = Some(NamespaceIdentity {
+                        inode: record.namespace_inode,
+                        device: record
+                            .namespace_device
+                            .ok_or(RuntimeError::IdentityMismatch(
+                                "retirement namespace device missing",
+                            ))?,
+                    });
+                    manifest.network_evidence = NetworkRetirementEvidence::InRecord;
+                }
                 manifest.save_backing = self.retired_save_backing(id, &process)?;
                 manifest.process = Some(process);
-            } else if !self.was_reclaimed_unlaunched(id)? {
+            } else if self.was_reclaimed_unlaunched(id)? {
+                let aborted: AbortedRecord = read_trusted_record(&claim_path.join("aborted.json"))?;
+                if aborted.resource_id != id {
+                    return Err(RuntimeError::IdentityMismatch("abort marker resource ID"));
+                }
+                if let Some(record) = &aborted.network {
+                    if record.resource_id != id || record.namespace_inode == 0 {
+                        return Err(RuntimeError::IdentityMismatch(
+                            "retirement namespace record",
+                        ));
+                    }
+                    manifest.namespace = Some(NamespaceIdentity {
+                        inode: record.namespace_inode,
+                        device: record
+                            .namespace_device
+                            .ok_or(RuntimeError::IdentityMismatch(
+                                "retirement namespace device missing",
+                            ))?,
+                    });
+                    manifest.network_evidence = NetworkRetirementEvidence::InAborted;
+                } else if manifest.prepare_intent_private_netns {
+                    if !permits_unlaunched_namespace_absence(&manifest) {
+                        return Err(RuntimeError::IdentityMismatch(
+                            "retirement namespace identity was not preserved",
+                        ));
+                    }
+                    // The exact helper/route gate is already drained. Canonical
+                    // network evidence in `record.json` precedes every VMM and
+                    // guest/relay entrant; the validated abort marker plus
+                    // absent physical resources below proves the never-entered
+                    // branch without inventing an inode.
+                    manifest.unlaunched_network_absence = true;
+                }
+            } else {
                 return Err(RuntimeError::MissingRecord);
-            }
-            if manifest.files.contains_key("network.json") {
-                let record: NetworkRecord = read_trusted_record(&claim_path.join("network.json"))?;
-                if record.resource_id != id || record.namespace_inode == 0 {
-                    return Err(RuntimeError::IdentityMismatch(
-                        "retirement namespace record",
-                    ));
-                }
-                manifest.namespace = Some(NamespaceIdentity {
-                    inode: record.namespace_inode,
-                    device: record
-                        .namespace_device
-                        .ok_or(RuntimeError::IdentityMismatch(
-                            "retirement namespace device missing",
-                        ))?,
-                });
-            } else if manifest.files.contains_key("network-intent.json") {
-                let intent: ResourceMarker =
-                    read_trusted_record(&claim_path.join("network-intent.json"))?;
-                if intent.resource_id != id || !permits_unlaunched_namespace_absence(&manifest) {
-                    return Err(RuntimeError::IdentityMismatch(
-                        "retirement namespace identity was not preserved",
-                    ));
-                }
-                // The exact helper/route gate is already drained. Canonical
-                // network.json precedes every VMM and guest/relay entrant; the
-                // validated abort marker plus absent physical resources below
-                // proves the never-entered branch without inventing an inode.
-                manifest.unlaunched_network_absence = true;
             }
             manifest.uplink_intent = self.validate_retirement_uplink_intent(id)?;
         }
         self.require_cgroup_absent(id)?;
         if self.config.private_netns.is_none()
-            && manifest.files.keys().any(|name| {
-                let stem = name.strip_prefix(".staging-").unwrap_or(name);
-                stem.starts_with("network") || stem.starts_with("uplink")
-            })
+            && (manifest.prepare_intent_private_netns
+                || manifest.network_evidence != NetworkRetirementEvidence::None
+                || manifest.files.keys().any(|name| {
+                    let stem = name.strip_prefix(".staging-").unwrap_or(name);
+                    stem.starts_with("uplink")
+                }))
         {
             return Err(RuntimeError::IdentityMismatch(
                 "recorded private network cannot be disabled for retirement",
@@ -753,8 +917,8 @@ impl Runtime {
     pub fn retire(&self, id: &str, manifest: &RetirementManifest) -> Result<(), RuntimeError> {
         self.validate_retirement_manifest(id, manifest)?;
         let gate = self.acquire_helper_gate()?;
-        self.retire_claim_locked(id, manifest, gate.as_ref())?;
-        self.observe_retired_locked(id, manifest)
+        let mode = self.retire_claim_locked(id, manifest, gate.as_ref())?;
+        self.observe_retired_locked_with_mode(id, manifest, Some(mode))
     }
 
     /// Finish physical retirement on a single exclusive slot lock. Install the
@@ -780,13 +944,16 @@ impl Runtime {
                 "retirement requires an exclusive physical slot",
             ))?;
         install_releasing()?;
-        self.retire_claim_locked(id, manifest, Some(&gate))?;
-        // Preserve named-resource and claim/flow checks before deleting the
-        // original node files. Both complete holder scans run again before Free.
-        self.verify_retirement_paths(id, manifest)?;
-        self.verify_retired_claim_and_flows(id)?;
+        let mode = self.retire_claim_locked(id, manifest, Some(&gate))?;
+        // `retire_claim_locked` already checked physical paths, UID/netns
+        // absence, and conntrack absence, and deleted/synced `.claims/<id>`
+        // under this exclusive `gate`. Confirm the claim remains absent before
+        // deleting the original node files.
+        if path_present(&self.config.chroot_base.join(".claims").join(id))? {
+            return Err(RuntimeError::IdentityMismatch("retired claim still exists").into());
+        }
         remove_node_files()?;
-        self.observe_retired_locked(id, manifest)?;
+        self.observe_retired_locked_with_mode(id, manifest, Some(mode))?;
         publish_free()
     }
 
@@ -795,8 +962,8 @@ impl Runtime {
         id: &str,
         manifest: &RetirementManifest,
         gate: Option<&super::RuntimeHelperGuard>,
-    ) -> Result<(), RuntimeError> {
-        self.verify_retirement_physical(id, manifest)?;
+    ) -> Result<RetirementProbeMode, RuntimeError> {
+        let mode = self.verify_retirement_physical_with_mode(id, manifest)?;
         let claim = self.config.chroot_base.join(".claims").join(id);
         let _ = verify_claim(&claim, manifest)?;
         if manifest.uplink_intent {
@@ -805,7 +972,7 @@ impl Runtime {
             self.require_retired_conntrack_absent(id)?;
         }
         retire_claim(&claim, manifest)?;
-        Ok(())
+        Ok(mode)
     }
 
     /// Read-only verification of a Free binding, including restart recovery.
@@ -861,9 +1028,37 @@ impl Runtime {
         id: &str,
         manifest: &RetirementManifest,
     ) -> Result<(), RuntimeError> {
+        self.observe_retired_locked_with_mode(id, manifest, None)
+    }
+
+    fn observe_retired_locked_with_mode(
+        &self,
+        id: &str,
+        manifest: &RetirementManifest,
+        already_verified_mode: Option<RetirementProbeMode>,
+    ) -> Result<(), RuntimeError> {
         let manifest_valid = self.retirement_manifest_facts_valid(id, manifest)?;
-        let physical_clear = self.observe_retirement_physical(id, manifest)?;
-        let (_, claim_present, conntrack_absent) = self.observe_retired_claim_and_flows(id)?;
+        let (physical_clear, claim_present, conntrack_absent) = if matches!(
+            already_verified_mode,
+            Some(RetirementProbeMode::FastCgroupAndTrackedHelpers)
+        ) {
+            // Only the O(1) constructive fast path may skip full `/proc`
+            // UID/namespace re-scanning under the same exclusive helper gate.
+            // Still re-verify physical paths, claim absence, and conntrack absence
+            // after `remove_node_files()`.
+            let (paths_ok, _) = self.observe_retirement_paths(id, manifest)?;
+            let claim_present = path_present(&self.config.chroot_base.join(".claims").join(id))?;
+            let conntrack_absent = match self.require_retired_conntrack_absent(id) {
+                Ok(()) => true,
+                Err(RuntimeError::IdentityMismatch(_)) => false,
+                Err(error) => return Err(error),
+            };
+            (paths_ok, claim_present, conntrack_absent)
+        } else {
+            let physical_clear = self.observe_retirement_physical(id, manifest)?;
+            let (_, claim_present, conntrack_absent) = self.observe_retired_claim_and_flows(id)?;
+            (physical_clear, claim_present, conntrack_absent)
+        };
         if !retirement_observation_ok(
             manifest_valid,
             physical_clear,
@@ -910,6 +1105,31 @@ impl Runtime {
         manifest: &RetirementManifest,
     ) -> Result<bool, RuntimeError> {
         self.validate_network_id(id)?;
+        let network_evidence_consistent = match manifest.network_evidence {
+            NetworkRetirementEvidence::None => {
+                manifest.namespace.is_none()
+                    && manifest
+                        .process
+                        .as_ref()
+                        .is_none_or(|process| process.network.is_none())
+            }
+            NetworkRetirementEvidence::InRecord => {
+                manifest.files.contains_key("record.json")
+                    && manifest
+                        .process
+                        .as_ref()
+                        .is_some_and(|process| process.network.is_some())
+                    && manifest.namespace.is_some()
+            }
+            NetworkRetirementEvidence::InAborted => {
+                manifest.files.contains_key("aborted.json")
+                    && !manifest.files.contains_key("record.json")
+                    && manifest.namespace.is_some()
+            }
+        };
+        if !network_evidence_consistent {
+            return Ok(false);
+        }
         let facts = RetirementManifestFacts {
             version: manifest.version,
             resource_id_matches: manifest.resource_id == id,
@@ -931,8 +1151,13 @@ impl Runtime {
             files_empty: manifest.files.is_empty(),
             has_record_file: manifest.files.contains_key("record.json"),
             has_aborted_file: manifest.files.contains_key("aborted.json"),
-            has_network_file: manifest.files.contains_key("network.json"),
-            has_network_intent_file: manifest.files.contains_key("network-intent.json"),
+            has_network_file: match manifest.network_evidence {
+                NetworkRetirementEvidence::None => false,
+                NetworkRetirementEvidence::InRecord => manifest.files.contains_key("record.json"),
+                NetworkRetirementEvidence::InAborted => manifest.files.contains_key("aborted.json"),
+            },
+            has_network_intent_file: manifest.prepare_intent_private_netns
+                && manifest.files.contains_key(PREPARE_INTENT_FILE),
             has_uplink_intent_file: manifest.files.contains_key("uplink-intent.json"),
             has_save_backing_registered: manifest
                 .files
@@ -961,10 +1186,12 @@ impl Runtime {
             unlaunched_network_absence: manifest.unlaunched_network_absence,
             uplink_intent: manifest.uplink_intent,
             has_private_netns: self.config.private_netns.is_some(),
-            has_network_or_uplink_file: manifest.files.keys().any(|name| {
-                let stem = name.strip_prefix(".staging-").unwrap_or(name);
-                stem.starts_with("network") || stem.starts_with("uplink")
-            }),
+            has_network_or_uplink_file: manifest.prepare_intent_private_netns
+                || manifest.network_evidence != NetworkRetirementEvidence::None
+                || manifest.files.keys().any(|name| {
+                    let stem = name.strip_prefix(".staging-").unwrap_or(name);
+                    stem.starts_with("uplink")
+                }),
             has_uplink_prepared_file: manifest.files.contains_key("uplink-prepared.json")
                 || manifest.files.contains_key(".staging-uplink-prepared.json"),
             has_save_backing: manifest.save_backing.is_some(),
@@ -988,27 +1215,128 @@ impl Runtime {
         Ok(())
     }
 
+    fn select_retirement_probe_mode(
+        &self,
+        id: &str,
+        manifest: &RetirementManifest,
+    ) -> Result<
+        (
+            RetirementProbeMode,
+            bool,
+            super::helper_gate::HelperGateTrackedStatus,
+            bool,
+        ),
+        RuntimeError,
+    > {
+        let has_exclusive_vm_uid = self.config.host_slot.is_some();
+        let cgroup_parent = self
+            .config
+            .host_resources
+            .as_ref()
+            .map(|settings| settings.cgroup_parent.as_path());
+        let has_cgroup_v2_leaf = super::uid_retirement::supports_o1_uid_retirement_probe(
+            cgroup_parent,
+            has_exclusive_vm_uid,
+            self.config.vm_uid,
+        );
+        let cgroup_populated_zero_and_removed = if has_cgroup_v2_leaf {
+            self.cgroup_leaf_proven_empty_and_removed(id, None)?
+        } else {
+            false
+        };
+        let helper_status = match &self.config.host_slot {
+            Some(slot) => slot.helper_gate.tracked_children_reaped_and_closed(slot)?,
+            None => super::helper_gate::HelperGateTrackedStatus {
+                all_tracked_reaped_and_closed: false,
+            },
+        };
+        let has_private_netns = self.config.private_netns.is_some() || manifest.namespace.is_some();
+        let named_netns_removed = match &self.config.private_netns {
+            Some(path) => super::netns_retire::netns_handle_unmounted_and_removed(path)?,
+            None => false,
+        };
+        let mode = decide_retirement_probe_mode(
+            has_cgroup_v2_leaf,
+            cgroup_populated_zero_and_removed,
+            has_exclusive_vm_uid,
+            helper_status.all_tracked_reaped_and_closed,
+            has_private_netns,
+            named_netns_removed,
+        );
+        if crate::timing_log_enabled() {
+            eprintln!(
+                "[sandproof-timing] stage=retirement_probe id={id} mode={mode:?} has_cg={has_cgroup_v2_leaf} cg_empty={cgroup_populated_zero_and_removed} excl_uid={has_exclusive_vm_uid} helpers_ok={} has_ns={has_private_netns} ns_rm={named_netns_removed}",
+                helper_status.all_tracked_reaped_and_closed
+            );
+        }
+        Ok((
+            mode,
+            cgroup_populated_zero_and_removed,
+            helper_status,
+            named_netns_removed,
+        ))
+    }
+
     fn observe_retirement_physical(
         &self,
         id: &str,
         manifest: &RetirementManifest,
     ) -> Result<bool, RuntimeError> {
-        let (paths_ok, uid_unheld) = self.observe_retirement_locations(id, manifest)?;
+        let (_, clear) = self.observe_retirement_physical_with_mode(id, manifest)?;
+        Ok(clear)
+    }
+
+    fn observe_retirement_physical_with_mode(
+        &self,
+        id: &str,
+        manifest: &RetirementManifest,
+    ) -> Result<(RetirementProbeMode, bool), RuntimeError> {
+        let (paths_ok, _) = self.observe_retirement_paths(id, manifest)?;
+        let (mode, cgroup_empty_and_removed, helper_status, netns_removed) =
+            self.select_retirement_probe_mode(id, manifest)?;
         let has_namespace = manifest.namespace.is_some();
-        let namespace_unheld = match &manifest.namespace {
-            Some(namespace) => match require_namespace_unheld(Path::new("/proc"), namespace) {
-                Ok(()) => true,
-                Err(RuntimeError::IdentityMismatch(_)) => false,
-                Err(error) => return Err(error),
-            },
-            None => false,
+        let (uid_unheld, namespace_unheld) = match mode {
+            RetirementProbeMode::FastCgroupAndTrackedHelpers => {
+                let netns_clear = !has_namespace
+                    || super::netns_retire::observe_netns_unheld_constructive(
+                        cgroup_empty_and_removed,
+                        helper_status,
+                        netns_removed,
+                    );
+                (true, netns_clear)
+            }
+            RetirementProbeMode::LegacyProcScan => {
+                let uid_ok =
+                    match super::uid_retirement::require_host_uid_unheld(self.config.vm_uid) {
+                        Ok(()) => true,
+                        Err(RuntimeError::IdentityMismatch(_)) => false,
+                        Err(error) => return Err(error),
+                    };
+                let ns_ok = match &manifest.namespace {
+                    Some(namespace) => {
+                        match require_namespace_unheld(Path::new("/proc"), namespace) {
+                            Ok(()) => true,
+                            Err(RuntimeError::IdentityMismatch(_)) => false,
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    None => false,
+                };
+                (uid_ok, ns_ok)
+            }
         };
-        Ok(retirement_physical_clear(
-            paths_ok,
-            uid_unheld,
-            has_namespace,
-            namespace_unheld,
-        ))
+        let clear =
+            retirement_physical_clear(paths_ok, uid_unheld, has_namespace, namespace_unheld);
+        // Once a full LegacyProcScan proves this exclusive slot UID, namespace,
+        // and paths are completely clear, record the absent cgroup witness in
+        // memory so repeated inventory/release probes on this Free slot use
+        // O(1) FastCgroupAndTrackedHelpers instead of re-scanning /proc.
+        // Cleared immediately on slot reuse; decide_retirement_probe_mode stays
+        // untouched.
+        if mode == RetirementProbeMode::LegacyProcScan && clear {
+            self.record_proven_absent_cgroup_for_slot(id);
+        }
+        Ok((mode, clear))
     }
 
     fn verify_retirement_physical(
@@ -1016,12 +1344,22 @@ impl Runtime {
         id: &str,
         manifest: &RetirementManifest,
     ) -> Result<(), RuntimeError> {
-        if !self.observe_retirement_physical(id, manifest)? {
+        let _ = self.verify_retirement_physical_with_mode(id, manifest)?;
+        Ok(())
+    }
+
+    fn verify_retirement_physical_with_mode(
+        &self,
+        id: &str,
+        manifest: &RetirementManifest,
+    ) -> Result<RetirementProbeMode, RuntimeError> {
+        let (mode, clear) = self.observe_retirement_physical_with_mode(id, manifest)?;
+        if !clear {
             return Err(RuntimeError::IdentityMismatch(
                 "retirement physical resources remain",
             ));
         }
-        Ok(())
+        Ok(mode)
     }
 
     fn observe_retirement_locations(
@@ -1030,13 +1368,19 @@ impl Runtime {
         manifest: &RetirementManifest,
     ) -> Result<(bool, bool), RuntimeError> {
         let (paths_ok, _) = self.observe_retirement_paths(id, manifest)?;
+        let (mode, _, _, _) = self.select_retirement_probe_mode(id, manifest)?;
         // The original position remains closed and its helper gate is held.
         // UID absence supplements, rather than replaces, the exact process,
         // namespace-holder, backing and exclusive-incarnation obligations.
-        let uid_unheld = match super::uid_retirement::require_host_uid_unheld(self.config.vm_uid) {
-            Ok(()) => true,
-            Err(RuntimeError::IdentityMismatch(_)) => false,
-            Err(error) => return Err(error),
+        let uid_unheld = match mode {
+            RetirementProbeMode::FastCgroupAndTrackedHelpers => true,
+            RetirementProbeMode::LegacyProcScan => {
+                match super::uid_retirement::require_host_uid_unheld(self.config.vm_uid) {
+                    Ok(()) => true,
+                    Err(RuntimeError::IdentityMismatch(_)) => false,
+                    Err(error) => return Err(error),
+                }
+            }
         };
         Ok((paths_ok, uid_unheld))
     }
@@ -1098,28 +1442,14 @@ impl Runtime {
         };
         Ok((ok, reason))
     }
-
-    fn verify_retirement_paths(
-        &self,
-        id: &str,
-        manifest: &RetirementManifest,
-    ) -> Result<(), RuntimeError> {
-        let (ok, reason) = self.observe_retirement_paths(id, manifest)?;
-        if !ok {
-            return Err(RuntimeError::IdentityMismatch(reason));
-        }
-        Ok(())
-    }
 }
 
 fn manifest_has_launch_or_uplink_marker(manifest: &RetirementManifest) -> bool {
-    manifest.files.keys().any(|name| {
-        let name = name.strip_prefix(".staging-").unwrap_or(name);
-        name == "record.json"
-            || name == "failed-prepare.json"
-            || name == "network.json"
-            || name.starts_with("uplink-")
-    })
+    manifest.network_evidence == NetworkRetirementEvidence::InRecord
+        || manifest.files.keys().any(|name| {
+            let name = name.strip_prefix(".staging-").unwrap_or(name);
+            name == "record.json" || name == "failed-prepare.json" || name.starts_with("uplink-")
+        })
 }
 
 fn permits_unlaunched_namespace_absence(manifest: &RetirementManifest) -> bool {
@@ -1127,7 +1457,7 @@ fn permits_unlaunched_namespace_absence(manifest: &RetirementManifest) -> bool {
         manifest.process.is_some(),
         manifest.namespace.is_some(),
         manifest.files.contains_key("aborted.json"),
-        manifest.files.contains_key("network-intent.json"),
+        manifest.prepare_intent_private_netns && manifest.files.contains_key(PREPARE_INTENT_FILE),
         manifest_has_launch_or_uplink_marker(manifest),
     )
 }
@@ -1393,7 +1723,7 @@ mod tests {
         for (name, bytes) in [
             ("record.json", "{\"resource_id\":\"old\"}"),
             ("console.log", "stopped"),
-            ("network.json", "{}"),
+            ("prepare-intent.json", "{}"),
             (".staging-record.json", "{\"resource_id\":"),
         ] {
             fs::OpenOptions::new()
@@ -1421,6 +1751,8 @@ mod tests {
             uplink_intent: false,
             namespace: None,
             unlaunched_network_absence: false,
+            prepare_intent_private_netns: false,
+            network_evidence: NetworkRetirementEvidence::None,
             save_backing: None,
         };
         (temp, manifest)
@@ -1450,6 +1782,9 @@ mod tests {
             start_time_ticks: u64::MAX,
             boot_id: "ffffffff-ffff-ffff-ffff-ffffffffffff".into(),
             launch_cpu_domain: (7936..=8191).collect(),
+            jail: None,
+            cgroup: None,
+            network: None,
         });
         manifest.namespace = Some(NamespaceIdentity {
             device: u64::MAX,
@@ -1468,20 +1803,22 @@ mod tests {
     #[test]
     fn never_launched_network_failure_requires_abort_and_no_later_launch_evidence() {
         let (_temp, mut manifest) = fixture();
-        let entry = manifest.files["network.json"].clone();
+        let entry = manifest.files["prepare-intent.json"].clone();
         manifest.files.clear();
+        manifest.prepare_intent_private_netns = true;
         manifest
             .files
-            .insert("network-intent.json".into(), entry.clone());
+            .insert(PREPARE_INTENT_FILE.into(), entry.clone());
         assert!(!permits_unlaunched_namespace_absence(&manifest));
         manifest.files.insert("aborted.json".into(), entry.clone());
         assert!(permits_unlaunched_namespace_absence(&manifest));
+        manifest.prepare_intent_private_netns = false;
+        assert!(!permits_unlaunched_namespace_absence(&manifest));
+        manifest.prepare_intent_private_netns = true;
         for name in [
             "record.json",
             ".staging-record.json",
             "failed-prepare.json",
-            "network.json",
-            ".staging-network.json",
             "uplink-intent.json",
             ".staging-uplink-prepared.json",
         ] {
@@ -1489,6 +1826,9 @@ mod tests {
             assert!(!permits_unlaunched_namespace_absence(&manifest));
             manifest.files.remove(name);
         }
+        manifest.network_evidence = NetworkRetirementEvidence::InRecord;
+        assert!(!permits_unlaunched_namespace_absence(&manifest));
+        manifest.network_evidence = NetworkRetirementEvidence::None;
         manifest.namespace = Some(NamespaceIdentity {
             device: 1,
             inode: 1,
@@ -1595,6 +1935,8 @@ mod tests {
             .mode(0o700)
             .create(&claim)
             .unwrap();
+        // Synthetic stopped identity: no VM or namespace is created by this
+        // component fixture. Real host inventory must establish absence.
         runtime
             .write_new_record(
                 &claim.join("record.json"),
@@ -1604,18 +1946,13 @@ mod tests {
                     start_time_ticks: 1,
                     boot_id: "01234567-89ab-cdef-0123-456789abcdef".into(),
                     launch_cpu_domain: vec![0],
-                },
-            )
-            .unwrap();
-        // Synthetic stopped identity: no VM or namespace is created by this
-        // component fixture. Real host inventory must establish absence.
-        runtime
-            .write_new_record(
-                &claim.join("network.json"),
-                &NetworkRecord {
-                    resource_id: ID.into(),
-                    namespace_inode: u64::MAX,
-                    namespace_device: Some(u64::MAX),
+                    jail: None,
+                    cgroup: None,
+                    network: Some(NetworkRecord {
+                        resource_id: ID.into(),
+                        namespace_inode: u64::MAX,
+                        namespace_device: Some(u64::MAX),
+                    }),
                 },
             )
             .unwrap();
@@ -1758,26 +2095,30 @@ mod tests {
     fn replaced_file_is_not_deleted_and_other_files_remain() {
         let (temp, manifest) = fixture();
         let claim = temp.path().join(".claims").join(ID);
-        fs::rename(claim.join("network.json"), temp.path().join("old-network")).unwrap();
+        fs::rename(
+            claim.join("prepare-intent.json"),
+            temp.path().join("old-intent"),
+        )
+        .unwrap();
         fs::OpenOptions::new()
             .create_new(true)
             .write(true)
             .mode(0o600)
-            .open(claim.join("network.json"))
+            .open(claim.join("prepare-intent.json"))
             .unwrap()
             .write_all(b"{}")
             .unwrap();
         assert!(retire_claim(&claim, &manifest).is_err());
         assert!(claim.join("record.json").exists());
         assert!(claim.join("console.log").exists());
-        assert!(claim.join("network.json").exists());
+        assert!(claim.join("prepare-intent.json").exists());
     }
 
     #[test]
     fn changed_record_or_unrecognized_entry_blocks_all_deletion() {
         let (temp, manifest) = fixture();
         let claim = temp.path().join(".claims").join(ID);
-        fs::write(claim.join("network.json"), b"[]").unwrap();
+        fs::write(claim.join("prepare-intent.json"), b"[]").unwrap();
         assert!(retire_claim(&claim, &manifest).is_err());
         assert!(claim.join("record.json").exists());
         let (temp, manifest) = fixture();
@@ -1861,23 +2202,29 @@ mod tests {
     #[test]
     fn validate_retirement_manifest_enforces_private_netns_uplink_and_process_identity() {
         let (temp, base) = fixture();
-        let entry = base.files["network.json"].clone();
+        let entry = base.files["prepare-intent.json"].clone();
         let runtime = Runtime {
             config: config(temp.path()),
         };
 
-        // 1. private_netns: None must reject network* / uplink* claim files.
+        // 1. private_netns: None must reject network evidence / prepare_intent_private_netns / uplink* claim files.
         let mut net_manifest = base.clone();
         net_manifest.claim = None;
         net_manifest.files.clear();
-        net_manifest
-            .files
-            .insert(".staging-network.json".into(), entry.clone());
+        net_manifest.prepare_intent_private_netns = true;
         assert!(
             runtime
                 .validate_retirement_manifest(ID, &net_manifest)
                 .is_err(),
-            "private_netns: None must reject .staging-network.json"
+            "private_netns: None must reject prepare_intent_private_netns: true"
+        );
+        net_manifest.prepare_intent_private_netns = false;
+        net_manifest.network_evidence = NetworkRetirementEvidence::InRecord;
+        assert!(
+            runtime
+                .validate_retirement_manifest(ID, &net_manifest)
+                .is_err(),
+            "private_netns: None must reject network_evidence != None"
         );
 
         // 2. uplink_intent: false must reject uplink-prepared.json.
@@ -1898,6 +2245,7 @@ mod tests {
         // 3. process.pid > i32::MAX and invalid boot_id must be rejected.
         let mut proc_manifest = base;
         proc_manifest.config.private_netns = Some(PathBuf::from(format!("/run/netns/{ID}")));
+        proc_manifest.network_evidence = NetworkRetirementEvidence::InRecord;
         proc_manifest.namespace = Some(NamespaceIdentity {
             device: 1,
             inode: 2,
@@ -1908,6 +2256,9 @@ mod tests {
             start_time_ticks: 10,
             boot_id: "01234567-89ab-cdef-0123-456789abcdef".into(),
             launch_cpu_domain: vec![0],
+            jail: None,
+            cgroup: None,
+            network: None,
         });
         assert!(
             runtime
@@ -1932,9 +2283,9 @@ mod tests {
         let claim = temp.path().join(".claims").join(ID);
         let link = temp.path().join("symlink-target");
         fs::write(&link, b"target").unwrap();
-        fs::remove_file(claim.join("network.json")).unwrap();
-        std::os::unix::fs::symlink(&link, claim.join("network.json")).unwrap();
-        assert!(RetiredFile::capture(&claim.join("network.json"), false).is_err());
+        fs::remove_file(claim.join("prepare-intent.json")).unwrap();
+        std::os::unix::fs::symlink(&link, claim.join("prepare-intent.json")).unwrap();
+        assert!(RetiredFile::capture(&claim.join("prepare-intent.json"), false).is_err());
         assert!(retire_claim(&claim, &manifest).is_err());
         assert!(link.exists());
     }
@@ -1950,5 +2301,57 @@ mod tests {
             err,
             RuntimeError::IdentityMismatch("retirement claim identity changed")
         ));
+    }
+
+    #[test]
+    fn decide_retirement_probe_mode_requires_every_constructive_boundary() {
+        assert_eq!(
+            decide_retirement_probe_mode(true, true, true, true, true, true),
+            RetirementProbeMode::FastCgroupAndTrackedHelpers
+        );
+        assert_eq!(
+            decide_retirement_probe_mode(true, true, true, true, false, false),
+            RetirementProbeMode::FastCgroupAndTrackedHelpers
+        );
+        for args in [
+            (false, true, true, true, true, true),
+            (true, false, true, true, true, true),
+            (true, true, false, true, true, true),
+            (true, true, true, false, true, true),
+            (true, true, true, true, true, false),
+        ] {
+            assert_eq!(
+                decide_retirement_probe_mode(args.0, args.1, args.2, args.3, args.4, args.5),
+                RetirementProbeMode::LegacyProcScan,
+                "expected LegacyProcScan for {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn decide_pre_delete_netns_probe_mode_requires_all_five_flags() {
+        for mask in 0_u8..32_u8 {
+            let has_cgroup = (mask & 1) != 0;
+            let drained = (mask & 2) != 0;
+            let exclusive_uid = (mask & 4) != 0;
+            let helpers_reaped = (mask & 8) != 0;
+            let gate_held = (mask & 16) != 0;
+            let expected = if mask == 31 {
+                RetirementProbeMode::FastCgroupAndTrackedHelpers
+            } else {
+                RetirementProbeMode::LegacyProcScan
+            };
+            assert_eq!(
+                decide_pre_delete_netns_probe_mode(
+                    has_cgroup,
+                    drained,
+                    exclusive_uid,
+                    helpers_reaped,
+                    gate_held,
+                ),
+                expected,
+                "unexpected mode for mask {mask:05b}"
+            );
+        }
     }
 }

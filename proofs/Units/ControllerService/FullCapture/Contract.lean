@@ -76,4 +76,21 @@ def RowReadyForUnloadedRequiresPausedStoppedAndCapture : Prop :=
      row.durable_snapshot = none ∨ plan.capture = none) →
     row_ready_for_unloaded row op plan = ok false
 
+/-- Exact bidirectional characterization of `unloaded_fast_commit_ready`: fast-commit `Unloaded`
+is permitted iff `row_ready_for_unloaded` holds together with `capture_completed = true`,
+`has_material_bytes = true`, `stop_vm_succeeded = true`, `lifetime_matches = true`, and
+`within_deadline = true`. Decouples execution unload from background physical slot reclamation. -/
+@[qedup.spec id := "unloaded_fast_commit_ready_iff", root := "sandproof_controller_service::controller::lifecycle_inbox::source_work::full::unloaded::unloaded_fast_commit_ready"]
+def UnloadedFastCommitReadyIff : Prop :=
+  ∀ (row : SandboxRecord) (op : OperationId) (plan : OperationPlan)
+    (capture_completed has_material_bytes stop_vm_succeeded lifetime_matches within_deadline : Bool),
+    unloaded_fast_commit_ready row op plan capture_completed has_material_bytes
+        stop_vm_succeeded lifetime_matches within_deadline = ok true ↔
+      (row_ready_for_unloaded row op plan = ok true ∧
+       capture_completed = true ∧
+       has_material_bytes = true ∧
+       stop_vm_succeeded = true ∧
+       lifetime_matches = true ∧
+       within_deadline = true)
+
 end Proofs.Units.ControllerService.FullCapture

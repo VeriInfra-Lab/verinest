@@ -64,18 +64,51 @@ impl Call {
     }
 }
 
+const WAIT_MS_HEADER: &str = "x-sandproof-wait-ms";
+const MAX_WAIT_MS: u64 = 10_000;
+
+fn extract_wait_ms(
+    headers: &hyper::HeaderMap,
+    request_timeout: std::time::Duration,
+) -> Result<u64, StatusCode> {
+    let mut values = headers.get_all(WAIT_MS_HEADER).iter();
+    let Some(first) = values.next() else {
+        return Ok(0);
+    };
+    if values.next().is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let Ok(raw) = first.to_str() else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let parsed = raw.parse::<u64>().map_err(|_| StatusCode::BAD_REQUEST)?;
+    let max_server_wait_ms = u64::try_from(request_timeout.as_millis())
+        .unwrap_or(u64::MAX)
+        .saturating_sub(250)
+        .min(MAX_WAIT_MS);
+    Ok(parsed.min(MAX_WAIT_MS).min(max_server_wait_ms))
+}
+
 pub(super) async fn respond<H: LifecycleReceiver + ValidationReceiver>(
     request: Request<Incoming>,
     peer: CertificatePin,
     registration: Option<&CenterPeerRegistration>,
     handler: &H,
     call: Call,
+    request_timeout: std::time::Duration,
 ) -> Response<Full<Bytes>> {
     let Some(registration) = registration else {
         return response(StatusCode::NOT_FOUND, Bytes::new());
     };
     let Ok(context) = registration.context_for_verified_peer(peer) else {
         return response(StatusCode::UNAUTHORIZED, Bytes::new());
+    };
+    let wait_ms = match extract_wait_ms(request.headers(), request_timeout) {
+        Ok(wait_ms) => wait_ms,
+        Err(status) => return response(status, Bytes::new()),
     };
     let body = match read_command(request, call.body_limit()).await {
         Ok(body) => body,
@@ -128,20 +161,23 @@ pub(super) async fn respond<H: LifecycleReceiver + ValidationReceiver>(
     }
     let body = body.to_bytes();
     if matches!(call, Call::CreateObservation) {
-        return create_observation(&body, context, handler).await;
+        return create_observation(&body, context, handler, wait_ms).await;
     }
     let intent = match decode_intent(&body, &context) {
         Ok(intent) => intent,
         Err(status) => return response(status, Bytes::new()),
     };
     if matches!(call, Call::ResumeObservation) {
-        return resume_observation(intent, context, handler).await;
+        return resume_observation(intent, context, handler, wait_ms).await;
     }
     if matches!(call, Call::UnloadObservation) {
-        return unload_observation(intent, context, handler).await;
+        return unload_observation(intent, context, handler, wait_ms).await;
     }
     if matches!(call, Call::TerminalObservation) {
-        return match handler.observe_terminal(intent.clone(), context).await {
+        return match handler
+            .observe_terminal_wait(intent.clone(), context, wait_ms)
+            .await
+        {
             Ok(view) if view.matches_request(&intent) => json_response(&view, REQUEST_BODY_BYTES),
             Err(ReceiveError::Conflict) => response(StatusCode::CONFLICT, Bytes::new()),
             Ok(_) | Err(ReceiveError::Capacity | ReceiveError::Unavailable) => {
@@ -177,6 +213,7 @@ async fn create_observation(
     body: &[u8],
     context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
     handler: &impl LifecycleReceiver,
+    wait_ms: u64,
 ) -> Response<Full<Bytes>> {
     if let Ok(request) =
         serde_json::from_slice::<crate::lifecycle::CheckpointCreateObservationRequest>(body)
@@ -187,7 +224,10 @@ async fn create_observation(
         Ok(intent) => intent,
         Err(status) => return response(status, Bytes::new()),
     };
-    match handler.observe_create(intent.clone(), context).await {
+    match handler
+        .observe_create_wait(intent.clone(), context, wait_ms)
+        .await
+    {
         Ok(view) if view.matches_request(&intent) => {
             json_response(&view, CREATE_OBSERVATION_BODY_BYTES)
         }
@@ -487,8 +527,12 @@ async fn unload_observation<H: LifecycleReceiver>(
     intent: AcceptedLifecycleIntent,
     context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
     handler: &H,
+    wait_ms: u64,
 ) -> Response<Full<Bytes>> {
-    match handler.observe_unload(intent.clone(), context).await {
+    match handler
+        .observe_unload_wait(intent.clone(), context, wait_ms)
+        .await
+    {
         Ok(view) if view.matches_request(&intent) => json_response(
             &view,
             sandproof_protocol::lifecycle::TERMINAL_RESULT_BODY_BYTES,
@@ -504,8 +548,12 @@ async fn resume_observation<H: LifecycleReceiver>(
     intent: AcceptedLifecycleIntent,
     context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
     handler: &H,
+    wait_ms: u64,
 ) -> Response<Full<Bytes>> {
-    match handler.observe_resume(intent.clone(), context).await {
+    match handler
+        .observe_resume_wait(intent.clone(), context, wait_ms)
+        .await
+    {
         Ok(view) if view.matches_request(&intent) => {
             json_response(&view, crate::lifecycle::RESUME_OBSERVATION_BODY_BYTES)
         }
@@ -649,5 +697,437 @@ async fn promote_query<H: LifecycleReceiver>(
         Ok(_) | Err(ReceiveError::Capacity | ReceiveError::Unavailable) => {
             response(StatusCode::SERVICE_UNAVAILABLE, Bytes::new())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cache::{CacheAvailability, CacheReceiver, CacheRequest};
+    use crate::diagnostic::RejectTemplateCache;
+    use crate::status::{HostStatus, StatusReceiver, StatusRequest};
+    use crate::template::{ValidationEvidence, ValidationReceiver, ValidationRequest};
+    use crate::{
+        CertificatePin, ClientTls, DataReceiver, InternalClient, InternalServer, Limits,
+        RegisteredEndpoint, ServerTls, TlsIdentity,
+    };
+    use axum::body::Body;
+    use hyper::header::HeaderValue;
+    use rcgen::{
+        BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
+        KeyPair, KeyUsagePurpose,
+    };
+    use rustls::pki_types::PrivatePkcs8KeyDer;
+    use sandproof_protocol::internal::NodeIdentity;
+    use sandproof_protocol::lifecycle::{
+        AcceptedLifecycleIntent, AuthenticatedCenterContext, CenterIdentity, CreateObservation,
+        CurrentCreateReadiness, CurrentResumeReadiness, ExpectedSession, LifecycleAccessIdentity,
+        LifecycleOperation, LifecycleRequest, OperationBinding, OperationKey, ResumeObservation,
+        RetentionBinding, TerminalLifecycleObservation, TerminalStatus, UnloadObservation,
+        UnloadOutcome,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+    use std::time::{Duration, Instant};
+    use tokio::net::TcpListener;
+    use tokio::sync::{Notify, oneshot};
+
+    #[test]
+    fn extract_wait_ms_validates_clamps_and_rejects_malformed() {
+        let long_timeout = Duration::from_secs(30);
+        let empty = hyper::HeaderMap::new();
+        assert_eq!(extract_wait_ms(&empty, long_timeout), Ok(0));
+
+        for (raw, expected) in [("0", 0), ("250", 250), ("10000", 10_000), ("99999", 10_000)] {
+            let mut headers = hyper::HeaderMap::new();
+            headers.insert(WAIT_MS_HEADER, HeaderValue::from_static(raw));
+            assert_eq!(extract_wait_ms(&headers, long_timeout), Ok(expected));
+        }
+
+        // Clamped strictly below server request_timeout (250ms headroom).
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert(WAIT_MS_HEADER, HeaderValue::from_static("5000"));
+        assert_eq!(extract_wait_ms(&headers, Duration::from_secs(1)), Ok(750));
+        assert_eq!(extract_wait_ms(&headers, Duration::from_millis(200)), Ok(0));
+
+        // Malformed / duplicate headers fail closed with 400 BAD_REQUEST.
+        for bad in [
+            "",
+            " ",
+            "-1",
+            "+5",
+            "12ms",
+            "abc",
+            "99999999999999999999999",
+        ] {
+            let mut headers = hyper::HeaderMap::new();
+            headers.insert(WAIT_MS_HEADER, HeaderValue::from_static(bad));
+            assert_eq!(
+                extract_wait_ms(&headers, long_timeout),
+                Err(StatusCode::BAD_REQUEST),
+                "expected 400 for {bad:?}"
+            );
+        }
+        let mut dup = hyper::HeaderMap::new();
+        dup.append(WAIT_MS_HEADER, HeaderValue::from_static("100"));
+        dup.append(WAIT_MS_HEADER, HeaderValue::from_static("200"));
+        assert_eq!(
+            extract_wait_ms(&dup, long_timeout),
+            Err(StatusCode::BAD_REQUEST)
+        );
+    }
+
+    struct WaitProbeReceiver {
+        last_wait_ms: AtomicU64,
+        notify: Arc<Notify>,
+        ready: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl LifecycleReceiver for WaitProbeReceiver {
+        async fn observe_resume(
+            &self,
+            intent: AcceptedLifecycleIntent,
+            _context: AuthenticatedCenterContext,
+        ) -> Result<ResumeObservation, ReceiveError> {
+            self.last_wait_ms.store(0, Ordering::SeqCst);
+            Ok(ResumeObservation {
+                request: intent.clone(),
+                current_request: intent,
+                readiness: CurrentResumeReadiness::Pending,
+            })
+        }
+
+        async fn observe_resume_wait(
+            &self,
+            intent: AcceptedLifecycleIntent,
+            _context: AuthenticatedCenterContext,
+            wait_ms: u64,
+        ) -> Result<ResumeObservation, ReceiveError> {
+            self.last_wait_ms.store(wait_ms, Ordering::SeqCst);
+            if wait_ms > 0 && !self.ready.load(Ordering::SeqCst) {
+                let notified = self.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !self.ready.load(Ordering::SeqCst) {
+                    let _ = tokio::time::timeout(Duration::from_millis(wait_ms), notified).await;
+                }
+            }
+            let readiness = if self.ready.load(Ordering::SeqCst) {
+                CurrentResumeReadiness::StateLost
+            } else {
+                CurrentResumeReadiness::Pending
+            };
+            Ok(ResumeObservation {
+                request: intent.clone(),
+                current_request: intent,
+                readiness,
+            })
+        }
+
+        async fn observe_unload_wait(
+            &self,
+            intent: AcceptedLifecycleIntent,
+            _context: AuthenticatedCenterContext,
+            wait_ms: u64,
+        ) -> Result<UnloadObservation, ReceiveError> {
+            self.last_wait_ms.store(wait_ms, Ordering::SeqCst);
+            Ok(UnloadObservation {
+                request: intent,
+                outcome: UnloadOutcome::Pending,
+            })
+        }
+
+        async fn observe_create_wait(
+            &self,
+            intent: AcceptedLifecycleIntent,
+            _context: AuthenticatedCenterContext,
+            wait_ms: u64,
+        ) -> Result<CreateObservation, ReceiveError> {
+            self.last_wait_ms.store(wait_ms, Ordering::SeqCst);
+            Ok(CreateObservation {
+                request: intent.clone(),
+                current_request: intent,
+                readiness: CurrentCreateReadiness::Pending,
+                historical_create_succeeded: false,
+            })
+        }
+
+        async fn observe_terminal_wait(
+            &self,
+            intent: AcceptedLifecycleIntent,
+            _context: AuthenticatedCenterContext,
+            wait_ms: u64,
+        ) -> Result<TerminalLifecycleObservation, ReceiveError> {
+            self.last_wait_ms.store(wait_ms, Ordering::SeqCst);
+            Ok(TerminalLifecycleObservation {
+                request: intent,
+                status: TerminalStatus::Pending,
+            })
+        }
+    }
+
+    impl DataReceiver for WaitProbeReceiver {
+        async fn receive_data(
+            &self,
+            _: LifecycleAccessIdentity,
+            _: AuthenticatedCenterContext,
+            _: Request<Body>,
+        ) -> Response<Body> {
+            sandproof_data_transport::response(StatusCode::SERVICE_UNAVAILABLE)
+        }
+    }
+
+    impl ValidationReceiver for WaitProbeReceiver {
+        async fn validation_evidence(
+            &self,
+            _: ValidationRequest,
+            _: AuthenticatedCenterContext,
+        ) -> Result<ValidationEvidence, ReceiveError> {
+            Err(ReceiveError::Unavailable)
+        }
+    }
+
+    impl CacheReceiver for WaitProbeReceiver {
+        async fn cache_template(&self, _: CacheRequest) -> Result<CacheAvailability, ReceiveError> {
+            Err(ReceiveError::Unavailable)
+        }
+    }
+
+    impl StatusReceiver for WaitProbeReceiver {
+        async fn status(&self, _: StatusRequest) -> Result<HostStatus, ReceiveError> {
+            Err(ReceiveError::Unavailable)
+        }
+    }
+
+    struct SharedReceiver(Arc<WaitProbeReceiver>);
+
+    impl LifecycleReceiver for SharedReceiver {
+        async fn observe_resume(
+            &self,
+            intent: AcceptedLifecycleIntent,
+            context: AuthenticatedCenterContext,
+        ) -> Result<ResumeObservation, ReceiveError> {
+            self.0.observe_resume(intent, context).await
+        }
+        async fn observe_resume_wait(
+            &self,
+            intent: AcceptedLifecycleIntent,
+            context: AuthenticatedCenterContext,
+            wait_ms: u64,
+        ) -> Result<ResumeObservation, ReceiveError> {
+            self.0.observe_resume_wait(intent, context, wait_ms).await
+        }
+        async fn observe_unload_wait(
+            &self,
+            intent: AcceptedLifecycleIntent,
+            context: AuthenticatedCenterContext,
+            wait_ms: u64,
+        ) -> Result<UnloadObservation, ReceiveError> {
+            self.0.observe_unload_wait(intent, context, wait_ms).await
+        }
+        async fn observe_create_wait(
+            &self,
+            intent: AcceptedLifecycleIntent,
+            context: AuthenticatedCenterContext,
+            wait_ms: u64,
+        ) -> Result<CreateObservation, ReceiveError> {
+            self.0.observe_create_wait(intent, context, wait_ms).await
+        }
+        async fn observe_terminal_wait(
+            &self,
+            intent: AcceptedLifecycleIntent,
+            context: AuthenticatedCenterContext,
+            wait_ms: u64,
+        ) -> Result<TerminalLifecycleObservation, ReceiveError> {
+            self.0.observe_terminal_wait(intent, context, wait_ms).await
+        }
+    }
+
+    impl DataReceiver for SharedReceiver {
+        async fn receive_data(
+            &self,
+            a: LifecycleAccessIdentity,
+            b: AuthenticatedCenterContext,
+            c: Request<Body>,
+        ) -> Response<Body> {
+            self.0.receive_data(a, b, c).await
+        }
+    }
+
+    impl ValidationReceiver for SharedReceiver {
+        async fn validation_evidence(
+            &self,
+            a: ValidationRequest,
+            b: AuthenticatedCenterContext,
+        ) -> Result<ValidationEvidence, ReceiveError> {
+            self.0.validation_evidence(a, b).await
+        }
+    }
+
+    struct MtlsFixture {
+        ca: rcgen::Certificate,
+        center_mat: TlsIdentity,
+        center_pin: CertificatePin,
+        host_mat: TlsIdentity,
+        host_pin: CertificatePin,
+        node: NodeIdentity,
+        center: CenterIdentity,
+    }
+
+    fn mtls_fixture() -> MtlsFixture {
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, "Test CA");
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::DigitalSignature,
+        ];
+        let ca_key = KeyPair::generate().unwrap();
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = Issuer::new(ca_params, ca_key);
+
+        let issue = |name: &str, eku: ExtendedKeyUsagePurpose| {
+            let mut params = CertificateParams::new(vec![name.to_owned()]).unwrap();
+            params.distinguished_name.push(DnType::CommonName, name);
+            params.use_authority_key_identifier_extension = true;
+            params.extended_key_usages = vec![eku];
+            params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+            let key = KeyPair::generate().unwrap();
+            let cert = params.signed_by(&key, &issuer).unwrap();
+            let pin = CertificatePin::from_certificate(cert.der());
+            let mat = TlsIdentity {
+                chain: vec![cert.der().clone()],
+                private_key: PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+            };
+            (mat, pin)
+        };
+        let (center_mat, center_pin) = issue("center.test", ExtendedKeyUsagePurpose::ClientAuth);
+        let (host_mat, host_pin) = issue("host.test", ExtendedKeyUsagePurpose::ServerAuth);
+        MtlsFixture {
+            ca,
+            center_mat,
+            center_pin,
+            host_mat,
+            host_pin,
+            node: NodeIdentity {
+                deployment_id: "lp-deploy".try_into().unwrap(),
+                node_id: "host-a".try_into().unwrap(),
+                node_generation: 1.try_into().unwrap(),
+            },
+            center: CenterIdentity {
+                deployment: "lp-deploy".try_into().unwrap(),
+                center: "primary".try_into().unwrap(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn mtls_long_poll_header_roundtrip_and_immediate_wakeup() {
+        let f = mtls_fixture();
+        let limits = Limits::new(4, Duration::from_secs(2), Duration::from_secs(5)).unwrap();
+        let notify = Arc::new(Notify::new());
+        let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let receiver = Arc::new(WaitProbeReceiver {
+            last_wait_ms: AtomicU64::new(999),
+            notify: Arc::clone(&notify),
+            ready: Arc::clone(&ready),
+        });
+
+        let server = InternalServer::new(
+            ServerTls::new(f.host_mat, vec![f.ca.der().clone()], vec![f.center_pin]).unwrap(),
+            f.node.clone(),
+            limits,
+            RejectTemplateCache::new(SharedReceiver(Arc::clone(&receiver))),
+        )
+        .with_center_peer(
+            CenterPeerRegistration::new(f.center.clone(), f.node.clone(), vec![f.center_pin])
+                .unwrap(),
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, shutdown) = oneshot::channel();
+        let run = server.clone();
+        let task = tokio::spawn(async move { run.serve(listener, shutdown).await });
+
+        let client = InternalClient::new(
+            ClientTls::new(f.center_mat, vec![f.ca.der().clone()], vec![f.host_pin]).unwrap(),
+            RegisteredEndpoint::new(addr, "host.test".into(), f.node.clone()).unwrap(),
+            limits,
+        );
+
+        let resume_intent = AcceptedLifecycleIntent {
+            center: f.center,
+            retention: RetentionBinding {
+                slot: 1,
+                window: 1.try_into().unwrap(),
+            },
+            accepted_version: 2,
+            request: LifecycleRequest {
+                binding: OperationBinding {
+                    protocol_version: sandproof_protocol::lifecycle::PROTOCOL_VERSION,
+                    node: f.node,
+                    session: "session-lp".try_into().unwrap(),
+                    key: OperationKey {
+                        deployment: "lp-deploy".try_into().unwrap(),
+                        owner: "8".try_into().unwrap(),
+                        window: 1.try_into().unwrap(),
+                        sequence: 2.try_into().unwrap(),
+                    },
+                    expected: ExpectedSession::Version(1),
+                },
+                operation: LifecycleOperation::Resume {
+                    source_incarnation: 1.try_into().unwrap(),
+                    capture: 1.try_into().unwrap(),
+                    target_incarnation: 2.try_into().unwrap(),
+                    manifest_digest: sandproof_protocol::lifecycle::ContentDigest::from_sha256(
+                        [3; 32],
+                    ),
+                },
+            },
+        };
+
+        // 1) wait_ms = 0 delivers 0 and returns immediately.
+        let obs = client
+            .observe_lifecycle_resume(&resume_intent)
+            .await
+            .unwrap();
+        assert!(matches!(obs.readiness, CurrentResumeReadiness::Pending));
+        assert_eq!(receiver.last_wait_ms.load(Ordering::SeqCst), 0);
+
+        // 2) wait_ms = 2000 wakes immediately when notify fires.
+        let notify_bg = Arc::clone(&notify);
+        let ready_bg = Arc::clone(&ready);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            ready_bg.store(true, Ordering::SeqCst);
+            notify_bg.notify_waiters();
+        });
+        let started = Instant::now();
+        let obs = client
+            .observe_lifecycle_resume_wait(&resume_intent, 2000)
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_millis(250));
+        assert!(matches!(obs.readiness, CurrentResumeReadiness::StateLost));
+        assert_eq!(receiver.last_wait_ms.load(Ordering::SeqCst), 2000);
+
+        // 3) Timeout expiry returns Pending cleanly.
+        ready.store(false, Ordering::SeqCst);
+        let started = Instant::now();
+        let obs = client
+            .observe_lifecycle_resume_wait(&resume_intent, 50)
+            .await
+            .unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(40));
+        assert!(matches!(obs.readiness, CurrentResumeReadiness::Pending));
+
+        drop(client);
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
     }
 }

@@ -23,6 +23,29 @@ pub(crate) fn row_ready_for_unloaded(
             .is_some_and(core::capture::CaptureHandoff::may_stop_original)
 }
 
+/// Pure fast-commit unloaded readiness guard: permits returning `UnloadedFacts`
+/// immediately once `row_ready_for_unloaded` holds, capture manifest/bytes are
+/// recorded, `StopVm` has succeeded (`Paused RSS = 0.0 MiB`), and lifetime is valid.
+#[must_use]
+#[allow(clippy::fn_params_excessive_bools, clippy::too_many_arguments)]
+pub(crate) fn unloaded_fast_commit_ready(
+    row: &core::SandboxRecord,
+    operation: core::OperationId,
+    plan: &core::OperationPlan,
+    capture_completed: bool,
+    has_material_bytes: bool,
+    stop_vm_succeeded: bool,
+    lifetime_matches: bool,
+    within_deadline: bool,
+) -> bool {
+    row_ready_for_unloaded(row, operation, plan)
+        && capture_completed
+        && has_material_bytes
+        && stop_vm_succeeded
+        && lifetime_matches
+        && within_deadline
+}
+
 impl ControllerJournal {
     /// No observed helper exit, absent VM row or terminal input implies Unloaded.
     /// # Errors
@@ -57,10 +80,6 @@ impl ControllerJournal {
         let Some(work) = &record.capture else {
             return Ok(None);
         };
-        let (Some(manifest_digest), Some(material_bytes)) = (work.completed, work.material_bytes)
-        else {
-            return Ok(None);
-        };
         let key = key(record).ok_or(JournalError::CorruptStore)?;
         let row = world
             .sandbox_record(key.sandbox)
@@ -68,21 +87,6 @@ impl ControllerJournal {
         let plan = world
             .operation_plan(key)
             .ok_or(JournalError::CorruptStore)?;
-        if !row_ready_for_unloaded(row, key.operation, plan) {
-            return Ok(None);
-        }
-        let resources = world.resource_index(key.sandbox);
-        if resources.vms.iter().any(|vm| {
-            world
-                .vm_record(*vm)
-                .is_none_or(|v| v.status != core::VmStatus::Reclaimed)
-        }) || resources.slots.iter().any(|slot| {
-            world
-                .slot_record(*slot)
-                .is_none_or(|s| !s.reclaimed || s.active)
-        }) {
-            return Ok(None);
-        }
         let Some(local) = current.local else {
             return Err(JournalError::CorruptStore);
         };
@@ -94,23 +98,35 @@ impl ControllerJournal {
         )
         .map_err(|_| JournalError::CorruptStore)?
         .ok_or(JournalError::CorruptStore)?;
-        if Some(lifetime) != record.work.anchor.native.lifetime
-            || now_ms < 0
-            || now_ms >= lifetime.deadline_ms
-        {
+        let stop_vm_succeeded = plan.vm.is_some_and(|vm| {
+            core::effect::effect_succeeded_check(
+                &world,
+                &core::Command::StopVm {
+                    sandbox: key.sandbox,
+                    epoch: plan.epoch,
+                    generation: plan.generation,
+                    vm,
+                },
+            )
+        });
+        let lifetime_matches = Some(lifetime) == record.work.anchor.native.lifetime;
+        let within_deadline = now_ms >= 0 && now_ms < lifetime.deadline_ms;
+        if !unloaded_fast_commit_ready(
+            row,
+            key.operation,
+            plan,
+            work.completed.is_some(),
+            work.material_bytes.is_some(),
+            stop_vm_succeeded,
+            lifetime_matches,
+            within_deadline,
+        ) {
             return Ok(None);
         }
-        // Original ConfirmRelease is durable per sandbox; reusing that physical
-        // position cannot erase this operation's completed release.
-        let released = crate::controller::checkpoint::release_witnesses(&tx, &world)?;
-        if !released.iter().any(|w| {
-            w.context.binding.sandbox == key.sandbox
-                && Some(w.context.binding.vm) == record.work.anchor.native.current_vm
-                && w.context.binding.owner == local.owner
-                && w.context.binding.generation == row.generation
-        }) {
+        let (Some(manifest_digest), Some(material_bytes)) = (work.completed, work.material_bytes)
+        else {
             return Ok(None);
-        }
+        };
         let convert = |n: i64| u64::try_from(n).map_err(|_| JournalError::CorruptStore);
         let result = UnloadedFacts {
             source_incarnation,
@@ -189,5 +205,102 @@ mod tests {
             sealed: false,
         };
         assert!(!row_ready_for_unloaded(&row, op_id, &plan));
+    }
+
+    #[test]
+    fn unloaded_fast_commit_ready_checks_every_boolean_branch() {
+        let sandbox = SandboxId(1);
+        let op_id = OperationId(10);
+        let snap = sandbox_controller_core::RestoreSource {
+            snapshot: sandbox_controller_core::SnapshotId(99),
+            manifest: sandbox_controller_core::SnapshotManifestRef {
+                digest: sandbox_controller_core::ManifestDigest(1),
+            },
+        };
+        let mut handoff = CaptureHandoff::accepted();
+        handoff = handoff.observe_bundle().unwrap();
+        let row = SandboxRecord {
+            owner: TenantId(1),
+            phase: Phase::Paused,
+            terminal: false,
+            epoch: 2,
+            generation: 1,
+            current_vm: None,
+            workspace: FsId(1),
+            workspace_access: WorkspaceApiAccess::ManagedReadWrite,
+            file_policy: FilePolicyRef {
+                digest: PolicyDigest(1),
+            },
+            durable_snapshot: Some(snap),
+            restore_from: None,
+            net_slot: None,
+            policy: NetworkPolicy::DenyAll,
+            desired: Authority::Closed,
+            effective: Authority::Closed,
+            current_operation: Some(Operation {
+                id: op_id,
+                epoch: 2,
+                kind: OperationKind::Pause,
+                status: OperationStatus::Succeeded,
+            }),
+        };
+        let plan = OperationPlan {
+            key: OperationKey {
+                sandbox,
+                operation: op_id,
+            },
+            epoch: 2,
+            generation: 1,
+            vm: None,
+            slot: None,
+            restore_from: None,
+            target_snapshot: Some(snap),
+            capture: Some(handoff),
+            stop_vms: Vec::new(),
+            close_slots: Vec::new(),
+            retry_limit: 3,
+            sealed: false,
+        };
+        assert!(row_ready_for_unloaded(&row, op_id, &plan));
+        for capture_completed in [false, true] {
+            for has_material_bytes in [false, true] {
+                for stop_vm_succeeded in [false, true] {
+                    for lifetime_matches in [false, true] {
+                        for within_deadline in [false, true] {
+                            let expected = capture_completed
+                                && has_material_bytes
+                                && stop_vm_succeeded
+                                && lifetime_matches
+                                && within_deadline;
+                            assert_eq!(
+                                unloaded_fast_commit_ready(
+                                    &row,
+                                    op_id,
+                                    &plan,
+                                    capture_completed,
+                                    has_material_bytes,
+                                    stop_vm_succeeded,
+                                    lifetime_matches,
+                                    within_deadline,
+                                ),
+                                expected
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let mut not_ready_row = row;
+        not_ready_row.phase = Phase::Pausing;
+        assert!(!unloaded_fast_commit_ready(
+            &not_ready_row,
+            op_id,
+            &plan,
+            true,
+            true,
+            true,
+            true,
+            true,
+        ));
     }
 }

@@ -91,42 +91,6 @@ fn startup_operation(
     Ok(())
 }
 
-/// Drive an already admitted create through the same finite decisions.
-/// # Errors
-/// Leaves missing, conflicting and uncertain work unresolved.
-pub fn finish_admitted_create<E, W>(
-    journal: &mut ControllerJournal,
-    sandbox: core::SandboxId,
-    id: core::OperationId,
-    worker: &mut W,
-) -> Result<core::World, JournalError>
-where
-    E: HostEvidence + Serialize + DeserializeOwned + PartialEq,
-    W: FnMut(&WorkAction<core::EffectId>) -> Result<WorkReceipt<E>, WorkerTransportError>,
-{
-    startup_operation(journal, sandbox, id)?;
-    let next = run(
-        journal,
-        sandbox,
-        &mut |_, action| worker(action).map_err(|_| JournalError::UnresolvedAction),
-        |journal, sandbox| {
-            Ok(journal
-                .apply(
-                    core::ControllerInput::Publication(core::PublicationInput::Running(sandbox)),
-                    &mut NeverCrash,
-                )?
-                .next)
-        },
-    )?;
-    if next
-        .sandbox_record(sandbox)
-        .is_some_and(|row| row.phase == core::Phase::Destroyed)
-    {
-        return Err(JournalError::OperationFailed);
-    }
-    Ok(next)
-}
-
 /// Sample publication time after physical readiness, within its short commit.
 /// # Errors
 /// Failed or uncertain physical work remains durably owned.
@@ -158,24 +122,6 @@ where
     Ok(next)
 }
 
-/// Settle the original create compensation with the same finite workflow.
-/// # Errors
-/// No stop, cleanup or publication may bypass its original reducer guards.
-pub fn finish_compensating_create<E, W>(
-    journal: &mut ControllerJournal,
-    sandbox: core::SandboxId,
-    id: core::OperationId,
-    worker: &mut W,
-) -> Result<core::World, JournalError>
-where
-    E: HostEvidence + Serialize + DeserializeOwned + PartialEq,
-    W: FnMut(&WorkAction<core::EffectId>) -> Result<WorkReceipt<E>, WorkerTransportError>,
-{
-    finish_compensating_create_bound(journal, sandbox, id, &mut |_, action| {
-        worker(action).map_err(|_| JournalError::UnresolvedAction)
-    })
-}
-
 pub(crate) fn finish_compensating_create_bound<E, W>(
     journal: &mut ControllerJournal,
     sandbox: core::SandboxId,
@@ -193,27 +139,6 @@ where
     run(journal, sandbox, worker, |_, _| {
         Err(JournalError::UnsupportedInput)
     })
-}
-
-/// Persist the kill before advancing its original work.
-/// # Errors
-/// Ordered request guards and unknown effects stay explicit.
-pub fn kill<E, W>(
-    journal: &mut ControllerJournal,
-    request: core::KillRequest,
-    worker: &mut W,
-) -> Result<core::World, JournalError>
-where
-    E: HostEvidence + Serialize + DeserializeOwned + PartialEq,
-    W: FnMut(&WorkAction<core::EffectId>) -> Result<WorkReceipt<E>, WorkerTransportError>,
-{
-    let sandbox = request.sandbox;
-    let id = request.operation;
-    journal.apply(
-        core::ControllerInput::Request(core::Request::Kill(request)),
-        &mut NeverCrash,
-    )?;
-    finish_accepted_kill(journal, sandbox, id, worker)
 }
 
 /// Advance a recorded kill without accepting another operation.

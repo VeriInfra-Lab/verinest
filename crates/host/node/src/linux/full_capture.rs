@@ -37,7 +37,7 @@ pub(super) fn expected_compatibility(
     tool: [u8; 32],
     cpu: ContentDigest,
 ) -> NodeResult<VmCompatibility> {
-    if !template.is_valid() || template.resources.cpu_count > 32 {
+    if !template.is_valid() {
         return Err("Full requires the original supported sealed template".into());
     }
     let image = Sha256::digest(serde_json::to_vec(&(
@@ -74,6 +74,48 @@ pub(super) fn check_measured_source(
         );
     }
     Ok(())
+}
+
+/// Derive per-sandbox capture `(memory_bytes, disk_bytes)` from the sandbox's
+/// own `secret.template` spec, treating `profile` limits strictly as host
+/// safety ceilings.
+pub(super) fn resolve_capture_budget(
+    template_memory_mib: u32,
+    template_disk_bytes: u64,
+    profile_memory_max: u64,
+    profile_disk_bytes: u64,
+) -> NodeResult<(u64, u64)> {
+    let memory_bytes = u64::from(template_memory_mib)
+        .checked_mul(1_048_576)
+        .ok_or("original template memory overflow")?;
+    if memory_bytes == 0
+        || memory_bytes > profile_memory_max
+        || template_disk_bytes == 0
+        || template_disk_bytes > profile_disk_bytes
+    {
+        return Err("original template exceeds protected Full copy/read caps".into());
+    }
+    Ok((memory_bytes, template_disk_bytes))
+}
+
+/// Derive per-sandbox capture `(api_timeout_ms, worker_timeout_ms)` scaled
+/// proportionally with VM memory and host retention slots, bounded by the
+/// protected host safety ceiling in `profile`.
+pub(super) fn derive_capture_timeouts_ms(
+    template_memory_mib: u32,
+    retention_slots: u64,
+    profile_api_timeout_ms: u64,
+    profile_worker_timeout_ms: u64,
+) -> (u64, u64) {
+    let mem_bonus_ms = u64::from(template_memory_mib / 1024).saturating_mul(2_000);
+    let slot_bonus_ms = (retention_slots / 8).saturating_mul(1_000);
+    let base_api = 30_000_u64
+        .saturating_add(mem_bonus_ms)
+        .saturating_add(slot_bonus_ms);
+    let api_ms = base_api.min(profile_api_timeout_ms).max(1_000);
+    let base_worker = api_ms.saturating_add(15_000).saturating_add(mem_bonus_ms);
+    let worker_ms = base_worker.min(profile_worker_timeout_ms).max(api_ms);
+    (api_ms, worker_ms)
 }
 
 struct ExpectedColdWork {
@@ -205,21 +247,26 @@ impl LinuxWorker {
             tool,
             original.host_bootstrap.policy,
         )?;
-        let memory_bytes = u64::from(template.resources.memory_mib) * 1_048_576;
-        if memory_bytes == 0
-            || memory_bytes > profile.memory_max
-            || template.rootfs.size_bytes > profile.disk_bytes
-        {
-            return Err("original template exceeds protected Full copy/read caps".into());
-        }
+        let (memory_bytes, disk_bytes) = resolve_capture_budget(
+            template.resources.memory_mib,
+            template.rootfs.size_bytes,
+            profile.memory_max,
+            profile.disk_bytes,
+        )?;
+        let (api_timeout_ms, worker_timeout_ms) = derive_capture_timeouts_ms(
+            template.resources.memory_mib,
+            self.config.bounded_host.maintenance.max_host_slots,
+            u64::try_from(profile.api_timeout.as_millis())?,
+            u64::try_from(profile.worker_timeout.as_millis())?,
+        );
         let request = FullCaptureWorkRequest {
             pause: pause.clone(),
             compatibility,
             state_bytes: profile.state_bytes,
             memory_bytes,
-            disk_bytes: profile.disk_bytes,
-            api_timeout_ms: u64::try_from(profile.api_timeout.as_millis())?,
-            worker_timeout_ms: u64::try_from(profile.worker_timeout.as_millis())?,
+            disk_bytes,
+            api_timeout_ms,
+            worker_timeout_ms,
         };
         if !request.valid() {
             return Err("independent Full request is invalid".into());
@@ -235,14 +282,14 @@ impl LinuxWorker {
         })
     }
 
-    pub(crate) fn prepare_full_capture(
+    fn prepare_full_capture_checked(
         &self,
         provider: &ProtectedHostEpochSource,
         profile: &ProtectedCaptureProfile,
         pause: &PauseWorkRequest,
         original: &SourceObservationRequirement,
         proposed_roster: Option<bool>,
-    ) -> NodeResult<FullCaptureWorkRequest> {
+    ) -> NodeResult<ExpectedColdWork> {
         let expected = self.expected_cold_work(provider, profile, pause, original)?;
         // Workers use the original Full already admitted beside its freeze receipt.
         if proposed_roster.is_some_and(|present| present != expected.protected_parent) {
@@ -264,7 +311,20 @@ impl LinuxWorker {
                 "Full source context or original template changed during preparation".into(),
             );
         }
-        Ok(expected.request)
+        Ok(expected)
+    }
+
+    pub(crate) fn prepare_full_capture(
+        &self,
+        provider: &ProtectedHostEpochSource,
+        profile: &ProtectedCaptureProfile,
+        pause: &PauseWorkRequest,
+        original: &SourceObservationRequirement,
+        proposed_roster: Option<bool>,
+    ) -> NodeResult<FullCaptureWorkRequest> {
+        Ok(self
+            .prepare_full_capture_checked(provider, profile, pause, original, proposed_roster)?
+            .request)
     }
 
     fn require_full_action(
@@ -306,23 +366,36 @@ impl LinuxWorker {
         let context = self.require_full_action(action, request)?;
         let slot = self.runtime_host_slot(context.position, context.binding.vm)?;
         let gate = slot.helper_gate.try_acquire(Some(&slot))?;
-        let actual =
-            self.prepare_full_capture(provider, profile, &request.pause, original, None)?;
-        require_expected_request(request, &actual)?;
-        let expected = self.expected_cold_work(provider, profile, &request.pause, original)?;
-        if expected.context != context
-            || expected.request != actual
-            || self.require_full_action(action, request)? != context
-        {
+        let expected =
+            self.prepare_full_capture_checked(provider, profile, &request.pause, original, None)?;
+        require_expected_request(request, &expected.request)?;
+        if expected.context != context {
             return Err("capture worker source changed before preparation".into());
         }
+        let verified_kernel = crate::source_observation::expected_source(original)
+            .ok()
+            .and_then(|source_proc| {
+                expected
+                    .runtime
+                    .cached_verified_kernel(
+                        request.pause.source_resource.id.as_str(),
+                        &source_proc,
+                        original.limits.max_kernel_bytes,
+                    )
+                    .map(
+                        |(stamp, sha256)| super::capture_worker::VerifiedKernelDigest {
+                            stamp,
+                            sha256,
+                        },
+                    )
+            });
         super::capture_worker::PreparedCaptureWorker::prepare(
             gate,
             &slot,
             executable,
             super::capture_worker::CaptureWorkerJob {
                 action: action.clone(),
-                full: actual,
+                full: expected.request,
                 source: original.clone(),
                 runtime: expected.runtime_config,
                 template: expected.template,
@@ -332,6 +405,7 @@ impl LinuxWorker {
                 layout_parent: profile.layout_parent.clone(),
                 layout_binding: profile.layout_binding,
                 material_project: profile.material_project.clone(),
+                verified_kernel,
                 // The helper deliberately inherits no ambient environment.
                 // This debug-only path is bound into its original job digest
                 // before V5 commits the launch permit; it grants no authority.
@@ -448,7 +522,18 @@ impl LinuxWorker {
         require_expected_request(&prepared.job.full, &expected)?;
         let worker = prepared.worker_binding()?;
         prepared.release_and_read(permit, |job, reply| {
-            let completion = super::capture_worker::read_completion(
+            if sandbox_runtime::timing_log_enabled()
+                && let Some(t) = &reply.timings
+            {
+                eprintln!(
+                    "[sandproof-timing] stage=capture_worker_breakdown check_source_ms={:.3} capture_ms={:.3} post_check_ms={:.3} persist_ms={:.3}",
+                    std::time::Duration::from_micros(t.check_source_us).as_secs_f64() * 1_000.0,
+                    std::time::Duration::from_micros(t.capture_us).as_secs_f64() * 1_000.0,
+                    std::time::Duration::from_micros(t.post_check_us).as_secs_f64() * 1_000.0,
+                    std::time::Duration::from_micros(t.persist_us).as_secs_f64() * 1_000.0,
+                );
+            }
+            let completion = super::capture_worker::read_completion_synced(
                 &profile.layout,
                 &job.action,
                 &job.full,
@@ -478,6 +563,10 @@ impl LinuxWorker {
                 return Err("worker completion differs from actual published material".into());
             }
             self.require_full_action(&job.action, &job.full)?;
+            // Enqueue best-effort Merkle leaf persistence on the long-lived
+            // parent process's background worker (capture-worker defers it so
+            // it is never killed on worker exit and never writes to stderr).
+            sandbox_runtime::snapshot_store::enqueue_bundle_merkle_leaves(stored.bundle());
             Ok(stored)
         })
     }

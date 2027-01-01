@@ -79,6 +79,26 @@ pub(crate) enum WorkerWakeDecision {
     KeepQuiescent,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub(crate) enum ResumeSchedulingDecision {
+    DeferForCleanup,
+    DispatchResume,
+}
+
+/// Pure same-sandbox Resume scheduling guard: defers `Resume` while the same
+/// sandbox has a pending high-priority `TerminalCleanup` / `DrainReleasingSlot`
+/// reclaim, while dispatching immediately for sandboxes without pending cleanup.
+pub(crate) fn decide_resume_candidate_scheduling(
+    cleanup_pending_for_sandbox: bool,
+) -> ResumeSchedulingDecision {
+    if cleanup_pending_for_sandbox {
+        ResumeSchedulingDecision::DeferForCleanup
+    } else {
+        ResumeSchedulingDecision::DispatchResume
+    }
+}
+
 /// Pure per-sandbox candidate scheduling predicate:
 /// - A `LifecycleIntent` candidate requires scheduling iff `current && !terminal && !refused`.
 /// - A `NativeWorkflow` candidate (transitional phase, pending/uncertain outbox
@@ -198,10 +218,9 @@ fn recorded_candidates<H: ControllerHost>(
         }
     }
     let pending = app.pending_workflows()?;
-    let cleanup_sandboxes: BTreeSet<_> = pending
-        .iter()
-        .filter_map(|(sandbox, is_cleanup)| is_cleanup.then_some(*sandbox))
-        .collect();
+    // H-4: include sandboxes currently executing background reclaim inside
+    // active_sandboxes so concurrent Resume defers cleanly instead of spinning.
+    let cleanup_sandboxes = app.cleanup_sandboxes()?;
     for intent in app
         .lifecycle_pending_unloads(node)
         .map_err(|_| ApplicationError::OutcomeUnknown)?
@@ -233,10 +252,18 @@ fn recorded_candidates<H: ControllerHost>(
             terminal: state.terminal,
             refused: state.refusal.is_some(),
         }) {
-            if let Some(local) = state.local {
-                covered.insert(local.sandbox);
+            let cleanup_pending = state
+                .local
+                .is_some_and(|local| cleanup_sandboxes.contains(&local.sandbox));
+            match decide_resume_candidate_scheduling(cleanup_pending) {
+                ResumeSchedulingDecision::DeferForCleanup => {}
+                ResumeSchedulingDecision::DispatchResume => {
+                    if let Some(local) = state.local {
+                        covered.insert(local.sandbox);
+                    }
+                    result.push(Candidate::Resume(intent));
+                }
             }
-            result.push(Candidate::Resume(intent));
         }
     }
     for (sandbox, is_cleanup) in pending {
@@ -253,6 +280,53 @@ fn recorded_candidates<H: ControllerHost>(
 }
 
 impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
+    fn execute_candidate<T: TemplateSource>(
+        app: &ControllerApplication<H>,
+        candidate: Candidate,
+        config: &DriverConfig,
+        templates: &T,
+    ) -> Result<bool, ApplicationError> {
+        match candidate {
+            Candidate::Create(intent) => {
+                let LifecycleOperation::Create { create, .. } = &intent.request.operation else {
+                    return Err(ApplicationError::Invalid);
+                };
+                let template = templates.bound(create).ok();
+                let verification = template
+                    .as_ref()
+                    .and_then(|_| templates.verification(create));
+                app.advance_recorded_lifecycle_create_with_verification(
+                    &intent,
+                    &config.node,
+                    template,
+                    config.compute,
+                    verification.as_deref(),
+                )
+                .map(|_| true)
+            }
+            Candidate::Unload(intent) => {
+                let result = app.advance_recorded_lifecycle_unload(&intent, &config.node);
+                #[cfg(all(target_os = "linux", debug_assertions))]
+                if matches!(result, Err(ApplicationError::Busy)) {
+                    crate::data_gateway::test_unload_busy(&intent, app);
+                }
+                result
+            }
+            Candidate::Resume(intent) => {
+                app.advance_recorded_lifecycle_resume(&intent, &config.node, config.compute)
+            }
+            Candidate::Native(sandbox, _) => app.advance_current_workflow(sandbox),
+            Candidate::Renew(intent) => app
+                .apply_recorded_lifecycle_renew(&intent, &config.node)
+                .map(|_| true),
+            Candidate::Maintenance => app.maintain().map(|report| {
+                report.retired_sandboxes > 0
+                    || report.expired_results > 0
+                    || report.pruned_inputs > 0
+            }),
+        }
+    }
+
     fn dispatch_candidates<T: TemplateSource>(
         &self,
         candidates: Vec<Candidate>,
@@ -263,21 +337,28 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
     ) {
         for candidate in candidates {
             let work_class = classify_candidate(candidate.kind());
-            let (counted_in_scan, cleanup, emits_progress) = match work_class {
-                CandidateWorkClass::ForegroundWork => (true, false, true),
-                CandidateWorkClass::TerminalCleanup => (true, true, true),
-                CandidateWorkClass::BackgroundMaintenance => (false, true, false),
+            let (counted_in_scan, permit_result, emits_progress) = match work_class {
+                CandidateWorkClass::ForegroundWork => (true, self.work_permit(false), true),
+                CandidateWorkClass::TerminalCleanup => (true, self.work_permit(true), true),
+                CandidateWorkClass::BackgroundMaintenance => {
+                    (false, self.maintenance_permit(), false)
+                }
             };
             if counted_in_scan {
                 report.scanned += 1;
             }
-            let Ok(permit) = self.work_permit(cleanup) else {
+            let Ok(permit) = permit_result else {
                 if counted_in_scan {
                     report.unavailable += 1;
                 }
                 continue;
             };
-            if workers.len() > self.max_work {
+            let max_concurrent = self
+                .scaling
+                .max_work
+                .saturating_add(self.scaling.terminal_cleanup)
+                .saturating_add(self.scaling.maintenance);
+            if workers.len() > max_concurrent {
                 if counted_in_scan {
                     report.unavailable += 1;
                 }
@@ -286,64 +367,65 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
             let host = self.clone();
             let templates = Arc::clone(templates);
             let config = config.clone();
+            let (target_session, native_sandbox) = match &candidate {
+                Candidate::Create(intent)
+                | Candidate::Renew(intent)
+                | Candidate::Unload(intent)
+                | Candidate::Resume(intent) => (
+                    Some(
+                        intent
+                            .request
+                            .binding
+                            .session
+                            .as_protocol_id()
+                            .as_str()
+                            .to_owned(),
+                    ),
+                    None,
+                ),
+                Candidate::Native(sandbox, _) => (None, Some(*sandbox)),
+                Candidate::Maintenance => (None, None),
+            };
             workers.spawn(async move {
                 let node = config.node.clone();
-                host.execute_blocking(permit, move |app| {
-                    let result = match candidate {
-                        Candidate::Create(intent) => {
-                            let LifecycleOperation::Create { create, .. } =
-                                &intent.request.operation
-                            else {
-                                return Err(ApplicationError::Invalid);
-                            };
-                            let template = templates.bound(create).ok();
-                            let verification = template
-                                .as_ref()
-                                .and_then(|_| templates.verification(create));
-                            app.advance_recorded_lifecycle_create_with_verification(
-                                &intent,
-                                &config.node,
-                                template,
-                                config.compute,
-                                verification.as_deref(),
-                            )
-                            .map(|_| true)
-                        }
-                        Candidate::Unload(intent) => {
-                            let result =
-                                app.advance_recorded_lifecycle_unload(&intent, &config.node);
-                            #[cfg(all(target_os = "linux", debug_assertions))]
-                            if matches!(result, Err(ApplicationError::Busy)) {
-                                crate::data_gateway::test_unload_busy(&intent, app);
+                let outcome = host
+                    .execute_blocking(permit, move |app| {
+                        let result =
+                            Self::execute_candidate(app, candidate, &config, templates.as_ref());
+                        let advanced = if let Ok(value) = result {
+                            value
+                        } else {
+                            // Classify against the original authority while this
+                            // actual callback still owns its work permit. Failed
+                            // local work must not compete again for control slots.
+                            app.check_internal_authority(&node)
+                                .map_err(|_| ApplicationError::OutcomeUnknown)?;
+                            false
+                        };
+                        let notify_session = if advanced {
+                            match target_session {
+                                Some(session) => Some(session),
+                                None => native_sandbox.and_then(|sandbox| {
+                                    app.lifecycle_session_for_sandbox(sandbox).ok().flatten()
+                                }),
                             }
-                            result
+                        } else {
+                            None
+                        };
+                        // Preserve business progress counters; a maintenance pass
+                        // is neither a public operation nor a missing observation.
+                        Ok((emits_progress.then_some(advanced), notify_session))
+                    })
+                    .await;
+                match outcome {
+                    Ok((worker_outcome, notify_session)) => {
+                        if let Some(session) = notify_session.as_deref() {
+                            host.notify_session_changed(session);
                         }
-                        Candidate::Resume(intent) => app.advance_recorded_lifecycle_resume(
-                            &intent,
-                            &config.node,
-                            config.compute,
-                        ),
-                        Candidate::Native(sandbox, _) => app.advance_current_workflow(sandbox),
-                        Candidate::Renew(intent) => app
-                            .apply_recorded_lifecycle_renew(&intent, &config.node)
-                            .map(|_| true),
-                        Candidate::Maintenance => app.maintain().map(|_| false),
-                    };
-                    let advanced = if let Ok(value) = result {
-                        value
-                    } else {
-                        // Classify against the original authority while this
-                        // actual callback still owns its work permit. Failed
-                        // local work must not compete again for control slots.
-                        app.check_internal_authority(&node)
-                            .map_err(|_| ApplicationError::OutcomeUnknown)?;
-                        false
-                    };
-                    // Preserve business progress counters; a maintenance pass
-                    // is neither a public operation nor a missing observation.
-                    Ok(emits_progress.then_some(advanced))
-                })
-                .await
+                        Ok(worker_outcome)
+                    }
+                    Err(error) => Err(error),
+                }
             });
         }
     }
@@ -356,7 +438,7 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
     ) -> Result<DriveReport, ApplicationError> {
         let node = config.node.clone();
         let mut candidates = self
-            .blocking(move |app| recorded_candidates(app, &node))
+            .scheduler_blocking(move |app| recorded_candidates(app, &node))
             .await?;
         let mut pending_intents = 0usize;
         let mut transitional_workflows = 0usize;
@@ -391,18 +473,32 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
                 self.dispatch_candidates(maintenance, config, &templates, workers, &mut report);
             }
             SchedulerTickDecision::DrainReleasingSlot => {
-                let (mut cleanup, mut foreground): (Vec<_>, Vec<_>) =
-                    candidates.into_iter().partition(|c| {
-                        matches!(
-                            classify_candidate(c.kind()),
-                            CandidateWorkClass::TerminalCleanup
-                                | CandidateWorkClass::BackgroundMaintenance
-                        )
-                    });
-                if !cleanup.is_empty() {
-                    let offset = start % cleanup.len();
-                    cleanup.rotate_left(offset);
-                    self.dispatch_candidates(cleanup, config, &templates, workers, &mut report);
+                // H-3: strictly partition and dispatch TerminalCleanup BEFORE
+                // BackgroundMaintenance so odd ticks never rotate Maintenance
+                // ahead of TerminalCleanup and starve it for 1,000 ms.
+                let mut terminal_cleanup = Vec::new();
+                let mut maintenance = Vec::new();
+                let mut foreground = Vec::new();
+                for candidate in candidates {
+                    match classify_candidate(candidate.kind()) {
+                        CandidateWorkClass::TerminalCleanup => terminal_cleanup.push(candidate),
+                        CandidateWorkClass::BackgroundMaintenance => maintenance.push(candidate),
+                        CandidateWorkClass::ForegroundWork => foreground.push(candidate),
+                    }
+                }
+                if !terminal_cleanup.is_empty() {
+                    let offset = start % terminal_cleanup.len();
+                    terminal_cleanup.rotate_left(offset);
+                    self.dispatch_candidates(
+                        terminal_cleanup,
+                        config,
+                        &templates,
+                        workers,
+                        &mut report,
+                    );
+                }
+                if !maintenance.is_empty() {
+                    self.dispatch_candidates(maintenance, config, &templates, workers, &mut report);
                 }
                 if !foreground.is_empty() {
                     let offset = start % foreground.len();
@@ -495,25 +591,47 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
                     retry_at = None;
                     match self.schedule(&config, Arc::clone(&templates), &mut workers).await {
                         Ok(report) => {
-                            if report.scanned == 0 {
-                                retry_at = None;
+                            if report.unavailable > 0 && short_retry < config.interval {
+                                retry_at = Some(tokio::time::Instant::now() + short_retry);
                             }
                         }
-                        Err(ApplicationError::Busy) => {},
+                        Err(ApplicationError::Busy) => {
+                            if short_retry < config.interval {
+                                retry_at = Some(tokio::time::Instant::now() + short_retry);
+                            }
+                        }
                         Err(error) => return Err(error),
                     }
                 }
                 () = retry_sleep, if retry_at.is_some() => {
                     retry_at = None;
                     match self.schedule(&config, Arc::clone(&templates), &mut workers).await {
-                        Ok(_) | Err(ApplicationError::Busy) => {},
+                        Ok(report) => {
+                            if report.unavailable > 0 && short_retry < config.interval {
+                                retry_at = Some(tokio::time::Instant::now() + short_retry);
+                            }
+                        }
+                        Err(ApplicationError::Busy) => {
+                            if short_retry < config.interval {
+                                retry_at = Some(tokio::time::Instant::now() + short_retry);
+                            }
+                        }
                         Err(error) => return Err(error),
                     }
                 }
                 _ = ticks.tick() => {
                     retry_at = None;
                     match self.schedule(&config, Arc::clone(&templates), &mut workers).await {
-                        Ok(_) | Err(ApplicationError::Busy) => {},
+                        Ok(report) => {
+                            if report.unavailable > 0 && short_retry < config.interval {
+                                retry_at = Some(tokio::time::Instant::now() + short_retry);
+                            }
+                        }
+                        Err(ApplicationError::Busy) => {
+                            if short_retry < config.interval {
+                                retry_at = Some(tokio::time::Instant::now() + short_retry);
+                            }
+                        }
                         Err(error) => return Err(error),
                     }
                 }
@@ -636,6 +754,18 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn decide_resume_candidate_scheduling_defers_only_when_cleanup_pending() {
+        assert_eq!(
+            decide_resume_candidate_scheduling(true),
+            ResumeSchedulingDecision::DeferForCleanup
+        );
+        assert_eq!(
+            decide_resume_candidate_scheduling(false),
+            ResumeSchedulingDecision::DispatchResume
+        );
     }
 
     struct NoTemplates;
@@ -1307,9 +1437,14 @@ mod tests {
             api_timeout_ms: 1000,
             worker_timeout_ms: 1000,
         });
-        let unload_err = app
-            .advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
-            .unwrap_err();
+        // Fast-commit returns Ok(true) immediately upon PublicationInput::Paused;
+        // the next background workflow turn drives CleanupVm/CleanupSlot/release
+        // and hits the injected slot release failure.
+        assert!(
+            app.advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
+                .unwrap()
+        );
+        let unload_err = app.advance_current_workflow(sandbox).unwrap_err();
         assert_eq!(unload_err, ApplicationError::Busy);
         (dir, app, create, sandbox)
     }
@@ -1323,18 +1458,19 @@ mod tests {
             "fixture must leave sandbox Paused, reclaimed, and pending release"
         );
 
-        // B8: recorded_candidates must preserve Candidate::Native(sandbox, true)
-        // alongside Candidate::Unload instead of masking it via `covered`.
+        // PR-6 fast-commit + B8: once `Paused` is committed, foreground
+        // `lifecycle_pending_unloads` drops `Candidate::Unload` while
+        // `recorded_candidates` preserves `Candidate::Native(sandbox, true)`.
         let candidates = recorded_candidates(&app, &create.request.binding.node).unwrap();
-        assert!(candidates.iter().any(|c| matches!(c, Candidate::Unload(_))));
+        assert!(!candidates.iter().any(|c| matches!(c, Candidate::Unload(_))));
         assert!(
             candidates
                 .iter()
                 .any(|c| matches!(c, Candidate::Native(s, true) if *s == sandbox)),
-            "B8: Candidate::Native(sandbox, true) must not be masked by Candidate::Unload"
+            "B8: Candidate::Native(sandbox, true) must be scheduled for pending release"
         );
 
-        // schedule() must enter DrainReleasingSlot and scan both Unload and Native(true).
+        // schedule() must enter DrainReleasingSlot and scan Native(true).
         let host = HostLifecycle::new(Arc::clone(&app));
         let config = DriverConfig {
             node: create.request.binding.node.clone(),
@@ -1346,10 +1482,26 @@ mod tests {
             .schedule(&config, Arc::new(NoTemplates), &mut workers)
             .await
             .unwrap();
-        assert_eq!(report.scanned, 2);
+        assert_eq!(report.scanned, 1);
         assert_eq!(report.unavailable, 0);
         while let Some(res) = workers.join_next().await {
             let _ = res.unwrap();
         }
+    }
+
+    #[test]
+    fn maintenance_candidate_remains_background_and_never_self_wakes() {
+        assert_eq!(
+            classify_candidate(CandidateKind::Maintenance),
+            CandidateWorkClass::BackgroundMaintenance
+        );
+        assert_eq!(
+            decide_worker_wake(None, true, false),
+            WorkerWakeDecision::KeepQuiescent
+        );
+        assert_eq!(
+            decide_worker_wake(None, true, true),
+            WorkerWakeDecision::KeepQuiescent
+        );
     }
 }

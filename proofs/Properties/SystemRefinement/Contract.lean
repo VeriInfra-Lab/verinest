@@ -148,4 +148,29 @@ def V9RefinementCoreTraceSafety : Prop :=
 theorem v9_refinement_core_trace_safety_ok : V9RefinementCoreTraceSafety :=
   v9_refinement_core_trace_safety_impl
 
+/-- **Theorem 4 (`L3:KernelProved`)**: Well-founded background reclaim convergence over real
+extracted `ConcreteWorld` state (`uncleanedVmsCount + uncleanedNetSlotsCount + hostSlotRank`).
+Every post-commit `Paused` reclaim step (`CleanupVm`, `CleanupSlot`, `BeginRelease`,
+`ConfirmRelease`) preserves `ConcreteInv`, stutters on `LifecycleKernel`
+(`abstractState w' = abstractState w`, preserving `LC-G1..G4`), and strictly decreases
+`lazyReclaimRank`. -/
+@[qedup.property id := "v9_refinement_lazy_reclaim_convergence",
+  uses := [
+    "prop:system_refinement#v9_refinement_dispatcher_contracts",
+    "unit:controller_core::maintenance#slots_begin_release_transitions_to_releasing",
+    "unit:controller_core::maintenance#slots_confirm_release_transitions_to_free"
+  ],
+  stack := "pure_lean"]
+def V9RefinementLazyReclaimConvergence : Prop :=
+  ∀ (w w' : ConcreteWorld),
+    ConcreteInv w →
+    IsLazyReclaimStep w w' →
+    ConcreteInv w' ∧
+    abstractState w' = abstractState w ∧
+    lazyReclaimRank w' < lazyReclaimRank w
+
+@[qedup.proof of := V9RefinementLazyReclaimConvergence]
+theorem v9_refinement_lazy_reclaim_convergence_ok : V9RefinementLazyReclaimConvergence :=
+  v9_refinement_lazy_reclaim_convergence_impl
+
 end Proofs.Properties.SystemRefinement

@@ -3,15 +3,12 @@
 use super::super::deltabox_guard::{
     WindowBranchAction, WindowFencedExitAction, decide_window_terminal_hooks,
 };
-use super::{ControllerJournal, LifecycleRetentionLane, access, authenticated, codec};
+use super::{ControllerJournal, access, authenticated, codec};
 use crate::controller::transaction::WorldTransaction;
 use crate::{CrashInjector, CrashPoint, JournalError};
-use sandproof_protocol::{
-    internal::NodeIdentity,
-    lifecycle::{
-        AuthenticatedCenterContext, ClosedLifecycleWindow, ConfirmedLifecycleResult,
-        LifecycleWindowClose, TerminalLifecycleObservation, TerminalStatus,
-    },
+use sandproof_protocol::lifecycle::{
+    AuthenticatedCenterContext, ClosedLifecycleWindow, ConfirmedLifecycleResult,
+    LifecycleWindowClose, TerminalLifecycleObservation, TerminalStatus,
 };
 
 fn checked_result(result: &TerminalLifecycleObservation) -> Result<(), JournalError> {
@@ -24,28 +21,114 @@ fn checked_result(result: &TerminalLifecycleObservation) -> Result<(), JournalEr
     Ok(())
 }
 
-impl ControllerJournal {
-    pub(crate) fn is_recently_retired_terminal(
-        &self,
-        result: &TerminalLifecycleObservation,
-        context: &AuthenticatedCenterContext,
-    ) -> Result<bool, JournalError> {
-        checked_result(result)?;
-        let world = self.world()?;
-        let tx = self.journal.connection.unchecked_transaction()?;
-        self.committed_world.check_identity(&tx)?;
-        codec::validate(&tx, &world)?;
-        let inbox = codec::load(&tx)?.ok_or(JournalError::UnsupportedStore)?;
-        authenticated(&inbox, &result.request, context)?;
-        let exact = inbox
-            .lanes
-            .iter()
-            .any(|lane| lane.last_retired.as_ref() == Some(result));
-        self.committed_world.check_identity(&tx)?;
-        tx.commit()?;
-        Ok(exact)
+pub(in crate::controller) fn confirm_lifecycle_terminal_in_tx(
+    tx: &WorldTransaction<'_>,
+    result: &TerminalLifecycleObservation,
+    context: &AuthenticatedCenterContext,
+) -> Result<(ConfirmedLifecycleResult, bool), JournalError> {
+    checked_result(result)?;
+    let world = tx.world();
+    codec::validate(tx, &world)?;
+    let mut inbox = codec::load(tx)?.ok_or(JournalError::UnsupportedStore)?;
+    authenticated(&inbox, &result.request, context)?;
+    if inbox
+        .lanes
+        .iter()
+        .any(|lane| lane.last_retired.as_ref() == Some(result))
+    {
+        return Ok((
+            ConfirmedLifecycleResult {
+                result: result.clone(),
+            },
+            false,
+        ));
     }
+    if !access::destroy_cleaned(tx, &world, &inbox, &result.request, context)? {
+        return Err(JournalError::UnresolvedAction);
+    }
+    let (s, _) = inbox.find(&result.request)?.ok_or(JournalError::Conflict)?;
+    inbox.sessions[s].confirmed_terminal = Some(result.clone());
+    codec::save_in_tx(tx, &inbox)?;
+    Ok((
+        ConfirmedLifecycleResult {
+            result: result.clone(),
+        },
+        true,
+    ))
+}
 
+pub(in crate::controller) fn close_lifecycle_window_in_tx(
+    tx: &WorldTransaction<'_>,
+    namespace: &str,
+    request: &LifecycleWindowClose,
+    context: &AuthenticatedCenterContext,
+) -> Result<(ClosedLifecycleWindow, bool), JournalError> {
+    checked_result(&request.terminal)?;
+    let world = tx.world();
+    codec::validate(tx, &world)?;
+    let mut inbox = codec::load(tx)?.ok_or(JournalError::UnsupportedStore)?;
+    let terminal = &request.terminal;
+    authenticated(&inbox, &terminal.request, context)?;
+    let lane = inbox
+        .lanes
+        .iter()
+        .find(|lane| lane.slot == terminal.request.retention.slot)
+        .ok_or(JournalError::Conflict)?;
+    let ack = ClosedLifecycleWindow {
+        terminal: terminal.clone(),
+        retired_through: terminal.request.retention.window,
+    };
+    if terminal.request.retention.window.get() <= lane.retired_through {
+        return if lane.last_retired.as_ref() == Some(terminal) {
+            Ok((ack, false))
+        } else {
+            Err(JournalError::Conflict)
+        };
+    }
+    let (s, _) = inbox
+        .find(&terminal.request)?
+        .ok_or(JournalError::Conflict)?;
+    if let Some(local) = inbox.sessions[s].local
+        && world.sandbox_record(local.sandbox).is_some()
+        && super::super::bounded::host_slot_release_pinned_in_conn(
+            tx,
+            &world,
+            namespace,
+            local.sandbox,
+        )?
+    {
+        return Err(JournalError::UnresolvedAction);
+    }
+    if inbox.sessions[s].confirmed_terminal.as_ref() != Some(terminal)
+        || lane.current_window != Some(terminal.request.retention.window)
+        || !access::destroy_cleaned(tx, &world, &inbox, &terminal.request, context)?
+    {
+        return Err(JournalError::UnresolvedAction);
+    }
+    run_window_terminal_hooks(tx, &world, &inbox.sessions[s], terminal)?;
+    let lane = inbox
+        .lanes
+        .iter_mut()
+        .find(|lane| lane.slot == terminal.request.retention.slot)
+        .ok_or(JournalError::Conflict)?;
+    lane.retired_through = terminal.request.retention.window.get();
+    lane.current_window = lane
+        .retired_through
+        .checked_add(1)
+        .and_then(|next| next.try_into().ok());
+    lane.last_retired = Some(terminal.clone());
+    inbox.sessions.remove(s);
+    inbox.owners.retain(|owner| {
+        inbox
+            .sessions
+            .iter()
+            .any(|session| session.owner == owner.external)
+    });
+    codec::save_in_tx(tx, &inbox)?;
+    Ok((ack, true))
+}
+
+impl ControllerJournal {
     /// Save the exact authenticated center confirmation only after independently
     /// rechecking our complete original cleanup facts. An input flag is no proof.
     /// # Errors
@@ -76,7 +159,7 @@ impl ControllerJournal {
         }
         let (s, _) = inbox.find(&result.request)?.ok_or(JournalError::Conflict)?;
         inbox.sessions[s].confirmed_terminal = Some(result.clone());
-        codec::save(&tx, &inbox)?;
+        codec::save_in_tx(&tx, &inbox)?;
         crashes.hit(CrashPoint::BeforeCommit)?;
         tx.commit()?;
         crashes.hit(CrashPoint::AfterCommit)?;
@@ -163,30 +246,11 @@ impl ControllerJournal {
                 .iter()
                 .any(|session| session.owner == owner.external)
         });
-        codec::save(&tx, &inbox)?;
+        codec::save_in_tx(&tx, &inbox)?;
         crashes.hit(CrashPoint::BeforeCommit)?;
         tx.commit()?;
         crashes.hit(CrashPoint::AfterCommit)?;
         Ok(ack)
-    }
-
-    /// # Errors
-    /// Only the protected original node may read finite lane state.
-    pub fn lifecycle_retention_lanes(
-        &self,
-        node: &NodeIdentity,
-    ) -> Result<Vec<LifecycleRetentionLane>, JournalError> {
-        let world = self.world()?;
-        let tx = self.journal.connection.unchecked_transaction()?;
-        self.committed_world.check_identity(&tx)?;
-        codec::validate(&tx, &world)?;
-        let inbox = codec::load(&tx)?.ok_or(JournalError::UnsupportedStore)?;
-        if &inbox.config.node != node {
-            return Err(JournalError::Conflict);
-        }
-        self.committed_world.check_identity(&tx)?;
-        tx.commit()?;
-        Ok(inbox.lanes)
     }
 }
 

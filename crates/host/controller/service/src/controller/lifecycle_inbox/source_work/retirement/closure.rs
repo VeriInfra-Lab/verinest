@@ -69,6 +69,46 @@ pub(crate) fn permits_terminal_retirement(
         && pins_closed
 }
 
+/// Pure Mode 1 fork-pin parent material retirement guard.
+#[must_use]
+pub fn permits_parent_material_retirement_with_fork_pins(
+    release_complete: bool,
+    writer_closed: bool,
+    retirement_preconditions_met: bool,
+    active_fork_pins: u64,
+) -> bool {
+    release_complete && writer_closed && retirement_preconditions_met && active_fork_pins == 0
+}
+
+fn fork_pins_for_record(
+    connection: &Connection,
+    record: &SourceWorkRecord,
+) -> Result<u64, JournalError> {
+    let parent_match = match (
+        &record.work.request().request.operation,
+        record.capture.as_ref().and_then(|c| c.completed),
+    ) {
+        (
+            sandproof_protocol::lifecycle::LifecycleOperation::Unload {
+                source_incarnation,
+                capture,
+            },
+            Some(manifest_digest),
+        ) => Some((
+            &record.work.request().request.binding.session,
+            *source_incarnation,
+            *capture,
+            manifest_digest,
+        )),
+        _ => None,
+    };
+    super::super::super::fork_pins::active_pins_for_capture(
+        connection,
+        record.work.requirement.work_binding,
+        parent_match,
+    )
+}
+
 /// Pure `SuccessorAdopted` capture-completion guard extracted from `successor_matches`.
 #[must_use]
 pub(crate) fn successor_capture_eligible(
@@ -143,11 +183,12 @@ pub(super) fn eligible(
     records: &[SourceWorkRecord],
     record: &SourceWorkRecord,
 ) -> Result<Option<MaterialRetirementClosure>, JournalError> {
-    if !release::complete(&record.material_release, record.restore.is_some())
-        || !full::material_writer_closed(record, world)?
-    {
+    let release_complete = release::complete(&record.material_release, record.restore.is_some());
+    let writer_closed = full::material_writer_closed(record, world)?;
+    if !release_complete || !writer_closed {
         return Ok(None);
     }
+    let active_fork_pins = fork_pins_for_record(connection, record)?;
     let sandbox = record.work.anchor.local.sandbox;
     let row = world
         .sandbox_record(sandbox)
@@ -155,13 +196,7 @@ pub(super) fn eligible(
     if row.terminal && row.phase == core::Phase::Destroyed {
         let terminal_ok =
             core::maintenance::retirement::validate_terminal_cleanup(world, sandbox).is_ok();
-        if !permits_terminal_retirement(
-            &record.material_release,
-            record.restore.is_some(),
-            row,
-            terminal_ok,
-            true,
-        ) {
+        if !terminal_ok {
             return Ok(None);
         }
         let pins_ok = checkpoint::material_retirement_pins_closed(connection, world, sandbox)?;
@@ -171,6 +206,11 @@ pub(super) fn eligible(
             row,
             terminal_ok,
             pins_ok,
+        ) || !permits_parent_material_retirement_with_fork_pins(
+            release_complete,
+            writer_closed,
+            terminal_ok && pins_ok,
+            active_fork_pins,
         ) {
             return Ok(None);
         }
@@ -188,7 +228,13 @@ pub(super) fn eligible(
         .map(Some);
     }
     for successor in records {
-        if successor_matches(record, successor, world)? {
+        let successor_ok = successor_matches(record, successor, world)?;
+        if permits_parent_material_retirement_with_fork_pins(
+            release_complete,
+            writer_closed,
+            successor_ok,
+            active_fork_pins,
+        ) {
             let capture = successor
                 .capture
                 .as_ref()

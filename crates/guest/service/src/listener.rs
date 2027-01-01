@@ -22,13 +22,15 @@ mod rejection;
 #[cfg(test)]
 mod tests;
 
-/// Trusted transport configuration, with no production defaults. The absolute
-/// connection lifetime covers headers, body, handler, response and keep-alive;
-/// it is never restarted by bytes or another request. Closing transport does
-/// not establish that a file effect or command stopped, and never retries it.
-/// After an unread body is abandoned, closing discards at most `buffer_bytes`
-/// additional raw bytes, using a 1024-byte scratch buffer and at most
-/// `header_timeout` more time, still clipped by the original connection deadline.
+/// Trusted transport configuration, with no production defaults. `connection_timeout`
+/// bounds idle socket inactivity (refreshed on socket read/write progress and paused
+/// while a post-body handler or quiet `application/connect+` response stream is active,
+/// while still expiring stalled partial request bodies, stalled non-Connect responses,
+/// and shutdown drains). Closing transport does not establish that a file effect or
+/// command stopped, and never retries it. After an unread body is abandoned, closing
+/// discards at most `buffer_bytes` additional raw bytes, using a 1024-byte scratch
+/// buffer and at most `header_timeout` more time, still clipped by the active idle
+/// deadline.
 #[derive(Clone, Copy, Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Limits {
@@ -165,6 +167,216 @@ enum Outcome {
     Expired,
 }
 
+struct ActivityIo<I> {
+    inner: I,
+    idle_timeout: Duration,
+    idle_tx: watch::Sender<Instant>,
+}
+
+impl<I> ActivityIo<I> {
+    fn touch(&self) {
+        if let Some(next) = Instant::now().checked_add(self.idle_timeout) {
+            self.idle_tx.send_replace(next);
+        }
+    }
+}
+
+impl<I: AsyncRead + Unpin> AsyncRead for ActivityIo<I> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let poll = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(&poll, std::task::Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.touch();
+        }
+        poll
+    }
+}
+
+impl<I: AsyncWrite + Unpin> AsyncWrite for ActivityIo<I> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        let poll = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+        if matches!(&poll, std::task::Poll::Ready(Ok(n)) if *n > 0) {
+            self.touch();
+        }
+        poll
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> std::task::Poll<io::Result<usize>> {
+        let poll = std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        if matches!(&poll, std::task::Poll::Ready(Ok(n)) if *n > 0) {
+            self.touch();
+        }
+        poll
+    }
+}
+
+#[derive(Clone)]
+struct ConnectionActivity {
+    active_handlers: Arc<std::sync::atomic::AtomicUsize>,
+    open_bodies: Arc<std::sync::atomic::AtomicUsize>,
+    waiting_for_stream: Arc<std::sync::atomic::AtomicUsize>,
+    changed: Arc<tokio::sync::Notify>,
+    idle_timeout: Duration,
+    idle_tx: watch::Sender<Instant>,
+}
+
+impl ConnectionActivity {
+    fn new(idle_timeout: Duration, idle_tx: watch::Sender<Instant>) -> Self {
+        Self {
+            active_handlers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            open_bodies: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            waiting_for_stream: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            changed: Arc::new(tokio::sync::Notify::new()),
+            idle_timeout,
+            idle_tx,
+        }
+    }
+
+    fn enter_handler(&self) -> ActiveHandlerGuard {
+        self.active_handlers
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        ActiveHandlerGuard {
+            activity: self.clone(),
+        }
+    }
+
+    fn refresh_idle(&self) {
+        if let Some(next) = Instant::now().checked_add(self.idle_timeout) {
+            self.idle_tx.send_replace(next);
+        }
+    }
+
+    fn should_pause_idle(&self, shutting_down: bool) -> bool {
+        let is_active = self
+            .active_handlers
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0;
+        let is_stream_waiting = self
+            .waiting_for_stream
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0;
+        let has_open_body = self.open_bodies.load(std::sync::atomic::Ordering::Acquire) > 0;
+        // Only exempt post-body handlers or quiet Connect streams during normal
+        // operation so stalled partial request bodies (Slowloris), stalled
+        // non-Connect responses, and shutdown drains always expire.
+        (is_active || is_stream_waiting) && !has_open_body && !shutting_down
+    }
+}
+
+struct ActiveHandlerGuard {
+    activity: ConnectionActivity,
+}
+
+impl Drop for ActiveHandlerGuard {
+    fn drop(&mut self) {
+        self.activity
+            .active_handlers
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        self.activity.refresh_idle();
+        self.activity.changed.notify_one();
+    }
+}
+
+fn is_connect_stream_response(response: &Response) -> bool {
+    !hyper::body::Body::is_end_stream(response.body())
+        && response
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|content_type| content_type.starts_with("application/connect+"))
+}
+
+struct ActiveResponseBody {
+    inner: Body,
+    activity: ConnectionActivity,
+    waiting: bool,
+}
+
+impl ActiveResponseBody {
+    fn new(inner: Body, activity: ConnectionActivity) -> Self {
+        Self {
+            inner,
+            activity,
+            waiting: false,
+        }
+    }
+
+    fn set_waiting(&mut self, next: bool) {
+        if self.waiting == next {
+            return;
+        }
+        self.waiting = next;
+        if next {
+            self.activity
+                .waiting_for_stream
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        } else {
+            self.activity
+                .waiting_for_stream
+                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            self.activity.refresh_idle();
+        }
+        self.activity.changed.notify_one();
+    }
+}
+
+impl hyper::body::Body for ActiveResponseBody {
+    type Data = axum::body::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        let poll = std::pin::Pin::new(&mut self.inner).poll_frame(cx);
+        match &poll {
+            std::task::Poll::Pending => self.set_waiting(true),
+            std::task::Poll::Ready(_) => self.set_waiting(false),
+        }
+        poll
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl Drop for ActiveResponseBody {
+    fn drop(&mut self) {
+        self.set_waiting(false);
+    }
+}
+
 async fn connection<I, H, F, E>(
     socket: I,
     handler: H,
@@ -180,6 +392,9 @@ where
 {
     let abandoned = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let observed = Arc::clone(&abandoned);
+    let (idle_tx, mut idle_rx) = watch::channel(deadline);
+    let activity = ConnectionActivity::new(limits.connection_timeout, idle_tx.clone());
+    let activity_svc = activity.clone();
     let mut builder = http1::Builder::new();
     builder
         .timer(TokioTimer::new())
@@ -188,12 +403,23 @@ where
         .header_read_timeout(limits.header_timeout);
     let service = service_fn(move |request: Request<hyper::body::Incoming>| {
         let observed = Arc::clone(&observed);
-        let future = handler(
-            request
-                .map(|body| Body::new(rejection::ObservedBody::new(body, Arc::clone(&observed)))),
-        );
+        let req_activity = activity_svc.clone();
+        let guard = req_activity.enter_handler();
+        let future = handler(request.map(|body| {
+            Body::new(rejection::ObservedBody::new(
+                body,
+                Arc::clone(&observed),
+                Arc::clone(&req_activity.open_bodies),
+                Arc::clone(&req_activity.changed),
+            ))
+        }));
         async move {
+            let _active_guard = guard;
             let mut response = future.await.map_err(HandlerFailure)?;
+            if is_connect_stream_response(&response) {
+                response =
+                    response.map(|body| Body::new(ActiveResponseBody::new(body, req_activity)));
+            }
             if observed.load(std::sync::atomic::Ordering::Acquire) {
                 // Never let unread bytes become another application request.
                 response.headers_mut().insert(
@@ -208,24 +434,50 @@ where
     // BytesMut capacity subsequently offered to poll_read. Buffer reclaim can
     // expose 24 KiB with a 16 KiB budget and make valid uploads fail their frame
     // guard. Cap the original socket read, without enlarging any body budget.
+    let socket = ActivityIo {
+        inner: socket,
+        idle_timeout: limits.connection_timeout,
+        idle_tx,
+    };
     let socket = read_cap::ReadCap::new(socket, limits.buffer_bytes);
-    let socket = rejection::ClosingIo::new(socket, abandoned, limits, deadline);
+    let socket = rejection::ClosingIo::new(socket, abandoned, limits, idle_rx.clone());
     let connection = builder.serve_connection(TokioIo::new(socket), service);
     tokio::pin!(connection);
-    if *stopped.borrow() {
+    let mut shutting_down = *stopped.borrow();
+    if shutting_down {
         connection.as_mut().graceful_shutdown();
-    } else {
+    }
+    loop {
+        let notified = activity.changed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let pause_idle = activity.should_pause_idle(shutting_down);
+        let current_deadline = *idle_rx.borrow_and_update();
+        let idle_sleep = async {
+            if pause_idle {
+                std::future::pending::<()>().await;
+            } else {
+                tokio::time::sleep_until(current_deadline).await;
+            }
+        };
+        let wait_stop = async {
+            if shutting_down {
+                std::future::pending::<()>().await;
+            } else {
+                let _ = stopped.changed().await;
+            }
+        };
         tokio::select! {
             biased;
-            () = tokio::time::sleep_until(deadline) => return Outcome::Expired,
-            _ = stopped.changed() => connection.as_mut().graceful_shutdown(),
+            () = wait_stop => {
+                shutting_down = true;
+                connection.as_mut().graceful_shutdown();
+            }
             result = &mut connection => return outcome(&result),
+            Ok(()) = idle_rx.changed() => {}
+            () = notified => {}
+            () = idle_sleep => return Outcome::Expired,
         }
-    }
-    tokio::select! {
-        biased;
-        () = tokio::time::sleep_until(deadline) => Outcome::Expired,
-        result = connection => outcome(&result),
     }
 }
 

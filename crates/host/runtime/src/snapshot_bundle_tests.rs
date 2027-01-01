@@ -878,6 +878,67 @@ fn lru64_promotes_mru_and_evicts_least_recently_used_at_capacity_64() {
     }
 }
 
+#[test]
+fn take_for_open_is_non_destructive_and_capacity_scales_with_retention() {
+    assert_eq!(derive_bundle_cache_capacity(0), 64);
+    assert_eq!(derive_bundle_cache_capacity(16), 64);
+    assert_eq!(derive_bundle_cache_capacity(32), 64);
+    assert_eq!(derive_bundle_cache_capacity(64), 128);
+    assert_eq!(derive_bundle_cache_capacity(256), 512);
+
+    let slot: Mutex<Option<BundleMeasurements>> = Mutex::new(None);
+    let key = [0x42_u8; 32];
+    let files = vec![(
+        FileStamp {
+            device: 1,
+            inode: 7,
+            owner: 0,
+            group: 0,
+            mode: 0o100_400,
+            links: 1,
+            length: 17,
+            modified: (0, 0),
+            changed: (0, 0),
+        },
+        SnapshotFileMeasurement {
+            artifact: SnapshotArtifact::State,
+            length: 17,
+            sha256: [0x42; 32],
+        },
+    )];
+    BundleMeasurements::record_success(&slot, key, DigestScheme::LinearSha256, files, None)
+        .unwrap();
+
+    // Two consecutive/concurrent Cache opens must BOTH hit without removing the entry.
+    let (first, _) = BundleMeasurements::take_for_open(
+        &slot,
+        key,
+        DigestScheme::LinearSha256,
+        Measurements::Cache,
+    )
+    .unwrap();
+    let (second, _) = BundleMeasurements::take_for_open(
+        &slot,
+        key,
+        DigestScheme::LinearSha256,
+        Measurements::Cache,
+    )
+    .unwrap();
+    assert!(first.is_some());
+    assert!(second.is_some());
+
+    // Failure invalidation still removes the entry immediately.
+    BundleMeasurements::record_failure(&slot, key);
+    let (after_fail, _) = BundleMeasurements::take_for_open(
+        &slot,
+        key,
+        DigestScheme::LinearSha256,
+        Measurements::Cache,
+    )
+    .unwrap();
+    assert!(after_fail.is_none());
+}
+
 fn create_sealed_bundle_dir(root: &std::path::Path, key: [u8; 32], fill: u8) {
     let dir = root.join(key_name("capture-", &key));
     fs::create_dir(&dir).unwrap();

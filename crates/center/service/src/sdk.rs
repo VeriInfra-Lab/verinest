@@ -47,7 +47,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> ControllerPort for Cent
             .map(Into::into)
     }
     fn get(&self, tenant: &str, sandbox: &str) -> Result<SandboxDetail, PortError> {
-        self.0.get(tenant, sandbox)?.try_into()
+        self.0.get_sandbox_detail(tenant, sandbox)
     }
     fn list(&self, tenant: &str, query: ListQuery) -> Result<SandboxPage, PortError> {
         let selection = query.validate()?;
