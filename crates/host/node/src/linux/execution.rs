@@ -744,11 +744,13 @@ impl LinuxWorker {
                     *fork_target.work_binding.as_bytes(),
                     sandbox_runtime::SnapshotRestoreOptions {
                         timeout: profile.api_timeout,
-                        // Fork children restore read-only from the immutable parent
-                        // snapshot so they share one POSIX-ACL memory inode instead
-                        // of cloning private per-child memory files. Resume and
-                        // template creation retain `self.config.enable_memory_diff`.
-                        track_dirty_pages: false,
+                        // Fork children restore onto independent private XFS
+                        // FICLONE memory backing (0o400, nlink == 1), matching
+                        // `restore_prepare`, so they inherit
+                        // `self.config.enable_memory_diff` to enable
+                        // `CaptureKind::Diff` + `FIEMAP` incremental Merkle4M
+                        // reuse on chained `Fork -> pause()`.
+                        track_dirty_pages: self.config.enable_memory_diff,
                         protected_boot_plan: None,
                     },
                     prewarm_shell_id,
@@ -770,6 +772,156 @@ impl LinuxWorker {
             pid: loaded.process.pid,
             start_ticks: loaded.process.start_time_ticks,
             boot_id: loaded.process.boot_id,
+        })
+    }
+
+    pub(crate) fn is_fork_prepare(&self, action: &WorkAction<core::EffectId>) -> bool {
+        let core::Command::PrepareVm {
+            sandbox,
+            generation,
+            source: None,
+            ..
+        } = *action.command.command()
+        else {
+            return false;
+        };
+        self.has_secret_record(sandbox, generation).unwrap_or(false)
+            && self
+                .secret(sandbox, generation)
+                .ok()
+                .is_some_and(|secret| secret.fork_target.is_some())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn continue_unlaunched_fork_prepare(
+        &self,
+        provider: &crate::ProtectedHostEpochSource,
+        profile: &super::ProtectedCaptureProfile,
+        action: &WorkAction<core::EffectId>,
+    ) -> NodeResult<HostObservation> {
+        let core::Command::PrepareVm {
+            sandbox,
+            epoch,
+            generation,
+            vm,
+            slot,
+            source: None,
+        } = *action.command.command()
+        else {
+            return Err("unlaunched fork continue requires PrepareVm without source".into());
+        };
+        self.validate_action(action)?;
+        self.require_fence(sandbox, epoch, false)?;
+        let secret = self.secret(sandbox, generation)?;
+        let fork_target = secret
+            .fork_target
+            .as_ref()
+            .ok_or("fork prepare continue requires fork_target")?;
+        let runtime = self.check_fork_target_compatibility(
+            sandbox,
+            epoch,
+            vm,
+            &secret,
+            fork_target,
+            profile,
+            provider,
+        )?;
+        let slot_path = self.slot_path(slot);
+        let slot_existed = match fs::symlink_metadata(&slot_path) {
+            Ok(_) => {
+                Self::sync_node_record(&slot_path)?;
+                self.require_slot(sandbox, generation, vm, slot)?;
+                if self.slot(slot)?.owner != action.identity.owner {
+                    return Err("fork prepare slot owner mismatch".into());
+                }
+                true
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // Check only this (sandbox, generation, vm, slot) binding rather
+                // than calling self.inventory(), which acquires helper gates
+                // across unrelated occupied slots and breaks 64-way concurrency.
+                self.require_no_conflicting_slot_for_prepare(sandbox, generation, vm, slot)?;
+                false
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let name = self.vm_name(vm);
+        let manifest = *fork_target.manifest_digest.as_bytes();
+        let work_digest = *fork_target.work_binding.as_bytes();
+        let adopt_loaded = |obs: sandbox_runtime::LoadedSnapshotObservation,
+                            existed: bool|
+         -> NodeResult<ObservedResult> {
+            if !matches!(
+                obs.state,
+                sandbox_runtime::LoadedSnapshotState::Paused
+                    | sandbox_runtime::LoadedSnapshotState::Running
+            ) {
+                return Err("fork candidate state does not prove prepared VM".into());
+            }
+            if !existed {
+                let binding = SlotBinding {
+                    owner: action.identity.owner.clone(),
+                    sandbox,
+                    generation,
+                    vm,
+                    slot,
+                };
+                self.write_node_json(&slot_path, &binding)?;
+            }
+            Ok(ObservedResult::Prepared {
+                pid: obs.process.pid,
+                start_ticks: obs.process.start_time_ticks,
+                boot_id: obs.process.boot_id,
+            })
+        };
+        let result = match runtime.observe_loaded_snapshot(&name, manifest, work_digest) {
+            Ok(obs)
+                if matches!(
+                    obs.state,
+                    sandbox_runtime::LoadedSnapshotState::Paused
+                        | sandbox_runtime::LoadedSnapshotState::Running
+                ) =>
+            {
+                adopt_loaded(obs, slot_existed)?
+            }
+            _ => match runtime.reset_unloaded_restore_staging(&name, manifest, work_digest)? {
+                sandbox_runtime::UnloadedRestoreCleanup::AlreadyLoaded => {
+                    let obs = runtime.observe_loaded_snapshot(&name, manifest, work_digest)?;
+                    adopt_loaded(obs, slot_existed)?
+                }
+                sandbox_runtime::UnloadedRestoreCleanup::ReadyToLoad => {
+                    if slot_existed {
+                        {
+                            let _guard = self
+                                .node_state_lock
+                                .write()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            fs::remove_file(&slot_path)?;
+                        }
+                        File::open(slot_path.parent().ok_or("slot parent")?)?.sync_all()?;
+                    }
+                    self.require_fence(sandbox, epoch, false)?;
+                    self.prepare_fork_vm(
+                        action,
+                        sandbox,
+                        epoch,
+                        generation,
+                        vm,
+                        slot,
+                        &secret,
+                        fork_target,
+                        Some(profile),
+                        Some(provider),
+                    )?
+                }
+            },
+        };
+        self.require_fence(sandbox, epoch, false)?;
+        self.validate_action(action)?;
+        Ok(HostObservation {
+            resource: action.identity.resource.clone(),
+            command: action.command.command().clone(),
+            result,
         })
     }
 

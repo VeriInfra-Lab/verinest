@@ -12,6 +12,7 @@ use sandproof_center_core::{
     CenterState, DecisionError, LifecycleOperationRecord, LifecycleSubmission,
 };
 use sandproof_center_store::{
+    ControlState as _,
     authority::{AuthorityError, AuthorityState, BatchDecision, CenterAuthority},
     business::{BusinessEnvelope, BusinessMetadata},
 };
@@ -286,12 +287,21 @@ impl SharedBusinessAuthority {
         &self,
         response: &sandproof_protocol::lifecycle::ConfirmedLifecycleResult,
     ) -> Result<(), PortError> {
-        self.0
-            .authority
-            .lock()
-            .map_err(|_| PortError::OutcomeUnknown)?
-            .confirm_terminal(response)
+        self.confirm_terminal_batched(response)
             .map_err(authority_error)
+    }
+    pub(crate) fn confirm_terminal_batched(
+        &self,
+        response: &sandproof_protocol::lifecycle::ConfirmedLifecycleResult,
+    ) -> Result<(), AuthorityError> {
+        let response = response.clone();
+        self.decide_batch(move |current| {
+            let center = current.center.confirm_terminal(&response)?;
+            if center == current.center {
+                return Ok(BatchDecision::NoWrite(()));
+            }
+            Ok(BatchDecision::Commit(current.with_center(center), ()))
+        })
     }
     /// Commit the fixed close before dispatching it outside this borrow.
     /// # Errors
@@ -321,13 +331,76 @@ impl SharedBusinessAuthority {
         terminal: &TerminalLifecycleObservation,
         now_ms: u64,
     ) -> Result<sandproof_protocol::lifecycle::LifecycleWindowClose, AuthorityError> {
-        let mut authority = self
-            .0
-            .authority
-            .lock()
-            .map_err(|_| AuthorityError::RecoveryRequired)?;
-        require_reconciled_save_source(&mut authority, terminal, now_ms)?;
-        authority.begin_close(terminal, now_ms)
+        let terminal = terminal.clone();
+        self.decide_batch(move |current| {
+            if !current.is_valid() {
+                return Err(sandproof_center_store::StoreError::InvalidState.into());
+            }
+            let binding = &terminal.request.request.binding;
+            if current.metadata.checkpoints.as_ref().is_some_and(|ledger| {
+                ledger.pins_save_source(&binding.key.owner, &binding.session, now_ms)
+            }) {
+                return Err(DecisionError::Conflict.into());
+            }
+            let (center, request) = current.center.begin_close(&terminal, now_ms)?;
+            if !center.is_valid() {
+                return Err(sandproof_center_store::StoreError::InvalidState.into());
+            }
+            let next = current.with_center(center);
+            if !next.is_valid() {
+                return Err(DecisionError::Conflict.into());
+            }
+            Ok(BatchDecision::Commit(next, request))
+        })
+    }
+
+    pub(crate) fn begin_business_closes_batch(
+        &self,
+        terminals: Vec<TerminalLifecycleObservation>,
+        now_ms: u64,
+    ) -> Result<usize, AuthorityError> {
+        if terminals.is_empty() {
+            return Ok(0);
+        }
+        self.decide_batch(move |current| {
+            if !current.is_valid() {
+                return Err(sandproof_center_store::StoreError::InvalidState.into());
+            }
+            let mut working = current.clone();
+            let mut transitioned = 0usize;
+            for terminal in &terminals {
+                let binding = &terminal.request.request.binding;
+                if working.metadata.checkpoints.as_ref().is_some_and(|ledger| {
+                    ledger.pins_save_source(&binding.key.owner, &binding.session, now_ms)
+                }) {
+                    continue;
+                }
+                match working.center.begin_close(terminal, now_ms) {
+                    Ok((center, _)) => {
+                        if !center.is_valid() {
+                            return Err(sandproof_center_store::StoreError::InvalidState.into());
+                        }
+                        let candidate = working.with_center(center);
+                        if candidate.is_valid() {
+                            working = candidate;
+                            transitioned += 1;
+                        }
+                    }
+                    Err(
+                        DecisionError::Conflict
+                        | DecisionError::Stale
+                        | DecisionError::NotFound
+                        | DecisionError::Unavailable,
+                    ) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            if transitioned == 0 {
+                Ok(BatchDecision::NoWrite(0))
+            } else {
+                Ok(BatchDecision::Commit(working, transitioned))
+            }
+        })
     }
 
     fn apply_business_close_ack(
@@ -335,13 +408,64 @@ impl SharedBusinessAuthority {
         acknowledgement: &sandproof_protocol::lifecycle::ClosedLifecycleWindow,
         now_ms: u64,
     ) -> Result<(), AuthorityError> {
-        let mut authority = self
-            .0
-            .authority
-            .lock()
-            .map_err(|_| AuthorityError::RecoveryRequired)?;
-        require_reconciled_save_source(&mut authority, &acknowledgement.terminal, now_ms)?;
-        authority.apply_close_ack(acknowledgement, now_ms)
+        let acknowledgement = acknowledgement.clone();
+        self.decide_batch(move |current| {
+            let binding = &acknowledgement.terminal.request.request.binding;
+            if current.metadata.checkpoints.as_ref().is_some_and(|ledger| {
+                ledger.pins_save_source(&binding.key.owner, &binding.session, now_ms)
+            }) {
+                return Err(DecisionError::Conflict.into());
+            }
+            let center = current.center.apply_close_ack(&acknowledgement, now_ms)?;
+            let next = current.with_center(center);
+            if !next.is_valid() {
+                return Err(DecisionError::Conflict.into());
+            }
+            Ok(BatchDecision::Commit(next, ()))
+        })
+    }
+
+    pub(crate) fn apply_business_close_acks_batch(
+        &self,
+        acks: Vec<sandproof_protocol::lifecycle::ClosedLifecycleWindow>,
+        now_ms: u64,
+    ) -> Result<Vec<sandproof_protocol::lifecycle::SessionId>, AuthorityError> {
+        if acks.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.decide_batch(move |current| {
+            let mut working = current.clone();
+            let mut closed_sessions = Vec::new();
+            for ack in &acks {
+                let binding = &ack.terminal.request.request.binding;
+                if working.metadata.checkpoints.as_ref().is_some_and(|ledger| {
+                    ledger.pins_save_source(&binding.key.owner, &binding.session, now_ms)
+                }) {
+                    continue;
+                }
+                match working.center.apply_close_ack(ack, now_ms) {
+                    Ok(center) => {
+                        let candidate = working.with_center(center);
+                        if candidate.is_valid() {
+                            working = candidate;
+                            closed_sessions.push(binding.session.clone());
+                        }
+                    }
+                    Err(
+                        DecisionError::Conflict
+                        | DecisionError::Stale
+                        | DecisionError::NotFound
+                        | DecisionError::Unavailable,
+                    ) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            if closed_sessions.is_empty() {
+                Ok(BatchDecision::NoWrite(Vec::new()))
+            } else {
+                Ok(BatchDecision::Commit(working, closed_sessions))
+            }
+        })
     }
     /// Accept already checked protected metadata before sealing artifacts.
     /// # Errors
@@ -894,11 +1018,7 @@ impl AuthorityPort for SharedBusinessAuthority {
         &mut self,
         response: &sandproof_protocol::lifecycle::ConfirmedLifecycleResult,
     ) -> Result<(), AuthorityError> {
-        self.0
-            .authority
-            .lock()
-            .map_err(|_| AuthorityError::RecoveryRequired)?
-            .confirm_terminal(response)
+        self.confirm_terminal_batched(response)
     }
     fn begin_drain(&mut self, node: &NodeIdentity) -> Result<(), AuthorityError> {
         self.0
@@ -918,11 +1038,17 @@ impl AuthorityPort for SharedBusinessAuthority {
         &mut self,
         now_ms: u64,
     ) -> Result<Vec<sandproof_protocol::lifecycle::LifecycleWindowClose>, AuthorityError> {
-        self.0
-            .authority
-            .lock()
-            .map_err(|_| AuthorityError::RecoveryRequired)?
-            .close_batch(now_ms)
+        let state = self.0.snapshot()?.center;
+        Ok(state
+            .pending_closes()
+            .into_iter()
+            .filter(|close| {
+                let binding = &close.terminal.request.request.binding;
+                state
+                    .lifecycle_session(&binding.key.owner, &binding.session)
+                    .is_some_and(|record| record.result_retention_elapsed(now_ms))
+            })
+            .collect())
     }
     fn apply_close_ack(
         &mut self,
@@ -938,24 +1064,4 @@ impl AuthorityPort for SharedBusinessAuthority {
             .map_err(|_| AuthorityError::RecoveryRequired)?
             .recover()
     }
-}
-
-fn require_reconciled_save_source(
-    authority: &mut Authority,
-    terminal: &TerminalLifecycleObservation,
-    now_ms: u64,
-) -> Result<(), AuthorityError> {
-    let binding = &terminal.request.request.binding;
-    // Keep the original Save Observe route during the existing pin period.
-    // A retained Save exit anchor can outlast this lifecycle history.
-    if authority
-        .snapshot_envelope()?
-        .metadata
-        .checkpoints
-        .as_ref()
-        .is_some_and(|ledger| ledger.pins_save_source(&binding.key.owner, &binding.session, now_ms))
-    {
-        return Err(DecisionError::Conflict.into());
-    }
-    Ok(())
 }

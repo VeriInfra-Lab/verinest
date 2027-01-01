@@ -925,18 +925,18 @@ impl<H: ControllerHost> ControllerApplication<H> {
             };
             let receipt = match resolution.route {
                 super::crash_dispatch::CrashDispatchRoute::ObserveOnly => {
-                    if observed.is_none()
-                        && sandbox_terminal
-                        && phase == core::Phase::Revoking
-                        && matches!(
-                            action.command.command(),
+                    if observed.is_none() && sandbox_terminal && phase == core::Phase::Revoking {
+                        match action.command.command() {
                             core::Command::PrepareVm {
-                                source: Some(_),
-                                ..
+                                source: Some(_), ..
+                            } => self.reclaim_terminal_restore_prepare(host, &action)?,
+                            core::Command::PrepareVm { source: None, .. }
+                                if host.is_unlaunched_fork_prepare(&action) =>
+                            {
+                                self.reclaim_terminal_fork_prepare(host, &action)?
                             }
-                        )
-                    {
-                        self.reclaim_terminal_restore_prepare(host, &action)?
+                            _ => observed,
+                        }
                     } else {
                         observed
                     }
@@ -994,8 +994,12 @@ impl<H: ControllerHost> ControllerApplication<H> {
                             source: Some(_), ..
                         } => self.continue_unlaunched_restore_prepare(host, &action)?,
                         core::Command::PrepareVm { source: None, .. } => {
-                            host.reclaim_incomplete_prepare(&action)?;
-                            self.observe_capture_action(host, &action)?
+                            if host.is_unlaunched_fork_prepare(&action) {
+                                self.continue_unlaunched_fork_prepare(host, &action)?
+                            } else {
+                                host.reclaim_incomplete_prepare(&action)?;
+                                self.observe_capture_action(host, &action)?
+                            }
                         }
                         core::Command::ConfigureNetwork {
                             policy: core::NetworkPolicy::Ipv4 { .. },

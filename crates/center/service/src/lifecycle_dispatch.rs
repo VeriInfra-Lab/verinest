@@ -1075,12 +1075,18 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             None => (false, false),
         };
         if let Some(ack) = confirmed.as_ref().filter(|a| a.matches(result)) {
-            match self
-                .authority
-                .lock()
+            let outcome = if let Some(shared) = self
+                .shared_business_authority()
                 .map_err(|_| PortError::OutcomeUnknown)?
-                .confirm_terminal(ack)
             {
+                shared.confirm_terminal_batched(ack)
+            } else {
+                self.authority
+                    .lock()
+                    .map_err(|_| PortError::OutcomeUnknown)?
+                    .confirm_terminal(ack)
+            };
+            match outcome {
                 Ok(()) => Ok((host_ok, host_matches, AuthoritySaveOutcome::Ok, None)),
                 Err(AuthorityError::Decision(
                     DecisionError::Stale | DecisionError::Conflict | DecisionError::NotFound,

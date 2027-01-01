@@ -204,7 +204,7 @@ impl HostScalingProfile {
         Self {
             max_work: slots.min(cpus).clamp(4, 64),
             maintenance: 1,
-            terminal_cleanup: (slots / 4).clamp(2, 16),
+            terminal_cleanup: (slots / 2).min(cpus).clamp(2, 32),
             control: slots.clamp(8, 64),
             observations: slots.clamp(8, 64),
             observation_waiters: (slots * 2).clamp(16, 128),
@@ -2733,12 +2733,13 @@ mod long_poll_tests {
 
         let full_64 = HostScalingProfile::from_slots_and_cpus(64, 64);
         assert_eq!(full_64.max_work, 64);
+        assert_eq!(full_64.terminal_cleanup, 32);
         assert_eq!(full_64.control, 64);
 
         let huge = HostScalingProfile::from_slots_and_cpus(256, 128);
         assert_eq!(huge.max_work, 64);
         assert_eq!(huge.maintenance, 1);
-        assert_eq!(huge.terminal_cleanup, 16);
+        assert_eq!(huge.terminal_cleanup, 32);
         assert_eq!(huge.control, 64);
         assert_eq!(huge.observations, 64);
         assert_eq!(huge.observation_waiters, 128);

@@ -1410,7 +1410,12 @@ impl Runtime {
             // and .prewarm/<shell_id> cleanup — NEVER hold it across spawn_jailer
             // or /snapshot/load.
             release_prewarm();
-            adopt_result.map(Some)
+            adopt_or_fallback_private_network(
+                adopt_result,
+                || path_present(namespace),
+                || self.prepare_private_network_after_intent(id, namespace),
+            )
+            .map(Some)
         } else {
             release_prewarm();
             self.prepare_private_network_after_intent(id, namespace)
@@ -4524,6 +4529,59 @@ mod p3_cleanup_tests {
                 "up",
             ]
         );
+    }
+
+    #[test]
+    fn adopt_or_fallback_private_network_only_falls_back_on_clean_rollback() {
+        let mut fallback_called = false;
+        let record = adopt_or_fallback_private_network(
+            Err(RuntimeError::IdentityMismatch("stale prewarm")),
+            || Ok(false),
+            || {
+                fallback_called = true;
+                Ok(NetworkRecord {
+                    resource_id: "vm-fb-1".into(),
+                    namespace_inode: 42,
+                    namespace_device: Some(7),
+                })
+            },
+        )
+        .unwrap();
+        assert!(fallback_called);
+        assert_eq!(record.resource_id, "vm-fb-1");
+
+        let mut dirty_fallback_called = false;
+        let err = adopt_or_fallback_private_network(
+            Err(RuntimeError::IdentityMismatch("dirty prewarm")),
+            || Ok(true),
+            || {
+                dirty_fallback_called = true;
+                Err(RuntimeError::AlreadyClaimed)
+            },
+        )
+        .unwrap_err();
+        assert!(!dirty_fallback_called);
+        assert!(matches!(
+            err,
+            RuntimeError::IdentityMismatch("dirty prewarm")
+        ));
+    }
+}
+
+fn adopt_or_fallback_private_network(
+    adopt_result: Result<NetworkRecord, RuntimeError>,
+    namespace_present: impl FnOnce() -> Result<bool, RuntimeError>,
+    fallback: impl FnOnce() -> Result<NetworkRecord, RuntimeError>,
+) -> Result<NetworkRecord, RuntimeError> {
+    match adopt_result {
+        Ok(record) => Ok(record),
+        Err(adopt_err) => {
+            if namespace_present()? {
+                Err(adopt_err)
+            } else {
+                fallback()
+            }
+        }
     }
 }
 

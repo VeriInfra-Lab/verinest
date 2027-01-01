@@ -1956,6 +1956,29 @@ mod tests {
         );
         assert!(!w2.exists());
 
+        // Fork staging with private_netns: true (no /run/netns/<id> present after
+        // rollback or pre-adopt crash) cleans up cleanly and returns ReadyToLoad.
+        let mut fork_cfg = runtime.config.clone();
+        fork_cfg.private_netns = Some(temp.path().join("vm-fork-w2"));
+        let fork_rt = Runtime { config: fork_cfg };
+        let mut fork_prepare = make_prepare("vm-fork-w2", manifest, work);
+        fork_prepare.private_netns = true;
+        fork_prepare.restore.as_mut().unwrap().config = fork_rt.config.clone();
+        let fork_claim = claims.join("vm-fork-w2");
+        std::fs::create_dir(&fork_claim).unwrap();
+        std::fs::set_permissions(&fork_claim, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_json(
+            &fork_claim.join(prepare_intent::PREPARE_INTENT_FILE),
+            &serde_json::to_value(fork_prepare).unwrap(),
+        );
+        assert_eq!(
+            fork_rt
+                .reset_unloaded_restore_staging_for_owner("vm-fork-w2", manifest, work, owner)
+                .unwrap(),
+            UnloadedRestoreCleanup::ReadyToLoad
+        );
+        assert!(!fork_claim.exists());
+
         // Forbidden markers must refuse and preserve the claim directory intact.
         for forbidden in ["restore-loaded.json", "aborted.json", "failed-prepare.json"] {
             let id = format!("vm-forbid-{}", forbidden.replace('.', "-"));

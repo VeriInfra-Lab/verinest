@@ -833,6 +833,42 @@ impl WorkRecovery for NodeHost {
         }
     }
 
+    fn is_unlaunched_fork_prepare(&self, action: &WorkAction<core::EffectId>) -> bool {
+        self.worker.is_fork_prepare(action)
+    }
+
+    fn continue_unlaunched_fork_prepare(
+        &self,
+        action: &WorkAction<core::EffectId>,
+    ) -> Result<Option<WorkReceipt<Self::Evidence>>, ApplicationError> {
+        let provider = self
+            .host_epoch_source
+            .as_ref()
+            .ok_or(ApplicationError::Busy)?;
+        let profile = self
+            .capture_profile
+            .as_ref()
+            .ok_or(ApplicationError::Busy)?;
+        match self
+            .worker
+            .continue_unlaunched_fork_prepare(provider, profile, action)
+        {
+            Ok(observed) => Ok(Some(WorkReceipt {
+                identity: action.identity.clone(),
+                outcome: sandproof_protocol::WorkOutcome::ObservedSuccess(observed),
+            })),
+            Err(error) => {
+                project(
+                    FaultStage::Reclaim,
+                    FaultContext::action(action),
+                    error.as_ref(),
+                )
+                .emit();
+                Ok(None)
+            }
+        }
+    }
+
     fn observe_lifecycle_original_continue_exit(
         &self,
         action: &WorkAction<core::EffectId>,

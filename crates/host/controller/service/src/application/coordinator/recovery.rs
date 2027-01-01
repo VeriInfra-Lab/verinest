@@ -214,7 +214,13 @@ fn reclaim_uncertain_actions<H: ControllerHost>(
             super::crash_dispatch::CrashDispatchRoute::SafeCompensateFailLive => {
                 match action.command.command() {
                     core::Command::PrepareVm { source: None, .. } => {
-                        host.reclaim_incomplete_prepare(&action)
+                        if host.is_unlaunched_fork_prepare(&action) {
+                            // Unlaunched Mode 1 fork prepare runs outside the
+                            // journal mutex via execution::reconcile_current_actions.
+                            Ok(())
+                        } else {
+                            host.reclaim_incomplete_prepare(&action)
+                        }
                     }
                     core::Command::PrepareVm {
                         source: Some(_), ..

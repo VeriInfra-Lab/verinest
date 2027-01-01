@@ -802,12 +802,16 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         &self,
         terminal: &sandproof_protocol::lifecycle::TerminalLifecycleObservation,
     ) -> Result<sandproof_protocol::lifecycle::LifecycleWindowClose, PortError> {
-        let res = self
-            .authority
-            .lock()
-            .map_err(|_| PortError::Busy)?
-            .begin_close(terminal, self.now()?)
-            .map_err(authority_error);
+        let now = self.now()?;
+        let res = if let Some(shared) = self.shared_business_authority()? {
+            shared.begin_close(terminal, now)
+        } else {
+            self.authority
+                .lock()
+                .map_err(|_| PortError::Busy)?
+                .begin_close(terminal, now)
+                .map_err(authority_error)
+        };
         if res.is_ok() {
             self.wake_lifecycle();
         }
@@ -823,46 +827,107 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
     /// only its own lane while other confirmed lanes may close safely.
     pub fn retire_terminal_history_once(&self) -> Result<(), PortError> {
         let candidates = self.snapshot()?.retirement_candidates(self.now()?);
-        for terminal in candidates {
-            let mut authority = self.authority.lock().map_err(|_| PortError::Busy)?;
-            match authority.begin_close(&terminal, self.now()?) {
-                Ok(_)
-                | Err(AuthorityError::Decision(
-                    DecisionError::Conflict
-                    | DecisionError::Stale
-                    | DecisionError::NotFound
-                    | DecisionError::Unavailable,
-                )) => {}
-                Err(error) => return Err(authority_error(error)),
+        if !candidates.is_empty() {
+            if let Some(shared) = self.shared_business_authority()? {
+                let _ = shared
+                    .begin_business_closes_batch(candidates, self.now()?)
+                    .map_err(authority_error)?;
+            } else {
+                for terminal in candidates {
+                    let mut authority = self.authority.lock().map_err(|_| PortError::Busy)?;
+                    match authority.begin_close(&terminal, self.now()?) {
+                        Ok(_)
+                        | Err(AuthorityError::Decision(
+                            DecisionError::Conflict
+                            | DecisionError::Stale
+                            | DecisionError::NotFound
+                            | DecisionError::Unavailable,
+                        )) => {}
+                        Err(error) => return Err(authority_error(error)),
+                    }
+                }
             }
         }
         self.reconcile_closes()
     }
     fn reconcile_closes(&self) -> Result<(), PortError> {
-        let requests = self
-            .authority
-            .lock()
-            .map_err(|_| PortError::Busy)?
-            .close_batch(self.now()?)
-            .map_err(authority_error)?;
-        for request in requests {
-            // No authority guard survives network I/O. Lost/wrong replies leave
-            // the same durable ClosePending package available after restart.
-            let Ok(ack) = self
-                .hosts
-                .close_lifecycle_window(&request, self.config.reply_timeout)
-            else {
-                continue;
-            };
-            if !ack.matches(&request) {
-                continue;
-            }
+        let requests = if let Some(mut shared) = self.shared_business_authority()? {
+            shared.close_batch(self.now()?).map_err(authority_error)?
+        } else {
             self.authority
                 .lock()
                 .map_err(|_| PortError::Busy)?
-                .apply_close_ack(&ack, self.now()?)
+                .close_batch(self.now()?)
+                .map_err(authority_error)?
+        };
+        if requests.is_empty() {
+            return Ok(());
+        }
+        let workers = requests.len().min(self.lifecycle_dispatch_limit).max(1);
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let acks = Mutex::new(Vec::with_capacity(requests.len()));
+        // No authority guard survives network I/O. Lost/wrong replies leave
+        // the same durable ClosePending package available after restart.
+        if workers <= 1 {
+            for request in &requests {
+                if let Ok(ack) = self
+                    .hosts
+                    .close_lifecycle_window(request, self.config.reply_timeout)
+                    && ack.matches(request)
+                {
+                    acks.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(ack);
+                }
+            }
+        } else {
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    let requests = &requests;
+                    let next_idx = &next_idx;
+                    let acks = &acks;
+                    scope.spawn(move || {
+                        loop {
+                            let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(request) = requests.get(idx) else {
+                                break;
+                            };
+                            if let Ok(ack) = self
+                                .hosts
+                                .close_lifecycle_window(request, self.config.reply_timeout)
+                                && ack.matches(request)
+                            {
+                                acks.lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .push(ack);
+                            }
+                        }
+                    });
+                }
+            });
+        }
+        let acks = acks
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if acks.is_empty() {
+            return Ok(());
+        }
+        if let Some(shared) = self.shared_business_authority()? {
+            let closed = shared
+                .apply_business_close_acks_batch(acks, self.now()?)
                 .map_err(authority_error)?;
-            self.notify_session_state_changed(&request.terminal.request.request.binding.session);
+            for session in closed {
+                self.notify_session_state_changed(&session);
+            }
+        } else {
+            for ack in acks {
+                self.authority
+                    .lock()
+                    .map_err(|_| PortError::Busy)?
+                    .apply_close_ack(&ack, self.now()?)
+                    .map_err(authority_error)?;
+                self.notify_session_state_changed(&ack.terminal.request.request.binding.session);
+            }
         }
         Ok(())
     }

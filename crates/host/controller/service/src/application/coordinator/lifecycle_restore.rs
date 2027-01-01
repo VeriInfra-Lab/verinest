@@ -486,4 +486,138 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 )
             }))
     }
+
+    // Called only by the owner of ActiveSandbox, after a readonly observation
+    // did not recover a result for an unlaunched Mode 1 Fork PrepareVm
+    // (`source: None` with durable `secret.fork_target`).
+    // Unlike Resume, Fork is a Create operation without a `lifecycle_restore_work`
+    // row; `row.current_vm.is_none() && world.vm_record(vm).is_none()` structurally
+    // proves PrepareVm never completed and ActivateVm was never dispatched.
+    pub(super) fn continue_unlaunched_fork_prepare(
+        &self,
+        host: &H,
+        action: &WorkAction<core::EffectId>,
+    ) -> Result<Option<sandproof_protocol::WorkReceipt<H::Evidence>>, ApplicationError> {
+        let core::Command::PrepareVm {
+            sandbox,
+            epoch,
+            generation,
+            vm,
+            slot,
+            source: None,
+        } = *action.command.command()
+        else {
+            return Ok(None);
+        };
+        {
+            let inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
+            let world = inner.journal.world().map_err(map_journal)?;
+            if world.sandbox_record(sandbox).is_none_or(|row| {
+                row.terminal
+                    || row.phase != core::Phase::Starting
+                    || row.epoch != epoch
+                    || row.generation != generation
+                    || row.current_vm.is_some()
+                    || row.net_slot.is_some()
+                    || row.current_operation.is_none_or(|operation| {
+                        operation.kind != core::OperationKind::Create || operation.epoch != epoch
+                    })
+            }) {
+                return Ok(None);
+            }
+            if world.vm_record(vm).is_some() || world.slot_record(slot).is_some() {
+                return Ok(None);
+            }
+            if !matches!(
+                world.effect_status(&action.command),
+                Some(core::EffectStatus::Dispatched | core::EffectStatus::OutcomeUnknown)
+            ) {
+                return Ok(None);
+            }
+        }
+        match host.continue_unlaunched_fork_prepare(action)? {
+            Some(receipt)
+                if matches!(
+                    &receipt.outcome,
+                    sandproof_protocol::WorkOutcome::ObservedSuccess(_)
+                ) =>
+            {
+                Ok(Some(receipt))
+            }
+            Some(_) | None => Ok(None),
+        }
+    }
+
+    // Mirror of `reclaim_terminal_restore_prepare` for a `Dispatched`/
+    // `OutcomeUnknown` Mode 1 Fork `PrepareVm { source: None }` racing a
+    // terminal `Revoking` transition after readonly observation returned `None`.
+    pub(super) fn reclaim_terminal_fork_prepare(
+        &self,
+        host: &H,
+        action: &WorkAction<core::EffectId>,
+    ) -> Result<Option<sandproof_protocol::WorkReceipt<H::Evidence>>, ApplicationError> {
+        let core::Command::PrepareVm {
+            sandbox,
+            epoch,
+            generation,
+            vm,
+            slot,
+            source: None,
+        } = *action.command.command()
+        else {
+            return Ok(None);
+        };
+        let (phase, terminal) = {
+            let inner = self.lock_exclusive().map_err(|_| ApplicationError::Busy)?;
+            let world = inner.journal.world().map_err(map_journal)?;
+            let Some(row) = world.sandbox_record(sandbox) else {
+                return Ok(None);
+            };
+            let is_kill_abort = row.current_operation.is_some_and(|op| {
+                op.kind == core::OperationKind::Kill
+                    && op.epoch == row.epoch
+                    && matches!(
+                        op.status,
+                        core::OperationStatus::Pending | core::OperationStatus::OutcomeUnknown
+                    )
+            }) && epoch.checked_add(1) == Some(row.epoch)
+                && row.current_vm.is_none()
+                && row.net_slot.is_none()
+                && matches!(
+                    world.effect_status(&action.command),
+                    Some(core::EffectStatus::Dispatched | core::EffectStatus::OutcomeUnknown)
+                );
+            let is_compensating_abort = row.epoch == epoch
+                && core::terminal::startup_effect_in_current_abort(&world, &action.command);
+            if !row.terminal
+                || row.phase != core::Phase::Revoking
+                || row.generation != generation
+                || !(is_compensating_abort || is_kill_abort)
+                || !world
+                    .logical_effect(&action.command.logical)
+                    .is_some_and(|logical| {
+                        matches!(logical.origin, core::EffectOrigin::Operation(origin)
+                            if world.operation_record(origin).is_some_and(|op|
+                                op.operation.kind == core::OperationKind::Create))
+                    })
+            {
+                return Ok(None);
+            }
+            if world.vm_record(vm).is_some() || world.slot_record(slot).is_some() {
+                return Ok(None);
+            }
+            (row.phase, row.terminal)
+        };
+        host.reclaim_incomplete_prepare(action)?;
+        Ok(self
+            .observe_capture_action(host, action)?
+            .and_then(|receipt| {
+                super::crash_dispatch::filter_observed_receipt(
+                    action.command.command(),
+                    receipt,
+                    phase,
+                    terminal,
+                )
+            }))
+    }
 }

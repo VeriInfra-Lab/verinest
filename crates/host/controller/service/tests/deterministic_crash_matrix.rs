@@ -172,6 +172,10 @@ struct MatrixState {
     restore_host_invariant_faults: usize,
     restore_command_order: Vec<&'static str>,
     fail_first_speculative_restore_network_unknown: bool,
+    is_fork_prepare: bool,
+    fork_claimed_netns: bool,
+    fail_first_fork_prepare_unknown: bool,
+    fork_continue_calls: usize,
     user_payload_bytes: Vec<u8>,
     sealed_payload_bytes: Option<Vec<u8>>,
     committed_payload_bytes: Option<Vec<u8>>,
@@ -597,6 +601,22 @@ impl WorkExecution for MatrixHost {
         ) {
             st.plain_exec_deny_all_calls = st.plain_exec_deny_all_calls.saturating_add(1);
         }
+        if st.fail_first_fork_prepare_unknown
+            && matches!(
+                action.command.command(),
+                core::Command::PrepareVm { source: None, .. }
+            )
+        {
+            st.fail_first_fork_prepare_unknown = false;
+            st.fork_claimed_netns = true;
+            return Ok(WorkReceipt {
+                identity: action.identity.clone(),
+                outcome: WorkOutcome::Unknown {
+                    reason: sandproof_protocol::UnknownReason::ObservationUnavailable,
+                    last_observation: None,
+                },
+            });
+        }
         if st.fail_prepare_for_abort
             && matches!(action.command.command(), core::Command::PrepareVm { .. })
         {
@@ -771,9 +791,36 @@ impl WorkRecovery for MatrixHost {
         Ok(Some(Self::receipt(action, source)))
     }
 
+    fn is_unlaunched_fork_prepare(&self, action: &WorkAction<core::EffectId>) -> bool {
+        matches!(
+            action.command.command(),
+            core::Command::PrepareVm { source: None, .. }
+        ) && self.matrix.lock().unwrap().is_fork_prepare
+    }
+
+    fn continue_unlaunched_fork_prepare(
+        &self,
+        action: &WorkAction<core::EffectId>,
+    ) -> Result<Option<WorkReceipt<Self::Evidence>>, ApplicationError> {
+        let mut st = self.matrix.lock().unwrap();
+        if !st.is_fork_prepare || st.physical_prepared {
+            return Ok(None);
+        }
+        st.fork_continue_calls += 1;
+        st.fork_claimed_netns = false;
+        st.mark_command_executed(action.command.command());
+        drop(st);
+        let source = self.base.0.lock().unwrap().source.clone();
+        Ok(Some(Self::receipt(action, source)))
+    }
+
     fn observe(&self, action: &WorkAction<core::EffectId>) -> Option<WorkReceipt<Self::Evidence>> {
         let st = self.matrix.lock().unwrap();
         let command = action.command.command();
+        if st.fork_claimed_netns && matches!(command, core::Command::PrepareVm { source: None, .. })
+        {
+            return None;
+        }
         if matches!(command, core::Command::PrepareVm { .. })
             && !st.physical_prepared
             && st.reclaimed_aborted_prepare
@@ -3930,4 +3977,205 @@ fn resume_enforces_activate_before_apply_file_policy_without_host_invariant_live
             "Resume must be Observed after completion: {observed:?}"
         );
     }
+}
+
+#[test]
+fn fork_prepare_unknown_with_claimed_netns_auto_heals_to_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("controller.db");
+    let base = base_state();
+    let matrix = Arc::new(Mutex::new(MatrixState {
+        is_fork_prepare: true,
+        fail_first_fork_prepare_unknown: true,
+        user_payload_bytes: PAYLOAD.to_vec(),
+        ..MatrixState::default()
+    }));
+    let create = local::request();
+    let context = local::context();
+
+    let sandbox = {
+        let app = open_app_with_tx_inputs(
+            &db,
+            Arc::clone(&base),
+            Arc::clone(&matrix),
+            true,
+            false,
+            4,
+            16,
+        );
+        app.record_lifecycle_intent(&create, &context).unwrap();
+        app.establish_lifecycle_host_epoch().unwrap();
+        let started = app.advance_lifecycle_create_with_verification(
+            &create,
+            &context,
+            Some(local::fixture::template()),
+            local::fixture::compute(),
+            None,
+        );
+        // The first pass leaves PrepareVm in OutcomeUnknown with a claimed netns.
+        let _ = started;
+        app.pending_workflows()
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap()
+            .0
+    };
+    {
+        let st = matrix.lock().unwrap();
+        assert!(
+            st.fork_claimed_netns,
+            "test must simulate claimed netns after Unknown"
+        );
+        assert!(
+            !st.physical_prepared,
+            "VM must not yet be physically prepared"
+        );
+        assert_eq!(st.reclaim_prepare_calls, 0);
+    }
+
+    // Cold restart: recovery::reclaim_uncertain_actions must defer fork prepare,
+    // and execution::reconcile_current_actions must call continue_unlaunched_fork_prepare
+    // to clean the claimed netns and converge the sandbox to Running.
+    clear_drained_cgroups_on_restart();
+    let app = open_app_with_tx_inputs(
+        &db,
+        Arc::clone(&base),
+        Arc::clone(&matrix),
+        false,
+        false,
+        4,
+        16,
+    );
+    let _ = app.recover_on_startup().unwrap();
+    assert_eq!(
+        matrix.lock().unwrap().reclaim_prepare_calls,
+        0,
+        "recover_on_startup must defer unlaunched Fork PrepareVm instead of tombstoning it"
+    );
+    app.establish_lifecycle_host_epoch().unwrap();
+    for _ in 0..8 {
+        if app.pending_workflows().unwrap().is_empty() {
+            break;
+        }
+        app.advance_current_workflow(sandbox).unwrap();
+    }
+    let st = matrix.lock().unwrap();
+    assert_eq!(
+        st.reclaim_prepare_calls, 0,
+        "unlaunched Mode 1 Fork PrepareVm must never tombstone via reclaim_incomplete_prepare"
+    );
+    assert_eq!(
+        st.fork_continue_calls, 1,
+        "reconcile_current_actions must invoke continue_unlaunched_fork_prepare exactly once"
+    );
+    assert!(
+        !st.fork_claimed_netns,
+        "claimed netns must be cleaned during fork continue"
+    );
+    drop(st);
+    drop(app);
+
+    let reserve = local::CLEANUP_BYTES + 1000;
+    let host_cfg =
+        local::fixture::complete_fixture::host(&db, NAMESPACE, 4, 2 * 1024 * 1024, reserve);
+    let journal =
+        ControllerJournal::open_complete(&db, NAMESPACE, host_cfg, local::maintenance(), 0)
+            .unwrap();
+    let world = journal.world().unwrap();
+    let record = world.sandbox_record(sandbox).unwrap();
+    assert_eq!(record.phase, core::Phase::Running);
+    assert!(!record.terminal);
+    assert!(journal.uncertain_actions().unwrap().is_empty());
+}
+
+#[test]
+fn fork_prepare_unknown_under_terminal_revoking_reclaims_without_relaunch() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("controller.db");
+    let base = base_state();
+    let matrix = Arc::new(Mutex::new(MatrixState {
+        is_fork_prepare: true,
+        fail_first_fork_prepare_unknown: true,
+        user_payload_bytes: PAYLOAD.to_vec(),
+        ..MatrixState::default()
+    }));
+    let create = local::request();
+    let context = local::context();
+    let mut destroy = create.clone();
+    destroy.accepted_version = 2;
+    destroy.request.binding.expected = ExpectedSession::Version(1);
+    destroy.request.binding.key.sequence = 2.try_into().unwrap();
+    destroy.request.operation = LifecycleOperation::Destroy {};
+
+    let sandbox = {
+        let app = open_app_with_tx_inputs(
+            &db,
+            Arc::clone(&base),
+            Arc::clone(&matrix),
+            true,
+            false,
+            4,
+            16,
+        );
+        app.record_lifecycle_intent(&create, &context).unwrap();
+        app.establish_lifecycle_host_epoch().unwrap();
+        let _ = app.advance_lifecycle_create_with_verification(
+            &create,
+            &context,
+            Some(local::fixture::template()),
+            local::fixture::compute(),
+            None,
+        );
+        let sb = app
+            .pending_workflows()
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap()
+            .0;
+        app.record_lifecycle_intent(&destroy, &context).unwrap();
+        sb
+    };
+    assert!(matrix.lock().unwrap().fork_claimed_netns);
+
+    // Cold restart with terminal Revoking: must reclaim without relaunching.
+    clear_drained_cgroups_on_restart();
+    let app = open_app_with_tx_inputs(
+        &db,
+        Arc::clone(&base),
+        Arc::clone(&matrix),
+        false,
+        true,
+        4,
+        16,
+    );
+    for _ in 0..10 {
+        if app.pending_workflows().unwrap().is_empty() {
+            break;
+        }
+        let _ = app.advance_current_workflow(sandbox);
+    }
+    let st = matrix.lock().unwrap();
+    assert_eq!(
+        st.fork_continue_calls, 0,
+        "terminal Revoking Fork PrepareVm must never call continue_unlaunched_fork_prepare"
+    );
+    assert!(
+        st.reclaim_prepare_calls >= 1,
+        "terminal Revoking Fork PrepareVm must reclaim via reclaim_incomplete_prepare"
+    );
+    drop(st);
+    drop(app);
+
+    let reserve = local::CLEANUP_BYTES + 1000;
+    let host_cfg =
+        local::fixture::complete_fixture::host(&db, NAMESPACE, 4, 2 * 1024 * 1024, reserve);
+    let journal =
+        ControllerJournal::open_complete(&db, NAMESPACE, host_cfg, local::maintenance(), 0)
+            .unwrap();
+    let world = journal.world().unwrap();
+    let record = world.sandbox_record(sandbox).unwrap();
+    assert!(record.terminal);
+    assert_eq!(record.phase, core::Phase::Destroyed);
 }
